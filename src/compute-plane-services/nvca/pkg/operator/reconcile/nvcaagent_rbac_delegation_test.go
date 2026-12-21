@@ -22,10 +22,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/yaml"
@@ -213,6 +215,49 @@ func Test_NamespacedRole_CoversInstanceRole(t *testing.T) {
 	missing := uncovered(role.Rules, namespaced)
 	require.Emptyf(t, missing,
 		"nvca-namespaced must cover the instance Role the agent grants.\nmissing: %s",
+		strings.Join(missing, "\n         "))
+}
+
+// Test_InstanceRole_ExtraTypesCovered asserts the agent holds every
+// permission of the instance Role when the agent config allows an extra
+// type: the fixed rules through nvca-namespaced, and the extra type's rule
+// through the agent's cluster-wide role, which reads the same setting.
+func Test_InstanceRole_ExtraTypesCovered(t *testing.T) {
+	var namespaced []rbacv1.PolicyRule
+	for _, cr := range renderChartClusterRoles(t, "templates/namespaced-rbac.yaml") {
+		if cr.Name == "nvca-namespaced" {
+			namespaced = cr.Rules
+		}
+	}
+	require.NotEmpty(t, namespaced, "nvca-namespaced not rendered from chart")
+
+	ctx := newTestContext()
+	clients := mockKubeClientsForIntegrationTests()
+	_, err := clients.K8s.CoreV1().ConfigMaps(NVCAOperatorNamespace).Create(ctx, &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: agentConfigMergeConfigMapName, Namespace: NVCAOperatorNamespace},
+		Data: map[string]string{agentConfigFile: "cluster:\n  validationPolicy:\n    name: Unrestricted\n" +
+			"    allowedExtraKubernetesTypes:\n      - group: example.com\n        kind: Widget\n" +
+			"        resource: widgets\n        version: v1\n"},
+	}, metav1.CreateOptions{})
+	require.NoError(t, err)
+	bc := &BackendK8sCache{clients: clients, operatorNamespace: NVCAOperatorNamespace, generateImagePullSecret: true}
+
+	data, err := bc.getMiniServiceRBACCmData(ctx, nil)
+	require.NoError(t, err)
+	var role rbacv1.Role
+	require.NoError(t, yaml.Unmarshal([]byte(data[MiniServicesPermissionsRoleName]), &role))
+	require.True(t, covers(role.Rules, "example.com", "widgets", "create", ""), "the instance Role must carry the extra type")
+
+	nb := &nvidiaiov1.NVCFBackend{Spec: nvidiaiov1.NVCFBackendSpec{NVCFBackendSpecT: nvidiaiov1.NVCFBackendSpecT{
+		AccountConfig: nvidiaiov1.AccountConfig{NCAID: "1234-5678"},
+		ClusterConfig: nvidiaiov1.ClusterConfig{ClusterName: "my-cluster"},
+	}}}
+	require.NoError(t, bc.setupNVCARBAC(ctx, nb))
+	agentRole, err := clients.K8s.RbacV1().ClusterRoles().Get(ctx, nvcaoptypes.NVCAModuleName, metav1.GetOptions{})
+	require.NoError(t, err)
+
+	missing := uncovered(role.Rules, append(slices.Clone(namespaced), agentRole.Rules...))
+	require.Emptyf(t, missing, "the agent must hold every permission of the instance Role.\nmissing: %s",
 		strings.Join(missing, "\n         "))
 }
 

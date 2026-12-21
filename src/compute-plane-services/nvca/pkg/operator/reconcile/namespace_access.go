@@ -19,6 +19,7 @@ package operator
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -93,18 +94,29 @@ func (bc *BackendK8sCache) requestsNamespaceLabels() (map[string]string, namespa
 // NVCA's own label keys and nothing when they are already right. A namespace
 // that does not exist yet is left for rollout to create.
 func (bc *BackendK8sCache) repairNamespaceMarkers(ctx context.Context, nb *nvidiaiov1.NVCFBackend) error {
-	if err := bc.repairNamespaceLabels(ctx, getSystemNamespace(nb), getAppLabels(), namespaceOwnedKeys{}); err != nil {
-		return err
+	systemNamespace := getSystemNamespace(nb)
+	// The two namespaces are repaired independently: a failure on one is
+	// returned with the other's, and does not stop the other's repair.
+	var errs []error
+	if err := bc.repairNamespaceLabels(ctx, systemNamespace, getAppLabels(), namespaceOwnedKeys{}); err != nil {
+		errs = append(errs, err)
 	}
 	requestsNamespace, err := bc.getEffectiveRequestsNamespace(ctx, nb)
-	if err != nil {
-		return fmt.Errorf("resolve the requests namespace: %w", err)
+	switch {
+	case err != nil:
+		errs = append(errs, fmt.Errorf("resolve the requests namespace: %w", err))
+	case requestsNamespace == "" || reservedRequestsNamespaces.Has(requestsNamespace):
+	case requestsNamespace == systemNamespace:
+		// One namespace cannot carry both label sets: their managed-by
+		// values differ. Rollout labels it as it always has; repairing both
+		// here would rewrite the label on every sync.
+	default:
+		labels, ownedKeys := bc.requestsNamespaceLabels()
+		if err := bc.repairNamespaceLabels(ctx, requestsNamespace, labels, ownedKeys); err != nil {
+			errs = append(errs, err)
+		}
 	}
-	if requestsNamespace == "" || reservedRequestsNamespaces.Has(requestsNamespace) {
-		return nil
-	}
-	labels, ownedKeys := bc.requestsNamespaceLabels()
-	return bc.repairNamespaceLabels(ctx, requestsNamespace, labels, ownedKeys)
+	return errors.Join(errs...)
 }
 
 // repairNamespaceLabels writes labels, and removes the owned optional label

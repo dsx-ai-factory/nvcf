@@ -18,10 +18,12 @@ nvca-namespaced holds every namespaced permission the agent and operator
 need in a namespace NVCA owns. It is never bound cluster-wide: the operator
 binds it to the agent and itself, with one RoleBinding per namespace, in the
 agent system and requests namespaces. Because it is shipped by Helm, neither
-ServiceAccount can change it. It must cover the instance Role template the
-agent grants in each instance namespace (rbacTemplate.yaml in the operator),
-so that a grant made only through this role passes RBAC escalation
-prevention. It must also stay within the agent's cluster-wide role, so that the
+ServiceAccount can change it. It must cover the fixed rules of the instance
+Role template the agent grants in each instance namespace (rbacTemplate.yaml
+in the operator), so that grant passes RBAC escalation prevention. The
+template also adds one rule per extra type the agent config allows; the
+agent's cluster-wide role grants those types from the same setting, so they
+are covered there, not here. It must also stay within the agent's cluster-wide role, so that the
 agent can bind it in its own namespaces without bind permission. The agent
 deletes collections only of NetworkPolicies.
 */}}

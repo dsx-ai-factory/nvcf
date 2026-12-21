@@ -240,6 +240,36 @@ func TestRepairNamespaceMarkers(t *testing.T) {
 		assert.Empty(t, get(t, clientset, "kube-system").Labels)
 	})
 
+	t.Run("repairs the requests namespace when the system namespace fails", func(t *testing.T) {
+		bc, clientset := newNamespaceCache(t, namespace(systemNS, nil), namespace(requestsNS, nil))
+		clientset.PrependReactor("update", "namespaces", func(a k8stesting.Action) (bool, runtime.Object, error) {
+			if a.(k8stesting.UpdateAction).GetObject().(*corev1.Namespace).Name == systemNS {
+				return true, nil, k8serrors.NewForbidden(corev1.Resource("namespaces"), systemNS, errors.New("denied"))
+			}
+			return false, nil, nil
+		})
+		err := bc.repairNamespaceMarkers(ctx, nb)
+		require.Error(t, err)
+		assert.True(t, k8serrors.IsForbidden(err))
+		assert.Equal(t, requestsLabels, get(t, clientset, requestsNS).Labels)
+	})
+
+	t.Run("does not flip a requests namespace shared with the system namespace", func(t *testing.T) {
+		bc, clientset := newNamespaceCache(t,
+			namespace(systemNS, nil),
+			&corev1.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{Name: agentConfigMergeConfigMapName, Namespace: NVCAOperatorNamespace},
+				Data:       map[string]string{agentConfigFile: "agent:\n  requestsNamespace: " + systemNS + "\n"},
+			})
+		bc.operatorNamespace = NVCAOperatorNamespace
+		require.NoError(t, bc.repairNamespaceMarkers(ctx, nb))
+		updates := countUpdates(clientset)
+		require.NoError(t, bc.repairNamespaceMarkers(ctx, nb))
+		require.NoError(t, bc.repairNamespaceMarkers(ctx, nb))
+		assert.Zero(t, *updates, "a settled shared namespace is not rewritten")
+		assert.Equal(t, "nvca-operator", get(t, clientset, systemNS).Labels["app.kubernetes.io/managed-by"])
+	})
+
 	t.Run("returns a failed update", func(t *testing.T) {
 		bc, clientset := newNamespaceCache(t, namespace(systemNS, nil))
 		clientset.PrependReactor("update", "namespaces", func(k8stesting.Action) (bool, runtime.Object, error) {
