@@ -19,6 +19,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -338,6 +339,41 @@ func TestReconcileNamespaceGuard(t *testing.T) {
 		assert.Len(t, warnings(bc), 1)
 	})
 
+	t.Run("a guard without the operator capability is reported on its own", func(t *testing.T) {
+		bc, clientset := newGuardCache(t, guardWithCapabilities(`["agent-boundary/v1"]`), testNamespaceGuardBinding())
+		require.NoError(t, bc.reconcileNamespaceGuard(ctx, k8sBackend()))
+		assert.True(t, provisioning(t, clientset), "the operator capability does not gate the agent")
+		got := warnings(bc)
+		require.Len(t, got, 1)
+		assert.Contains(t, got[0], "Warning "+eventReasonOperatorRBACNotEnforced)
+	})
+
+	// A fresh install: nothing exists yet. The operator creates the system
+	// namespace and binds itself there before anything reads from it.
+	t.Run("fresh install bootstraps the system namespace first", func(t *testing.T) {
+		bc, clientset := newGuardCache(t, guard...)
+		var order []string
+		clientset.PrependReactor("*", "*", func(a k8stesting.Action) (bool, runtime.Object, error) {
+			res := a.GetResource().Resource
+			if (a.GetVerb() == "create" || a.GetVerb() == "update") && !strings.HasPrefix(res, "selfsubject") {
+				order = append(order, a.GetVerb()+" "+res+" "+a.GetNamespace())
+			}
+			return false, nil, nil
+		})
+		require.NoError(t, bc.reconcileNamespaceGuard(ctx, k8sBackend()))
+		_, err := clientset.CoreV1().Namespaces().Get(ctx, DefaultNVCASystemNamespace, metav1.GetOptions{})
+		require.NoError(t, err)
+		rb, err := clientset.RbacV1().RoleBindings(DefaultNVCASystemNamespace).
+			Get(ctx, k8sutil.NamespacedRoleBindingName, metav1.GetOptions{})
+		require.NoError(t, err)
+		assert.Contains(t, rb.Subjects, k8sutil.AgentSubject(DefaultNVCASystemNamespace))
+		require.GreaterOrEqual(t, len(order), 2)
+		assert.Equal(t, "create namespaces ", order[0], "the system namespace comes first")
+		assert.Equal(t, "create rolebindings "+DefaultNVCASystemNamespace, order[1],
+			"the operator binds itself there before anything else")
+		noClusterRoleWrites(t, clientset)
+	})
+
 	t.Run("guard restored grants provisioning again", func(t *testing.T) {
 		bc, clientset := newGuardCache(t, testNamespaceGuardPolicy())
 		require.NoError(t, bc.reconcileNamespaceGuard(ctx, k8sBackend()))
@@ -350,12 +386,14 @@ func TestReconcileNamespaceGuard(t *testing.T) {
 		assert.True(t, provisioning(t, clientset))
 	})
 
-	t.Run("another backend gets no warning", func(t *testing.T) {
+	t.Run("another backend gets no agent boundary warning", func(t *testing.T) {
 		bc, _ := newGuardCache(t)
 		nb := k8sBackend()
 		nb.Spec.ClusterConfig.BackendType = "slurm"
 		require.NoError(t, bc.reconcileNamespaceGuard(ctx, nb))
-		assert.Empty(t, warnings(bc))
+		for _, w := range warnings(bc) {
+			assert.NotContains(t, w, eventReasonAgentBoundaryNotEnforced)
+		}
 	})
 
 	t.Run("transient error leaves RBAC unchanged", func(t *testing.T) {

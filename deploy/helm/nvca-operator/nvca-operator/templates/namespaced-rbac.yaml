@@ -68,3 +68,58 @@ rules:
   resources: ["serviceaccounts"]
   resourceNames: ["miniservice-instance-permissions", "helm-instance-permissions"]
   verbs: ["impersonate"]
+---
+# The operator's access to its own namespace: its configuration, the cluster
+# validator's Jobs and ConfigMaps, and dry-run validation of custom
+# NetworkPolicies. It holds no other workload, RBAC, or ServiceAccount writes
+# here, and is not bound to nvca-namespaced in this namespace.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "nvcaop.fullname" . }}-operator
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "nvcaop.labels" . | nindent 4 }}
+rules:
+- apiGroups: [""]
+  resources: ["configmaps", "secrets", "events"]
+  verbs: {{ $crud | toJson }}
+- apiGroups: ["coordination.k8s.io"]
+  resources: ["leases"]
+  verbs: {{ $crud | toJson }}
+- apiGroups: ["batch"]
+  resources: ["cronjobs"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: ["batch"]
+  resources: ["jobs"]
+  verbs: ["get", "list", "watch", "create", "delete"]
+- apiGroups: ["networking.k8s.io"]
+  resources: ["networkpolicies"]
+  verbs: ["create"]
+# Grant the agent its only write here, to the effective agent ServiceAccount.
+- apiGroups: ["rbac.authorization.k8s.io"]
+  resources: ["roles"]
+  resourceNames: [{{ include "nvcaop.agentRoleName" (list . "validator-reset") | quote }}]
+  verbs: ["bind"]
+# Clear the cleanup finalizer that earlier charts put on the operator's own
+# ServiceAccount, when it shuts down for uninstall.
+- apiGroups: [""]
+  resources: ["serviceaccounts"]
+  resourceNames: [{{ include "nvcaop.serviceAccountName" . | quote }}]
+  verbs: ["get", "update", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "nvcaop.fullname" . }}-operator
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "nvcaop.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "nvcaop.fullname" . }}-operator
+subjects:
+- kind: ServiceAccount
+  name: {{ include "nvcaop.serviceAccountName" . }}
+  namespace: {{ .Release.Namespace }}

@@ -38,7 +38,9 @@ Kubernetes reserves.
 The capabilities annotation lists what this policy enforces, as exact tokens,
 so an operator can tell whether the installed policy is enough before it
 relies on it. agent-boundary/v1 means the agent and instance accounts are
-confined as described above.
+confined as described above. operator-rbac/v1 means the operator may change
+cluster RBAC only by setting the agent as the subject of the agent's
+ClusterRoleBindings, and by deleting the agent role of earlier releases.
 
 The policy API is generally available from Kubernetes 1.30. On an older API
 server the chart does not install the policy. The install still succeeds and
@@ -48,6 +50,10 @@ grant the agent namespace provisioning, so new function deployments fail.
 {{- $operatorUser := include "nvcaop.operatorUsername" . }}
 {{- $namespacedRole := include "nvcaop.namespacedRoleName" . }}
 {{- $instanceAccounts := list "miniservice-instance-permissions" "helm-instance-permissions" }}
+{{- $agentBindings := list }}
+{{- range list "" "node-labels" "k8s" "nvlink" "provisioning" }}
+{{- $agentBindings = append $agentBindings (include "nvcaop.agentRoleName" (list $ .)) }}
+{{- end }}
 {{- if .Capabilities.APIVersions.Has "admissionregistration.k8s.io/v1/ValidatingAdmissionPolicy" }}
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
@@ -56,7 +62,7 @@ metadata:
   labels:
     {{- include "nvcaop.labels" . | nindent 4 }}
   annotations:
-    nvca.nvcf.nvidia.io/guard-capabilities: '["agent-boundary/v1"]'
+    nvca.nvcf.nvidia.io/guard-capabilities: '["agent-boundary/v1","operator-rbac/v1"]'
 spec:
   failurePolicy: Fail
   matchConstraints:
@@ -234,9 +240,22 @@ spec:
       (variables.isInstance && variables.ns == variables.callerNS)
     message: NVCA may only write namespaced resources in namespaces it owns.
     reason: Forbidden
-  # Cluster RBAC: never the agent or an instance account.
-  - expression: "!variables.isClusterRBAC || variables.isOperator"
-    message: The NVCA agent and instance accounts may not write ClusterRoles or ClusterRoleBindings.
+  # Cluster RBAC: only the operator. It sets the subjects of the agent's
+  # bindings to the agent alone or to nobody, changes only the metadata of
+  # its own role and binding, and deletes the agent role and binding that
+  # earlier releases created.
+  - expression: >-
+      !variables.isClusterRBAC || (variables.isOperator && (
+        (variables.name in {{ $agentBindings | toJson }} && request.resource.resource == 'clusterrolebindings' &&
+          request.operation == 'UPDATE' && object.roleRef == oldObject.roleRef &&
+          variables.subjects.size() <= 1 && variables.subjects.all(s, s.kind == 'ServiceAccount' &&
+            s.name == 'nvca' && has(s.namespace) && s.namespace != variables.operatorNS)) ||
+        (variables.name == {{ include "nvcaop.fullname" . | quote }} && request.operation == 'UPDATE' &&
+          (request.resource.resource == 'clusterroles' ?
+            (has(object.rules) ? object.rules : []) == (has(oldObject.rules) ? oldObject.rules : []) :
+            (object.roleRef == oldObject.roleRef && variables.subjects == variables.oldSubjects))) ||
+        (variables.name == 'nvca' && request.operation == 'DELETE')))
+    message: NVCA may only set the agent as the subject of the agent's ClusterRoleBindings, and delete the agent role and binding of earlier releases.
     reason: Forbidden
 ---
 apiVersion: admissionregistration.k8s.io/v1

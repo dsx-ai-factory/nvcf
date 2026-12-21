@@ -337,6 +337,12 @@ const GuardCapabilitiesAnnotation = "nvca.nvcf.nvidia.io/guard-capabilities"
 // stay inside namespaces NVCA owns.
 const AgentBoundaryCapability = "agent-boundary/v1"
 
+// OperatorRBACCapability is the guard capability that confines the
+// operator's cluster RBAC writes: it may only set the agent as the subject
+// of the agent's ClusterRoleBindings and delete the agent role of earlier
+// releases. It does not gate provisioning; it is reported on its own.
+const OperatorRBACCapability = "operator-rbac/v1"
+
 // AgentRBACModelAnnotation marks an agent pod template whose agent gets its
 // namespaced access from nvca-namespaced RoleBindings. The operator removes
 // the agent ClusterRole of earlier releases only once every agent pod runs
@@ -353,6 +359,7 @@ const legacyAgentRBACName = nvcaoptypes.NVCAModuleName
 // Event reasons for the namespace guard on the NVCFBackend.
 const (
 	eventReasonAgentBoundaryNotEnforced = "AgentBoundaryNotEnforced"
+	eventReasonOperatorRBACNotEnforced  = "OperatorRBACNotEnforced"
 	eventReasonLegacyAgentRBACRemoved   = "LegacyAgentRBACRemoved"
 )
 
@@ -417,6 +424,23 @@ func requireGuardCapability(policy *admissionregistrationv1.ValidatingAdmissionP
 		return fmt.Errorf("ValidatingAdmissionPolicy %s does not enforce %s (capabilities %v)", policy.Name, want, capabilities)
 	}
 	return nil
+}
+
+// verifyOperatorRBACGuard confirms that the namespace guard also enforces
+// OperatorRBACCapability. verifyNamespaceGuard has checked the rest.
+func (bc *BackendK8sCache) verifyOperatorRBACGuard(ctx context.Context) error {
+	name := bc.namespaceGuardName
+	if name == "" {
+		name = os.Getenv(NamespaceGuardEnvVar)
+	}
+	if name == "" {
+		return errNamespaceGuardNotConfigured
+	}
+	policy, err := bc.clients.K8s.AdmissionregistrationV1().ValidatingAdmissionPolicies().Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		return fmt.Errorf("read ValidatingAdmissionPolicy %s: %w", name, err)
+	}
+	return requireGuardCapability(policy, OperatorRBACCapability)
 }
 
 // agentRolloutSettled reports whether an agent Deployment exists and every
@@ -514,6 +538,10 @@ func (bc *BackendK8sCache) removeLegacyAgentRBAC(ctx context.Context, nb *nvidia
 // reconcileNamespaceGuard keeps the agent's RBAC in step with the namespace
 // guard on every sync, in an order that is safe to retry and to interrupt:
 //
+//  0. Create the system namespace if needed and bind the operator and agent
+//     there. That binding is the operator's only access to the agent's
+//     ServiceAccount, ConfigMaps, and Secrets, so it comes first, on upgrades
+//     and fresh installs alike.
 //  1. Bind the agent to the roles the NVCFBackend needs, and to the
 //     provisioning role only while the guard is enforced.
 //  2. Grant the agent its read access outside the namespaces it owns.
@@ -527,6 +555,9 @@ func (bc *BackendK8sCache) removeLegacyAgentRBAC(ctx context.Context, nb *nvidia
 // retried on the next sync.
 func (bc *BackendK8sCache) reconcileNamespaceGuard(ctx context.Context, nb *nvidiaiov1.NVCFBackend) error {
 	log := core.GetLogger(ctx)
+	if err := bc.setupSystemNamespace(ctx, nb); err != nil {
+		return fmt.Errorf("bootstrap the system namespace: %w", err)
+	}
 	guardErr := bc.verifyNamespaceGuard(ctx)
 	if guardErr != nil && k8sutil.IsTransientK8sError(guardErr) {
 		return fmt.Errorf("verify namespace guard: %w", guardErr)
@@ -546,6 +577,14 @@ func (bc *BackendK8sCache) reconcileNamespaceGuard(ctx context.Context, nb *nvid
 		log.WithError(guardErr).Error("Namespace guard is not enforced; the agent cannot create function namespaces")
 		bc.recordEvent(nb, corev1.EventTypeWarning, eventReasonAgentBoundaryNotEnforced,
 			"The agent cannot create function namespaces until the namespace guard is in place: %v", guardErr)
+	}
+	// Reported separately: a guard without the operator capability leaves
+	// the operator's cluster RBAC writes to RBAC alone, but does not stop the
+	// agent from working.
+	if err := bc.verifyOperatorRBACGuard(ctx); err != nil && !k8sutil.IsTransientK8sError(err) {
+		log.WithError(err).Error("Namespace guard does not confine the operator's cluster RBAC writes")
+		bc.recordEvent(nb, corev1.EventTypeWarning, eventReasonOperatorRBACNotEnforced,
+			"The namespace guard does not confine the operator's cluster RBAC writes: %v", err)
 	}
 	return nil
 }
