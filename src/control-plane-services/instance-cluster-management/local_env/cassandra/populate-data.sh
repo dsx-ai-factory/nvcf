@@ -155,6 +155,12 @@ fi
 
 for csv in "${csv_files[@]}"; do
   table="$(basename "$csv" .csv)"
+  case "$table" in
+    instances_by_day|requests_by_day)
+      log "SKIP ${KEYSPACE}.${table}: retired table"
+      continue
+      ;;
+  esac
   log "loading ${KEYSPACE}.${table} from ${csv}"
   columns="$(wait_for_table "$table")"
   filtered="$WORKDIR/$table.csv"
