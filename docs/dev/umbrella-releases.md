@@ -42,10 +42,6 @@ go run -C tools/docs-version-sync . umbrella prepare \
   --observability-version RELEASED_OBSERVABILITY_VERSION \
   --helm-version EXACT_HELM_3_VERSION --helmfile-version EXACT_HELMFILE_1_1_VERSION \
   --inventories /path/to/exact-inventories --out /tmp/product-manifest.json
-
-go run -C tools/docs-version-sync . umbrella bundle \
-  --repo /path/to/nvcf --manifest /tmp/product-manifest.json \
-  --inventories /path/to/exact-inventories --out /tmp/product-assets
 ```
 
 This produces manifest schema 2. Its peer constraints lock exactly the selected
@@ -60,9 +56,43 @@ check public stable release visibility and the original inventory asset bytes.
 Existing schema 1 callers can omit the version flags to select the reviewed
 catalog; their strict catalog validation remains unchanged.
 
-Commit the candidate at `deploy/releases/X.Y.Z/manifest.json`. Pull requests
-changing the manifest and pushes to the matching `release-nvcf/X.Y.Z` branch run
-candidate CI. It validates and assembles the pins and uploads a QA artifact
+## Prepare the upgrade preflight rules
+
+For every umbrella version after 1.1.1, commit `upgrade-preflight.yaml`
+beside `deploy/releases/X.Y.Z/manifest.json` before candidate assembly.
+The upgrade guide maintainer starts from the previous release's rules.
+For the first bundled rules, use the downloads from the 1.1.1 guides.
+Update the target, supported sources, tool ranges, backup names, guide
+sections and remedies. Increment `rule_version` when the rules change.
+Submit the rules and the matching upgrade guide in the same pull request.
+The release owner approves both through the documentation review.
+
+Use schema 1 for a single rules file. When starting versions require
+different rules, use a schema 2 index in `upgrade-preflight.yaml`.
+List each schema 1 file as `upgrade-preflight/from-<source>.yaml` relative
+to the index. Use the same `target` as the manifest version in every file.
+Each installed Self-Managed version must select one file from the index.
+
+Keep the published 1.1.1 bundle unchanged. For 1.1.1 or a correction to
+any published rules, provide a download beside the upgrade guide. Instruct
+operators to pass that file with `--rules`. Never replace a published archive.
+
+## Assemble the candidate
+
+Commit the candidate manifest at `deploy/releases/X.Y.Z/manifest.json`.
+Check out the candidate commit to assemble locally. Add `--previous` with
+the preceding qualified manifest for a non-initial release.
+
+```bash
+go run -C tools/docs-version-sync . umbrella bundle \
+  --repo /path/to/nvcf --manifest deploy/releases/X.Y.Z/manifest.json \
+  --inventories /path/to/exact-inventories --out /tmp/product-assets
+```
+
+Candidate assembly stops if the required rules or an indexed file is missing.
+Pull requests changing candidate metadata and pushes to the matching
+`release-nvcf/X.Y.Z` branch run candidate CI. It validates the selected
+stacks and uploads a QA artifact
 named `umbrella-candidate-<sha>-<run-id>-<run-attempt>`. Pull requests use their
 head commit SHA. It creates no stable tag or release.
 Download that exact artifact for QA and retain its candidate SHA, manifest hash,
@@ -81,6 +111,8 @@ The archive preserves the sibling paths under `deploy/stacks/`. Each stack's
 `VERSION` is its own version; root `VERSION` is the umbrella version. The archive
 contains the product manifest, original inventories, combined inventory, and
 an index of every packaged file. `release-assets.json` records asset digests.
+For versions after 1.1.1, `bundle-files.json` covers `upgrade-preflight.yaml`
+beside the manifest and each file its index lists.
 
 Downloadable archives contain public runtime files and secret templates, never
 local environments or credentials. Supply separate environment and secrets
@@ -131,9 +163,27 @@ values and overrides; chart `appVersion` alone is insufficient. Repeat these
 checks when selected pins change. Record any engineering-registry testing
 separately from completed customer-distribution checks.
 
-Run qualification through the existing packaged Helmfile/Make entrypoints.
-Any CLI-assisted step must use the existing component-source interface with
-explicit paths to the verified bundle. No umbrella-aware CLI is required.
+For each supported upgrade, check every guide section referenced by the
+rules. Test both phases with a CLI that supports upgrade preflight. Follow
+the guide to set the cluster inputs and prepare the target configuration.
+For a bundle with rules, omit `--rules`. Confirm that the report identifies
+the expected rules for the installation. Stop on any nonzero exit status.
+
+Run the prepare phase before the maintenance window.
+
+```bash
+nvcf-cli self-hosted upgrade preflight --release-dir "$bundle_dir" --env prd --phase prepare
+```
+
+Complete the backups and drain. Run the window phase immediately before
+the first apply.
+
+```bash
+nvcf-cli self-hosted upgrade preflight --release-dir "$bundle_dir" --env prd --phase window
+```
+
+Run qualification through the packaged Helmfile/Make entrypoints.
+Use explicit stack paths for CLI-assisted installation.
 
 An umbrella selection does not make a staged upgrade atomic. Follow each
 component's supported migration and major-version sequence. A docs rollback
@@ -159,7 +209,8 @@ Without the secret, every mode fails.
 Run `Publish Umbrella Release` from `main` with `version=X.Y.Z` and
 `target=FULL_REVIEWED_PRODUCT_COMMIT`. Use `mode=validate`, then `draft`.
 Keep that full target SHA for retries and promotion, even if `main` advances.
-The target must already belong to `main` and contain the final manifest and notes.
+The target must already belong to `main` and contain the final manifest,
+rules and notes. The publisher compares the bundled rules with that commit.
 The workflow validates source identities and assets; it does not execute QA.
 In every mode it also checks that customers can pull each NVCF image and chart
 of the three selected inventories and that each stack deployment bundle has

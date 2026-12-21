@@ -84,7 +84,21 @@ observability observability 3.4.5 nvcf-observability-stack-inventory.json
 STACKS
 base=$(git -C "$FIXTURE_REMOTE" rev-parse HEAD)
 manifest_path=deploy/releases/9.0.0/manifest.json
+write_preflight() {
+  local repo=$1 version=$2 source=$3
+  cat > "$repo/deploy/releases/$version/upgrade-preflight.yaml" <<EOF
+schema_version: 1
+rule_version: fixture
+target: "$version"
+guide: upgrade.md
+sources: [{umbrella: "$source", control_plane: "1.2.3", nvca_operator_chart: "1"}]
+default_advice: Check the source version.
+checks:
+  installed-version: {guide: receipt}
+EOF
+}
 mkdir -p "$FIXTURE_REMOTE/deploy/releases/9.0.0"
+write_preflight "$FIXTURE_REMOTE" 9.0.0 8.0.0
 jq --arg source "$base" '
   . as $stacks | {schema_version:2,version:"9.0.0",change:"initial",status:"development",source_commit:$source,
     toolchain:{helm:"3.19.1",helmfile:"1.1.9"},
@@ -209,6 +223,10 @@ jq -e --arg manifest "sha256:${manifest_digest%% *}" --arg bundle "sha256:${bund
   '.manifest_sha256==$manifest and .bundle_sha256==$bundle and .bundle=="nvcf-9.0.0.tar.gz"' "$assets/candidate.json" > /dev/null
 mkdir "$case_dir/extracted"
 tar -xzf "$assets/nvcf-9.0.0.tar.gz" -C "$case_dir/extracted"
+cmp "$FIXTURE_REMOTE/deploy/releases/9.0.0/upgrade-preflight.yaml" "$case_dir/extracted/upgrade-preflight.yaml"
+rules_digest=$(sha256sum "$case_dir/extracted/upgrade-preflight.yaml")
+jq -e --arg digest "sha256:${rules_digest%% *}" \
+  '.files["upgrade-preflight.yaml"] | .sha256 == $digest and .mode == 420' "$case_dir/extracted/bundle-files.json" > /dev/null
 while read -r plane directory; do
   version=$(jq -r --arg plane "$plane" '.stacks[$plane].version' "$assets/manifest.json")
   grep -Fxq "source: $plane@$version" "$case_dir/extracted/deploy/stacks/$directory/helmfile.d/state.yaml"
@@ -225,6 +243,11 @@ new_case successful-push
 event=push ref=refs/heads/release-nvcf/9.0.0
 succeed
 jq -e '.event=="push" and .ref=="refs/heads/release-nvcf/9.0.0"' "$case_dir/artifacts/9.0.0/candidate.json" > /dev/null
+
+new_case uncommitted-preflight
+git -C "$case_dir/repo" rm --cached -q deploy/releases/9.0.0/upgrade-preflight.yaml
+git -C "$case_dir/repo" commit -qm 'omit candidate rules'
+reject 'deploy/releases/9.0.0/upgrade-preflight.yaml'
 
 for failure in missing-release draft prerelease unpublished wrong-release missing-asset incomplete-asset missing-inventory corrupt-inventory; do
   new_case "$failure"
@@ -339,6 +362,7 @@ git -C "$case_dir/repo" tag nvcf/9.0.0
 old_base=$base
 base=$(git -C "$case_dir/repo" rev-parse HEAD)
 mkdir "$case_dir/repo/deploy/releases/9.0.1"
+write_preflight "$case_dir/repo" 9.0.1 9.0.0
 jq '.version="9.0.1" | .previous_version="9.0.0" | .change="patch" | .status="development" | del(.qualification)' \
   "$case_dir/repo/$manifest_path" > "$case_dir/repo/deploy/releases/9.0.1/manifest.json"
 commit_case
