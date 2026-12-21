@@ -18,11 +18,14 @@ limitations under the License.
 package nvcaenvtest
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"k8s.io/apimachinery/pkg/util/version"
+	"k8s.io/client-go/rest"
 )
 
 // TestEnvtestHarness is the preflight every envtest run starts with: it
@@ -96,4 +99,55 @@ func TestCheckVersion(t *testing.T) {
 			t.Errorf("checkVersion(v1.30.3, %q) error = %v, wantErr %v", tc.want, err, tc.wantErr)
 		}
 	}
+}
+
+type fakeEnvironment struct {
+	startErr, stopErr error
+	stopped           bool
+}
+
+func (f *fakeEnvironment) Start() (*rest.Config, error) {
+	if f.startErr != nil {
+		return nil, f.startErr
+	}
+	return &rest.Config{Host: "https://127.0.0.1"}, nil
+}
+
+func (f *fakeEnvironment) Stop() error {
+	f.stopped = true
+	return f.stopErr
+}
+
+// A Start that fails after launching the control plane must not leave
+// kube-apiserver and etcd running.
+func TestStartOrStop(t *testing.T) {
+	startErr := errors.New("default namespace didn't register within deadline")
+
+	t.Run("a failed start is stopped", func(t *testing.T) {
+		env := &fakeEnvironment{startErr: startErr}
+		_, err := startOrStop(env)
+		if !errors.Is(err, startErr) {
+			t.Fatalf("want the start error, got %v", err)
+		}
+		if !env.stopped {
+			t.Fatal("the environment was not stopped after a failed start")
+		}
+	})
+	t.Run("a failed stop keeps the start error", func(t *testing.T) {
+		env := &fakeEnvironment{startErr: startErr, stopErr: errors.New("process still running")}
+		_, err := startOrStop(env)
+		if !errors.Is(err, startErr) || !strings.Contains(err.Error(), "process still running") {
+			t.Fatalf("want the start error with the stop failure added, got %v", err)
+		}
+	})
+	t.Run("a successful start is not stopped", func(t *testing.T) {
+		env := &fakeEnvironment{}
+		cfg, err := startOrStop(env)
+		if err != nil || cfg == nil {
+			t.Fatalf("want a config, got %v, %v", cfg, err)
+		}
+		if env.stopped {
+			t.Fatal("a running environment was stopped")
+		}
+	})
 }

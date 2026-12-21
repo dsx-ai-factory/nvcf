@@ -70,7 +70,7 @@ func StartPolicyEnv(t testing.TB) *PolicyEnv {
 	args.Set("authorization-mode", "RBAC")
 	args.Set("enable-admission-plugins", policyAdmissionPlugins)
 
-	cfg, err := env.Start()
+	cfg, err := startOrStop(env)
 	if err != nil {
 		t.Fatalf("starting envtest API server: %v", err)
 	}
@@ -183,4 +183,27 @@ func verifyPodSecurityRejects(ctx context.Context, client kubernetes.Interface) 
 		return fmt.Errorf("Pod Security probe: want a PodSecurity rejection, got %w", err)
 	}
 	return nil
+}
+
+// environment is the part of envtest.Environment startOrStop uses.
+type environment interface {
+	Start() (*rest.Config, error)
+	Stop() error
+}
+
+// startOrStop starts env and, when Start fails, stops whatever it already
+// launched. Start can fail after kube-apiserver and etcd are running, for
+// example while waiting for the default namespace or installing CRDs, and
+// does not stop them itself. Stop is a no-op for processes that never
+// started. A failure to stop is added to the start error, which it does not
+// replace.
+func startOrStop(env environment) (*rest.Config, error) {
+	cfg, err := env.Start()
+	if err == nil {
+		return cfg, nil
+	}
+	if stopErr := env.Stop(); stopErr != nil {
+		return nil, fmt.Errorf("%w (stopping the partly started environment also failed: %v)", err, stopErr)
+	}
+	return nil, err
 }

@@ -107,7 +107,7 @@ func SetupEnvtest() (*rest.Config, *kubernetes.Clientset, func(), error) {
 		return nil, nil, nil, err
 	}
 
-	cfg, err := testenv.Start()
+	cfg, err := startOrStop(testenv)
 	if err != nil {
 		log.Error(err, "Failed to start testenv")
 		return nil, nil, nil, err
