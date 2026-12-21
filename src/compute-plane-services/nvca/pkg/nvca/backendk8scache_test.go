@@ -71,6 +71,7 @@ import (
 	ctrlfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	nvcaauth "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/auth"
+	nvcaenvtest "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/envtest"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/icms"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/kubeclients"
 	nvcametrics "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/metrics"
@@ -5871,10 +5872,7 @@ func TestEnsureModelCacheNamespaceLabel_IdempotentWhenLabelPresent(t *testing.T)
 // resources (Namespace) are needed, so loading the NVCA CRD directory is
 // unnecessary and avoids the CRD path resolution issues in Bazel sandboxes.
 func TestEnsureModelCacheNamespaceLabel_Envtest(t *testing.T) {
-	binAssetsDir := os.Getenv("KUBEBUILDER_ASSETS")
-	if binAssetsDir == "" {
-		t.Skip("KUBEBUILDER_ASSETS not set")
-	}
+	binAssetsDir := nvcaenvtest.RequireAssets(t)
 	env := &envtest.Environment{
 		BinaryAssetsDirectory: binAssetsDir,
 	}

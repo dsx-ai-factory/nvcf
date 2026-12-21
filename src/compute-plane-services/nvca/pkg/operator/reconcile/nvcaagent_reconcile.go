@@ -282,7 +282,213 @@ func validateRequestsNamespaceConfig(mergeCfg nvcaconfig.Config) error {
 	return nil
 }
 
-func (bc *BackendK8sCache) setupRequestsNamespace(ctx context.Context, requestsNamespace string) error {
+// pendingRequestsAccessAnnotation records, on the requests namespace's
+// nvca-namespaced RoleBinding, what an unfinished setup changed there, as a
+// JSON pendingRequestsAccess.
+const pendingRequestsAccessAnnotation = "nvca.nvcf.nvidia.io/pending-requests-access"
+
+// pendingRequestsAccess is what an unfinished requests-namespace setup changes
+// on the binding: that it created the binding, or the subjects it adds and the
+// earlier agents it removes.
+type pendingRequestsAccess struct {
+	Created bool             `json:"created,omitempty"`
+	Added   []rbacv1.Subject `json:"added,omitempty"`
+	Removed []rbacv1.Subject `json:"removed,omitempty"`
+}
+
+func (p pendingRequestsAccess) empty() bool {
+	return !p.Created && len(p.Added) == 0 && len(p.Removed) == 0
+}
+
+func (p pendingRequestsAccess) encode() string {
+	if p.empty() {
+		return ""
+	}
+	b, _ := json.Marshal(p)
+	return string(b)
+}
+
+// planRequestsAccess returns what the coming grant will change in the
+// requests namespace, carrying over a record an earlier attempt left, and
+// whether the binding exists yet.
+func (bc *BackendK8sCache) planRequestsAccess(ctx context.Context, nb *nvidiaiov1.NVCFBackend,
+	namespace string) (pendingRequestsAccess, bool, error) {
+	rb, err := bc.clients.K8s.RbacV1().RoleBindings(namespace).Get(ctx, k8sutil.NamespacedRoleBindingName, metav1.GetOptions{})
+	if k8serr.IsNotFound(err) {
+		return pendingRequestsAccess{Created: true}, false, nil
+	}
+	if err != nil {
+		return pendingRequestsAccess{}, false, fmt.Errorf("get RoleBinding %s/%s: %w", namespace, k8sutil.NamespacedRoleBindingName, err)
+	}
+	var p pendingRequestsAccess
+	if v, ok := rb.Annotations[pendingRequestsAccessAnnotation]; ok {
+		if err := json.Unmarshal([]byte(v), &p); err != nil {
+			return pendingRequestsAccess{}, true, fmt.Errorf("read %s on RoleBinding %s/%s: %w", pendingRequestsAccessAnnotation,
+				namespace, k8sutil.NamespacedRoleBindingName, err)
+		}
+		if p.Created {
+			return p, true, nil
+		}
+	}
+	// Extend the record, kept from an earlier attempt or new, with what this
+	// grant changes now, which differs from what it recorded when the system
+	// namespace changed in between. The binding's other subjects are access
+	// that existed before the setup.
+	operator, err := bc.operatorSubject(ctx)
+	if err != nil {
+		return pendingRequestsAccess{}, true, err
+	}
+	agent := k8sutil.AgentSubject(getSystemNamespace(nb))
+	for _, s := range []rbacv1.Subject{agent, operator} {
+		if !slices.Contains(rb.Subjects, s) && !slices.Contains(p.Added, s) {
+			p.Added = append(p.Added, s)
+		}
+	}
+	stale := staleAgentOf(agent)
+	for _, s := range rb.Subjects {
+		if stale(s) && s != operator && !slices.Contains(p.Added, s) && !slices.Contains(p.Removed, s) {
+			p.Removed = append(p.Removed, s)
+		}
+	}
+	return p, true, nil
+}
+
+// createRequestsAccessBinding creates the requests namespace's nvca-namespaced
+// RoleBinding for the agent and the operator, already marked as created by an
+// unfinished setup. It reports false, and leaves the binding to the caller,
+// when one appeared meanwhile.
+func (bc *BackendK8sCache) createRequestsAccessBinding(ctx context.Context, nb *nvidiaiov1.NVCFBackend,
+	namespace string) (bool, error) {
+	operator, err := bc.operatorSubject(ctx)
+	if err != nil {
+		return false, err
+	}
+	_, err = bc.clients.K8s.RbacV1().RoleBindings(namespace).Create(ctx, &rbacv1.RoleBinding{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        k8sutil.NamespacedRoleBindingName,
+			Namespace:   namespace,
+			Labels:      map[string]string{ManagedbyLabelKey: nvcaoptypes.NVCAModuleName},
+			Annotations: map[string]string{pendingRequestsAccessAnnotation: pendingRequestsAccess{Created: true}.encode()},
+		},
+		RoleRef:  rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: k8sutil.NamespacedRoleName},
+		Subjects: []rbacv1.Subject{k8sutil.AgentSubject(getSystemNamespace(nb)), operator},
+	}, metav1.CreateOptions{})
+	if k8serr.IsAlreadyExists(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("create RoleBinding %s/%s: %w", namespace, k8sutil.NamespacedRoleBindingName, err)
+	}
+	return true, nil
+}
+
+// recordPendingRequestsAccess sets the pending record on the binding, or
+// clears it when pending is empty.
+func (bc *BackendK8sCache) recordPendingRequestsAccess(ctx context.Context, namespace, pending string) error {
+	rbs := bc.clients.K8s.RbacV1().RoleBindings(namespace)
+	rb, err := rbs.Get(ctx, k8sutil.NamespacedRoleBindingName, metav1.GetOptions{})
+	if err != nil {
+		return fmt.Errorf("get RoleBinding %s/%s: %w", namespace, k8sutil.NamespacedRoleBindingName, err)
+	}
+	if current, ok := rb.Annotations[pendingRequestsAccessAnnotation]; ok == (pending != "") && current == pending {
+		return nil
+	}
+	if pending == "" {
+		delete(rb.Annotations, pendingRequestsAccessAnnotation)
+	} else {
+		if rb.Annotations == nil {
+			rb.Annotations = map[string]string{}
+		}
+		rb.Annotations[pendingRequestsAccessAnnotation] = pending
+	}
+	if _, err := rbs.Update(ctx, rb, metav1.UpdateOptions{}); err != nil {
+		return fmt.Errorf("update RoleBinding %s/%s: %w", namespace, k8sutil.NamespacedRoleBindingName, err)
+	}
+	return nil
+}
+
+// rollBackRequestsAccess undoes what the pending record says an unfinished
+// setup added: it deletes a binding the setup created, or removes the
+// subjects it added, keeping the others.
+func (bc *BackendK8sCache) rollBackRequestsAccess(ctx context.Context, namespace string) error {
+	// A conflict means the binding changed after it was read, or was
+	// replaced: read it again and decide from its own record.
+	var err error
+	for range 3 {
+		if err = bc.rollBackRequestsAccessOnce(ctx, namespace); !k8serr.IsConflict(err) {
+			return err
+		}
+	}
+	return err
+}
+
+func (bc *BackendK8sCache) rollBackRequestsAccessOnce(ctx context.Context, namespace string) error {
+	rbs := bc.clients.K8s.RbacV1().RoleBindings(namespace)
+	rb, err := rbs.Get(ctx, k8sutil.NamespacedRoleBindingName, metav1.GetOptions{})
+	if k8serr.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("get RoleBinding %s/%s: %w", namespace, k8sutil.NamespacedRoleBindingName, err)
+	}
+	v, ok := rb.Annotations[pendingRequestsAccessAnnotation]
+	if !ok {
+		return nil
+	}
+	var pending pendingRequestsAccess
+	if err := json.Unmarshal([]byte(v), &pending); err != nil {
+		return fmt.Errorf("read %s on RoleBinding %s/%s: %w", pendingRequestsAccessAnnotation, namespace,
+			k8sutil.NamespacedRoleBindingName, err)
+	}
+	if pending.Created {
+		// Delete only the binding that was read, never one that replaced it.
+		err := rbs.Delete(ctx, k8sutil.NamespacedRoleBindingName, metav1.DeleteOptions{
+			Preconditions: &metav1.Preconditions{UID: &rb.UID, ResourceVersion: &rb.ResourceVersion}})
+		if err != nil && !k8serr.IsNotFound(err) {
+			return fmt.Errorf("delete RoleBinding %s/%s: %w", namespace, k8sutil.NamespacedRoleBindingName, err)
+		}
+		return nil
+	}
+	// A binding that existed before the setup stays, even with no subjects
+	// left.
+	rb.Subjects = slices.DeleteFunc(rb.Subjects, func(s rbacv1.Subject) bool { return slices.Contains(pending.Added, s) })
+	for _, s := range pending.Removed {
+		if !slices.Contains(rb.Subjects, s) {
+			rb.Subjects = append(rb.Subjects, s)
+		}
+	}
+	delete(rb.Annotations, pendingRequestsAccessAnnotation)
+	if _, err := rbs.Update(ctx, rb, metav1.UpdateOptions{}); err != nil {
+		return fmt.Errorf("update RoleBinding %s/%s: %w", namespace, k8sutil.NamespacedRoleBindingName, err)
+	}
+	return nil
+}
+
+func (bc *BackendK8sCache) setupRequestsNamespace(ctx context.Context, nb *nvidiaiov1.NVCFBackend,
+	requestsNamespace string) (retErr error) {
+	// The grant below must not outlive a requests namespace the operator could
+	// not prepare. What this setup changes is recorded on the binding, so a
+	// retry after a transient failure still knows it. When any step fails for
+	// good, on this attempt or a retry, the setup removes a binding it
+	// created, or the subjects it added to an existing one, and restores an
+	// earlier agent it replaced. A successful setup clears the record. Access
+	// that existed before the setup is kept. Settling is part of the result:
+	// if it fails, so does the setup, and the record stays for the retry.
+	defer func() {
+		if retErr != nil && k8sutil.IsTransientK8sError(retErr) {
+			return
+		}
+		settleCtx := context.WithoutCancel(ctx)
+		if retErr == nil {
+			if err := bc.recordPendingRequestsAccess(settleCtx, requestsNamespace, ""); err != nil {
+				retErr = fmt.Errorf("accept access to requests namespace %s: %w", requestsNamespace, err)
+			}
+			return
+		}
+		if err := bc.rollBackRequestsAccess(settleCtx, requestsNamespace); err != nil {
+			retErr = fmt.Errorf("%v; roll back access to requests namespace %s: %w", retErr, requestsNamespace, err)
+		}
+	}()
 	labels := map[string]string{
 		// This namespace will be reconciled by the ICMSRequest controller in NVCA
 		// so must be managed by it.
@@ -319,6 +525,41 @@ func (bc *BackendK8sCache) setupRequestsNamespace(ctx context.Context, requestsN
 		return fmt.Errorf("failed to setup namespace %v: %w", reqNSObj.Name, err)
 	}
 
+	pending, exists, err := bc.planRequestsAccess(ctx, nb, requestsNamespace)
+	if err != nil {
+		return err
+	}
+	// The record goes on before the grant, so no failure can leave a grant
+	// without it.
+	if !exists {
+		created, err := bc.createRequestsAccessBinding(ctx, nb, requestsNamespace)
+		if err != nil {
+			return err
+		}
+		if !created {
+			// Someone else created the binding since it was read: plan
+			// against theirs, so what this setup adds to it is recorded.
+			if pending, exists, err = bc.planRequestsAccess(ctx, nb, requestsNamespace); err != nil {
+				return err
+			}
+			if !exists {
+				return k8serr.NewConflict(rbacv1.Resource("rolebindings"), k8sutil.NamespacedRoleBindingName,
+					fmt.Errorf("binding in %s changed during setup", requestsNamespace))
+			}
+		}
+	}
+	switch {
+	case !exists, pending.Created:
+		// The binding carries its record already.
+	case !pending.empty():
+		if err := bc.recordPendingRequestsAccess(ctx, requestsNamespace, pending.encode()); err != nil {
+			return err
+		}
+	}
+	if err := bc.ensureNamespaceAccess(ctx, nb, requestsNamespace); err != nil {
+		return err
+	}
+
 	defaultSA := &corev1.ServiceAccount{
 		AutomountServiceAccountToken: boolPtr(false),
 		ObjectMeta: metav1.ObjectMeta{
@@ -347,6 +588,10 @@ func (bc *BackendK8sCache) setupSystemNamespace(ctx context.Context, nb *nvidiai
 
 	if err := bc.createOrUpdateNamespace(ctx, sysNSObj, namespaceOwnedKeys{}); err != nil {
 		return fmt.Errorf("failed to setup namespace %s: %v", sysNSObj.Name, err)
+	}
+
+	if err := bc.ensureNamespaceAccess(ctx, nb, systemNamespace); err != nil {
+		return err
 	}
 
 	// setup resource quota on systemNamespace
@@ -564,7 +809,7 @@ func (bc *BackendK8sCache) setupNVCAAgentInfra(
 		return fmt.Errorf("failed to resolve requests namespace for NVCFBackend %v/%v, err: %w",
 			nb.Namespace, nb.Name, err)
 	}
-	if err := bc.setupRequestsNamespace(ctx, requestsNamespace); err != nil {
+	if err := bc.setupRequestsNamespace(ctx, nb, requestsNamespace); err != nil {
 		return requestsNamespaceSetupError(requestsNamespace, err)
 	}
 
@@ -786,6 +1031,19 @@ func (bc *BackendK8sCache) setupOTELConfigSecret(ctx context.Context, nb *nvidia
 	return bc.createOrUpdateSecret(ctx, s)
 }
 
+// agentNamespaceProvisioning returns the namespace provisioning permissions
+// the agent's current ClusterRole grants, in full or in part.
+func (bc *BackendK8sCache) agentNamespaceProvisioning(ctx context.Context) ([]rbacv1.PolicyRule, error) {
+	cr, err := bc.clients.K8s.RbacV1().ClusterRoles().Get(ctx, nvcaoptypes.NVCAModuleName, metav1.GetOptions{})
+	if k8serr.IsNotFound(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get agent ClusterRole: %w", err)
+	}
+	return provisioningRulesOf(cr.Rules), nil
+}
+
 func (bc *BackendK8sCache) setupNVCARBAC(ctx context.Context, nb *nvidiaiov1.NVCFBackend) error {
 	log := core.GetLogger(ctx)
 	var err error
@@ -806,215 +1064,46 @@ func (bc *BackendK8sCache) setupNVCARBAC(ctx context.Context, nb *nvidiaiov1.NVC
 		return err
 	}
 
-	readOnlyVerbs := []string{"get", "list", "watch"}
-	crudVerbs := []string{"get", "list", "watch", "create", "update", "delete", "patch"}
-	crudWithCollectionVerbs := []string{"get", "list", "watch", "create", "update", "delete", "deletecollection", "patch"}
-
 	cr := &rbacv1.ClusterRole{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:        nvcaoptypes.NVCAModuleName,
 			Annotations: getNBAnnotations(nb),
 			Labels:      getAppLabels(),
 		},
-		Rules: []rbacv1.PolicyRule{
-			{
-				APIGroups: []string{""},
-				Resources: []string{"secrets", "configmaps"},
-				Verbs:     crudVerbs,
-			},
-			{
-				APIGroups: []string{""},
-				Resources: []string{"persistentvolumes"},
-				Verbs:     crudWithCollectionVerbs,
-			},
-			{
-				APIGroups: []string{"nvca.nvcf.nvidia.io"},
-				Resources: []string{"icmsrequests"},
-				Verbs:     crudVerbs,
-			},
-			{
-				APIGroups: []string{"nvca.nvcf.nvidia.io"},
-				Resources: []string{"icmsrequests/status"},
-				Verbs:     []string{"get", "update", "patch"},
-			},
-			{
-				APIGroups: []string{"nvca.nvcf.nvidia.io"},
-				Resources: []string{
-					"modelcachebindings", "modelcachebindings/status",
-					"storagerequests", "storagerequests/status",
-				},
-				Verbs: crudVerbs,
-			},
-			{
-				APIGroups: []string{"storage.k8s.io"},
-				Resources: []string{"storageclasses", "volumeattachments"},
-				Verbs:     crudWithCollectionVerbs,
-			},
-			{
-				APIGroups: []string{"storage.k8s.io"},
-				Resources: []string{"csidrivers"},
-				Verbs:     readOnlyVerbs,
-			},
-			{
-				APIGroups:     []string{"security.openshift.io"},
-				Resources:     []string{"securitycontextconstraints"},
-				ResourceNames: []string{"nonroot"},
-				Verbs:         []string{"use"},
-			},
-			{
-				APIGroups:     []string{"admissionregistration.k8s.io"},
-				Resources:     []string{"mutatingwebhookconfigurations", "validatingwebhookconfigurations"},
-				ResourceNames: []string{nvcaoptypes.NVCAModuleName},
-				Verbs:         []string{"get", "list", "watch"},
-			},
-			// NvSnap integration (PR-3 + PR-5): NVCA agent reads and
-			// writes NvSnapFunctionState — cluster-scoped CRD that tracks
-			// per-function-version checkpoint state. Read in Hook A to
-			// decide whether to stamp nvsnap.io/restore-from at pod
-			// apply; written by Hook B's reconciler after a successful
-			// checkpoint. The integration is gated behind
-			// featureflag.NvSnapCheckpointRestore (default off), so this
-			// rule is dormant until that flag is enabled on a cluster.
-			{
-				APIGroups: []string{"nvsnap.nvcf.nvidia.io"},
-				Resources: []string{"nvsnapfunctionstates", "nvsnapfunctionstates/status"},
-				Verbs:     crudVerbs,
-			},
-		},
 	}
 
-	if nb.Spec.ClusterConfig.GPUDiscovery.Static == nil {
-		cr.Rules = append(cr.Rules, rbacv1.PolicyRule{
-			APIGroups: []string{""},
-			Resources: []string{"nodes"},
-			// Update/patch are needed for NVCA's node label updater.
-			Verbs: []string{"get", "list", "watch", "update", "patch"},
-		})
-	} else {
-		cr.Rules = append(cr.Rules, rbacv1.PolicyRule{
-			APIGroups: []string{""},
-			Resources: []string{"nodes"},
-			// Nodes are read-only in static mode.
-			Verbs: readOnlyVerbs,
-		})
+	extraTypes, err := bc.allowedExtraKubernetesTypes(ctx)
+	if err != nil {
+		return err
 	}
+	cr.Rules = buildAgentClusterRoleRules(nb, extraTypes)
 
-	if strings.EqualFold(getBackendType(nb), DefaultBackendTypeK8s) {
-		// setting-up for k8s only
-		k8sPolicyRuleList := []rbacv1.PolicyRule{
-			{
-				APIGroups: []string{""},
-				Resources: []string{
-					"serviceaccounts",
-					"namespaces",
-					"pods",
-					"pods/log",
-					"pods/status",
-					"events",
-					"services",
-					"persistentvolumes",
-					"persistentvolumes/status",
-					"persistentvolumeclaims",
-					"persistentvolumeclaims/status",
-					"resourcequotas",
-				},
-				Verbs: crudVerbs,
-			},
-			{
-				APIGroups: []string{""},
-				Resources: []string{"serviceaccounts"},
-				Verbs:     []string{"impersonate"},
-			},
-			{
-				APIGroups: []string{"batch"},
-				Resources: []string{"jobs", "cronjobs"},
-				Verbs:     crudVerbs,
-			},
-			{
-				APIGroups: []string{"apps"},
-				Resources: []string{"replicasets", "deployments", "statefulsets"},
-				Verbs:     crudVerbs,
-			},
-			{
-				APIGroups: []string{"networking.k8s.io"},
-				Resources: []string{"networkpolicies"},
-				Verbs:     crudWithCollectionVerbs,
-			},
-			{
-				APIGroups: []string{"node.k8s.io"},
-				Resources: []string{"runtimeclasses"},
-				Verbs:     readOnlyVerbs,
-			},
-			{
-				APIGroups: []string{"rbac.authorization.k8s.io"},
-				Resources: []string{"roles", "rolebindings"},
-				Verbs:     crudVerbs,
-			},
-			{
-				APIGroups: []string{"coordination.k8s.io"},
-				Resources: []string{"leases"},
-				Verbs:     crudVerbs,
-			},
-			// required for fetching run:ai queues
-			{
-				APIGroups: []string{"scheduling.run.ai"},
-				Resources: []string{"queues"},
-				Verbs:     readOnlyVerbs,
-			},
-			{
-				APIGroups: []string{"nvca.nvcf.nvidia.io"},
-				Resources: []string{"miniservices", "miniservices/status"},
-				Verbs:     crudVerbs,
-			},
-			{
-				APIGroups: []string{"run.ai"},
-				Resources: []string{"kartas"},
-				Verbs:     readOnlyVerbs,
-			},
-		}
-
-		if slices.Contains(nb.Spec.ClusterConfig.Attributes, featureflag.AttrNVLinkOptimized.Key+"=true") {
-			k8sPolicyRuleList = append(k8sPolicyRuleList,
-				rbacv1.PolicyRule{
-					APIGroups: []string{"resource.nvidia.com"},
-					Resources: []string{"computedomains"},
-					Verbs:     crudWithCollectionVerbs,
-				},
-				rbacv1.PolicyRule{
-					APIGroups: []string{"resource.k8s.io"},
-					Resources: []string{"resourceclaims", "resourceclaimtemplates"},
-					Verbs:     crudWithCollectionVerbs,
-				},
-				rbacv1.PolicyRule{
-					APIGroups: []string{"resource.k8s.io"},
-					Resources: []string{"deviceclasses", "resourceslices"},
-					Verbs:     readOnlyVerbs,
-				},
-				rbacv1.PolicyRule{
-					APIGroups: []string{"apps"},
-					Resources: []string{"daemonsets"},
-					Verbs:     readOnlyVerbs,
-				},
-			)
-		}
-
-		cfg, foundCfg, err := bc.getAgentConfigToMerge(ctx)
+	// Without the namespace guard, cluster-wide namespace and RoleBinding
+	// writes would let the agent grant itself access to any namespace, so
+	// withhold them. The agent keeps working in namespaces it is already
+	// bound in, and the error below surfaces on the NVCFBackend.
+	guardErr := bc.verifyNamespaceGuard(ctx)
+	switch {
+	case !strings.EqualFold(getBackendType(nb), DefaultBackendTypeK8s):
+		guardErr = nil
+	case guardErr == nil:
+		cr.Rules = append(cr.Rules, namespaceProvisioningRules()...)
+	case k8sutil.IsTransientK8sError(guardErr):
+		// The guard could not be read just now: keep the agent's provisioning
+		// as it is rather than withdraw or grant it on a transient error. The
+		// periodic check retries.
+		log.WithError(guardErr).Debug("Namespace guard check failed transiently; keeping current namespace provisioning")
+		live, err := bc.agentNamespaceProvisioning(ctx)
 		if err != nil {
-			log.WithError(err).Error("Failed to get NVCA merge config")
 			return err
 		}
-		if foundCfg && cfg.Cluster.ValidationPolicy != nil {
-			for _, kt := range cfg.Cluster.ValidationPolicy.AllowedExtraKubernetesTypes {
-				k8sPolicyRuleList = append(k8sPolicyRuleList, rbacv1.PolicyRule{
-					APIGroups: []string{kt.Group},
-					Resources: []string{kt.Resource},
-					Verbs:     crudVerbs,
-				})
-			}
-		}
-
-		cr.Rules = append(cr.Rules, k8sPolicyRuleList...)
+		cr.Rules = append(cr.Rules, live...)
+		guardErr = nil
+	default:
+		log.WithError(guardErr).Error("Namespace guard policy is not in place; " +
+			"withholding namespace provisioning permissions from the agent")
 	}
+
 	err = bc.createOrUpdateClusterRole(ctx, cr)
 	if err != nil {
 		log.WithError(err).Errorf("failed to setup ClusterRole %v", cr.Name)
@@ -1046,6 +1135,9 @@ func (bc *BackendK8sCache) setupNVCARBAC(ctx context.Context, nb *nvidiaiov1.NVC
 		return err
 	}
 
+	if guardErr != nil {
+		return fmt.Errorf("agent cannot create namespaces until the namespace guard is in place: %w", guardErr)
+	}
 	return nil
 }
 
@@ -1224,11 +1316,11 @@ func (bc *BackendK8sCache) getCustomNetworkPoliciesData(
 func (bc *BackendK8sCache) validateNetworkPolicy(ctx context.Context, netPol *netv1.NetworkPolicy) error {
 	log := core.GetLogger(ctx)
 
-	// Set a temporary namespace if not specified for validation
+	// Validate in the operator's own namespace, the only namespace outside
+	// NVCA-owned ones where the operator may write. The dry run persists
+	// nothing.
 	netPolToValidate := netPol.DeepCopy()
-	if netPolToValidate.Namespace == "" {
-		netPolToValidate.Namespace = "default"
-	}
+	netPolToValidate.Namespace = bc.chartNamespace()
 
 	// Attempt to create the NetworkPolicy with dry-run to validate it
 	_, err := bc.clients.K8s.NetworkingV1().NetworkPolicies(netPolToValidate.Namespace).Create(

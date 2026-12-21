@@ -604,3 +604,18 @@ func (h fakeAuthHelper) Run(ctx context.Context, refURL *url.URL, creds imagecre
 	}
 	return v.username, v.password, nil
 }
+
+// A namespace being deleted is skipped: it runs no workloads, and its
+// RoleBindings may already be gone, so listing its Secrets can be forbidden.
+func Test_resolveNamespacesSkipsNamespacesBeingDeleted(t *testing.T) {
+	selector := labels.Set{"nvca.nvcf.nvidia.io/workload-instance-type": "pod_spec"}
+	now := metav1.Now()
+	k8sClient := k8sfake.NewClientset(
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "active", Labels: selector}},
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "terminating", Labels: selector,
+			DeletionTimestamp: &now, Finalizers: []string{"kubernetes"}}},
+	)
+	got, err := resolveNamespaces(context.Background(), k8sClient, "", "nvca.nvcf.nvidia.io/workload-instance-type")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"active"}, got)
+}

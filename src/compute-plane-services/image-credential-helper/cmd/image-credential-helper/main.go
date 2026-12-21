@@ -121,7 +121,14 @@ func resolveNamespaces(
 			LabelSelector: namespaceLabelSelectorStr,
 		})
 		if err == nil {
+			namespaces = namespaces[:0]
 			for _, namespace := range namespaceList.Items {
+				// A namespace being deleted runs no workloads that need fresh
+				// credentials, and its RoleBindings may already be gone.
+				if namespace.DeletionTimestamp != nil {
+					logrus.WithField("namespace", namespace.Name).Info("Skipping namespace being deleted")
+					continue
+				}
 				namespaces = append(namespaces, namespace.Name)
 			}
 		}

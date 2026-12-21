@@ -1709,21 +1709,13 @@ func Test_setupNVCARBAC(t *testing.T) {
 			Annotations: expAnnotations,
 			Labels:      expLabels,
 		},
+		// No Secrets, ConfigMaps, impersonation, or namespaced workload writes:
+		// the agent gets those per namespace from the nvca-namespaced role.
 		Rules: []rbacv1.PolicyRule{
 			{
 				APIGroups: []string{""},
-				Resources: []string{
-					"secrets",
-					"configmaps",
-				},
-				Verbs: []string{"get", "list", "watch", "create", "update", "delete", "patch"},
-			},
-			{
-				APIGroups: []string{""},
-				Resources: []string{
-					"persistentvolumes",
-				},
-				Verbs: []string{"get", "list", "watch", "create", "update", "delete", "deletecollection", "patch"},
+				Resources: []string{"persistentvolumes"},
+				Verbs:     []string{"get", "list", "watch", "create", "update", "delete", "deletecollection", "patch"},
 			},
 			{
 				APIGroups: []string{"nvca.nvcf.nvidia.io"},
@@ -1747,17 +1739,13 @@ func Test_setupNVCARBAC(t *testing.T) {
 			},
 			{
 				APIGroups: []string{"storage.k8s.io"},
-				Resources: []string{
-					"storageclasses", "volumeattachments",
-				},
-				Verbs: []string{"get", "list", "watch", "create", "update", "delete", "deletecollection", "patch"},
+				Resources: []string{"storageclasses"},
+				Verbs:     []string{"get", "list", "watch", "create", "update", "delete", "deletecollection", "patch"},
 			},
 			{
 				APIGroups: []string{"storage.k8s.io"},
-				Resources: []string{
-					"csidrivers",
-				},
-				Verbs: []string{"get", "list", "watch"},
+				Resources: []string{"csidrivers", "volumeattachments"},
+				Verbs:     []string{"get", "list", "watch"},
 			},
 			{
 				APIGroups:     []string{"security.openshift.io"},
@@ -1787,33 +1775,31 @@ func Test_setupNVCARBAC(t *testing.T) {
 					"pods/status",
 					"events",
 					"services",
-					"persistentvolumes",
-					"persistentvolumes/status",
 					"persistentvolumeclaims",
 					"persistentvolumeclaims/status",
 					"resourcequotas",
 				},
-				Verbs: []string{"get", "list", "watch", "create", "update", "delete", "patch"},
+				Verbs: []string{"get", "list", "watch"},
 			},
 			{
 				APIGroups: []string{""},
-				Resources: []string{"serviceaccounts"},
-				Verbs:     []string{"impersonate"},
+				Resources: []string{"events"},
+				Verbs:     []string{"create", "patch", "update"},
 			},
 			{
 				APIGroups: []string{"batch"},
 				Resources: []string{"jobs", "cronjobs"},
-				Verbs:     []string{"get", "list", "watch", "create", "update", "delete", "patch"},
+				Verbs:     []string{"get", "list", "watch"},
 			},
 			{
 				APIGroups: []string{"apps"},
 				Resources: []string{"replicasets", "deployments", "statefulsets"},
-				Verbs:     []string{"get", "list", "watch", "create", "update", "delete", "patch"},
+				Verbs:     []string{"get", "list", "watch"},
 			},
 			{
 				APIGroups: []string{"networking.k8s.io"},
 				Resources: []string{"networkpolicies"},
-				Verbs:     []string{"get", "list", "watch", "create", "update", "delete", "deletecollection", "patch"},
+				Verbs:     []string{"get", "list", "watch"},
 			},
 			{
 				APIGroups: []string{"node.k8s.io"},
@@ -1823,12 +1809,12 @@ func Test_setupNVCARBAC(t *testing.T) {
 			{
 				APIGroups: []string{"rbac.authorization.k8s.io"},
 				Resources: []string{"roles", "rolebindings"},
-				Verbs:     []string{"get", "list", "watch", "create", "update", "delete", "patch"},
+				Verbs:     []string{"get", "list", "watch"},
 			},
 			{
 				APIGroups: []string{"coordination.k8s.io"},
 				Resources: []string{"leases"},
-				Verbs:     []string{"get", "list", "watch", "create", "update", "delete", "patch"},
+				Verbs:     []string{"get", "list", "watch"},
 			},
 			{
 				APIGroups: []string{"scheduling.run.ai"},
@@ -1847,6 +1833,24 @@ func Test_setupNVCARBAC(t *testing.T) {
 				APIGroups: []string{"run.ai"},
 				Resources: []string{"kartas"},
 				Verbs:     []string{"get", "list", "watch"},
+			},
+			// Namespace provisioning, granted only while the namespace guard
+			// policy is in place.
+			{
+				APIGroups: []string{""},
+				Resources: []string{"namespaces"},
+				Verbs:     []string{"create", "update", "patch", "delete"},
+			},
+			{
+				APIGroups: []string{"rbac.authorization.k8s.io"},
+				Resources: []string{"rolebindings"},
+				Verbs:     []string{"create"},
+			},
+			{
+				APIGroups:     []string{"rbac.authorization.k8s.io"},
+				Resources:     []string{"clusterroles"},
+				ResourceNames: []string{"nvca-namespaced"},
+				Verbs:         []string{"bind"},
 			},
 		},
 	}
@@ -2115,176 +2119,16 @@ func Test_setupNVCARBAC_ValidationPolicy(t *testing.T) {
 	err = bc.setupNVCARBAC(ctx, nb)
 	require.NoError(t, err)
 
-	expLabels := map[string]string{
-		"app.kubernetes.io/instance":   "nvca",
-		"app.kubernetes.io/managed-by": "nvca-operator",
-		"app.kubernetes.io/name":       "nvca",
-	}
-	expAnnotations := map[string]string{
-		"nvcf.nvidia.io/cluster-group": "my-cluster-group",
-		"nvcf.nvidia.io/cluster-name":  "my-cluster",
-	}
-
-	expCRole := &rbacv1.ClusterRole{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:        nvcaoptypes.NVCAModuleName,
-			Annotations: expAnnotations,
-			Labels:      expLabels,
-		},
-		Rules: []rbacv1.PolicyRule{
-			{
-				APIGroups: []string{""},
-				Resources: []string{
-					"secrets",
-					"configmaps",
-				},
-				Verbs: []string{"get", "list", "watch", "create", "update", "delete", "patch"},
-			},
-			{
-				APIGroups: []string{""},
-				Resources: []string{
-					"persistentvolumes",
-				},
-				Verbs: []string{"get", "list", "watch", "create", "update", "delete", "deletecollection", "patch"},
-			},
-			{
-				APIGroups: []string{"nvca.nvcf.nvidia.io"},
-				Resources: []string{"icmsrequests"},
-				Verbs:     []string{"get", "list", "watch", "create", "update", "delete", "patch"},
-			},
-			{
-				APIGroups: []string{"nvca.nvcf.nvidia.io"},
-				Resources: []string{"icmsrequests/status"},
-				Verbs:     []string{"get", "update", "patch"},
-			},
-			{
-				APIGroups: []string{"nvca.nvcf.nvidia.io"},
-				Resources: []string{
-					"modelcachebindings",
-					"modelcachebindings/status",
-					"storagerequests",
-					"storagerequests/status",
-				},
-				Verbs: []string{"get", "list", "watch", "create", "update", "delete", "patch"},
-			},
-			{
-				APIGroups: []string{"storage.k8s.io"},
-				Resources: []string{
-					"storageclasses", "volumeattachments",
-				},
-				Verbs: []string{"get", "list", "watch", "create", "update", "delete", "deletecollection", "patch"},
-			},
-			{
-				APIGroups: []string{"storage.k8s.io"},
-				Resources: []string{
-					"csidrivers",
-				},
-				Verbs: []string{"get", "list", "watch"},
-			},
-			{
-				APIGroups:     []string{"security.openshift.io"},
-				Resources:     []string{"securitycontextconstraints"},
-				ResourceNames: []string{"nonroot"},
-				Verbs:         []string{"use"},
-			},
-			{
-				APIGroups:     []string{"admissionregistration.k8s.io"},
-				Resources:     []string{"mutatingwebhookconfigurations", "validatingwebhookconfigurations"},
-				ResourceNames: []string{nvcaoptypes.NVCAModuleName},
-				Verbs:         []string{"get", "list", "watch"},
-			},
-			{
-				APIGroups: []string{"nvsnap.nvcf.nvidia.io"},
-				Resources: []string{"nvsnapfunctionstates", "nvsnapfunctionstates/status"},
-				Verbs:     []string{"get", "list", "watch", "create", "update", "delete", "patch"},
-			},
-			{
-				APIGroups: []string{""},
-				Resources: []string{"nodes"},
-				Verbs:     []string{"get", "list", "watch", "update", "patch"},
-			},
-			{
-				APIGroups: []string{""},
-				Resources: []string{
-					"serviceaccounts",
-					"namespaces",
-					"pods",
-					"pods/log",
-					"pods/status",
-					"events",
-					"services",
-					"persistentvolumes",
-					"persistentvolumes/status",
-					"persistentvolumeclaims",
-					"persistentvolumeclaims/status",
-					"resourcequotas",
-				},
-				Verbs: []string{"get", "list", "watch", "create", "update", "delete", "patch"},
-			},
-			{
-				APIGroups: []string{""},
-				Resources: []string{"serviceaccounts"},
-				Verbs:     []string{"impersonate"},
-			},
-			{
-				APIGroups: []string{"batch"},
-				Resources: []string{"jobs", "cronjobs"},
-				Verbs:     []string{"get", "list", "watch", "create", "update", "delete", "patch"},
-			},
-			{
-				APIGroups: []string{"apps"},
-				Resources: []string{"replicasets", "deployments", "statefulsets"},
-				Verbs:     []string{"get", "list", "watch", "create", "update", "delete", "patch"},
-			},
-			{
-				APIGroups: []string{"networking.k8s.io"},
-				Resources: []string{"networkpolicies"},
-				Verbs:     []string{"get", "list", "watch", "create", "update", "delete", "deletecollection", "patch"},
-			},
-			{
-				APIGroups: []string{"node.k8s.io"},
-				Resources: []string{"runtimeclasses"},
-				Verbs:     []string{"get", "list", "watch"},
-			},
-			{
-				APIGroups: []string{"rbac.authorization.k8s.io"},
-				Resources: []string{"roles", "rolebindings"},
-				Verbs:     []string{"get", "list", "watch", "create", "update", "delete", "patch"},
-			},
-			{
-				APIGroups: []string{"coordination.k8s.io"},
-				Resources: []string{"leases"},
-				Verbs:     []string{"get", "list", "watch", "create", "update", "delete", "patch"},
-			},
-			{
-				APIGroups: []string{"scheduling.run.ai"},
-				Resources: []string{"queues"},
-				Verbs:     []string{"get", "list", "watch"},
-			},
-			{
-				APIGroups: []string{"nvca.nvcf.nvidia.io"},
-				Resources: []string{
-					"miniservices",
-					"miniservices/status",
-				},
-				Verbs: []string{"get", "list", "watch", "create", "update", "delete", "patch"},
-			},
-			{
-				APIGroups: []string{"run.ai"},
-				Resources: []string{"kartas"},
-				Verbs:     []string{"get", "list", "watch"},
-			},
-			{
-				APIGroups: []string{"foo.com"},
-				Resources: []string{"foos"},
-				Verbs:     []string{"get", "list", "watch", "create", "update", "delete", "patch"},
-			},
-		},
-	}
-
+	wantRules := []rbacv1.PolicyRule{{
+		APIGroups: []string{"foo.com"},
+		Resources: []string{"foos"},
+		Verbs:     []string{"get", "list", "watch", "create", "update", "delete", "patch"},
+	}}
 	gotCRole, err := clients.K8s.RbacV1().ClusterRoles().Get(ctx, nvcaoptypes.NVCAModuleName, metav1.GetOptions{})
 	require.NoError(t, err)
-	assert.Equal(t, expCRole, gotCRole)
+	for _, r := range wantRules {
+		assert.Contains(t, gotCRole.Rules, r)
+	}
 
 	// Update config with new allowed type
 	cfg.Cluster.ValidationPolicy.AllowedExtraKubernetesTypes = append(cfg.Cluster.ValidationPolicy.AllowedExtraKubernetesTypes,
@@ -2310,14 +2154,16 @@ func Test_setupNVCARBAC_ValidationPolicy(t *testing.T) {
 
 	gotCRole, err = clients.K8s.RbacV1().ClusterRoles().Get(ctx, nvcaoptypes.NVCAModuleName, metav1.GetOptions{})
 	require.NoError(t, err)
-	expCRole.Rules = append(expCRole.Rules, []rbacv1.PolicyRule{
+	wantRules = append(wantRules, []rbacv1.PolicyRule{
 		{
 			APIGroups: []string{"bar.com"},
 			Resources: []string{"bars"},
 			Verbs:     []string{"get", "list", "watch", "create", "update", "delete", "patch"},
 		},
 	}...)
-	assert.Equal(t, expCRole, gotCRole)
+	for _, r := range wantRules {
+		assert.Contains(t, gotCRole.Rules, r)
+	}
 }
 
 func Test_NVLinkOptimized(t *testing.T) {
@@ -2351,185 +2197,33 @@ func Test_NVLinkOptimized(t *testing.T) {
 	err := bc.setupNVCARBAC(ctx, nb)
 	require.NoError(t, err)
 
-	expLabels := map[string]string{
-		"app.kubernetes.io/instance":   "nvca",
-		"app.kubernetes.io/managed-by": "nvca-operator",
-		"app.kubernetes.io/name":       "nvca",
-	}
-	expAnnotations := map[string]string{
-		"nvcf.nvidia.io/cluster-group": "my-cluster-group",
-		"nvcf.nvidia.io/cluster-name":  "my-cluster",
-	}
-
-	expCRole := &rbacv1.ClusterRole{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:        nvcaoptypes.NVCAModuleName,
-			Annotations: expAnnotations,
-			Labels:      expLabels,
+	wantRules := []rbacv1.PolicyRule{
+		{
+			APIGroups: []string{"resource.nvidia.com"},
+			Resources: []string{"computedomains"},
+			Verbs:     []string{"get", "list", "watch", "create", "update", "delete", "deletecollection", "patch"},
 		},
-		Rules: []rbacv1.PolicyRule{
-			{
-				APIGroups: []string{""},
-				Resources: []string{
-					"secrets",
-					"configmaps",
-				},
-				Verbs: []string{"get", "list", "watch", "create", "update", "delete", "patch"},
-			},
-			{
-				APIGroups: []string{""},
-				Resources: []string{
-					"persistentvolumes",
-				},
-				Verbs: []string{"get", "list", "watch", "create", "update", "delete", "deletecollection", "patch"},
-			},
-			{
-				APIGroups: []string{"nvca.nvcf.nvidia.io"},
-				Resources: []string{"icmsrequests"},
-				Verbs:     []string{"get", "list", "watch", "create", "update", "delete", "patch"},
-			},
-			{
-				APIGroups: []string{"nvca.nvcf.nvidia.io"},
-				Resources: []string{"icmsrequests/status"},
-				Verbs:     []string{"get", "update", "patch"},
-			},
-			{
-				APIGroups: []string{"nvca.nvcf.nvidia.io"},
-				Resources: []string{
-					"modelcachebindings",
-					"modelcachebindings/status",
-					"storagerequests",
-					"storagerequests/status",
-				},
-				Verbs: []string{"get", "list", "watch", "create", "update", "delete", "patch"},
-			},
-			{
-				APIGroups: []string{"storage.k8s.io"},
-				Resources: []string{
-					"storageclasses", "volumeattachments",
-				},
-				Verbs: []string{"get", "list", "watch", "create", "update", "delete", "deletecollection", "patch"},
-			},
-			{
-				APIGroups: []string{"storage.k8s.io"},
-				Resources: []string{"csidrivers"},
-				Verbs:     []string{"get", "list", "watch"},
-			},
-			{
-				APIGroups:     []string{"security.openshift.io"},
-				Resources:     []string{"securitycontextconstraints"},
-				ResourceNames: []string{"nonroot"},
-				Verbs:         []string{"use"},
-			},
-			{
-				APIGroups:     []string{"admissionregistration.k8s.io"},
-				Resources:     []string{"mutatingwebhookconfigurations", "validatingwebhookconfigurations"},
-				ResourceNames: []string{nvcaoptypes.NVCAModuleName},
-				Verbs:         []string{"get", "list", "watch"},
-			},
-			{
-				APIGroups: []string{"nvsnap.nvcf.nvidia.io"},
-				Resources: []string{"nvsnapfunctionstates", "nvsnapfunctionstates/status"},
-				Verbs:     []string{"get", "list", "watch", "create", "update", "delete", "patch"},
-			},
-			{
-				APIGroups: []string{""},
-				Resources: []string{"nodes"},
-				Verbs:     []string{"get", "list", "watch", "update", "patch"},
-			},
-			{
-				APIGroups: []string{""},
-				Resources: []string{
-					"serviceaccounts",
-					"namespaces",
-					"pods",
-					"pods/log",
-					"pods/status",
-					"events",
-					"services",
-					"persistentvolumes",
-					"persistentvolumes/status",
-					"persistentvolumeclaims",
-					"persistentvolumeclaims/status",
-					"resourcequotas",
-				},
-				Verbs: []string{"get", "list", "watch", "create", "update", "delete", "patch"},
-			},
-			{
-				APIGroups: []string{""},
-				Resources: []string{"serviceaccounts"},
-				Verbs:     []string{"impersonate"},
-			},
-			{
-				APIGroups: []string{"batch"},
-				Resources: []string{"jobs", "cronjobs"},
-				Verbs:     []string{"get", "list", "watch", "create", "update", "delete", "patch"},
-			},
-			{
-				APIGroups: []string{"apps"},
-				Resources: []string{"replicasets", "deployments", "statefulsets"},
-				Verbs:     []string{"get", "list", "watch", "create", "update", "delete", "patch"},
-			},
-			{
-				APIGroups: []string{"networking.k8s.io"},
-				Resources: []string{"networkpolicies"},
-				Verbs:     []string{"get", "list", "watch", "create", "update", "delete", "deletecollection", "patch"},
-			},
-			{
-				APIGroups: []string{"node.k8s.io"},
-				Resources: []string{"runtimeclasses"},
-				Verbs:     []string{"get", "list", "watch"},
-			},
-			{
-				APIGroups: []string{"rbac.authorization.k8s.io"},
-				Resources: []string{"roles", "rolebindings"},
-				Verbs:     []string{"get", "list", "watch", "create", "update", "delete", "patch"},
-			},
-			{
-				APIGroups: []string{"coordination.k8s.io"},
-				Resources: []string{"leases"},
-				Verbs:     []string{"get", "list", "watch", "create", "update", "delete", "patch"},
-			},
-			{
-				APIGroups: []string{"scheduling.run.ai"},
-				Resources: []string{"queues"},
-				Verbs:     []string{"get", "list", "watch"},
-			},
-			{
-				APIGroups: []string{"nvca.nvcf.nvidia.io"},
-				Resources: []string{"miniservices", "miniservices/status"},
-				Verbs:     []string{"get", "list", "watch", "create", "update", "delete", "patch"},
-			},
-			{
-				APIGroups: []string{"run.ai"},
-				Resources: []string{"kartas"},
-				Verbs:     []string{"get", "list", "watch"},
-			},
-			{
-				APIGroups: []string{"resource.nvidia.com"},
-				Resources: []string{"computedomains"},
-				Verbs:     []string{"get", "list", "watch", "create", "update", "delete", "deletecollection", "patch"},
-			},
-			{
-				APIGroups: []string{"resource.k8s.io"},
-				Resources: []string{"resourceclaims", "resourceclaimtemplates"},
-				Verbs:     []string{"get", "list", "watch", "create", "update", "delete", "deletecollection", "patch"},
-			},
-			{
-				APIGroups: []string{"resource.k8s.io"},
-				Resources: []string{"deviceclasses", "resourceslices"},
-				Verbs:     []string{"get", "list", "watch"},
-			},
-			{
-				APIGroups: []string{"apps"},
-				Resources: []string{"daemonsets"},
-				Verbs:     []string{"get", "list", "watch"},
-			},
+		{
+			APIGroups: []string{"resource.k8s.io"},
+			Resources: []string{"resourceclaims", "resourceclaimtemplates"},
+			Verbs:     []string{"get", "list", "watch", "create", "update", "delete", "deletecollection", "patch"},
+		},
+		{
+			APIGroups: []string{"resource.k8s.io"},
+			Resources: []string{"deviceclasses", "resourceslices"},
+			Verbs:     []string{"get", "list", "watch"},
+		},
+		{
+			APIGroups: []string{"apps"},
+			Resources: []string{"daemonsets"},
+			Verbs:     []string{"get", "list", "watch"},
 		},
 	}
 	gotCRole, err := clients.K8s.RbacV1().ClusterRoles().Get(ctx, nvcaoptypes.NVCAModuleName, metav1.GetOptions{})
 	require.NoError(t, err)
-	assert.Equal(t, expCRole, gotCRole)
+	for _, r := range wantRules {
+		assert.Contains(t, gotCRole.Rules, r)
+	}
 }
 
 // TestGetNetworkPoliciesDataEmptyDDCSIPList verifies generated network policies without DDCS CIDRs.

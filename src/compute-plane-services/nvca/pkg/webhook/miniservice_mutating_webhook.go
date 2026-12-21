@@ -20,11 +20,13 @@ package webhook
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"net/http"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -36,19 +38,17 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/runtime/serializer"
-	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes"
-	"k8s.io/client-go/tools/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/util/k8sutil"
 	nvcfdra "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/dra"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/featureflag"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/miniservice"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/storage"
 	nvcatypes "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/types"
 )
@@ -119,36 +119,24 @@ func newMiniserviceMutatingWebhook(ctx context.Context, k8sClient kubernetes.Int
 
 	go wh.metaCacheCleanup(ctx)
 
-	if err := wh.initConfigMapInformer(ctx, k8sClient); err != nil {
-		return nil, err
-	}
+	wh.initConfigMapGetter(ctx, k8sClient)
 
 	return wh, nil
 }
 
-func (w *miniserviceMutatingWebhook) initConfigMapInformer(ctx context.Context, k8sClient kubernetes.Interface) error {
-	cmIF := informers.NewSharedInformerFactoryWithOptions(
-		k8sClient,
-		resync,
-		informers.WithTweakListOptions(func(lo *metav1.ListOptions) {
-			lo.FieldSelector = fields.OneTermEqualSelector(metav1.ObjectNameField, nvcatypes.MiniserviceMetadataConfigMapName).String()
-		}),
-	)
-	cmInf := cmIF.Core().V1().ConfigMaps().Informer()
-	cmLister := cmIF.Core().V1().ConfigMaps().Lister()
+// configMapGetTimeout bounds one metadata ConfigMap read during admission.
+const configMapGetTimeout = 5 * time.Second
 
+// initConfigMapGetter reads the metadata ConfigMap straight from the API
+// server. The webhook's ServiceAccount may read ConfigMaps only in namespaces
+// NVCA owns, so a cluster-wide informer is not available. Each namespace's
+// metadata is read once and then cached in metaCache.
+func (w *miniserviceMutatingWebhook) initConfigMapGetter(ctx context.Context, k8sClient kubernetes.Interface) {
 	w.getConfigMap = func(namespace string) (*corev1.ConfigMap, error) {
-		return cmLister.ConfigMaps(namespace).Get(nvcatypes.MiniserviceMetadataConfigMapName)
+		gctx, cancel := context.WithTimeout(ctx, configMapGetTimeout)
+		defer cancel()
+		return k8sClient.CoreV1().ConfigMaps(namespace).Get(gctx, nvcatypes.MiniserviceMetadataConfigMapName, metav1.GetOptions{})
 	}
-
-	cmIF.Start(ctx.Done())
-	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	if !cache.WaitForCacheSync(cctx.Done(), cmInf.HasSynced) {
-		return fmt.Errorf("timeout while waiting for configmap informer sync")
-	}
-
-	return nil
 }
 
 // miniserviceMetadataFromConfigMap parses a MiniserviceMetadata from ConfigMap data.
@@ -159,6 +147,11 @@ func (w *miniserviceMutatingWebhook) miniserviceMetadataFromConfigMap(
 	meta, err := nvcatypes.FromConfigMapData(data)
 	if err != nil {
 		return nvcatypes.MiniserviceMetadata{}, fmt.Errorf("parse miniservice metadata: %w", err)
+	}
+	// Only metadata the webhook may apply is cached, so a corrected ConfigMap is
+	// read again on the next admission instead of a cached rejection.
+	if err := validateInjectedMetadata(meta); err != nil {
+		return nvcatypes.MiniserviceMetadata{}, &unsafeMetadataError{err: err}
 	}
 
 	w.metaCacheMu.Lock()
@@ -269,6 +262,10 @@ func (w *miniserviceMutatingWebhook) Handle(ctx context.Context, req admission.R
 			}
 
 			if meta, err = w.miniserviceMetadataFromConfigMap(namespace, cm.Data); err != nil {
+				var unsafe *unsafeMetadataError
+				if errors.As(err, &unsafe) {
+					return admission.Denied(fmt.Sprintf("NVCF metadata for namespace %q: %v", namespace, unsafe.err))
+				}
 				return admission.Errored(http.StatusInternalServerError,
 					fmt.Errorf("parse miniservice metadata: %w", err))
 			}
@@ -469,4 +466,49 @@ func mergeImagePullSecrets(ps *corev1.PodSpec, secretNames []string) {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	ps.ImagePullSecrets = out
+}
+
+// injectableServiceAccounts are the accounts the webhook may set on a pod: the instance
+// accounts the MiniService controller creates in the namespace.
+var injectableServiceAccounts = map[string]bool{
+	miniservice.InstanceServiceAccountName:          true,
+	miniservice.HelmChartInstanceServiceAccountName: true,
+}
+
+// unconfinedAnnotationPrefixes are the annotation keys that can turn off a pod's AppArmor or
+// seccomp confinement. The webhook never injects them with an "unconfined" value.
+var unconfinedAnnotationPrefixes = []string{
+	"container.apparmor.security.beta.kubernetes.io/",
+	"seccomp.security.alpha.kubernetes.io/pod",
+	"container.seccomp.security.alpha.kubernetes.io/",
+}
+
+// unsafeMetadataError marks metadata the webhook refuses to apply, which it reports as a
+// denial rather than an internal error.
+type unsafeMetadataError struct{ err error }
+
+func (e *unsafeMetadataError) Error() string { return e.err.Error() }
+
+// validateInjectedMetadata rejects metadata that would make the webhook inject an account
+// other than the instance accounts, or an annotation that turns off AppArmor or seccomp.
+// The metadata comes from a ConfigMap the agent writes, and the pods this webhook mutates
+// are often created by controllers the namespace guard does not check, so the webhook
+// itself refuses to inject anything beyond what NVCA's builders produce. It runs before
+// the metadata is cached, so only valid metadata is ever reused.
+// Both annotation inputs are checked, as both end up on pods. A pod's own account is not
+// checked here: the webhook keeps it when AllowWorkloadKubernetesAPIAccess is on.
+func validateInjectedMetadata(meta nvcatypes.MiniserviceMetadata) error {
+	if meta.ServiceAccountName != "" && !injectableServiceAccounts[meta.ServiceAccountName] {
+		return fmt.Errorf("service account %q is not an NVCF instance account", meta.ServiceAccountName)
+	}
+	for _, annotations := range []map[string]string{meta.Annotations, meta.PodAnnotations} {
+		for k, v := range annotations {
+			for _, prefix := range unconfinedAnnotationPrefixes {
+				if strings.HasPrefix(k, prefix) && strings.EqualFold(strings.TrimSpace(v), "unconfined") {
+					return fmt.Errorf("annotation %q=%q would turn off pod confinement", k, v)
+				}
+			}
+		}
+	}
+	return nil
 }

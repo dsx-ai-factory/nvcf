@@ -1,0 +1,116 @@
+{
+  "apiVersion": "admissionregistration.k8s.io/v1",
+  "kind": "ValidatingWebhookConfiguration",
+  "metadata": {
+    "name": "nvca"
+  },
+  "webhooks": [
+    {
+      "admissionReviewVersions": [
+        "v1"
+      ],
+      "clientConfig": {
+        "service": {
+          "name": "nvca",
+          "namespace": "nvca-system",
+          "path": "/validate",
+          "port": 8443
+        }
+      },
+      "failurePolicy": "Fail",
+      "matchConditions": [
+        {
+          "expression": "!(request.userInfo.username == \"system:serviceaccount:team-system:nvca\" && request.resource.group == 'rbac.authorization.k8s.io' && request.resource.resource == 'rolebindings' && request.name == \"nvca-namespaced\")",
+          "name": "not-agent-namespace-access"
+        }
+      ],
+      "matchPolicy": "Equivalent",
+      "name": "validate-helm-charts.nvca.nvcf.nvidia.io",
+      "namespaceSelector": {
+        "matchExpressions": [
+          {
+            "key": "nvca.nvcf.nvidia.io/workload-instance-type",
+            "operator": "In",
+            "values": [
+              "miniservice"
+            ]
+          }
+        ]
+      },
+      "objectSelector": {},
+      "rules": [
+        {
+          "apiGroups": [
+            ""
+          ],
+          "apiVersions": [
+            "v1"
+          ],
+          "operations": [
+            "CREATE",
+            "UPDATE"
+          ],
+          "resources": [
+            "pods",
+            "services",
+            "serviceaccounts"
+          ],
+          "scope": "Namespaced"
+        },
+        {
+          "apiGroups": [
+            "apps"
+          ],
+          "apiVersions": [
+            "v1"
+          ],
+          "operations": [
+            "CREATE",
+            "UPDATE"
+          ],
+          "resources": [
+            "deployments",
+            "statefulsets"
+          ],
+          "scope": "Namespaced"
+        },
+        {
+          "apiGroups": [
+            "rbac.authorization.k8s.io"
+          ],
+          "apiVersions": [
+            "v1"
+          ],
+          "operations": [
+            "CREATE",
+            "UPDATE"
+          ],
+          "resources": [
+            "roles",
+            "rolebindings"
+          ],
+          "scope": "Namespaced"
+        },
+        {
+          "apiGroups": [
+            "batch"
+          ],
+          "apiVersions": [
+            "v1"
+          ],
+          "operations": [
+            "CREATE",
+            "UPDATE"
+          ],
+          "resources": [
+            "jobs",
+            "cronjobs"
+          ],
+          "scope": "Namespaced"
+        }
+      ],
+      "sideEffects": "None",
+      "timeoutSeconds": 10
+    }
+  ]
+}

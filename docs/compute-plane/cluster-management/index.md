@@ -41,6 +41,7 @@ After installing NVCA on a cluster:
 ### Supported Kubernetes Versions
 
 - Supported versions are the latest Kubernetes minor release and the two prior minor releases (N-2). See official Kubernetes docs for current supported [versions](https://kubernetes.io/releases/version-skew-policy/#supported-versions).
+- The NVCA operator chart installs ValidatingAdmissionPolicies, so the cluster must run Kubernetes 1.30 or later. On an older cluster the install fails.
 
 ### Considerations
 
