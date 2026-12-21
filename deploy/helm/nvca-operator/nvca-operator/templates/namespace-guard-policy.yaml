@@ -147,8 +147,15 @@ spec:
     expression: "object != null && has(object.subjects) ? object.subjects : []"
   - name: oldSubjects
     expression: "oldObject != null && has(oldObject.subjects) ? oldObject.subjects : []"
+  # Every subject is an agent ServiceAccount, or was already bound.
+  - name: agentSubjects
+    expression: >-
+      variables.subjects.all(s, variables.oldSubjects.exists(o, o == s) ||
+        (s.kind == 'ServiceAccount' && s.name == 'nvca' && has(s.namespace) && s.namespace != variables.operatorNS))
   - name: roleRefName
     expression: "object != null ? object.roleRef.kind + '/' + object.roleRef.name : ''"
+  - name: oldRoleRefName
+    expression: "oldObject != null ? oldObject.roleRef.kind + '/' + oldObject.roleRef.name : ''"
   validations:
   # Namespaces, agent: it creates namespaces marked as workload namespaces,
   # and the model cache namespace; changes namespaces without changing their
@@ -192,18 +199,33 @@ spec:
     message: The NVCA agent may only bind itself in namespaces it owns, and bind instance Roles to instance ServiceAccounts.
     reason: Forbidden
   # RoleBindings, operator: nvca-namespaced, for the agent and itself, in
-  # the namespaces it writes in other than its own.
+  # the namespaces it writes in other than its own; the agent's read access
+  # in the operator namespace and in the configured Secret mirror source; and
+  # the agent's validator reset Role in the operator namespace.
+  # Outside the namespaces it owns, it deletes only the agent's mirror read
+  # bindings, so a mirror source that changed leaves no read access behind.
   - expression: >-
       !variables.isRoleBinding || !variables.isOperator ||
       (request.operation == 'DELETE' && variables.operatorOwned) ||
-      (request.operation != 'DELETE' && variables.subjects.size() > 0 &&
-        variables.roleRefName == 'ClusterRole/{{ $namespacedRole }}' &&
-        variables.operatorOwned && variables.ns != variables.operatorNS &&
-        variables.subjects.all(s, variables.oldSubjects.exists(o, o == s) ||
-          (s.kind == 'ServiceAccount' && has(s.namespace) &&
-            ((s.name == 'nvca' && s.namespace != variables.operatorNS) ||
-             {{ $operatorUser | quote }} == 'system:serviceaccount:' + s.namespace + ':' + s.name))))
-    message: The NVCA operator may only bind nvca-namespaced, to the agent and itself, in the namespaces it manages.
+      (request.operation == 'DELETE' &&
+        variables.oldRoleRefName == 'ClusterRole/{{ include "nvcaop.agentRoleName" (list . "mirror-read") }}' &&
+        variables.oldSubjects.all(s, s.kind == 'ServiceAccount' && s.name == 'nvca' &&
+          has(s.namespace) && s.namespace != variables.operatorNS)) ||
+      (request.operation != 'DELETE' && variables.subjects.size() > 0 && (
+        (variables.roleRefName == 'ClusterRole/{{ $namespacedRole }}' &&
+          variables.operatorOwned && variables.ns != variables.operatorNS &&
+          variables.subjects.all(s, variables.oldSubjects.exists(o, o == s) ||
+            (s.kind == 'ServiceAccount' && has(s.namespace) &&
+              ((s.name == 'nvca' && s.namespace != variables.operatorNS) ||
+               {{ $operatorUser | quote }} == 'system:serviceaccount:' + s.namespace + ':' + s.name)))) ||
+        (variables.roleRefName == 'ClusterRole/{{ include "nvcaop.agentRoleName" (list . "read") }}' &&
+          variables.ns == variables.operatorNS && variables.agentSubjects) ||
+        (variables.roleRefName == 'ClusterRole/{{ include "nvcaop.agentRoleName" (list . "mirror-read") }}' &&
+          variables.ns == '{{ include "nvcaop.secretMirrorSource" . }}' &&
+          variables.ns != '' && variables.agentSubjects) ||
+        (variables.roleRefName == 'Role/{{ include "nvcaop.agentRoleName" (list . "validator-reset") }}' &&
+          variables.ns == variables.operatorNS && variables.agentSubjects)))
+    message: The NVCA operator may only grant nvca-namespaced, the agent's read access, and the agent's validator reset Role, to the agent and itself.
     reason: Forbidden
   # Other namespaced writes, and an instance account's RoleBindings, which
   # the RoleBinding rules above leave to this one. The agent writes only in

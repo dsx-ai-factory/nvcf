@@ -18,8 +18,12 @@ limitations under the License.
 package operator
 
 import (
+	"cmp"
 	"context"
+	"errors"
 	"fmt"
+	"os"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -27,10 +31,12 @@ import (
 	rbacv1 "k8s.io/api/rbac/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/client-go/util/retry"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/util/k8sutil"
 	nvidiaiov1 "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/apis/nvcf/v1"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/featureflag"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/operator/reconcile/clustermgmt"
 	nvcaoptypes "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/operator/types"
 	nvcatypes "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/types"
@@ -140,4 +146,227 @@ func (bc *BackendK8sCache) repairNamespaceLabels(ctx context.Context, name strin
 		return fmt.Errorf("restore NVCA labels on namespace %s: %w", name, err)
 	}
 	return nil
+}
+
+// AgentRoleNameEnvVar names the environment variable that carries the name
+// of the agent's core ClusterRole and ClusterRoleBinding, which the operator
+// chart installs. The chart names the agent's other roles by appending a
+// suffix to it.
+const AgentRoleNameEnvVar = "NVCA_AGENT_ROLE_NAME"
+
+// The agent's roles, named by the suffix the chart appends to the core role
+// name. agentRoleCore is the core role itself.
+const (
+	agentRoleCore         = ""
+	agentRoleNodeLabels   = "node-labels"
+	agentRoleK8s          = "k8s"
+	agentRoleNVLink       = "nvlink"
+	agentRoleRead         = "read"
+	agentRoleMirrorRead   = "mirror-read"
+	agentRoleValidatorRst = "validator-reset"
+)
+
+// agentClusterRoleBindings are the agent ClusterRoleBindings whose subjects
+// the operator sets.
+var agentClusterRoleBindings = []string{agentRoleCore, agentRoleNodeLabels, agentRoleK8s, agentRoleNVLink}
+
+// nvlinkAttribute is the cluster attribute that turns on NVLink-optimized
+// scheduling, which needs the agent's NVLink role.
+var nvlinkAttribute = featureflag.AttrNVLinkOptimized.Key + "=true"
+
+// errAgentRoleNotConfigured is returned when the operator was started
+// without the name of the agent's ClusterRole.
+var errAgentRoleNotConfigured = errors.New("agent ClusterRole name is not configured (" +
+	AgentRoleNameEnvVar + " is empty)")
+
+// agentRoleName returns the name of the agent role, and of its binding, with
+// the given suffix.
+func (bc *BackendK8sCache) agentRoleName(suffix string) (string, error) {
+	base := bc.agentRoleBase
+	if base == "" {
+		base = os.Getenv(AgentRoleNameEnvVar)
+	}
+	if base == "" {
+		return "", errAgentRoleNotConfigured
+	}
+	if suffix == "" {
+		return base, nil
+	}
+	return base + "-" + suffix, nil
+}
+
+// wantedAgentRoles returns, for each agent ClusterRoleBinding, whether the
+// NVCFBackend needs the agent bound to its role.
+func wantedAgentRoles(nb *nvidiaiov1.NVCFBackend) map[string]bool {
+	k8s := strings.EqualFold(getBackendType(nb), DefaultBackendTypeK8s)
+	return map[string]bool{
+		agentRoleCore:       true,
+		agentRoleNodeLabels: nb.Spec.ClusterConfig.GPUDiscovery.Static == nil,
+		agentRoleK8s:        k8s,
+		agentRoleNVLink:     k8s && slices.Contains(nb.Spec.ClusterConfig.Attributes, nvlinkAttribute),
+	}
+}
+
+// setAgentRoleBindings sets the agent as the only subject of each agent
+// ClusterRoleBinding the NVCFBackend needs, and clears the others. The chart
+// creates the bindings; a missing one is an error.
+func (bc *BackendK8sCache) setAgentRoleBindings(ctx context.Context, nb *nvidiaiov1.NVCFBackend) error {
+	agent := k8sutil.AgentSubject(getSystemNamespace(nb))
+	wanted := wantedAgentRoles(nb)
+	crbs := bc.clients.K8s.RbacV1().ClusterRoleBindings()
+	for _, suffix := range agentClusterRoleBindings {
+		name, err := bc.agentRoleName(suffix)
+		if err != nil {
+			return err
+		}
+		var subjects []rbacv1.Subject
+		if wanted[suffix] {
+			subjects = []rbacv1.Subject{agent}
+		}
+		crb, err := crbs.Get(ctx, name, metav1.GetOptions{})
+		if err != nil {
+			return fmt.Errorf("get agent ClusterRoleBinding %s: %w", name, err)
+		}
+		if slices.Equal(crb.Subjects, subjects) {
+			continue
+		}
+		crb.Subjects = subjects
+		if _, err := crbs.Update(ctx, crb, metav1.UpdateOptions{}); err != nil {
+			return fmt.Errorf("set subjects of agent ClusterRoleBinding %s: %w", name, err)
+		}
+	}
+	return nil
+}
+
+// ensureAgentRoleBinding makes the RoleBinding name in namespace bind roleRef
+// to the agent alone.
+func (bc *BackendK8sCache) ensureAgentRoleBinding(ctx context.Context, nb *nvidiaiov1.NVCFBackend,
+	namespace, name string, roleRef rbacv1.RoleRef) error {
+	subjects := []rbacv1.Subject{k8sutil.AgentSubject(getSystemNamespace(nb))}
+	rbs := bc.clients.K8s.RbacV1().RoleBindings(namespace)
+	existing, err := rbs.Get(ctx, name, metav1.GetOptions{})
+	switch {
+	case k8serrors.IsNotFound(err):
+		rb := &rbacv1.RoleBinding{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace, Labels: getAppLabels()},
+			RoleRef:    roleRef,
+			Subjects:   subjects,
+		}
+		if _, err := rbs.Create(ctx, rb, metav1.CreateOptions{}); err != nil && !k8serrors.IsAlreadyExists(err) {
+			return fmt.Errorf("create RoleBinding %s/%s: %w", namespace, name, err)
+		}
+		return nil
+	case err != nil:
+		return fmt.Errorf("get RoleBinding %s/%s: %w", namespace, name, err)
+	}
+	if existing.RoleRef != roleRef {
+		return fmt.Errorf("RoleBinding %s/%s refers to %s %q, expected %s %q",
+			namespace, name, existing.RoleRef.Kind, existing.RoleRef.Name, roleRef.Kind, roleRef.Name)
+	}
+	if slices.Equal(existing.Subjects, subjects) {
+		return nil
+	}
+	existing.Subjects = subjects
+	if _, err := rbs.Update(ctx, existing, metav1.UpdateOptions{}); err != nil {
+		return fmt.Errorf("update RoleBinding %s/%s: %w", namespace, name, err)
+	}
+	return nil
+}
+
+// ensureAgentReadAccess grants the agent what it reads outside the
+// namespaces it owns: the operator namespace, where it reads the cluster
+// validator's ConfigMaps and the Secrets it mirrors by default and deletes
+// the validator's reset request, and a Secret mirror source namespace set in
+// the configuration.
+func (bc *BackendK8sCache) ensureAgentReadAccess(ctx context.Context, nb *nvidiaiov1.NVCFBackend) error {
+	read, err := bc.agentRoleName(agentRoleRead)
+	if err != nil {
+		return err
+	}
+	reset, err := bc.agentRoleName(agentRoleValidatorRst)
+	if err != nil {
+		return err
+	}
+	mirrorRead, err := bc.agentRoleName(agentRoleMirrorRead)
+	if err != nil {
+		return err
+	}
+	opNS := bc.chartNamespace()
+	if err := bc.ensureAgentRoleBinding(ctx, nb, opNS, read,
+		rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: read}); err != nil {
+		return err
+	}
+	if err := bc.ensureAgentRoleBinding(ctx, nb, opNS, reset,
+		rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: reset}); err != nil {
+		return err
+	}
+	cfg, err := bc.getEffectiveAgentConfig(ctx, nb)
+	if err != nil {
+		return fmt.Errorf("resolve the Secret mirror source: %w", err)
+	}
+	// Resolve the mirror settings as the agent receives them: the
+	// agent-config-merge overlay replaces a value it sets.
+	mergeCfg, _, err := bc.getAgentConfigToMerge(ctx)
+	if err != nil {
+		return fmt.Errorf("resolve the Secret mirror source: %w", err)
+	}
+	source := cmp.Or(mergeCfg.Agent.SecretMirrorSourceNamespace, cfg.DeploymentConfig.SecretMirrorSourceNamespace)
+	selector := cmp.Or(mergeCfg.Agent.SecretMirrorLabelSelector, cfg.DeploymentConfig.SecretMirrorLabelSelector)
+	mirrorRef := rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: mirrorRead}
+	if selector == "" || source == opNS {
+		source = ""
+	}
+	if source != "" {
+		if err := bc.ensureAgentRoleBinding(ctx, nb, source, mirrorRead, mirrorRef); err != nil {
+			return err
+		}
+	}
+	return bc.removeStaleMirrorRead(ctx, mirrorRef, source, opNS)
+}
+
+// removeStaleMirrorRead deletes the agent's mirror read RoleBindings outside
+// the current Secret mirror source, so a source that changed or mirroring
+// that was turned off leaves no read access behind. It deletes only bindings
+// of the mirror read role whose subjects are all agents.
+func (bc *BackendK8sCache) removeStaleMirrorRead(ctx context.Context, ref rbacv1.RoleRef, source, opNS string) error {
+	list, err := bc.clients.K8s.RbacV1().RoleBindings(metav1.NamespaceAll).List(ctx,
+		metav1.ListOptions{FieldSelector: fields.OneTermEqualSelector("metadata.name", ref.Name).String()})
+	if err != nil {
+		return fmt.Errorf("list agent mirror read RoleBindings: %w", err)
+	}
+	var errs []error
+	for _, rb := range list.Items {
+		if rb.Name != ref.Name || rb.Namespace == source || rb.RoleRef != ref || !onlyAgentSubjects(rb.Subjects, opNS) {
+			continue
+		}
+		err := bc.clients.K8s.RbacV1().RoleBindings(rb.Namespace).Delete(ctx, rb.Name, metav1.DeleteOptions{
+			Preconditions: &metav1.Preconditions{UID: &rb.UID},
+		})
+		if err != nil && !k8serrors.IsNotFound(err) {
+			errs = append(errs, fmt.Errorf("delete agent mirror read RoleBinding %s/%s: %w", rb.Namespace, rb.Name, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// onlyAgentSubjects reports whether every subject is an agent ServiceAccount:
+// one named nvca, outside the operator namespace.
+func onlyAgentSubjects(subjects []rbacv1.Subject, opNS string) bool {
+	for _, s := range subjects {
+		if s.Kind != rbacv1.ServiceAccountKind || s.Name != nvcaoptypes.NVCAModuleName || s.Namespace == "" || s.Namespace == opNS {
+			return false
+		}
+	}
+	return true
+}
+
+// reconcileAgentRoles binds the agent to the chart's agent roles and grants
+// its read access. The agent ClusterRole the operator creates still grants
+// all of this, so a failure is returned for the caller to log, not to stop
+// the sync.
+func (bc *BackendK8sCache) reconcileAgentRoles(ctx context.Context, nb *nvidiaiov1.NVCFBackend) error {
+	if err := bc.setAgentRoleBindings(ctx, nb); err != nil {
+		return err
+	}
+	return bc.ensureAgentReadAccess(ctx, nb)
 }

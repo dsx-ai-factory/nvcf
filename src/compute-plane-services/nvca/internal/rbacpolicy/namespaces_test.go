@@ -231,6 +231,69 @@ func TestNamespaceBoundary(t *testing.T) {
 		t.Run("may not mark a namespace Kubernetes reserves", func(t *testing.T) {
 			deniedByGuard(t, patchLabels(b, operator, "kube-system", systemLabels()))
 		})
+		t.Run("grants the agent read access in its namespace", func(t *testing.T) {
+			for _, rb := range []*rbacv1.RoleBinding{
+				clusterRoleBinding(operatorNS, agentRole+"-read", "ClusterRole", agentSubject()),
+				clusterRoleBinding(operatorNS, agentRole+"-validator-reset", "Role", agentSubject()),
+			} {
+				_, err := operator.RbacV1().RoleBindings(operatorNS).Create(ctx, rb, metav1.CreateOptions{})
+				allowed(t, err)
+			}
+			rb, err := b.admin.RbacV1().RoleBindings(operatorNS).Get(ctx, agentRole+"-read", metav1.GetOptions{})
+			allowed(t, err)
+			_, err = operator.RbacV1().RoleBindings(operatorNS).Update(ctx, rb, updateDryRun)
+			allowed(t, err)
+		})
+		t.Run("may not grant itself read access", func(t *testing.T) {
+			rb := clusterRoleBinding(operatorNS, agentRole+"-read", "ClusterRole", operatorSubject())
+			rb.Name = "self-read"
+			_, err := operator.RbacV1().RoleBindings(operatorNS).Create(ctx, rb, dryRun())
+			deniedByGuard(t, err)
+		})
+		t.Run("may not grant read access outside its namespace", func(t *testing.T) {
+			_, err := operator.RbacV1().RoleBindings(systemNS).Create(ctx,
+				clusterRoleBinding(systemNS, agentRole+"-read", "ClusterRole", agentSubject()), dryRun())
+			deniedByGuard(t, err)
+		})
+		t.Run("grants no mirror read access while mirroring is off", func(t *testing.T) {
+			// The chart's defaults set no mirror label selector, so mirroring is
+			// off and the operator needs no mirror read binding anywhere. The
+			// chart test checks the namespace the guard allows when it is on.
+			_, err := operator.RbacV1().RoleBindings(operatorNS).Create(ctx,
+				clusterRoleBinding(operatorNS, agentRole+"-mirror-read", "ClusterRole", agentSubject()), dryRun())
+			deniedByGuard(t, err)
+			_, err = operator.RbacV1().RoleBindings("kube-system").Create(ctx,
+				clusterRoleBinding("kube-system", agentRole+"-mirror-read", "ClusterRole", agentSubject()), dryRun())
+			deniedByGuard(t, err)
+		})
+		t.Run("removes only the agent's mirror read access from a former mirror source", func(t *testing.T) {
+			// The binding always has the mirror read name; only its role and
+			// subjects tell the agent's own binding from another one.
+			someoneElse := rbacv1.Subject{Kind: rbacv1.ServiceAccountKind, Name: "reader", Namespace: "default"}
+			deleteDryRun := metav1.DeleteOptions{DryRun: []string{metav1.DryRunAll}}
+			for _, tc := range []struct {
+				ns    string
+				rb    *rbacv1.RoleBinding
+				allow bool
+			}{
+				{ns: "former-agent", rb: clusterRoleBinding("former-agent", agentRole+"-mirror-read", "ClusterRole", agentSubject()), allow: true},
+				{ns: "former-shared", rb: clusterRoleBinding("former-shared", agentRole+"-mirror-read", "ClusterRole", agentSubject(), someoneElse)},
+				{ns: "former-other", rb: clusterRoleBinding("former-other", "view", "ClusterRole", agentSubject())},
+			} {
+				_, err := b.admin.CoreV1().Namespaces().Create(ctx,
+					&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: tc.ns}}, metav1.CreateOptions{})
+				allowed(t, err)
+				tc.rb.Name = agentRole + "-mirror-read"
+				_, err = b.admin.RbacV1().RoleBindings(tc.ns).Create(ctx, tc.rb, metav1.CreateOptions{})
+				allowed(t, err)
+				err = operator.RbacV1().RoleBindings(tc.ns).Delete(ctx, tc.rb.Name, deleteDryRun)
+				if tc.allow {
+					allowed(t, err)
+				} else {
+					deniedByGuard(t, err)
+				}
+			}
+		})
 		t.Run("writes the agent's objects in the system namespace", func(t *testing.T) {
 			_, err := operator.CoreV1().ConfigMaps(systemNS).Create(ctx, &corev1.ConfigMap{
 				ObjectMeta: metav1.ObjectMeta{Name: "agent-config"}}, dryRun())

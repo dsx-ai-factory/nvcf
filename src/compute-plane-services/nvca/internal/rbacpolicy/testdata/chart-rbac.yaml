@@ -23,6 +23,180 @@ automountServiceAccountToken: false
 # See the License for the specific language governing permissions and
 # limitations under the License.
 ---
+# Source: helm-nvca-operator/templates/agent-rbac.yaml
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# Always bound: cluster-scoped storage and NVCA custom resources.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: nvca-operator-helm-nvca-operator-agent
+rules:
+  - apiGroups: [""]
+    resources: ["persistentvolumes"]
+    verbs: ["get", "list", "watch", "create", "update", "delete", "deletecollection", "patch"]
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["nvca.nvcf.nvidia.io"]
+    resources: ["icmsrequests"]
+    verbs: ["get", "list", "watch", "create", "update", "delete", "patch"]
+  - apiGroups: ["nvca.nvcf.nvidia.io"]
+    resources: ["icmsrequests/status"]
+    verbs: ["get", "update", "patch"]
+  - apiGroups: ["nvca.nvcf.nvidia.io"]
+    resources: ["modelcachebindings", "modelcachebindings/status", "storagerequests", "storagerequests/status"]
+    verbs: ["get", "list", "watch", "create", "update", "delete", "patch"]
+  - apiGroups: ["storage.k8s.io"]
+    resources: ["storageclasses", "volumeattachments"]
+    verbs: ["get", "list", "watch", "create", "update", "delete", "deletecollection", "patch"]
+  - apiGroups: ["storage.k8s.io"]
+    resources: ["csidrivers"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["security.openshift.io"]
+    resources: ["securitycontextconstraints"]
+    resourceNames: ["nonroot"]
+    verbs: ["use"]
+  - apiGroups: ["admissionregistration.k8s.io"]
+    resources: ["mutatingwebhookconfigurations", "validatingwebhookconfigurations"]
+    resourceNames: ["nvca"]
+    verbs: ["get", "list", "watch"]
+  # NvSnapFunctionState tracks checkpoint state per function version. It is
+  # used only when the NvSnapCheckpointRestore feature flag is on.
+  - apiGroups: ["nvsnap.nvcf.nvidia.io"]
+    resources: ["nvsnapfunctionstates", "nvsnapfunctionstates/status"]
+    verbs: ["get", "list", "watch", "create", "update", "delete", "patch"]
+---
+# Source: helm-nvca-operator/templates/agent-rbac.yaml
+# Bound with dynamic GPU discovery: the node label updater writes GPU labels.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: nvca-operator-helm-nvca-operator-agent-node-labels
+rules:
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["get", "list", "watch", "update", "patch"]
+---
+# Source: helm-nvca-operator/templates/agent-rbac.yaml
+# Bound for the Kubernetes backend: cluster-wide reads for the agent's
+# watches, events, MiniServices, and the extra types the agent config allows.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: nvca-operator-helm-nvca-operator-agent-k8s
+rules:
+  - apiGroups: [""]
+    resources:
+      - serviceaccounts
+      - namespaces
+      - pods
+      - pods/log
+      - pods/status
+      - events
+      - services
+      - persistentvolumeclaims
+      - persistentvolumeclaims/status
+      - resourcequotas
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["persistentvolumes/status"]
+    verbs: ["get", "list", "watch", "create", "update", "delete", "patch"]
+  # The event recorder writes events about cluster-scoped objects, such as
+  # MiniServices, into the default namespace.
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["create", "patch", "update"]
+  - apiGroups: ["batch"]
+    resources: ["jobs", "cronjobs"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["apps"]
+    resources: ["replicasets", "deployments", "statefulsets"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["networkpolicies"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["node.k8s.io"]
+    resources: ["runtimeclasses"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["roles", "rolebindings"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["scheduling.run.ai"]
+    resources: ["queues"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["nvca.nvcf.nvidia.io"]
+    resources: ["miniservices", "miniservices/status"]
+    verbs: ["get", "list", "watch", "create", "update", "delete", "patch"]
+  - apiGroups: ["run.ai"]
+    resources: ["kartas"]
+    verbs: ["get", "list", "watch"]
+  # Extra type allowed by the agent config. It may be cluster-scoped, so it is
+  # granted cluster-wide; the namespace guard confines namespaced writes of it.
+  - apiGroups: ["nvidia.com"]
+    resources: ["dynamographdeployments"]
+    verbs: ["get", "list", "watch", "create", "update", "delete", "patch"]
+---
+# Source: helm-nvca-operator/templates/agent-rbac.yaml
+# Bound for the Kubernetes backend when the NVLink-optimized attribute is set.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: nvca-operator-helm-nvca-operator-agent-nvlink
+rules:
+  - apiGroups: ["resource.nvidia.com"]
+    resources: ["computedomains"]
+    verbs: ["get", "list", "watch", "create", "update", "delete", "deletecollection", "patch"]
+  - apiGroups: ["resource.k8s.io"]
+    resources: ["resourceclaims", "resourceclaimtemplates"]
+    verbs: ["get", "list", "watch", "create", "update", "delete", "deletecollection", "patch"]
+  - apiGroups: ["resource.k8s.io"]
+    resources: ["deviceclasses", "resourceslices"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["apps"]
+    resources: ["daemonsets"]
+    verbs: ["get", "list", "watch"]
+---
+# Source: helm-nvca-operator/templates/agent-rbac.yaml
+# Read access the operator grants the agent, one RoleBinding per namespace:
+# the operator namespace, for the cluster validator's ConfigMaps and the
+# Secrets the agent mirrors by default.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: nvca-operator-helm-nvca-operator-agent-read
+rules:
+  - apiGroups: [""]
+    resources: ["secrets", "configmaps"]
+    verbs: ["get", "list", "watch"]
+---
+# Source: helm-nvca-operator/templates/agent-rbac.yaml
+# Read access to the Secrets the agent mirrors from a source namespace other
+# than the operator namespace.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: nvca-operator-helm-nvca-operator-agent-mirror-read
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get", "list", "watch"]
+---
 # Source: helm-nvca-operator/templates/namespaced-rbac.yaml
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
@@ -229,6 +403,46 @@ rules:
     resources: ["kartas"]
     verbs: ["get", "list", "watch"]
 ---
+# Source: helm-nvca-operator/templates/agent-rbac.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: nvca-operator-helm-nvca-operator-agent
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: nvca-operator-helm-nvca-operator-agent
+---
+# Source: helm-nvca-operator/templates/agent-rbac.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: nvca-operator-helm-nvca-operator-agent-node-labels
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: nvca-operator-helm-nvca-operator-agent-node-labels
+---
+# Source: helm-nvca-operator/templates/agent-rbac.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: nvca-operator-helm-nvca-operator-agent-k8s
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: nvca-operator-helm-nvca-operator-agent-k8s
+---
+# Source: helm-nvca-operator/templates/agent-rbac.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: nvca-operator-helm-nvca-operator-agent-nvlink
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: nvca-operator-helm-nvca-operator-agent-nvlink
+---
 # Source: helm-nvca-operator/templates/rbac_allowed_extra_types.yaml
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -270,6 +484,20 @@ subjects:
   - kind: ServiceAccount
     name: nvca-operator-helm-nvca-operator
     namespace: nvca-operator
+---
+# Source: helm-nvca-operator/templates/agent-rbac.yaml
+# The agent's only write in the operator namespace: deleting the cluster
+# validator's reset request once it has handled it.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: nvca-operator-helm-nvca-operator-agent-validator-reset
+  namespace: nvca-operator
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["cluster-validator-metrics-reset"]
+    verbs: ["delete"]
 # Source: helm-nvca-operator/templates/deployment.yaml
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
@@ -392,8 +620,16 @@ spec:
       expression: "object != null && has(object.subjects) ? object.subjects : []"
     - name: oldSubjects
       expression: "oldObject != null && has(oldObject.subjects) ? oldObject.subjects : []"
+    # Every subject is an agent ServiceAccount, or was already bound.
+    - name: agentSubjects
+      expression: >-
+        variables.subjects.all(s, variables.oldSubjects.exists(o, o == s) ||
+
+          (s.kind == 'ServiceAccount' && s.name == 'nvca' && has(s.namespace) && s.namespace != variables.operatorNS))
     - name: roleRefName
       expression: "object != null ? object.roleRef.kind + '/' + object.roleRef.name : ''"
+    - name: oldRoleRefName
+      expression: "oldObject != null ? oldObject.roleRef.kind + '/' + oldObject.roleRef.name : ''"
   validations:
     # Namespaces, agent: it creates namespaces marked as workload namespaces,
     # and the model cache namespace; changes namespaces without changing their
@@ -434,17 +670,33 @@ spec:
       message: The NVCA agent may only bind itself in namespaces it owns, and bind instance Roles to instance ServiceAccounts.
       reason: Forbidden
     # RoleBindings, operator: nvca-namespaced, for the agent and itself, in
-    # the namespaces it writes in other than its own.
+    # the namespaces it writes in other than its own; the agent's read access
+    # in the operator namespace and in the configured Secret mirror source; and
+    # the agent's validator reset Role in the operator namespace.
+    # Outside the namespaces it owns, it deletes only the agent's mirror read
+    # bindings, so a mirror source that changed leaves no read access behind.
     - expression: >-
-        !variables.isRoleBinding || !variables.isOperator || (request.operation == 'DELETE' && variables.operatorOwned) || (request.operation != 'DELETE' && variables.subjects.size() > 0 &&
+        !variables.isRoleBinding || !variables.isOperator || (request.operation == 'DELETE' && variables.operatorOwned) || (request.operation == 'DELETE' &&
 
-          variables.roleRefName == 'ClusterRole/nvca-namespaced' &&
-          variables.operatorOwned && variables.ns != variables.operatorNS &&
-          variables.subjects.all(s, variables.oldSubjects.exists(o, o == s) ||
-            (s.kind == 'ServiceAccount' && has(s.namespace) &&
-              ((s.name == 'nvca' && s.namespace != variables.operatorNS) ||
-               "system:serviceaccount:nvca-operator:nvca-operator-helm-nvca-operator" == 'system:serviceaccount:' + s.namespace + ':' + s.name))))
-      message: The NVCA operator may only bind nvca-namespaced, to the agent and itself, in the namespaces it manages.
+          variables.oldRoleRefName == 'ClusterRole/nvca-operator-helm-nvca-operator-agent-mirror-read' &&
+          variables.oldSubjects.all(s, s.kind == 'ServiceAccount' && s.name == 'nvca' &&
+            has(s.namespace) && s.namespace != variables.operatorNS)) ||
+        (request.operation != 'DELETE' && variables.subjects.size() > 0 && (
+
+          (variables.roleRefName == 'ClusterRole/nvca-namespaced' &&
+            variables.operatorOwned && variables.ns != variables.operatorNS &&
+            variables.subjects.all(s, variables.oldSubjects.exists(o, o == s) ||
+              (s.kind == 'ServiceAccount' && has(s.namespace) &&
+                ((s.name == 'nvca' && s.namespace != variables.operatorNS) ||
+                 "system:serviceaccount:nvca-operator:nvca-operator-helm-nvca-operator" == 'system:serviceaccount:' + s.namespace + ':' + s.name)))) ||
+          (variables.roleRefName == 'ClusterRole/nvca-operator-helm-nvca-operator-agent-read' &&
+            variables.ns == variables.operatorNS && variables.agentSubjects) ||
+          (variables.roleRefName == 'ClusterRole/nvca-operator-helm-nvca-operator-agent-mirror-read' &&
+            variables.ns == '' &&
+            variables.ns != '' && variables.agentSubjects) ||
+          (variables.roleRefName == 'Role/nvca-operator-helm-nvca-operator-agent-validator-reset' &&
+            variables.ns == variables.operatorNS && variables.agentSubjects)))
+      message: The NVCA operator may only grant nvca-namespaced, the agent's read access, and the agent's validator reset Role, to the agent and itself.
       reason: Forbidden
     # Other namespaced writes, and an instance account's RoleBindings, which
     # the RoleBinding rules above leave to this one. The agent writes only in

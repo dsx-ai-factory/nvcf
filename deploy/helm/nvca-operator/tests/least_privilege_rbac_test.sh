@@ -79,6 +79,72 @@ render "${old_api}"
 test -z "$(q "select(.kind == \"ValidatingAdmissionPolicy\" or .kind == \"ValidatingAdmissionPolicyBinding\") | .kind" "${old_api}")" ||
   fail "namespace guard is rendered for an API server that does not serve the policy API"
 
+# The chart ships the agent's ClusterRoles and bindings; the operator only
+# sets the binding subjects.
+env_role="$(q 'select(.kind == "Deployment") | .spec.template.spec.containers[] | .env[]? | select(.name == "NVCA_AGENT_ROLE_NAME") | .value' "${manifest}")"
+test "${env_role}" = "nvca-operator-helm-nvca-operator-agent" ||
+  fail "operator NVCA_AGENT_ROLE_NAME is '${env_role}', expected nvca-operator-helm-nvca-operator-agent"
+agent_bindings="$(q 'select(.kind == "ClusterRoleBinding" and (.metadata.name | test("-agent(-[a-z0-9-]+)?$"))) | .metadata.name' "${manifest}")"
+test "$(wc -l <<<"${agent_bindings}" | tr -d ' ')" = "4" || fail "expected 4 agent ClusterRoleBindings, got: ${agent_bindings}"
+test -z "$(q 'select(.kind == "ClusterRoleBinding" and (.metadata.name | test("-agent(-[a-z0-9-]+)?$"))) | .subjects // [] | .[] | .name' "${manifest}")" ||
+  fail "the chart binds an agent ClusterRole; the operator must set the subjects"
+for role in agent-read agent-mirror-read; do
+  test -z "$(q "select(.kind == \"ClusterRoleBinding\" and .roleRef.name == \"nvca-operator-helm-nvca-operator-${role}\") | .metadata.name" "${manifest}")" ||
+    fail "${role} is bound cluster-wide; it may only be bound per namespace"
+done
+reset_role='select(.kind == "Role" and .metadata.name == "nvca-operator-helm-nvca-operator-agent-validator-reset") | .rules[]'
+agent_writes="$(q "${reset_role} | select(.verbs[] | test(\"^(create|update|patch|delete|deletecollection|\\\\*)$\")) | (.resourceNames // []) | join(\",\")" "${manifest}")"
+test "${agent_writes}" = "cluster-validator-metrics-reset" ||
+  fail "the agent may write in the operator namespace beyond the validator reset request: '${agent_writes}'"
+
+# No agent ClusterRole grants Secret or ConfigMap access, impersonation,
+# escalate, bind, namespace writes, or workload writes.
+for role in $(q 'select(.kind == "ClusterRole" and (.metadata.name | test("-agent(-[a-z0-9-]+)?$"))) | .metadata.name' "${manifest}"); do
+  rules="select(.kind == \"ClusterRole\" and .metadata.name == \"${role}\") | .rules[]"
+  case "${role}" in
+    *-agent-read | *-agent-mirror-read) ;; # bound per namespace only, checked above
+    *)
+      test -z "$(q "${rules} | select(.apiGroups[] == \"\") | select(.resources[] | test(\"^(secrets|configmaps|\\\\*)$\")) | .verbs" "${manifest}")" ||
+        fail "agent ClusterRole ${role} grants Secret or ConfigMap access"
+      ;;
+  esac
+  test -z "$(q "${rules} | select(.verbs[] | test(\"^(impersonate|escalate|bind|\\\\*)$\")) | .resources" "${manifest}")" ||
+    fail "agent ClusterRole ${role} grants impersonate, escalate, or bind"
+  test -z "$(q "${rules} | select(.resources[] | test(\"^(namespaces|pods|pods/exec|pods/attach|deployments|replicasets|statefulsets|daemonsets|jobs|cronjobs|serviceaccounts|serviceaccounts/token|roles|rolebindings)$\")) | select(.verbs[] | test(\"^(create|update|patch|delete|deletecollection|\\\\*)$\")) | .resources" "${manifest}")" ||
+    fail "agent ClusterRole ${role} grants namespace or workload writes"
+done
+
+# Extra types allowed in the agent config are granted through the agent's
+# Kubernetes role.
+extra="${work_dir}/extra-types.yaml"
+render "${extra}" --set-string 'agentConfig.mergeConfig=cluster:
+  validationPolicy:
+    name: Unrestricted
+    allowedExtraKubernetesTypes:
+      - group: nvidia.com
+        kind: DynamoGraphDeployment
+        resource: dynamographdeployments
+        version: v1alpha1'
+test -n "$(q 'select(.kind == "ClusterRole" and .metadata.name == "nvca-operator-helm-nvca-operator-agent-k8s") | .rules[] | select(.resources[] == "dynamographdeployments") | .verbs' "${extra}")" ||
+  fail "an allowed extra type is missing from the agent's Kubernetes role"
+test -n "$(q 'select(.kind == "ClusterRole" and .metadata.name == "nvca-operator-helm-nvca-operator-allowed-extra-types") | .rules[] | select(.resources[] == "dynamographdeployments") | .verbs' "${extra}")" ||
+  fail "an allowed extra type is missing from the operator's extra-types role"
+
+# NVCA matches config keys without regard to case, so the chart must as well.
+mixed="${work_dir}/extra-types-mixed-case.yaml"
+render "${mixed}" --set-string 'agentConfig.mergeConfig=Cluster:
+  ValidationPolicy:
+    name: Unrestricted
+    AllowedExtraKubernetesTypes:
+      - Group: nvidia.com
+        Kind: DynamoGraphDeployment
+        Resource: dynamographdeployments
+        Version: v1alpha1'
+for role in nvca-operator-helm-nvca-operator-agent-k8s nvca-operator-helm-nvca-operator-allowed-extra-types; do
+  test -n "$(q "select(.kind == \"ClusterRole\" and .metadata.name == \"${role}\") | .rules[] | select(.resources[] == \"dynamographdeployments\") | .verbs" "${mixed}")" ||
+    fail "an allowed extra type under mixed-case config keys is missing from ${role}"
+done
+
 namespaced='select(.kind == "ClusterRole" and .metadata.name == "nvca-namespaced") | .rules[]'
 test -n "$(q "${namespaced} | select(.resources[] == \"secrets\") | .verbs" "${manifest}")" ||
   fail "nvca-namespaced is missing"
@@ -94,5 +160,38 @@ op_rules='select(.kind == "ClusterRole" and .metadata.name == "nvca-operator-hel
 bind_names="$(q "${op_rules} | select(.resources[] == \"clusterroles\") | select(.verbs[] == \"bind\") | (.resourceNames // [\"*\"]) | join(\",\")" "${manifest}")"
 test "${bind_names}" = "nvca-namespaced" ||
   fail "the operator may bind ClusterRoles other than nvca-namespaced: '${bind_names}'"
+
+# A release name long enough to be shortened must not make an agent role name
+# equal the operator's ClusterRole name or another role's name.
+for override in "$(printf 'n%.0s' {1..40})-agent" "$(printf 'n%.0s' {1..39})-agent-read" "$(printf 'n%.0s' {1..62})"; do
+  long="${work_dir}/long-name.yaml"
+  render "${long}" --set-string "fullnameOverride=${override}"
+  names="$(q 'select(.kind == "ClusterRole") | .metadata.name' "${long}")"
+  test -z "$(sort <<<"${names}" | uniq -d)" ||
+    fail "ClusterRole names collide with fullnameOverride=${override}: $(sort <<<"${names}" | uniq -d | tr '\n' ' ')"
+  agent_role="$(q 'select(.kind == "Deployment") | .spec.template.spec.containers[].env[] | select(.name == "NVCA_AGENT_ROLE_NAME") | .value' "${long}")"
+  grep -qxF "${agent_role}" <<<"${names}" || fail "the operator's agent role name ${agent_role} is not a rendered ClusterRole"
+  while read -r name; do
+    test "${#name}" -le 63 || fail "agent ClusterRole name ${name} is longer than 63 characters"
+  done < <(grep -F "${agent_role}" <<<"${names}")
+done
+
+# The guard allows the agent's mirror read binding only in the namespace the
+# operator resolves as the Secret mirror source: an agentConfig.mergeConfig
+# override wins over agent.secretMirrorNamespace, and no selector means none.
+mirror_ns() {
+  local out="${work_dir}/mirror.yaml"
+  render "${out}" --api-versions admissionregistration.k8s.io/v1/ValidatingAdmissionPolicy "$@"
+  q 'select(.kind == "ValidatingAdmissionPolicy") | .spec.validations[].expression' "${out}" |
+    grep -A1 -- '-agent-mirror-read' | sed -n "s/.*variables.ns == '\([^']*\)'.*/\1/p"
+}
+test "$(mirror_ns --set-string agent.secretMirrorNamespace=team-secrets)" = "" ||
+  fail "the guard allows mirror read access while mirroring has no label selector"
+test "$(mirror_ns --set-string agent.secretMirrorNamespace=team-secrets --set-string agent.secretMirrorLabelSelector=mirror=true)" = "team-secrets" ||
+  fail "the guard does not allow mirror read access in agent.secretMirrorNamespace"
+test "$(mirror_ns --set-string agent.secretMirrorNamespace=team-secrets --set-string 'agentConfig.mergeConfig=Agent:
+  SecretMirrorSourceNamespace: other-secrets
+  SecretMirrorLabelSelector: mirror=true')" = "other-secrets" ||
+  fail "the guard does not follow a mirror source set in agentConfig.mergeConfig"
 
 echo "least-privilege-rbac: ok"

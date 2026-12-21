@@ -835,3 +835,76 @@ The namespace the agent creates for model cache initialization.
 {{- define "nvcaop.modelCacheNamespace" -}}
 nvca-modelcache-init
 {{- end -}}
+
+{{/*
+A value of the effective agent config, found by a list of keys matched without
+regard to case, as NVCA decodes them. The argument is a list of the root
+context and the keys. Returns YAML of a map whose "value" key holds the value,
+which is empty when any key is missing.
+*/}}
+{{- define "nvcaop.agentConfigValue" -}}
+{{- $node := include "nvcaop.effectiveAgentConfig" (index . 0) | fromYaml | default dict -}}
+{{- range $key := index . 1 -}}
+{{- $next := dict "value" "" -}}
+{{- if kindIs "map" $node -}}
+{{- range $k, $v := $node -}}
+{{- if eq (lower $k) (lower $key) -}}{{- $_ := set $next "value" $v -}}{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- $node = get $next "value" -}}
+{{- end -}}
+{{- dict "value" $node | toYaml -}}
+{{- end -}}
+
+{{/*
+The agent config's cluster.validationPolicy.allowedExtraKubernetesTypes, as a
+YAML list. Keys, including each entry's, are matched without regard to case,
+as NVCA decodes them; each entry is returned with lowercase keys.
+*/}}
+{{- define "nvcaop.agentExtraTypes" -}}
+{{- $types := (include "nvcaop.agentConfigValue" (list . (list "cluster" "validationPolicy" "allowedExtraKubernetesTypes")) | fromYaml).value -}}
+{{- $out := list -}}
+{{- if kindIs "slice" $types -}}
+{{- range $entry := $types -}}
+{{- $lowered := dict -}}
+{{- if kindIs "map" $entry -}}
+{{- range $k, $v := $entry -}}{{- $_ := set $lowered (lower $k) $v -}}{{- end -}}
+{{- end -}}
+{{- $out = append $out $lowered -}}
+{{- end -}}
+{{- end -}}
+{{- if $out -}}{{- toYaml $out -}}{{- end -}}
+{{- end -}}
+
+{{/*
+The namespace the agent mirrors Secrets from: the effective agent config's
+agent.secretMirrorSourceNamespace when set, else agent.secretMirrorNamespace,
+as the operator resolves it. Empty when mirroring has no label selector.
+*/}}
+{{- define "nvcaop.secretMirrorSource" -}}
+{{- $source := (include "nvcaop.agentConfigValue" (list . (list "agent" "secretMirrorSourceNamespace")) | fromYaml).value -}}
+{{- $selector := (include "nvcaop.agentConfigValue" (list . (list "agent" "secretMirrorLabelSelector")) | fromYaml).value -}}
+{{- if not $source -}}{{- $source = (.Values.agent).secretMirrorNamespace | default "" -}}{{- end -}}
+{{- if not $selector -}}{{- $selector = (.Values.agent).secretMirrorLabelSelector | default "" -}}{{- end -}}
+{{- if and $source $selector -}}{{- $source -}}{{- end -}}
+{{- end -}}
+
+{{/*
+Name of an agent ClusterRole and its ClusterRoleBinding. The argument is a
+list of the root context and a suffix; an empty suffix names the core role.
+The release name part is kept to 40 characters so that every suffix fits in
+63 characters and the operator can append suffixes to the core name. A longer
+release name is cut to 33 characters plus a hash of the whole name, so a
+shortened agent name cannot equal the operator's own ClusterRole name.
+*/}}
+{{- define "nvcaop.agentRoleName" -}}
+{{- $root := index . 0 -}}
+{{- $suffix := index . 1 -}}
+{{- $fullname := include "nvcaop.fullname" $root -}}
+{{- if gt (len $fullname) 40 -}}
+{{- $fullname = printf "%s-%s" ($fullname | trunc 33 | trimSuffix "-") ($fullname | sha256sum | trunc 6) -}}
+{{- end -}}
+{{- $base := printf "%s-agent" $fullname -}}
+{{- if $suffix -}}{{- $base = printf "%s-%s" $base $suffix -}}{{- end -}}
+{{- $base -}}
+{{- end -}}
