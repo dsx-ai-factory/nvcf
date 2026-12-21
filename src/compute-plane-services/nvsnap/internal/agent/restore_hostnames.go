@@ -615,17 +615,30 @@ func withHostAliases(hosts []byte, aliases []hostAlias) ([]byte, error) {
 			block.WriteString(a.IP + "\t" + strings.Join(a.Names, " ") + "\n")
 		}
 	}
+	// Another line gives a name an address the block does not: the
+	// block's own tail that a kubelet rewrite cut off (the keeper's
+	// repair, ensureHostAliases) gives only the block's. Checked once per
+	// name, against a set of the block's addresses for it: a headless
+	// Service's name is on every endpoint's line.
+	for key, outs := range other {
+		ips, ok := gives[key]
+		if !ok {
+			continue
+		}
+		set := make(map[netip.Addr]bool, len(ips))
+		for _, ip := range ips {
+			set[ip] = true
+		}
+		if slices.ContainsFunc(outs, func(o netip.Addr) bool { return !set[o] }) {
+			collide = append(collide, key) // once per name, as resolvers match it
+		}
+	}
 	for _, a := range aliases {
 		ip := netip.MustParseAddr(a.IP).Unmap()
 		for _, n := range a.Names {
 			g := mine[family(ip)+hostNameKey(n)]
-			oneService := len(g.services) == 1 && !g.services[""]
-			// Another line gives it an address the block does not: the
-			// block's own tail that a kubelet rewrite cut off (the
-			// keeper's repair, ensureHostAliases) gives only the block's.
-			if slices.ContainsFunc(other[hostNameKey(n)], func(o netip.Addr) bool { return !slices.Contains(gives[hostNameKey(n)], o) }) ||
-				len(g.ips) > 1 && !oneService {
-				collide = append(collide, hostNameKey(n)) // once per name, as resolvers match it
+			if len(g.ips) > 1 && !(len(g.services) == 1 && !g.services[""]) {
+				collide = append(collide, hostNameKey(n))
 			}
 		}
 	}

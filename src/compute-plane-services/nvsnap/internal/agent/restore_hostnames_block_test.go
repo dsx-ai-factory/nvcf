@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -264,8 +265,8 @@ func TestHostAliasesKeepTheirServiceAcrossJSON(t *testing.T) {
 
 	base := t.TempDir()
 	fakeHostsProc(t, base, 4242, kubeletHosts, 777)
-	t.Cleanup(func() { setFakeStart(t, base, 4242, 778) })
 	a := hostNamesTestAgent(t, base, 4242)
+	stopKeeperAtCleanup(t, a, base, 4242, 777)
 	if err := a.writeHostAliasRecord(hostAliasRecord{PID: 4242, Start: 777, Aliases: aliases}); err != nil {
 		t.Fatal(err)
 	}
@@ -298,8 +299,8 @@ func TestHostAliasRecordOfALargeBlockIsReadBack(t *testing.T) {
 	}
 	base := t.TempDir()
 	fakeHostsProc(t, base, 4242, kubeletHosts, 777)
-	t.Cleanup(func() { setFakeStart(t, base, 4242, 778) })
 	a := hostNamesTestAgent(t, base, 4242)
+	stopKeeperAtCleanup(t, a, base, 4242, 777)
 	if err := a.writeHostAliasRecord(hostAliasRecord{PID: 4242, Start: 777, Aliases: aliases}); err != nil {
 		t.Fatal(err)
 	}
@@ -322,4 +323,27 @@ func TestHostAliasRecordOfALargeBlockIsReadBack(t *testing.T) {
 	if err := a.writeHostAliasRecord(hostAliasRecord{PID: 4242, Start: 777, Aliases: huge}); err == nil {
 		t.Errorf("a record over %d bytes was written", maxHostAliasRecordBytes)
 	}
+}
+
+// stopKeeperAtCleanup ends, when the test ends, the keeper an agent
+// restart takes up for the fake placeholder pid (start): the pid becomes
+// another process, and the cleanup waits for the keeper to drop its
+// record and leave, before the test's directories are removed. The keep
+// interval is shortened so the keeper sees the change at once.
+func stopKeeperAtCleanup(t *testing.T, a *Agent, base string, pid int, start uint64) {
+	t.Helper()
+	old := hostAliasKeepInterval
+	hostAliasKeepInterval = 10 * time.Millisecond
+	t.Cleanup(func() { hostAliasKeepInterval = old })
+	rec := filepath.Join(a.hostAliasRecordDir(), fmt.Sprintf("%d-%d.json", pid, start))
+	t.Cleanup(func() {
+		setFakeStart(t, base, pid, start+1)
+		waitHostsCond(t, func() bool {
+			a.hostAliases.mu.Lock()
+			_, running := a.hostAliases.running[hostAliasKey(pid, start)]
+			a.hostAliases.mu.Unlock()
+			_, err := os.Stat(rec)
+			return !running && os.IsNotExist(err)
+		}, "the keeper ended")
+	})
 }
