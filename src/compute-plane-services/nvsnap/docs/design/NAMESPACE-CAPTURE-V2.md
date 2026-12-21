@@ -465,7 +465,9 @@ own clock as client-go's leader election does: longer than the holder's
 30 s validity plus the API server's 60 s request timeout, so a write the
 holder sent before its validity ended has been applied or ended by the
 server before anyone else holds the lock
-(`TestNamespaceLockTakeoverOutlastsTheHoldersLastWrite`). A worker-hold
+(`TestNamespaceLockTakeoverOutlastsTheHoldersLastWrite`; a cluster whose
+API server request timeout is raised above 90 s loses that guarantee).
+A worker-hold
 release removes only the hold value it read, so a hold set or renewed
 after its read stays (`TestReleaseWorkersRemovesOnlyTheHoldItRead`); an
 edge release and an unmark are bound to the pod's resource version read
