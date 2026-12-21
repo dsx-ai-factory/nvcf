@@ -73,17 +73,37 @@ const maxHostsBytes = 1 << 20
 // maxHostsBlockBytes bounds the restore's block of names, markers
 // included, so that any block written is one a repair can always put
 // back. The repair only appends (ensureHostAliases: a rewrite could drop
-// another writer's line), and a kubelet rewrite around an append leaves
-// kubelet's lines and what follows them of the appended block; the repair
-// then appends the whole block after that tail. The file then holds
-// kubelet's lines, at most one block's tail and one whole block: two
-// blocks within maxHostsBytes, with kubeletHostsReserveBytes left for
-// kubelet's own lines (a few hundred bytes for a pod's file; more with
-// a long hostAliases list in the pod spec).
+// another writer's line), each append being the block after a padding
+// line of at most kubeletHostsReserveBytes (hostsCutPadBytes). A kubelet
+// rewrite around an append (kubelet's file of K bytes written at offset 0
+// over the append) leaves kubelet's lines and the append past K: with
+// K within the padding, the whole block; otherwise its tail, after which
+// the repair appends padding and block again. The file then holds at most
+// two appends (K cancels out: kubelet's lines replace the first K bytes
+// of the first), within maxHostsBytes. kubeletHostsReserveBytes bounds
+// kubelet's own lines as well (a few hundred bytes for a pod's file; more
+// with a long hostAliases list in the pod spec): assumed, not enforced.
 const (
 	kubeletHostsReserveBytes = 64 << 10
-	maxHostsBlockBytes       = (maxHostsBytes - kubeletHostsReserveBytes) / 2
+	maxHostsBlockBytes       = (maxHostsBytes - 2*(kubeletHostsReserveBytes+2)) / 2
 )
+
+// hostsCutPadBytes is the padding line ensureHostAliases writes ahead of
+// the block when appending to a file of n bytes: "#" and spaces. kubelet
+// rewrites /etc/hosts by truncating it and writing its lines from offset
+// 0; an append between the two lands at offset 0, and kubelet's lines
+// (K bytes) then overwrite its first K bytes. While K is within the
+// padding, the cut lands in it: what is left of the padding is blank or a
+// comment, and the block is whole. kubelet's lines are the start of the
+// file appended to, so K is at most n, unless they grew (a host-network
+// pod's file copies the node's /etc/hosts): the padding is twice n, at
+// least 4 KiB, at most kubeletHostsReserveBytes. Without it the cut could
+// land inside a line of the block, leaving a piece of its address
+// ("0.1.1.12" of "10.1.1.12") that resolvers take, above the block where
+// no append can override it (withHostAliases refuses it as a collision).
+func hostsCutPadBytes(n int) int {
+	return min(max(2*n, 4<<10), kubeletHostsReserveBytes)
+}
 
 const (
 	hostsBlockBegin = "# nvsnap restore: names of the captured instance (begin)"
@@ -732,10 +752,13 @@ var errHostsChanging = errors.New("being rewritten")
 // the append the file is read back and must be kubelet's with the whole
 // block as wanted; otherwise (a kubelet rewrite cut the block) the block
 // is appended again from a fresh read, and the next call (keeper tick)
-// repairs a cut that lands after the read-back the same way. The tail of
-// a cut block stays (it is not the restore's to remove); one that names a
-// restored name with another address is a collision: reported, never
-// written over. A collision (withHostAliases) writes nothing.
+// repairs a cut that lands after the read-back the same way. Each append
+// puts a padding line ahead of the block (hostsCutPadBytes), so a kubelet
+// rewrite during it cuts the padding, not the block, unless kubelet's
+// lines grew past the padding. The tail of a cut block stays (it is not
+// the restore's to remove); one that names a restored name with another
+// address (a piece of an address, cut mid-line) is a collision: reported,
+// never written over. A collision (withHostAliases) writes nothing.
 //
 // The placeholder is the process pid that started at start (0: whichever
 // runs now); every read and the append go through one handle proven to be
@@ -782,11 +805,16 @@ func ensureHostAliasesIn(etc *confinedDir, p string, pid int, aliases []hostAlia
 			h.beforeWrite()
 		}
 		// The block starts on a line of its own even when another
-		// writer added a line without a final newline after the read.
-		suffix := want[len(cur):]
-		if !bytes.HasPrefix(suffix, []byte("\n")) {
-			suffix = append([]byte("\n"), suffix...)
-		}
+		// writer added a line without a final newline after the read,
+		// after a padding line that a kubelet rewrite during the append
+		// cuts instead of the block (hostsCutPadBytes).
+		pad := hostsCutPadBytes(len(cur))
+		rest := bytes.TrimPrefix(want[len(cur):], []byte("\n"))
+		suffix := make([]byte, 0, 2+pad+len(rest))
+		suffix = append(suffix, '\n', '#')
+		suffix = append(suffix, bytes.Repeat([]byte(" "), pad-1)...)
+		suffix = append(suffix, '\n')
+		suffix = append(suffix, rest...)
 		if len(cur)+len(suffix) > maxHostsBytes {
 			return fmt.Errorf("%s: with the restore's names: over %d bytes", p, maxHostsBytes)
 		}
@@ -850,18 +878,19 @@ func hostAliasKey(pid int, start uint64) string {
 }
 
 // pointRestoredHostNames writes aliases into the /etc/hosts of placeholder
-// process pid and keeps them there for as long as it runs (kubelet rewrites
-// the file when any container of the pod starts). A captured name the
-// placeholder's own lines give another address fails it, with nothing
-// written, recorded or kept (hostNameCollision).
+// process pid, of a pod in namespace ns, and keeps them there for as long
+// as it runs (kubelet rewrites the file when any container of the pod
+// starts). A captured name the placeholder's own lines give another
+// address fails it, with nothing written, recorded or kept
+// (hostNameCollision).
 //
 // start is the placeholder's start time when the restore found it: the
 // names go into that process's /etc/hosts or nowhere (openPlaceholderEtc).
-func (a *Agent) pointRestoredHostNames(procBase string, pid int, start uint64, aliases []hostAlias, log *logrus.Entry) error {
+func (a *Agent) pointRestoredHostNames(procBase, ns string, pid int, start uint64, aliases []hostAlias, log *logrus.Entry) error {
 	if len(aliases) == 0 {
 		return nil
 	}
-	aliases, err := completeClusterDomain(procBase, pid, start, aliases)
+	aliases, err := completeClusterDomain(procBase, ns, pid, start, aliases)
 	if err != nil {
 		return err
 	}
@@ -1012,34 +1041,32 @@ func (a *Agent) recoverHostAliasKeepersIn(procBase, recDir string, log *logrus.E
 // maxResolvConfBytes bounds the read of a pod's /etc/resolv.conf.
 const maxResolvConfBytes = 64 << 10
 
-// searchClusterDomain is the cluster domain of resolv.conf b: kubelet
-// writes the search list "<ns>.svc.<domain> svc.<domain> <domain>" for a
-// pod with cluster DNS. The domain is the first "svc.<domain>" entry that
-// another entry names as "<label>.svc.<domain>" (the pod's namespace, one
-// label): an entry starting "svc." alone is not enough, as a namespace
-// named "svc" makes its own entry "svc.svc.<domain>". "" when no entry
-// pairs.
-func searchClusterDomain(b []byte) string {
+// searchClusterDomain is the cluster domain of resolv.conf b of a pod in
+// namespace ns: the search list's entry "<ns>.svc.<domain>", which both
+// kubelet ("<ns>.svc.<domain> svc.<domain> <domain>") and a resolver
+// policy that sets the list itself (nvcf-unbound: "<ns>.svc.<domain>"
+// alone) write for a pod with cluster DNS. Only the pod's own namespace
+// gives it: an entry "svc.<x>" may be a namespace named "svc" as well as
+// the Service entry. The last search line rules, as for resolvers. ""
+// when no entry names ns.
+func searchClusterDomain(b []byte, ns string) string {
+	if ns == "" {
+		return ""
+	}
 	var search []string
 	for _, line := range strings.Split(string(b), "\n") {
 		f := strings.Fields(line)
 		if len(f) > 0 && f[0] == "search" {
-			// The last search line is the one resolvers use.
 			search = search[:0]
 			for _, e := range f[1:] {
 				search = append(search, strings.TrimSuffix(e, "."))
 			}
 		}
 	}
+	prefix := ns + ".svc."
 	for _, e := range search {
-		d, ok := strings.CutPrefix(e, "svc.")
-		if !ok || d == "" {
-			continue
-		}
-		for _, o := range search {
-			if label, ok := strings.CutSuffix(o, ".svc."+d); ok && label != "" && !strings.Contains(label, ".") {
-				return d
-			}
+		if len(e) > len(prefix) && strings.EqualFold(e[:len(prefix)], prefix) {
+			return e[len(prefix):]
 		}
 	}
 	return ""
@@ -1047,11 +1074,11 @@ func searchClusterDomain(b []byte) string {
 
 // completeClusterDomain completes each alias's InClusterDomain names with
 // the cluster domain of placeholder process pid (proven to have started at
-// start, as openPlaceholderEtc): the domain of its resolver's search list
-// (searchClusterDomain), which kubelet writes for every pod with cluster
-// DNS. Without one, the restore fails: a name left out would still
+// start, as openPlaceholderEtc), a pod in namespace ns: the domain of its
+// resolver's search list (searchClusterDomain), which names ns for every
+// pod with cluster DNS. Without one, the restore fails: a name left out would still
 // resolve to the captured instance. The aliases given are not changed.
-func completeClusterDomain(procBase string, pid int, start uint64, aliases []hostAlias) ([]hostAlias, error) {
+func completeClusterDomain(procBase, ns string, pid int, start uint64, aliases []hostAlias) ([]hostAlias, error) {
 	need := false
 	for _, a := range aliases {
 		need = need || len(a.InClusterDomain) > 0
@@ -1068,9 +1095,9 @@ func completeClusterDomain(procBase string, pid int, start uint64, aliases []hos
 	if err != nil {
 		return nil, fmt.Errorf("the cluster domain of the restored names: %w", err)
 	}
-	domain := searchClusterDomain(b)
+	domain := searchClusterDomain(b, ns)
 	if domain == "" {
-		return nil, fmt.Errorf("the cluster domain of the restored names: the placeholder's /etc/resolv.conf has no <namespace>.svc.<domain> and svc.<domain> search entries, and the capture's names did not say it")
+		return nil, fmt.Errorf("the cluster domain of the restored names: the placeholder's /etc/resolv.conf (namespace %[1]q) has no %[1]s.svc.<domain> search entry, and the capture's names did not say it", ns)
 	}
 	out := make([]hostAlias, len(aliases))
 	for i, a := range aliases {

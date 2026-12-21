@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -109,7 +110,9 @@ func TestWithHostAliasesRepairsACutTailOfServiceLines(t *testing.T) {
 	// lines. A cut mid-line that leaves a piece of an address naming a
 	// restored name cannot be repaired by appending (the piece stays
 	// above the block) and is refused, as for a pod's line
-	// (TestEnsureHostAliases_RefusesACutThatMisnamesAPeer).
+	// (TestEnsureHostAliases_RefusesACutThatMisnamesAPeer); the padding
+	// ahead of each append keeps a kubelet rewrite from making one
+	// (TestKubeletRewriteDuringTheAppendNeverMisnamesAName).
 	lines := strings.SplitAfter(block, "\n")
 	for cut := 1; cut < len(lines)-1; cut++ {
 		tail := strings.Join(lines[cut:], "")
@@ -348,15 +351,22 @@ func stopKeeperAtCleanup(t *testing.T, a *Agent, base string, pid int, start uin
 }
 
 // A Service's full name the capture could not complete (its pods named no
-// subdomain) takes the cluster domain of the destination's resolver, which
-// kubelet writes as "<ns>.svc.<domain> svc.<domain> <domain>". A
-// destination namespace named "svc" makes its own entry
-// "svc.svc.<domain>", which is not the Service entry: the domain is the
-// one both entries agree on. Through the restore request, as the restore
-// takes it.
+// subdomain) takes the cluster domain of the destination's resolver: its
+// search entry "<ns>.svc.<domain>" for the destination namespace, as
+// kubelet writes it ("<ns>.svc.<domain> svc.<domain> <domain>") and as
+// nvcf-unbound's DNS policy for NVCF workload namespaces writes it
+// (that entry alone). A destination namespace named "svc" makes its own
+// entry "svc.svc.<domain>", which is not the Service entry. Through the
+// restore request, as the restore takes it.
 func TestServiceNamesTakeTheClusterDomainInADestinationNamedSvc(t *testing.T) {
-	for _, ns := range []string{"sr-b", "svc"} {
-		t.Run(ns, func(t *testing.T) {
+	for _, c := range []struct{ ns, resolver, search string }{
+		{"sr-b", "kubelet", "search sr-b.svc.cluster.local svc.cluster.local cluster.local\n"},
+		{"svc", "kubelet", "search svc.svc.cluster.local svc.cluster.local cluster.local\n"},
+		{"sr-b", "unbound", "search sr-b.svc.cluster.local\nnameserver 10.96.0.10\n"},
+		{"svc", "unbound", "search svc.svc.cluster.local\n"},
+	} {
+		ns, search := c.ns, c.search
+		t.Run(ns+"-"+c.resolver, func(t *testing.T) {
 			sel := map[string]string{"app": "rank"}
 			headless := corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: "ranks", Namespace: ns}, Spec: corev1.ServiceSpec{ClusterIP: corev1.ClusterIPNone, Selector: sel, PublishNotReadyAddresses: true}}
 			own := map[string]bool{}
@@ -392,11 +402,10 @@ func TestServiceNamesTakeTheClusterDomainInADestinationNamedSvc(t *testing.T) {
 			}
 			base := t.TempDir()
 			p := fakeHostsProc(t, base, 7, kubeletHosts, 1)
-			search := "search " + ns + ".svc.cluster.local svc.cluster.local cluster.local\n"
 			if err := os.WriteFile(filepath.Join(filepath.Dir(p), "resolv.conf"), []byte(search), 0o644); err != nil {
 				t.Fatal(err)
 			}
-			got, err := completeClusterDomain(base, 7, 1, req.HostAliases)
+			got, err := completeClusterDomain(base, ns, 7, 1, req.HostAliases)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -419,9 +428,13 @@ func TestServiceNamesTakeTheClusterDomainInADestinationNamedSvc(t *testing.T) {
 
 // Any block the restore accepts is one the keeper can always put back:
 // after a kubelet rewrite cut the block short (it truncated the file while
-// the keeper appended, then wrote its own lines over the start), the
-// repair keeps the outside lines and the whole block within the hosts
-// limit, at the largest block the restore accepts as well as a small one.
+// the keeper appended, then wrote its own lines over the start, lines
+// grown past the padding ahead of the block, as a host-network pod's copy
+// of the node's file can), the repair keeps the outside lines and the
+// whole block within the hosts limit, at the largest block the restore
+// accepts as well as a small one. (A cut within kubelet's lines as they
+// were, the usual case, lands in the padding:
+// TestKubeletRewriteDuringTheAppendNeverMisnamesAName.)
 func TestHostAliasesRepairTheLargestAcceptedBlockAfterACut(t *testing.T) {
 	largest := largestAcceptedServiceBlock(t)
 	for _, svcCount := range []int{40, largest} {
@@ -432,20 +445,23 @@ func TestHostAliasesRepairTheLargestAcceptedBlockAfterACut(t *testing.T) {
 				t.Fatalf("%.180s", err.Error())
 			}
 			block := whole[len(kubeletHosts):]
+			// kubelet's grown lines end on a line boundary of the block,
+			// past the padding, so the repair sees whole lines only.
+			lead := 2 + hostsCutPadBytes(len(kubeletHosts))
 			off := 0
-			for off < len(kubeletHosts)+10 {
+			for off < 10 {
 				off += bytes.IndexByte(block[off:], '\n') + 1
 			}
-			header := kubeletHosts + "#" + strings.Repeat("x", off-len(kubeletHosts)-1) + "\n"
+			header := kubeletHosts + "#" + strings.Repeat("x", lead+off-len(kubeletHosts)-2) + "\n"
 			base := t.TempDir()
-			p := fakeHostsProc(t, base, 8, header, 1)
+			p := fakeHostsProc(t, base, 8, kubeletHosts, 1)
 			if _, err := ensureHostAliases(base, 8, 1, aliases); err != nil {
 				t.Fatalf("initial install refused: %v", err)
 			}
-			// kubelet rewrites the file; a second rewrite truncates it
-			// during the keeper's append and writes its lines over the
-			// start of the block.
-			if err := os.WriteFile(p, []byte(header), 0o644); err != nil {
+			// kubelet rewrites the file; a second rewrite, its lines
+			// grown, truncates it during the keeper's append and writes
+			// them over the padding and the start of the block.
+			if err := os.WriteFile(p, []byte(kubeletHosts), 0o644); err != nil {
 				t.Fatal(err)
 			}
 			once := false
@@ -484,6 +500,9 @@ func TestHostAliasesRepairTheLargestAcceptedBlockAfterACut(t *testing.T) {
 			if !bytes.HasPrefix(after, []byte(header)) {
 				t.Fatal("kubelet's lines lost")
 			}
+			if n := bytes.Count(after, []byte(hostsBlockEnd)); n != 2 {
+				t.Fatalf("fixture: %d block ends, want the cut block's tail and the whole block again", n)
+			}
 			if len(after) > maxHostsBytes {
 				t.Errorf("repaired file is %d bytes, over the %d limit", len(after), maxHostsBytes)
 			}
@@ -497,23 +516,30 @@ func TestHostAliasesRepairTheLargestAcceptedBlockAfterACut(t *testing.T) {
 	}
 }
 
-// The cluster domain is the one a namespace entry and the Service entry of
-// the search list agree on, whatever the namespace is named; a list
-// without both gives none (the restore fails rather than guess).
+// The cluster domain is what follows the destination namespace's entry
+// "<ns>.svc." in the search list, whatever the namespace is named, with or
+// without the Service and domain entries kubelet adds after it; a list
+// without that entry gives none (the restore fails rather than guess).
 func TestSearchClusterDomain(t *testing.T) {
-	for _, c := range []struct{ conf, want string }{
-		{"search sr-b.svc.cluster.local svc.cluster.local cluster.local\n", "cluster.local"},
-		{"search svc.svc.cluster.local svc.cluster.local cluster.local\n", "cluster.local"},
-		{"search svc.svc.example.org. svc.example.org. example.org.\noptions ndots:5\n", "example.org"},
-		{"search svc.svc.svc.cluster.local svc.svc.cluster.local svc.cluster.local\n", "svc.cluster.local"},
-		{"search svc.cluster.local cluster.local\n", ""},                       // no namespace entry
-		{"search a.b.svc.cluster.local svc.cluster.local\n", ""},               // not one label
-		{"search sr-b.svc.cluster.local cluster.local\n", ""},                  // no Service entry
-		{"search sr-b.svc.old.local svc.old.local\nsearch corp.example\n", ""}, // the last search line rules
-		{"nameserver 10.96.0.10\n", ""},
+	for _, c := range []struct{ ns, conf, want string }{
+		{"sr-b", "search sr-b.svc.cluster.local svc.cluster.local cluster.local\n", "cluster.local"},
+		{"sr-b", "search sr-b.svc.cluster.local\nnameserver 10.96.0.10\n", "cluster.local"}, // nvcf-unbound
+		{"svc", "search svc.svc.cluster.local svc.cluster.local cluster.local\n", "cluster.local"},
+		{"svc", "search svc.svc.cluster.local\n", "cluster.local"},
+		{"svc", "search svc.svc.example.org. svc.example.org. example.org.\noptions ndots:5\n", "example.org"},
+		{"svc", "search svc.svc.svc.cluster.local svc.svc.cluster.local svc.cluster.local\n", "svc.cluster.local"},
+		{"sr-b", "search\tsr-b.svc.cluster.local\tsvc.cluster.local\r\n", "cluster.local"},
+		{"sr-b", "search SR-B.svc.Cluster.Local svc.Cluster.Local\n", "Cluster.Local"},
+		{"sr-b", "search us-west-2.compute.internal sr-b.svc.cluster.local svc.cluster.local\n", "cluster.local"},
+		{"sr-b", "search svc.cluster.local cluster.local\n", ""},                       // no namespace entry
+		{"sr-b", "search sr-a.svc.cluster.local svc.cluster.local\n", ""},              // another namespace's
+		{"sr-b", "search sr-b.svc.old.local svc.old.local\nsearch corp.example\n", ""}, // the last search line rules
+		{"sr-b", "search sr-b.svc.\n", ""},
+		{"", "search .svc.cluster.local\n", ""},
+		{"sr-b", "nameserver 10.96.0.10\n", ""},
 	} {
-		if got := searchClusterDomain([]byte(c.conf)); got != c.want {
-			t.Errorf("%q: %q, want %q", c.conf, got, c.want)
+		if got := searchClusterDomain([]byte(c.conf), c.ns); got != c.want {
+			t.Errorf("%s %q: %q, want %q", c.ns, c.conf, got, c.want)
 		}
 	}
 }
@@ -563,4 +589,88 @@ func largestAcceptedServiceBlock(t *testing.T) int {
 		t.Fatalf("a refused block was written:\n%.300s", b)
 	}
 	return n
+}
+
+// A kubelet rewrite that truncates /etc/hosts while the restore appends
+// its block, then writes kubelet's lines over the start of the file, cuts
+// the block wherever kubelet's lines end: mid-line too, inside an
+// address. Whatever the length of kubelet's file, the install (and the
+// keeper's ticks after it) leaves every restored name resolving first to
+// its captured address, each Service's name at every endpoint, and
+// kubelet's lines whole. A cut that left a piece of an address
+// ("10.1.1.12" read as "0.1.1.12") above the block would make a name
+// resolve to it, or refuse the repair for good as a collision.
+func TestKubeletRewriteDuringTheAppendNeverMisnamesAName(t *testing.T) {
+	aliases := manyServiceAliases(t, 3)
+	want := map[string][]string{} // every address the block gives each name
+	for _, a := range aliases {
+		for _, n := range a.Names {
+			if !slices.Contains(want[n], a.IP) {
+				want[n] = append(want[n], a.IP)
+			}
+		}
+	}
+	failed := 0
+	for pad := 0; pad < 400; pad++ {
+		kubelet := kubeletHosts + "#" + strings.Repeat("x", pad) + "\n"
+		base := t.TempDir()
+		p := fakeHostsProc(t, base, 12, kubelet, 1)
+		once := false
+		testHostsHooks.Store(&hostsHooks{pid: 12, beforeWrite: func() {
+			if !once {
+				if err := os.Truncate(p, 0); err != nil {
+					t.Error(err)
+				}
+			}
+		}, afterWrite: func() {
+			if once {
+				return
+			}
+			once = true
+			f, err := os.OpenFile(p, os.O_WRONLY, 0)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			_, err = f.WriteAt([]byte(kubelet), 0)
+			_ = f.Close()
+			if err != nil {
+				t.Error(err)
+			}
+		}})
+		var errs []error
+		for tick := 0; tick < 3; tick++ {
+			if _, err := ensureHostAliases(base, 12, 1, aliases); err != nil {
+				errs = append(errs, err)
+			}
+		}
+		testHostsHooks.Store(nil)
+		if !once {
+			t.Fatal("fixture: the cut did not happen")
+		}
+		after, _ := os.ReadFile(p)
+		var bad []string
+		if len(errs) > 0 {
+			bad = append(bad, fmt.Sprintf("refused: %.160v", errs[len(errs)-1]))
+		}
+		if !bytes.HasPrefix(after, []byte(kubelet)) {
+			bad = append(bad, "kubelet's lines lost")
+		}
+		for n, ips := range want {
+			if r := resolveFirst(string(after), n); !slices.Contains(ips, r) {
+				bad = append(bad, fmt.Sprintf("%s resolves first to %q", n, r))
+			}
+			if all := resolveAll(string(after), n); len(all) != len(ips) {
+				bad = append(bad, fmt.Sprintf("%s has addresses %v, want %v", n, all, ips))
+			}
+		}
+		if len(bad) > 0 {
+			failed++
+			sort.Strings(bad)
+			t.Errorf("kubelet file of %d bytes: %d problems, first: %v", len(kubelet), len(bad), bad[0])
+		}
+	}
+	if failed > 0 {
+		t.Logf("%d of 400 kubelet file lengths failed", failed)
+	}
 }
