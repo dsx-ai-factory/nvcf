@@ -29,6 +29,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/util/retry"
 )
 
 const (
@@ -82,28 +83,38 @@ func BindNamespacedRole(ctx context.Context, kube kubernetes.Interface, namespac
 		return fmt.Errorf("bind %s: empty namespace", NamespacedRoleName)
 	}
 	rbs := kube.RbacV1().RoleBindings(namespace)
-	existing, err := rbs.Get(ctx, NamespacedRoleBindingName, metav1.GetOptions{})
-	switch {
-	case k8serrors.IsNotFound(err):
-		rb := &rbacv1.RoleBinding{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      NamespacedRoleBindingName,
-				Namespace: namespace,
-				Labels:    map[string]string{"app.kubernetes.io/managed-by": "nvca"},
-			},
-			RoleRef: rbacv1.RoleRef{
-				APIGroup: rbacv1.GroupName,
-				Kind:     "ClusterRole",
-				Name:     NamespacedRoleName,
-			},
-			Subjects: subjects,
+	// The operator and the agent may write this binding at the same time.
+	// Losing a create race or an update conflict re-reads the binding and
+	// merges again, so neither writer's subjects are lost.
+	return retry.OnError(retry.DefaultRetry, func(err error) bool {
+		return k8serrors.IsConflict(err) || k8serrors.IsAlreadyExists(err)
+	}, func() error {
+		existing, err := rbs.Get(ctx, NamespacedRoleBindingName, metav1.GetOptions{})
+		switch {
+		case k8serrors.IsNotFound(err):
+			rb := &rbacv1.RoleBinding{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      NamespacedRoleBindingName,
+					Namespace: namespace,
+					Labels:    map[string]string{"app.kubernetes.io/managed-by": "nvca"},
+				},
+				RoleRef: rbacv1.RoleRef{
+					APIGroup: rbacv1.GroupName,
+					Kind:     "ClusterRole",
+					Name:     NamespacedRoleName,
+				},
+				Subjects: subjects,
+			}
+			if _, err := rbs.Create(ctx, rb, metav1.CreateOptions{}); err != nil {
+				if k8serrors.IsAlreadyExists(err) {
+					return err
+				}
+				return fmt.Errorf("create RoleBinding %s/%s: %w", namespace, NamespacedRoleBindingName, err)
+			}
+			return nil
+		case err != nil:
+			return fmt.Errorf("get RoleBinding %s/%s: %w", namespace, NamespacedRoleBindingName, err)
 		}
-		if _, err := rbs.Create(ctx, rb, metav1.CreateOptions{}); err != nil && !k8serrors.IsAlreadyExists(err) {
-			return fmt.Errorf("create RoleBinding %s/%s: %w", namespace, NamespacedRoleBindingName, err)
-		}
-	case err != nil:
-		return fmt.Errorf("get RoleBinding %s/%s: %w", namespace, NamespacedRoleBindingName, err)
-	default:
 		if existing.RoleRef.Kind != "ClusterRole" || existing.RoleRef.Name != NamespacedRoleName {
 			return fmt.Errorf("RoleBinding %s/%s refers to %s %q, expected ClusterRole %q",
 				namespace, NamespacedRoleBindingName, existing.RoleRef.Kind, existing.RoleRef.Name, NamespacedRoleName)
@@ -115,13 +126,17 @@ func BindNamespacedRole(ctx context.Context, kube kubernetes.Interface, namespac
 				missing = true
 			}
 		}
-		if missing {
-			if _, err := rbs.Update(ctx, existing, metav1.UpdateOptions{}); err != nil {
-				return fmt.Errorf("update RoleBinding %s/%s: %w", namespace, NamespacedRoleBindingName, err)
-			}
+		if !missing {
+			return nil
 		}
-	}
-	return nil
+		if _, err := rbs.Update(ctx, existing, metav1.UpdateOptions{}); err != nil {
+			if k8serrors.IsConflict(err) {
+				return err
+			}
+			return fmt.Errorf("update RoleBinding %s/%s: %w", namespace, NamespacedRoleBindingName, err)
+		}
+		return nil
+	})
 }
 
 func waitForNamespaceAccess(ctx context.Context, kube kubernetes.Interface, namespace string) error {

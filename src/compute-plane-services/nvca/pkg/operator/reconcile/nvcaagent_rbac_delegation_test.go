@@ -36,6 +36,10 @@ import (
 	nvcaoptypes "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/operator/types"
 )
 
+// requireChartRenderEnv makes the chart RBAC checks fail, rather than skip,
+// when helm or the chart is missing.
+const requireChartRenderEnv = "NVCA_REQUIRE_CHART_RENDER"
+
 // chartPath is the operator chart this test renders. It is the single
 // published chart; there is no second copy to keep in step.
 const chartPath = "../../../../../../deploy/helm/nvca-operator/nvca-operator"
@@ -158,15 +162,21 @@ func renderOperatorClusterRoleRules(t *testing.T) []rbacv1.PolicyRule {
 // ClusterRoles.
 func renderChartClusterRoles(t *testing.T, template string) []rbacv1.ClusterRole {
 	t.Helper()
+	// Bazel runs the test without helm and without the chart in its
+	// runfiles, so the check skips there. CI runs it in the helm charts job
+	// with requireChartRenderEnv set, where a skip is a failure.
+	skip := t.Skipf
+	if os.Getenv(requireChartRenderEnv) != "" {
+		skip = t.Fatalf
+	}
 	helm, err := exec.LookPath("helm")
 	if err != nil {
-		t.Skip("helm not on PATH; skipping chart RBAC check")
+		skip("helm not on PATH; skipping chart RBAC check")
 	}
 	abs, err := filepath.Abs(chartPath)
 	require.NoError(t, err)
 	if _, err := os.Stat(abs); err != nil {
-		// Bazel runs the test from its runfiles, which hold no chart.
-		t.Skipf("chart not available at %s: %v", abs, err)
+		skip("chart not available at %s: %v", abs, err)
 	}
 
 	// ngcConfig.serviceKey is `required` by the chart's pull-secret helper.
