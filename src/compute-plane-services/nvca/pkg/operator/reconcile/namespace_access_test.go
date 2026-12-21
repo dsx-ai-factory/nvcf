@@ -43,6 +43,8 @@ import (
 
 var testOperatorSubject = rbacv1.Subject{Kind: rbacv1.ServiceAccountKind, Namespace: "nvca-operator", Name: "nvca-operator"}
 
+// TestOperatorSubject checks that the operator derives its own ServiceAccount
+// from its authenticated username, and refuses a username that is not one.
 func TestOperatorSubject(t *testing.T) {
 	ctx := context.Background()
 	for _, tt := range []struct {
@@ -82,6 +84,8 @@ func assertNamespaceAccess(t *testing.T, c *fake.Clientset, nb *nvidiaiov1.NVCFB
 	assert.ElementsMatch(t, []rbacv1.Subject{k8sutil.AgentSubject(getSystemNamespace(nb)), testOperatorSubject}, rb.Subjects)
 }
 
+// TestSetupSystemNamespace_BindsOperatorAndAgent checks that setting up the
+// system namespace binds nvca-namespaced to the operator and the agent there.
 func TestSetupSystemNamespace_BindsOperatorAndAgent(t *testing.T) {
 	ctx := context.Background()
 	nb := &nvidiaiov1.NVCFBackend{}
@@ -90,6 +94,8 @@ func TestSetupSystemNamespace_BindsOperatorAndAgent(t *testing.T) {
 	assertNamespaceAccess(t, clientset, nb, getSystemNamespace(nb))
 }
 
+// TestSetupRequestsNamespace_BindsOperatorAndAgent checks that setting up the
+// requests namespace binds nvca-namespaced to the operator and the agent there.
 func TestSetupRequestsNamespace_BindsOperatorAndAgent(t *testing.T) {
 	ctx := context.Background()
 	nb := &nvidiaiov1.NVCFBackend{}
@@ -121,6 +127,9 @@ func TestSetupNamespaces_FailWithoutOperatorIdentity(t *testing.T) {
 	}
 }
 
+// TestRepairNamespaceMarkers checks that each sync restores the labels that
+// mark the system and requests namespaces as NVCA's, keeps their other
+// metadata, and writes nothing when the labels are already right.
 func TestRepairNamespaceMarkers(t *testing.T) {
 	ctx := context.Background()
 	nb := &nvidiaiov1.NVCFBackend{}
