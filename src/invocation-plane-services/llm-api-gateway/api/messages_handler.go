@@ -20,6 +20,7 @@ import (
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
 
+	jsonenc "github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/internal/encoding/json"
 	"github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/internal/must"
 	"github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/models"
 	"github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/provider"
@@ -174,8 +175,10 @@ func (h *MessagesHandlers) ServeMessages(ec echo.Context) error {
 	// A transport error before response headers cannot prove that generation
 	// never started. Retain the reservation unless the backend rejects it.
 	generationPossible = true
-	resp, err := h.handlers.dispatchEstimatedProxyRequest(c, reqCtx, headers, io.NopCloser(bytes.NewReader(outboundBody)), int64(len(outboundBody)), inputTokens, inputTokens)
+	resp, err := h.handlers.dispatchEstimatedProxyRequest(c, reqCtx, headers, provider.BytesBody(outboundBody), int64(len(outboundBody)), inputTokens, inputTokens)
 	if err != nil {
+		// A body refused before sending never reached the backend.
+		generationPossible = !errors.Is(err, provider.ErrOutboundBodyTooLarge)
 		return err
 	}
 	if resp == nil {
@@ -292,7 +295,7 @@ func rewriteMessagesBody(body []byte, model string) ([]byte, error) {
 	if err := json.Unmarshal(body, &payload); err != nil {
 		return nil, err
 	}
-	encoded, err := json.Marshal(model)
+	encoded, err := jsonenc.MarshalNoEscapeHTML(model)
 	if err != nil {
 		return nil, err
 	}
@@ -303,7 +306,7 @@ func rewriteMessagesBody(body []byte, model string) ([]byte, error) {
 			delete(payload, key)
 		}
 	}
-	return json.Marshal(payload)
+	return jsonenc.MarshalNoEscapeHTML(payload)
 }
 
 func validateMessagesFieldNames(body []byte) error {

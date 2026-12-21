@@ -40,6 +40,36 @@ RENDER=$(helm template "$RELEASE" "$CHART" --namespace "$NS" "${BASE[@]}") \
   || fail "helm template failed"
 pass "helm template renders"
 
+# A deployment can use a separate L2 namespace. Both processes must use
+# it, and only a replication agent needs to discover destination namespaces.
+helm template "$RELEASE" "$CHART" --namespace "$NS" "${BASE[@]}" \
+  --set agent.l2.storageClass=test --set agent.l2.namespace=storage-ns \
+  --set agent.replication.objectStore.provider=gcs --set agent.replication.objectStore.homeBucket=test | python3 -c '
+import sys, yaml
+docs = [d for d in yaml.safe_load_all(sys.stdin) if d]
+for kind, name in [("Deployment", "server"), ("DaemonSet", "agent")]:
+    c = next(c for d in docs if d["kind"] == kind for c in d["spec"]["template"]["spec"]["containers"] if c["name"] == name)
+    if [e.get("value") for e in c["env"] if e["name"] == "NVSNAP_L2_NAMESPACE"] != ["storage-ns"]:
+        sys.exit(name + " does not use the configured L2 namespace")
+role = next(d for d in docs if d["kind"] == "ClusterRole" and d["metadata"]["name"] == "nvsnap-agent")
+if not any("namespaces" in r["resources"] and "list" in r["verbs"] for r in role["rules"]):
+    sys.exit("replication needs namespace discovery")
+retirement = next(d for d in docs if d["kind"] == "Role" and d["metadata"]["name"] == "nvsnap-capture-retirement")
+if not any("configmaps" in r["resources"] and {"create", "update"} <= set(r["verbs"]) for r in retirement["rules"]):
+    sys.exit("retirement needs to fence manifests and create deferred cleanup records")
+' || fail "L2 namespace, retirement or replica discovery configuration"
+pass "agent and server share the L2 namespace and replication can discover destinations"
+
+# Every rendered object has an apiVersion and a kind: a template comment
+# whose whitespace trim swallowed a newline once glued agent-daemonset.yaml's
+# apiVersion onto the license comment, and helm then refused every install.
+python3 -c '
+import sys, yaml
+bad = [str((d.get("kind"), (d.get("metadata") or {}).get("name"))) for d in yaml.safe_load_all(sys.stdin) if d and not (d.get("apiVersion") and d.get("kind"))]
+sys.exit("rendered objects without apiVersion or kind: " + ", ".join(bad) if bad else 0)
+' <<<"$RENDER" || fail "a rendered object has no apiVersion or kind"
+pass "every rendered object has an apiVersion and a kind"
+
 # The agents' ServiceMonitor selects exactly one Service, the headless
 # nvsnap-agent: a selector matching none scrapes nothing, one matching the
 # node-local Service too scrapes every agent twice.
@@ -304,6 +334,8 @@ for group, res in [("apps", "statefulsets/scale"), ("apps", "replicasets/scale")
                    ("leaderworkerset.x-k8s.io", "leaderworkersets/scale")]:
     if not allows(group, res, "get"):
         sys.exit("the agent ClusterRole does not allow get %s/%s" % (group, res))
+if allows("", "namespaces", "list"):
+    sys.exit("the agent can list namespaces with replication disabled")
 if allows("", "namespaces", "patch"):
     sys.exit("the agent ClusterRole allows patch on namespaces; namespace capture writes no namespace mark")
 controllers = [("apps", "statefulsets"), ("apps", "replicasets"), ("apps", "deployments"), ("grove.io", "podcliques"),
@@ -777,5 +809,54 @@ AGENT_DS=$(awk '/^kind: DaemonSet/{d=1} /^---/{d=0} d' <<<"$RENDER")
 grep -A3 'mountPath: /host/run/nvidia$' <<<"$AGENT_DS" | grep -q 'mountPropagation: HostToContainer' \
   || fail "the agent's /host/run/nvidia mount does not follow host remounts (mountPropagation: HostToContainer)"
 pass "the agent sees driver-pod remounts under /host/run/nvidia"
+
+# 10. The agent auth mode reaches the agent and the server exactly as set,
+# and only exactly disabled, permissive or required renders. The server
+# asks its callers for the agent token only on exactly "required": a near
+# miss rendered as "required" on the agent and left the server open.
+AUTH_VALUES=$(mktemp)
+trap 'rm -f "$AUTH_VALUES"' EXIT
+for mode in disabled permissive required; do
+  AUTH=$(helm template "$RELEASE" "$CHART" --namespace "$NS" "${BASE[@]}" \
+    --set agent.auth.enabled=true --set agent.auth.mode="$mode") \
+    || fail "agent.auth.mode=$mode does not render"
+  AUTH_MODE="$mode" python3 -c '
+import os, sys, yaml
+mode = os.environ["AUTH_MODE"]
+docs = [d for d in yaml.safe_load_all(sys.stdin) if d]
+def container(kind, name):
+    return next(c for d in docs if d["kind"] == kind for c in d["spec"]["template"]["spec"]["containers"] if c["name"] == name)
+agent = [a.split("=", 1)[1] for a in container("DaemonSet", "agent")["args"] if a.startswith("--auth-mode=")]
+server = [e["value"] for e in container("Deployment", "server")["env"] if e["name"] == "NVSNAP_AGENT_AUTH_MODE"]
+if agent != [mode] or server != [mode]:
+    sys.exit("mode %r: agent %r server %r" % (mode, agent, server))
+' <<<"$AUTH" || fail "agent.auth.mode=$mode does not reach the agent and the server as set"
+done
+for mode in 'required ' $'required\n' Required bogus ''; do
+  printf 'agent:\n  auth:\n    enabled: true\n    mode: %s\n' "$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$mode")" >"$AUTH_VALUES"
+  if helm template "$RELEASE" "$CHART" --namespace "$NS" "${BASE[@]}" -f "$AUTH_VALUES" >/dev/null 2>&1; then
+    fail "agent.auth.mode $(printf %q "$mode") should fail the render"
+  fi
+done
+pass "agent.auth.mode reaches the agent and the server exactly, and a near miss fails the render"
+
+# The agent credential belongs only to the release namespace. Mount-prep
+# receives a scoped request from admission.
+for prep in inline init-container; do
+  helm template "$RELEASE" "$CHART" --namespace "$NS" "${BASE[@]}" \
+    --set agent.auth.enabled=true --set agent.auth.mode=required \
+    --set agent.auth.token=synthetic --set webhook.restorePrepStrategy="$prep" \
+    --set 'agent.l2.restoreNamespaces[0]=workload' | python3 -c '
+import base64, sys, yaml
+docs = [d for d in yaml.safe_load_all(sys.stdin) if d]
+secrets = [d for d in docs if d["kind"] == "Secret" and d["metadata"]["name"] == "nvsnap-agent-token"]
+assert [d["metadata"]["namespace"] for d in secrets] == [sys.argv[1]], "agent token escaped release namespace"
+assert base64.b64decode(secrets[0]["data"]["token"]) == b"synthetic"
+for role in ("nvsnap-agent", "nvsnap-server"):
+    rules = next(d["rules"] for d in docs if d["kind"] == "ClusterRole" and d["metadata"]["name"] == role)
+    assert any(r.get("apiGroups") == ["apps"] and r.get("resources") == ["daemonsets"] and r.get("resourceNames") == ["nvsnap-agent"] and "get" in r["verbs"] for r in rules), role
+' "$NS" || fail "agent credential distribution or discovery RBAC for $prep"
+done
+pass "only the release namespace has the agent token in either prep strategy"
 
 echo "OK — all helm chart checks passed"
