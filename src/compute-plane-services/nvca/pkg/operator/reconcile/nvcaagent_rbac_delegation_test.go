@@ -216,6 +216,25 @@ func Test_NamespacedRole_CoversInstanceRole(t *testing.T) {
 		strings.Join(missing, "\n         "))
 }
 
+// Test_NamespacedRole_WithinAgentRole asserts the agent already holds every
+// permission in nvca-namespaced through its cluster-wide role. The agent binds
+// nvca-namespaced in its own namespaces without bind permission, which RBAC
+// escalation prevention allows only in that case.
+func Test_NamespacedRole_WithinAgentRole(t *testing.T) {
+	var namespaced []rbacv1.PolicyRule
+	for _, cr := range renderChartClusterRoles(t, "templates/namespaced-rbac.yaml") {
+		if cr.Name == "nvca-namespaced" {
+			namespaced = cr.Rules
+		}
+	}
+	require.NotEmpty(t, namespaced, "nvca-namespaced not rendered from chart")
+
+	missing := uncovered(namespaced, agentClusterRoleRules(t))
+	require.Emptyf(t, missing,
+		"the agent ClusterRole must hold every permission in nvca-namespaced.\nmissing: %s",
+		strings.Join(missing, "\n         "))
+}
+
 // uncovered lists each group/resource/verb/name in want that rules do not
 // grant, using the same matching the RBAC escalation check applies: a rule
 // with resourceNames covers only those names.

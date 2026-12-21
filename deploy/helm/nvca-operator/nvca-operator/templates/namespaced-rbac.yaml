@@ -21,9 +21,11 @@ agent system and requests namespaces. Because it is shipped by Helm, neither
 ServiceAccount can change it. It must cover the instance Role template the
 agent grants in each instance namespace (rbacTemplate.yaml in the operator),
 so that a grant made only through this role passes RBAC escalation
-prevention.
+prevention. It must also stay within the agent's cluster-wide role, so that the
+agent can bind it in its own namespaces without bind permission. The agent
+deletes collections only of NetworkPolicies.
 */}}
-{{- $crud := list "get" "list" "watch" "create" "update" "patch" "delete" "deletecollection" }}
+{{- $crud := list "get" "list" "watch" "create" "update" "patch" "delete" }}
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -53,7 +55,7 @@ rules:
   verbs: {{ $crud | toJson }}
 - apiGroups: ["networking.k8s.io"]
   resources: ["networkpolicies"]
-  verbs: {{ $crud | toJson }}
+  verbs: {{ append $crud "deletecollection" | toJson }}
 - apiGroups: ["rbac.authorization.k8s.io"]
   resources: ["roles", "rolebindings"]
   verbs: {{ $crud | toJson }}
