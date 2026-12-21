@@ -265,24 +265,26 @@ func TestNamespaceBoundary(t *testing.T) {
 			deniedByGuard(t, err)
 		})
 		t.Run("removes only the agent's mirror read access from a former mirror source", func(t *testing.T) {
-			_, err := b.admin.CoreV1().Namespaces().Create(ctx,
-				&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "former-source"}}, metav1.CreateOptions{})
-			allowed(t, err)
-			someoneElse := rbacv1.Subject{Kind: rbacv1.ServiceAccountKind, Name: "reader", Namespace: "former-source"}
+			// The binding always has the mirror read name; only its role and
+			// subjects tell the agent's own binding from another one.
+			someoneElse := rbacv1.Subject{Kind: rbacv1.ServiceAccountKind, Name: "reader", Namespace: "default"}
 			deleteDryRun := metav1.DeleteOptions{DryRun: []string{metav1.DryRunAll}}
 			for _, tc := range []struct {
-				name  string
+				ns    string
 				rb    *rbacv1.RoleBinding
 				allow bool
 			}{
-				{name: "agent-mirror", rb: clusterRoleBinding("former-source", agentRole+"-mirror-read", "ClusterRole", agentSubject()), allow: true},
-				{name: "shared-mirror", rb: clusterRoleBinding("former-source", agentRole+"-mirror-read", "ClusterRole", agentSubject(), someoneElse)},
-				{name: "agent-other", rb: clusterRoleBinding("former-source", "view", "ClusterRole", agentSubject())},
+				{ns: "former-agent", rb: clusterRoleBinding("former-agent", agentRole+"-mirror-read", "ClusterRole", agentSubject()), allow: true},
+				{ns: "former-shared", rb: clusterRoleBinding("former-shared", agentRole+"-mirror-read", "ClusterRole", agentSubject(), someoneElse)},
+				{ns: "former-other", rb: clusterRoleBinding("former-other", "view", "ClusterRole", agentSubject())},
 			} {
-				tc.rb.Name = tc.name
-				_, err := b.admin.RbacV1().RoleBindings("former-source").Create(ctx, tc.rb, metav1.CreateOptions{})
+				_, err := b.admin.CoreV1().Namespaces().Create(ctx,
+					&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: tc.ns}}, metav1.CreateOptions{})
 				allowed(t, err)
-				err = operator.RbacV1().RoleBindings("former-source").Delete(ctx, tc.name, deleteDryRun)
+				tc.rb.Name = agentRole + "-mirror-read"
+				_, err = b.admin.RbacV1().RoleBindings(tc.ns).Create(ctx, tc.rb, metav1.CreateOptions{})
+				allowed(t, err)
+				err = operator.RbacV1().RoleBindings(tc.ns).Delete(ctx, tc.rb.Name, deleteDryRun)
 				if tc.allow {
 					allowed(t, err)
 				} else {
