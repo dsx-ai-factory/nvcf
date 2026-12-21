@@ -581,7 +581,9 @@ func TestSSEDataScanner(t *testing.T) {
 		{name: "byte order mark after the start", chunks: []string{": ping\n\xef\xbb\xbfdata: x\n\n"}, want: -1},
 		{name: "comment mentioning data", chunks: []string{": data: x\n\n"}, want: -1},
 		{name: "not at line start", chunks: []string{"xdata: x\n\n"}, want: -1},
-		{name: "field without colon", chunks: []string{"data\n\n"}, want: -1},
+		{name: "field without colon", chunks: []string{"data\n\n"}, want: 0},
+		{name: "field without colon split across reads", chunks: []string{"dat", "a\n", "\n"}, want: 2},
+		{name: "longer field name", chunks: []string{"datax\n\n"}, want: -1},
 		{name: "only once", chunks: []string{"data: a\n\n", "data: b\n\n"}, want: 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -197,7 +197,7 @@ func firstEventErrorType(ctx context.Context, errorType string) string {
 
 // sseDataScanner finds the end of the first event with data in a server-sent
 // event stream read in chunks: the blank line after a line that starts with
-// "data:", which is when a client dispatches the event. Comment lines such as
+// "data:" or is just "data", which is when a client dispatches the event. Comment lines such as
 // ": ping" and other fields are not data. As the SSE format requires, CR, LF
 // and CRLF all end a line, and one leading byte order mark is skipped. Its
 // zero value is ready to use.
@@ -235,7 +235,7 @@ func (s *sseDataScanner) scan(p []byte) bool {
 		switch {
 		case c == '\n' || c == '\r':
 			switch {
-			case s.matched == len(field):
+			case s.matched == len(field) || (s.matched == len(field)-1 && !s.midLine):
 				s.hasData = true
 			case !s.midLine && s.matched == 0 && s.hasData:
 				s.found = true
