@@ -561,20 +561,25 @@ func TestSSEDataScanner(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		chunks []string
-		want   int // index of the chunk that ends the first data line, -1 for none
+		want   int // index of the chunk that ends the first event with data, -1 for none
 	}{
 		{name: "data first", chunks: []string{"data: {}\n\n"}, want: 0},
 		{name: "after ping", chunks: []string{": ping\n\n", "data: {}\n\n"}, want: 1},
 		{name: "after other field", chunks: []string{"event: message\ndata: {}\n\n"}, want: 0},
-		{name: "carriage return", chunks: []string{": ping\r\rdata:x\r"}, want: 0},
-		{name: "split across reads", chunks: []string{": ping\n\nda", "ta: {", "}\n"}, want: 2},
+		{name: "carriage return", chunks: []string{": ping\r\rdata:x\r\r"}, want: 0},
+		{name: "CRLF", chunks: []string{": ping\r\n\r\ndata: x\r\n", "\r\n"}, want: 1},
+		{name: "CRLF is one line end", chunks: []string{"data: x\r\n"}, want: -1},
+		{name: "split across reads", chunks: []string{": ping\n\nda", "ta: {", "}\n", "\n"}, want: 3},
+		{name: "data line without its blank line", chunks: []string{"data: {}\n"}, want: -1},
+		{name: "multiline event", chunks: []string{"data: a\n", "data: b\n", "\n"}, want: 2},
+		{name: "blank lines without data", chunks: []string{": ping\n\n", "event: x\n\n"}, want: -1},
 		{name: "unterminated data line", chunks: []string{"data: {"}, want: -1},
 		{name: "byte order mark", chunks: []string{"\xef\xbb\xbfdata: {}\n\n"}, want: 0},
-		{name: "byte order mark split across reads", chunks: []string{"\xef", "\xbb\xbfda", "ta: {}\n"}, want: 2},
-		{name: "partial byte order mark", chunks: []string{"\xefdata: a\ndata: b\n"}, want: 0},
-		{name: "byte order mark after the start", chunks: []string{": ping\n\xef\xbb\xbfdata: x\n"}, want: -1},
+		{name: "byte order mark split across reads", chunks: []string{"\xef", "\xbb\xbfda", "ta: {}\n", "\n"}, want: 3},
+		{name: "partial byte order mark", chunks: []string{"\xefdata: a\n\ndata: b\n\n"}, want: 0},
+		{name: "byte order mark after the start", chunks: []string{": ping\n\xef\xbb\xbfdata: x\n\n"}, want: -1},
 		{name: "comment mentioning data", chunks: []string{": data: x\n\n"}, want: -1},
-		{name: "not at line start", chunks: []string{"xdata: x\n"}, want: -1},
+		{name: "not at line start", chunks: []string{"xdata: x\n\n"}, want: -1},
 		{name: "field without colon", chunks: []string{"data\n\n"}, want: -1},
 		{name: "only once", chunks: []string{"data: a\n\n", "data: b\n\n"}, want: 0},
 	} {
@@ -655,6 +660,7 @@ func TestFirstEventTagsStreamsEndedBeforeData(t *testing.T) {
 		{name: "deadline", body: strings.NewReader(": ping\n\n"), deadline: true, wantError: "timeout"},
 		{name: "read error", body: io.MultiReader(strings.NewReader(": ping\n\n"), iotest.ErrReader(io.ErrUnexpectedEOF)), wantError: "read_error"},
 		{name: "ended with only pings", body: strings.NewReader(": ping\n\n"), wantError: "no_data"},
+		{name: "ended before the blank line", body: strings.NewReader("data: {}\n"), wantError: "no_data"},
 		{name: "closed before the end", body: strings.NewReader(": ping\n\n"), closeEarly: true, wantError: "aborted"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

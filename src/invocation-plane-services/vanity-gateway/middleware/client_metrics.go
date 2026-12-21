@@ -50,7 +50,7 @@ const (
 	responseCompleteMetricName  = "nvcf_vanity_gateway_upstream_response_complete"
 	responseCompleteDescription = "Time from sending the upstream request to the end of the response body. error.type is set to aborted or read_error when the body was closed before EOF."
 	firstEventMetricName        = "nvcf_vanity_gateway_upstream_first_event"
-	firstEventDescription       = "Time from sending the upstream request to the first data line of a text/event-stream response. error.type is set to canceled, timeout, read_error, aborted or no_data when the stream ended before one."
+	firstEventDescription       = "Time from sending the upstream request to the first complete event with data in a text/event-stream response. error.type is set to canceled, timeout, read_error, aborted or no_data when the stream ended before one."
 )
 
 type callKindContextKey struct{}
@@ -184,7 +184,7 @@ func isEventStream(h http.Header) bool {
 
 // firstEventErrorType labels a first event observation. The request context
 // decides first: a caller that went away or a passed deadline also fails the
-// upstream read, and a data line read after that never reached the caller.
+// upstream read, and an event read after that never reached the caller.
 func firstEventErrorType(ctx context.Context, errorType string) string {
 	switch err := ctx.Err(); {
 	case errors.Is(err, context.Canceled):
@@ -195,20 +195,23 @@ func firstEventErrorType(ctx context.Context, errorType string) string {
 	return errorType
 }
 
-// sseDataScanner finds the end of the first line that starts with "data:" in
-// a server-sent event stream read in chunks, so a partly received line does
-// not count. Comment lines such as ": ping" and other fields do not match,
-// and one leading byte order mark is skipped, as the SSE format requires.
-// Its zero value is ready to use.
+// sseDataScanner finds the end of the first event with data in a server-sent
+// event stream read in chunks: the blank line after a line that starts with
+// "data:", which is when a client dispatches the event. Comment lines such as
+// ": ping" and other fields are not data. As the SSE format requires, CR, LF
+// and CRLF all end a line, and one leading byte order mark is skipped. Its
+// zero value is ready to use.
 type sseDataScanner struct {
 	bom     int  // bytes of a leading byte order mark seen so far
 	started bool // past the point where a byte order mark can occur
-	midLine bool // the current line can no longer be a data line
+	midLine bool // the current line is neither blank nor a data line
 	matched int  // bytes of "data:" matched at the start of the current line
+	hasData bool // the pending event has a data line
+	cr      bool // the last byte was a CR, so an LF now ends no line
 	found   bool
 }
 
-// scan reports true only for the chunk that ends the first data line.
+// scan reports true only for the chunk that ends the first event with data.
 func (s *sseDataScanner) scan(p []byte) bool {
 	const field, bom = "data:", "\xef\xbb\xbf"
 	if s.found {
@@ -224,9 +227,17 @@ func (s *sseDataScanner) scan(p []byte) bool {
 			// A partial mark is not one, so the first line is not data.
 			s.started, s.midLine = true, s.bom > 0
 		}
+		if c == '\n' && s.cr {
+			s.cr = false
+			continue
+		}
+		s.cr = c == '\r'
 		switch {
 		case c == '\n' || c == '\r':
-			if s.matched == len(field) {
+			switch {
+			case s.matched == len(field):
+				s.hasData = true
+			case !s.midLine && s.matched == 0 && s.hasData:
 				s.found = true
 				return true
 			}
@@ -254,7 +265,7 @@ const (
 // completeErrorAborted otherwise (for example the client went away).
 //
 // firstEvent, when set, is called once: with no error type when the first
-// server-sent event data line is read, or when the body ends first, at that
+// server-sent event with data is read, or when the body ends first, at that
 // moment: firstEventErrorNoData on EOF, completeErrorReadError on a failed
 // read, or completeErrorAborted on Close.
 type completeTimingBody struct {
