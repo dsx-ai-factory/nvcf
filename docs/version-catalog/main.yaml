@@ -329,6 +329,14 @@ publications:
     type: resource
     version: 1.1.0
     registry: public-resources
+  - name: nvcf-container-cache
+    type: image
+    version: v1.1.45
+    registry: public-images
+  - name: nvcf-proxy-tls-certs
+    type: image
+    version: v1.2.17
+    registry: public-images
 version_overrides:
   - name: nvcf-cli
     type: resource
@@ -959,6 +967,17 @@ manifest:
       requirement: required
       description: Provides shared model storage for worker pods; retains its root runtime.
       upstream_url: https://github.com/samba-team/samba
+    - artifact_id: nvcf-container-cache-image
+      plane: compute
+      kind: service-image
+      requirement: optional
+      description: Caches container image layers on GPU cluster nodes.
+      github_url: https://github.com/NVIDIA/nvcf/tree/main/deploy/helm/container-cache
+    - artifact_id: nvcf-proxy-tls-certs
+      plane: compute
+      kind: service-image
+      requirement: optional
+      description: Configures TLS trust for the optional container cache proxy.
 release_set:
   stacks:
     control-plane:
@@ -1745,6 +1764,15 @@ supplemental_artifacts:
     version: 1.1.0
     stacks:
       - observability
+  - id: nvcf-container-cache-image
+    name: nvcf-container-cache
+    type: image
+    registry: public-images
+    version: v1.1.45
+  - name: nvcf-proxy-tls-certs
+    type: image
+    registry: public-images
+    version: v1.2.17
 outputs:
   - path: docs/overview/compatibility-matrix.md
     blocks:
