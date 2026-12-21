@@ -229,3 +229,48 @@ func TestInstanceAccountMayNotWriteNamespaces(t *testing.T) {
 	deniedByGuard(t, err2)
 	deniedByGuard(t, inst.CoreV1().Namespaces().Delete(ctx, fn, deleteDryRun))
 }
+
+// TestInstanceAccountRoleBindingsStayInItsNamespace covers an instance
+// account that holds RoleBinding permissions everywhere. The guard lets it
+// bind only in its own namespace.
+func TestInstanceAccountRoleBindingsStayInItsNamespace(t *testing.T) {
+	b := newBoundary(t)
+	ctx := b.ctx
+	const fn = "sr-instance-rb"
+	_, err := b.admin.CoreV1().Namespaces().Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
+		Name: fn, Labels: map[string]string{witKey: "miniservice"}}}, metav1.CreateOptions{})
+	b.must(err)
+	_, err = b.admin.RbacV1().ClusterRoles().Create(ctx, &rbacv1.ClusterRole{
+		ObjectMeta: metav1.ObjectMeta{Name: "rolebinding-writer"},
+		Rules: []rbacv1.PolicyRule{
+			{APIGroups: []string{rbacv1.GroupName}, Resources: []string{"rolebindings"}, Verbs: []string{"create"}},
+			{APIGroups: []string{rbacv1.GroupName}, Resources: []string{"clusterroles"}, Verbs: []string{"bind"}},
+		},
+	}, metav1.CreateOptions{})
+	b.must(err)
+	_, err = b.admin.RbacV1().ClusterRoleBindings().Create(ctx, &rbacv1.ClusterRoleBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: "rolebinding-writer"},
+		RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: "rolebinding-writer"},
+		Subjects:   []rbacv1.Subject{{Kind: rbacv1.ServiceAccountKind, Namespace: fn, Name: instanceSA}},
+	}, metav1.CreateOptions{})
+	b.must(err)
+	inst := b.as(saUser(fn, instanceSA))
+	rb := func(ns string) *rbacv1.RoleBinding {
+		return &rbacv1.RoleBinding{
+			ObjectMeta: metav1.ObjectMeta{Name: "instance-grant", Namespace: ns},
+			RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: "view"},
+			Subjects:   []rbacv1.Subject{{Kind: rbacv1.ServiceAccountKind, Namespace: fn, Name: instanceSA}},
+		}
+	}
+
+	t.Run("binds in its own namespace", func(t *testing.T) {
+		waitFor(t, func() error {
+			_, err := inst.RbacV1().RoleBindings(fn).Create(ctx, rb(fn), dryRun())
+			return err
+		})
+	})
+	t.Run("may not bind in another namespace", func(t *testing.T) {
+		_, err := inst.RbacV1().RoleBindings("kube-system").Create(ctx, rb("kube-system"), dryRun())
+		deniedByGuard(t, err)
+	})
+}

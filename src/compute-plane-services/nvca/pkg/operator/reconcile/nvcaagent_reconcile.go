@@ -1221,7 +1221,9 @@ func (bc *BackendK8sCache) validateNetworkPolicy(ctx context.Context, netPol *ne
 
 	// Validate in the operator's own namespace, the only namespace outside
 	// NVCA-owned ones where the operator may write. The dry run persists
-	// nothing.
+	// nothing. The API server validates and admits the object before it checks
+	// whether the name is taken, so AlreadyExists from a policy of the same
+	// name there means the submitted policy passed validation.
 	netPolToValidate := netPol.DeepCopy()
 	netPolToValidate.Namespace = bc.chartNamespace()
 
@@ -1234,7 +1236,7 @@ func (bc *BackendK8sCache) validateNetworkPolicy(ctx context.Context, netPol *ne
 		},
 	)
 
-	if err != nil {
+	if err != nil && !k8serr.IsAlreadyExists(err) {
 		log.Debugf("NetworkPolicy validation failed for %s: %v", netPol.Name, err)
 		return fmt.Errorf("NetworkPolicy validation failed: %w", err)
 	}

@@ -94,8 +94,8 @@ particular namespaces; the guard does. It applies to every ServiceAccount named
 `nvca` (as the agent of its own namespace), the operator, and the instance
 ServiceAccounts, and:
 
-- lets the agent create only namespaces it marks as workload namespaces, and never mark a namespace that exists, except the model cache namespace;
-- lets the agent bind `nvca-namespaced` only to itself, and only in namespaces NVCA marked;
+- lets the agent create only namespaces it marks as workload namespaces, plus the model cache namespace, and never mark a namespace that exists, except the model cache namespace;
+- lets the agent bind `nvca-namespaced` only to itself, and instance Roles only to the instance ServiceAccounts, in both cases only in namespaces NVCA marked;
 - keeps the agent's and instance accounts' other namespaced writes inside namespaces NVCA marked, even while the agent's cluster-wide role grants more;
 - lets the operator bind `nvca-namespaced` only to the agent and itself, and write only in its own namespace and namespaces NVCA marked;
 - denies the agent and instance accounts any write to ClusterRoles or ClusterRoleBindings.

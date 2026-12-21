@@ -205,12 +205,14 @@ spec:
              {{ $operatorUser | quote }} == 'system:serviceaccount:' + s.namespace + ':' + s.name))))
     message: The NVCA operator may only bind nvca-namespaced, to the agent and itself, in the namespaces it manages.
     reason: Forbidden
-  # Other namespaced writes. The agent writes only in namespaces it owns, and
+  # Other namespaced writes, and an instance account's RoleBindings, which
+  # the RoleBinding rules above leave to this one. The agent writes only in
+  # namespaces it owns, and
   # deletes the cluster validator's reset request once handled; the operator
   # writes only in its own and NVCA's namespaces; an instance account only
   # in its own namespace.
   - expression: >-
-      variables.ns == '' || variables.isNamespace || variables.isRoleBinding || variables.isEvent ||
+      variables.ns == '' || variables.isNamespace || (variables.isRoleBinding && !variables.isInstance) || variables.isEvent ||
       (variables.isAgent && (variables.agentOwned ||
         (variables.ns == variables.operatorNS && request.operation == 'DELETE' &&
           request.resource.group == '' && request.resource.resource == 'configmaps' &&

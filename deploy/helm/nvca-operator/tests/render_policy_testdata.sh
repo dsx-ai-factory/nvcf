@@ -71,6 +71,10 @@ if [[ "${check}" == "true" ]]; then
   fi
   echo "render-policy-testdata: ok"
 else
-  render >"${out}"
+  tmp="$(mktemp "${out}.XXXXXX")"
+  trap 'rm -f "${tmp}"' EXIT
+  render >"${tmp}"
+  chmod 0644 "${tmp}"
+  mv "${tmp}" "${out}"
   echo "wrote ${out}"
 fi
