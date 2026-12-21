@@ -280,3 +280,40 @@ func TestDoCleanup_NamespaceGoneDeniesReads(t *testing.T) {
 	require.NoError(t, err)
 	assert.NotContains(t, ms.Finalizers, finalizer)
 }
+
+// A transient error reading the namespace requeues cleanup quietly, and any
+// other error still fails it. Neither removes the finalizer.
+func TestDoCleanup_NamespaceReadErrors(t *testing.T) {
+	failNamespaceGet := func(injected error) interceptor.Funcs {
+		return interceptor.Funcs{
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if _, ok := obj.(*corev1.Namespace); ok && key.Name == cleanupTestNamespace {
+					return injected
+				}
+				return c.Get(ctx, key, obj, opts...)
+			},
+		}
+	}
+	denied := apierrors.NewForbidden(schema.GroupResource{Resource: "namespaces"}, cleanupTestNamespace, errors.New("denied"))
+	for _, tc := range []struct {
+		name        string
+		injected    error
+		wantRequeue bool
+		wantErr     bool
+	}{
+		{name: "unavailable", injected: apierrors.NewServiceUnavailable("unavailable"), wantRequeue: true},
+		{name: "forbidden", injected: denied, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, ms := setupCleanupTest(t, time.Now(), cleanupTestOptions{task: true, funcs: failNamespaceGet(tc.injected)})
+			res, err := r.doCleanup(newTestContext(), ms)
+			assert.Equal(t, tc.wantRequeue, res.Requeue)
+			if tc.wantErr {
+				require.ErrorIs(t, err, denied)
+			} else {
+				require.NoError(t, err)
+			}
+			assert.Contains(t, ms.Finalizers, finalizer)
+		})
+	}
+}

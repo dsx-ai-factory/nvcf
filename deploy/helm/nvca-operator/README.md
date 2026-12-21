@@ -144,7 +144,9 @@ enforces. The operator checks the policy, its binding, and the
 the agent's provisioning role and records an `AgentBoundaryNotEnforced`
 Warning event on the NVCFBackend. The agent keeps running functions in the
 namespaces it is already bound in, but cannot create new function namespaces
-until the guard is back. On an API server without the policy API the chart skips the guard,
+until the guard is back. One exception: during an upgrade, until every agent
+pod runs the new template and the operator removes the agent ClusterRole of
+earlier releases, that role still lets the agent create namespaces. On an API server without the policy API the chart skips the guard,
 so new function deployments fail there. `helm template` renders the guard only when given
 `--api-versions admissionregistration.k8s.io/v1/ValidatingAdmissionPolicy`.
 

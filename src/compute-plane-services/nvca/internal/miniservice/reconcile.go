@@ -1440,6 +1440,10 @@ func (r *Reconciler) doCleanup(ctx context.Context, //nolint:gocyclo
 	var objs []client.Object
 	nsDone, err := r.instanceNamespaceDone(ctx, ms.Spec.Namespace)
 	if err != nil {
+		if k8sutil.IsTransientK8sError(err) {
+			log.V(1).Info("Transient error reading the miniservice namespace, will retry", "error", err)
+			return reconcile.Result{Requeue: true}, nil
+		}
 		return reconcile.Result{}, err
 	}
 	if nsDone {

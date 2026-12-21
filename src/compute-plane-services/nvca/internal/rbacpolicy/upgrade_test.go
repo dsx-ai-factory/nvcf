@@ -17,11 +17,15 @@ limitations under the License.
 package rbacpolicy
 
 import (
+	"context"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/wait"
 )
 
 func pod(name string) *corev1.Pod {
@@ -35,7 +39,8 @@ func pod(name string) *corev1.Pod {
 // ClusterRoles grant only reads of namespaced workloads; it writes them
 // through nvca-namespaced, which it holds only in namespaces NVCA owns. So
 // a leaked agent token cannot start a pod in another namespace to read that
-// namespace's Secrets, even with the namespace guard removed.
+// namespace's Secrets, even with the namespace guard removed once the operator
+// has withdrawn its provisioning role.
 func TestWorkloadsStayInNVCANamespaces(t *testing.T) {
 	b := newBoundary(t)
 	ctx := b.ctx
@@ -76,10 +81,27 @@ func TestWorkloadsStayInNVCANamespaces(t *testing.T) {
 			t.Fatalf("the agent may not impersonate its instance account in %s: %s", fn, review.Status.Reason)
 		}
 	})
-	t.Run("removing the guard does not let the agent start a pod elsewhere", func(t *testing.T) {
+	t.Run("removing the guard does not let the agent reach another namespace", func(t *testing.T) {
 		b.must(b.admin.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Delete(ctx, guardName, metav1.DeleteOptions{}))
 		b.waitForGuardGone()
-		_, err := agent.CoreV1().Pods("kube-system").Create(ctx, pod("p"), dryRun())
+		// The operator answers a missing guard by clearing the agent from
+		// the provisioning binding, which held its namespace and RoleBinding
+		// writes. Model that, then check what the agent can still do.
+		crb, err := b.admin.RbacV1().ClusterRoleBindings().Get(ctx, agentRole+"-provisioning", metav1.GetOptions{})
+		b.must(err)
+		crb.Subjects = nil
+		_, err = b.admin.RbacV1().ClusterRoleBindings().Update(ctx, crb, metav1.UpdateOptions{})
+		b.must(err)
+		selfBinding := func() error {
+			_, err := agent.RbacV1().RoleBindings("kube-system").Create(ctx, namespacedBinding("kube-system", agentSubject()), dryRun())
+			return err
+		}
+		// RBAC changes reach the authorizer through a watch, so wait for it.
+		if err := wait.PollUntilContextTimeout(ctx, 200*time.Millisecond, 15*time.Second, true,
+			func(context.Context) (bool, error) { return apierrors.IsForbidden(selfBinding()), nil }); err != nil {
+			t.Fatalf("the agent can still bind itself in kube-system without provisioning: %v", selfBinding())
+		}
+		_, err = agent.CoreV1().Pods("kube-system").Create(ctx, pod("p"), dryRun())
 		denied(t, err)
 		_, err = agent.CoreV1().Secrets("kube-system").List(ctx, metav1.ListOptions{})
 		denied(t, err)
