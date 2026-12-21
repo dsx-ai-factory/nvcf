@@ -1506,6 +1506,14 @@ func (r *Reconciler) doCleanup(ctx context.Context, //nolint:gocyclo
 		(cleanupCond == nil ||
 			(cleanupCond.Status == metav1.ConditionFalse && cleanupCond.LastTransitionTime.Add(termGP).After(r.now()))) {
 		log.V(1).Info("Waiting on pending workload objects to delete")
+		// Not every pending object is watched (Secrets and ConfigMaps are
+		// not), so re-check at the grace deadline rather than waiting for an
+		// event that may never come.
+		waitStart := r.now()
+		if cleanupCond != nil {
+			waitStart = cleanupCond.LastTransitionTime.Time
+		}
+		requeueAfter := max(waitStart.Add(termGP).Sub(r.now()), time.Second)
 
 		msgb := &strings.Builder{}
 		for _, obj := range objectsPendingDeletion {
@@ -1518,7 +1526,7 @@ func (r *Reconciler) doCleanup(ctx context.Context, //nolint:gocyclo
 			Reason:  "SomeObjectsPendingDeletion",
 			Message: fmt.Sprintf("Objects: %q", msgb.String()),
 		})
-		return reconcile.Result{}, nil
+		return reconcile.Result{RequeueAfter: requeueAfter}, nil
 	}
 
 	// Force terminate remaining objects.
