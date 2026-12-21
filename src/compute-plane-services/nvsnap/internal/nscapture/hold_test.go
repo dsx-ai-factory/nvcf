@@ -360,12 +360,13 @@ func (e *peerDuringCheckpoint) Checkpoint(ctx context.Context, p *Plan) ([]Membe
 	return e.fakeEngine.Checkpoint(ctx, p)
 }
 
-// Two agents that both take the lead (each reads the placement its own
-// way) never let one clear the holds the other's capture runs under: an
-// attempt that decides the namespace while a capture of it, under another
-// claim, writes its record leaves every hold to that capture. A capture's
-// own decision still clears them, and a record that cannot be read
-// clears nothing (decided again).
+// Behind the namespace lock: a leader whose agent lost the lock while its
+// dump still runs leaves a capture that another agent, taking the lock and
+// the lead, must not clear the holds of. An attempt that decides the
+// namespace while a capture of it, under another claim, writes a record
+// leaves every hold to that capture (heldByAnotherCapture), and a record
+// that cannot be read clears nothing. The capture that lost the lock is
+// not restored, and releases nothing itself.
 func TestDecisionLeavesTheHoldsOfAnotherLiveCapture(t *testing.T) {
 	b := newCaptureBed(t, shapes[2], "sr-a")
 	b.now = t0.Add(20 * time.Minute)
@@ -382,6 +383,7 @@ func TestDecisionLeavesTheHoldsOfAnotherLiveCapture(t *testing.T) {
 	ran := false
 	hook.peer = func(ctx context.Context) {
 		ran = true
+		b.eng.loseLock("sr-a") // the leader's renewals failed past their bound
 		b.eng.blocks, b.eng.busy = "the record is capturing", true
 		b.eng.liveNS, b.eng.liveClaim = "sr-a", "started-1" // the leader's claim
 		hook.departed = true
@@ -399,8 +401,8 @@ func TestDecisionLeavesTheHoldsOfAnotherLiveCapture(t *testing.T) {
 			}
 		}
 		b.eng.liveErr = errors.New("configmaps is forbidden")
-		if res := peer.Attempt(ctx, "sr-a"); res.ReleaseErr == "" || len(b.eng.releasedWorkers) != 0 {
-			t.Errorf("record unreadable: want no release and a decision made again, got %+v released %v", res, b.eng.releasedWorkers)
+		if res := peer.Attempt(ctx, "sr-a"); res.Outcome != CaptureWait || len(b.eng.releasedWorkers) != 0 {
+			t.Errorf("record unreadable: want a wait and no release, got %+v released %v", res, b.eng.releasedWorkers)
 		}
 		b.eng.liveErr = nil
 		b.eng.blocks, b.eng.busy = "", false
@@ -411,17 +413,17 @@ func TestDecisionLeavesTheHoldsOfAnotherLiveCapture(t *testing.T) {
 	if !ran || res.HoldMode != HoldModeWorker {
 		t.Fatalf("fixture: the peer must run during a worker-mode checkpoint: %+v", res)
 	}
-	// The record still names the leader's own claim: its own decision
-	// is the capture's, and clears the holds.
-	if len(b.eng.releasedWorkers) != 1 {
-		t.Fatalf("leader %s: its own decision must clear the holds once (released %v)", res.Outcome, b.eng.releasedWorkers)
+	if res.Outcome != CaptureFailed || len(b.eng.releasedWorkers) != 0 {
+		t.Fatalf("leader that lost the lock: want the capture failed and nothing released, got %s (released %v)", res.Outcome, b.eng.releasedWorkers)
 	}
 }
 
-// A second leader whose read of a worker fails mid-capture (the worker is
-// frozen under the dump) falls back to the edge hold; that fallback must
-// not clear the worker holds a capture under another claim runs under,
-// any more than a decision may (heldByAnotherCapture).
+// Behind the namespace lock, at the edge fallback: a leader that takes the
+// lock after the capturing agent lost it, and cannot read a worker's
+// state, falls back to the edge hold; that
+// fallback must not clear the worker holds the capture under another
+// claim still runs under, any more than a decision may
+// (heldByAnotherCapture).
 func TestEdgeFallbackLeavesTheHoldsOfAnotherLiveCapture(t *testing.T) {
 	b := newCaptureBed(t, shapes[2], "sr-a")
 	b.now = t0.Add(20 * time.Minute)
@@ -438,6 +440,7 @@ func TestEdgeFallbackLeavesTheHoldsOfAnotherLiveCapture(t *testing.T) {
 	ran := false
 	hook.peer = func(ctx context.Context) {
 		ran = true
+		b.eng.loseLock("sr-a") // the leader's renewals failed past their bound
 		b.eng.blocks, b.eng.busy = "the record is capturing", true
 		b.eng.liveNS, b.eng.liveClaim = "sr-a", "started-1" // the leader's claim
 		b.eng.workerErr = errors.New("worker state: process frozen")
@@ -455,7 +458,7 @@ func TestEdgeFallbackLeavesTheHoldsOfAnotherLiveCapture(t *testing.T) {
 			}
 		}
 		b.eng.liveErr = errors.New("configmaps is forbidden")
-		if res := peer.Attempt(ctx, "sr-a"); res.Outcome != CaptureWait || res.HoldMode != HoldModeEdge || len(b.eng.releasedWorkers) != 0 {
+		if res := peer.Attempt(ctx, "sr-a"); res.Outcome != CaptureWait || len(b.eng.releasedWorkers) != 0 {
 			t.Errorf("record unreadable: want a wait and no release, got %+v released %v", res, b.eng.releasedWorkers)
 		}
 		b.eng.liveErr, b.eng.workerErr = nil, nil
@@ -466,7 +469,7 @@ func TestEdgeFallbackLeavesTheHoldsOfAnotherLiveCapture(t *testing.T) {
 	if !ran || res.HoldMode != HoldModeWorker {
 		t.Fatalf("fixture: the peer must run during a worker-mode checkpoint: %+v", res)
 	}
-	if len(b.eng.releasedWorkers) != 1 {
-		t.Fatalf("leader %s: its own decision must clear the holds once (released %v)", res.Outcome, b.eng.releasedWorkers)
+	if res.Outcome != CaptureFailed || len(b.eng.releasedWorkers) != 0 {
+		t.Fatalf("leader that lost the lock: want the capture failed and nothing released, got %s (released %v)", res.Outcome, b.eng.releasedWorkers)
 	}
 }

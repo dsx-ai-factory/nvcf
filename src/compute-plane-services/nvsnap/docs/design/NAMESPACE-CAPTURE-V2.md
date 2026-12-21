@@ -248,16 +248,14 @@ These cases still refuse or wait, as before:
   agents that read the placement differently can both take the lead. No
   decision, and no fall back to the edge hold (for example a worker state
   read that fails), releases anything while a capture of the namespace under
-  another claim writes its record and is within its timeout; the
-  fallback waits instead (`Capturer.heldByAnotherCapture`,
-  `nsEngine.LiveCapture`; `TestDecisionLeavesTheHoldsOfAnotherLiveCapture`,
+  another claim writes a record, under any record key, and is within its
+  timeout; the fallback waits instead (`Capturer.heldByAnotherCapture`,
+  `nsEngine.LiveClaims`; `TestDecisionLeavesTheHoldsOfAnotherLiveCapture`,
   `TestEdgeFallbackLeavesTheHoldsOfAnotherLiveCapture`,
-  `TestNSEngineLiveCapture`). Not covered: before either claims the
-  record, the second can mark the first's edge as being captured too,
-  and, failing to claim, take that mark back to awaiting, so the first
-  dumps with its edge held but unmarked, and a later refusal of the
-  second can release it. Marks carry no owner a tenant cannot write;
-  this is open.
+  `TestNSEngineLiveClaims`). Both are second lines: the namespace lock
+  ([Agent placement](#agent-placement)) keeps two leaders from deciding
+  the namespace at once, so neither marks, unmarks nor releases while the
+  other holds it.
 
   If nvsnap stops, the hold ends at most 5 min after the last renewal.
 - **Coming up.** Nothing is decided while a function namespace comes up:
@@ -414,7 +412,10 @@ No agent can capture a member outside the placement, and none will come,
 so the namespace is refused (`no-node-agent`, transient) before the warm
 wait, its edge released at once: it serves cold, and another pod set,
 placed elsewhere, may be captured. A member left out (it would not be
-captured anyway) does not count. A node inside the placement whose agent
+captured anyway) does not count, and one that may yet be left out (it
+restarted, or whether a kept member reaches it could not be read) is
+waited on as any settling member is, up to the transient bound, not
+refused at once (`TestSettlingMemberWhereNoAgentRunsIsWaitedOn`). A node inside the placement whose agent
 pod is not there yet (a rollout, a new node) is not this: it is
 `agents-unsettled`, waited out.
 
@@ -431,9 +432,69 @@ the agents agree: the read and the refusal are not atomic, agents can
 read the placement differently (an upgrade that changes it, while old and
 new agents both run; an agent pod terminating outside the placement while
 its agent still captures), and a passed-over member that the attempt then
-leaves out (crash-looping, no GPU, not the edge) is not read again. What
-keeps a second leader from harming a capture is the live-capture check
-on every release (see the worker hold above), with the gap noted there.
+leaves out (crash-looping, no GPU, not the edge) is not read again.
+
+What keeps a second leader from harming a capture is the namespace lock:
+one Lease per namespace (`nvsnap-ns-<namespace>` in the agent's
+namespace), keyed by the namespace alone, never by the record key (which
+carries the driver major an agent reads, so two agents can key one
+namespace differently). An attempt that leads takes it right after the
+leader check and keeps it to the end of the attempt, the capture
+included; an attempt that decides without leading (not applicable)
+takes it before it releases anything, and only when a pod of the
+namespace is held or marked: an idle namespace that is not a capture
+takes no lock and reads no record (`TestIdleNotApplicableNamespaceTakesNoLock`).
+An attempt that takes it also looks for a capture of the namespace
+still running under any record key (its agent lost the lock while it
+dumps). The capture path treats one as a busy record: no mark, claim or
+dump is made over it, and it is waited out as a busy record is, up to
+`transientWait` from warm and then refused, its marked pods never
+released (`TestNextHolderStartsNoCaptureOverOneUnderAnotherRecordKey`,
+`TestLiveCaptureIsWaitedOutAsABusyRecord`). Every write that removes a hold
+or a mark, marks the edge, claims or refuses the record is made only
+under it (`Capturer.lead`, `Capturer.mayWrite`): an attempt that finds
+it held by another waits and releases nothing, so a release and a
+capture never overlap, whatever each agent read
+(`TestReleaseLeavesTheHoldsOfTheLockHolder`,
+`TestLeaderWaitsWhileAnotherHoldsTheLock`,
+`TestPeerWithAnotherRecordKeyLeavesTheLockHoldersHold`).
+
+The holder renews it every 10 s. Another agent takes it over only after
+seeing its renew time stand still for the Lease's 60 s, judged on its
+own clock as client-go's leader election does. The holder counts it
+valid only for 30 s past the send of its last renewal that succeeded,
+on its own monotonic clock: each write is checked against that when it
+is made and bounded by it (a write that cannot finish by then fails),
+so a write delayed by a stall, a pause or a slow API server cannot land
+under the next holder, which is at least 30 s later. Once it runs out,
+or the holder finds another holding it, the attempt is cancelled and
+makes no more writes. That is final: a renewal that gets through only
+after the lock ran out does not make it valid again, and neither the
+attempt nor the renewer counts it held after
+(`TestLockThatRanOutStaysLost`, `TestNamespaceLockThatRanOutStaysLost`).
+A capture that loses it is committed failed,
+never restorable, and its stopped members are deleted as for any
+capture that failed after the stop
+(`TestCaptureThatLosesTheLockIsNotRestored`,
+`TestWritesStopOnceTheLockRunsOutBeforeItsLossIsSignalled`,
+`TestNamespaceLockLostWhenItCannotBeRenewed`). The edge marks it could
+not end are ended by the next attempt that takes the lock, unless a
+capture of the namespace still runs under a claim of a record of any
+record key: the next holder may read another driver major than the
+capture (the dying agent was the last to report it), so the capture is
+looked up by its namespace (`TestNextHolderClearsMarksNoLiveCaptureBacks`,
+`TestNextHolderUnderAnotherRecordKeyLeavesARunningCapturesMarks`). A
+decided namespace with a pod still marked is decided again, so such a
+mark ends even on a node without an agent, where no capturing hold limit
+runs (`TestDecidedNamespaceEndsACapturingMarkNoCaptureBacks`). The lock is deleted when the attempt ends; one an agent died
+holding is taken over once it expires, and one no agent renewed for ten
+minutes is deleted by any agent (this one compares the renew time with
+the local clock, with ten minutes of margin;
+`TestSweepDeletesOnlyStaleNamespaceLocks`). A leader that waits (warm
+wait, every 15 s) takes and deletes the Lease each attempt: four calls,
+and one renewal per 10 s while it decides. The live-capture check on
+every release (see the worker hold above) stays as a second line, for a
+capture whose agent lost the lock while its dump still runs.
 
 Known misses: a mark another node left on an edge pod on a node without
 an agent (that node's agent gone mid-capture) is never ended: nothing

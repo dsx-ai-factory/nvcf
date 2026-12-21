@@ -42,6 +42,12 @@ type fakeEngine struct {
 	// (LiveCapture); liveErr its read's error.
 	liveNS, liveClaim string
 	liveErr           error
+	// locks: namespace -> the owner holding its lock (NamespaceLocks),
+	// lost its channel, closed by loseLock; lockErr fails LockNamespace.
+	locks   map[string]string
+	lost    map[string]chan struct{}
+	expired map[string]bool
+	lockErr error
 	// serving: MarkCapturing's answer; marks counts its calls, unmarks
 	// UnmarkCapturing's.
 	serving        string
@@ -176,8 +182,81 @@ func (e *fakeEngine) RecordBlocks(_ context.Context, key, _ string) (string, boo
 	return "", false, nil
 }
 
-func (e *fakeEngine) LiveCapture(context.Context, string) (string, string, error) {
-	return e.liveNS, e.liveClaim, e.liveErr
+func (e *fakeEngine) LiveClaims(_ context.Context, ns string) ([]string, error) {
+	if e.liveErr != nil || e.liveNS != ns || e.liveClaim == "" {
+		return nil, e.liveErr
+	}
+	return []string{e.liveClaim}, nil
+}
+
+func (e *fakeEngine) LockNamespace(_ context.Context, ns, owner string) (NamespaceLock, string, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.lockErr != nil {
+		return nil, "", e.lockErr
+	}
+	if e.locks == nil {
+		e.locks, e.lost = map[string]string{}, map[string]chan struct{}{}
+	}
+	if h := e.locks[ns]; h != "" && h != owner {
+		return nil, h, nil
+	}
+	if e.locks[ns] == "" {
+		e.locks[ns], e.lost[ns] = owner, make(chan struct{})
+	}
+	return &fakeLock{e: e, ns: ns, lost: e.lost[ns]}, "", nil
+}
+
+// fakeLock is a held fake lock: valid until lost, or until expireLock.
+type fakeLock struct {
+	e    *fakeEngine
+	ns   string
+	lost chan struct{}
+}
+
+func (l *fakeLock) Lost() <-chan struct{} { return l.lost }
+
+func (l *fakeLock) ValidUntil() time.Time {
+	l.e.mu.Lock()
+	defer l.e.mu.Unlock()
+	if l.e.expired[l.ns] {
+		return time.Time{}
+	}
+	return time.Now().Add(time.Hour)
+}
+
+func (e *fakeEngine) UnlockNamespace(_ context.Context, ns, owner string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.locks[ns] == owner {
+		delete(e.locks, ns)
+		delete(e.lost, ns)
+		delete(e.expired, ns)
+	}
+}
+
+// expireLock has the holder of ns's lock run past its validity (its
+// renewals stalled) before its loss is signalled.
+func (e *fakeEngine) expireLock(ns string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.expired == nil {
+		e.expired = map[string]bool{}
+	}
+	e.expired[ns] = true
+}
+
+// loseLock has the holder of ns's lock lose it (a renewal that failed
+// past its bound), and frees it for another.
+func (e *fakeEngine) loseLock(ns string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if ch := e.lost[ns]; ch != nil {
+		close(ch)
+	}
+	delete(e.locks, ns)
+	delete(e.lost, ns)
+	delete(e.expired, ns)
 }
 
 func (e *fakeEngine) MarkCapturing(_ context.Context, edge []*corev1.Pod) (string, error) {

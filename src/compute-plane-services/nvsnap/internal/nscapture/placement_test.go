@@ -251,3 +251,56 @@ func TestUnscheduledMemberDoesNotHideOneWithoutAgent(t *testing.T) {
 		t.Fatalf("want refused (no-node-agent, etcd-0) past the unscheduled %s, got %+v", ms[1].Name, res)
 	}
 }
+
+// A member where no agent runs that may yet be left out (a collector that
+// restarted, or one whose reach by the kept members cannot be read) is
+// waited on as any settling member is, not refused at once: left out by
+// the next attempt, the rest is captured without it. Still not left out
+// past the transient bound, the namespace is refused not-warm, as before.
+func TestSettlingMemberWhereNoAgentRunsIsWaitedOn(t *testing.T) {
+	collector := shape{name: "Deployment+alloy", members: 5, pods: func(ns, salt string) []corev1.Pod {
+		return append(shapes[2].pods(ns, salt), *alloy(ns, "xk2p9"+salt))
+	}}
+	for _, tc := range []struct {
+		name string
+		// first sets the collector's state at the first attempt; then at
+		// the next, at minute 11 (or past the bound when expired).
+		first, then func(b *captureBed, p *corev1.Pod)
+		expired     bool
+	}{
+		{name: "reach unreadable", first: func(b *captureBed, _ *corev1.Pod) { b.eng.inboundErr = errTest },
+			then: func(b *captureBed, _ *corev1.Pod) { b.eng.inboundErr = nil }},
+		{name: "restarted, not crash-looping yet", first: func(b *captureBed, p *corev1.Pod) { probelessRestart(b.now, 8)(p) },
+			then: func(_ *captureBed, p *corev1.Pod) { crashLooping(8)(p) }},
+		{name: "reach unreadable past the bound", first: func(b *captureBed, _ *corev1.Pod) { b.eng.inboundErr = errTest },
+			then: func(*captureBed, *corev1.Pod) {}, expired: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := alloyBed(t, collector)
+			b.eng.unplaced = map[string]bool{"cpu-1": true}
+			p := podNamed(b, "grafana-alloy")
+			p.Spec.NodeName = "cpu-1"
+			b.now = t0.Add(10 * time.Minute)
+			tc.first(b, p)
+			res := b.cap.Attempt(context.Background(), "sr-a")
+			if res.Outcome != CaptureDeferred || res.Refusal == nil || res.Refusal.Reason != ReasonMemberSettling {
+				t.Fatalf("first attempt: want deferred while the collector settles, got %+v", res)
+			}
+			tc.then(b, p)
+			b.now = t0.Add(11 * time.Minute)
+			if tc.expired {
+				b.now = res.RetryAt.Add(time.Minute)
+			}
+			res = b.cap.Attempt(context.Background(), "sr-a")
+			if tc.expired {
+				if res.Outcome != CaptureRefused || res.Refusal.Reason != ReasonNotWarm || len(b.eng.checkpoints) != 0 {
+					t.Fatalf("past the bound: want refused not-warm, got %+v", res)
+				}
+				return
+			}
+			if res.Outcome != CaptureCaptured || len(res.LeftOut) != 1 || res.Members != 4 {
+				t.Fatalf("next attempt: want the rest captured without the collector, got %+v", res)
+			}
+		})
+	}
+}

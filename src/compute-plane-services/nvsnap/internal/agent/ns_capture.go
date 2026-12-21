@@ -34,6 +34,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -118,6 +119,14 @@ type nsCapture struct {
 	// deferred: namespace -> the reason its last attempt was deferred for,
 	// so that a deferral is logged at Info once per reason.
 	deferred sync.Map
+	// lockOnce, lockID: this agent process's namespace lock identity
+	// (lockIdentity); lockSeen: namespace -> the holder and renew time
+	// last seen on its lock (lockObs), to judge it expired; lockSwept:
+	// when stale locks were last swept (sweepLocks).
+	lockOnce  sync.Once
+	lockID    string
+	lockSeen  sync.Map
+	lockSwept atomic.Value
 	// lapsed: pod UID -> its lapsed worker hold was counted toward
 	// spending a rule recapture (considerWorkerHoldLapse); dropped when
 	// the pod is deleted (forgetPod).
@@ -134,6 +143,7 @@ func (n *nsCapture) seenAt(key string) time.Time {
 // decided.
 func (n *nsCapture) forget(ns string) {
 	n.deferred.Delete(ns)
+	n.lockSeen.Delete(ns)
 	n.seen.Range(func(k, _ any) bool {
 		if strings.HasPrefix(k.(string), ns+"/") {
 			n.seen.Delete(k)
@@ -371,6 +381,7 @@ func (n *nsCapture) attempt(ctx context.Context, ns string) time.Duration {
 	if why := n.a.driverGate(ctx); why != "" {
 		return nsDecidedRecheck
 	}
+	n.sweepLocks(ctx)
 	eng := &nsEngine{n: n, log: log, containers: map[string]string{}}
 	pods, err := n.a.kubeClient.CoreV1().Pods(ns).List(ctx, metav1.ListOptions{})
 	if err != nil {
@@ -381,15 +392,18 @@ func (n *nsCapture) attempt(ctx context.Context, ns string) time.Duration {
 		// A decision leaves nothing held. A pod still held is decided
 		// again, through the normal leader and record checks: a
 		// replacement utils worker (excluded from the snapshot) with a
-		// worker hold, or an edge pod the decision's release did not
-		// reach (its read or patch failed). An edge on a node without an
-		// agent has nothing else to end its hold.
+		// worker hold, an edge pod the decision's release did not reach
+		// (its read or patch failed), or one left marked as being
+		// captured (a capture that lost the namespace's lock, its unmark
+		// not landed; the next lock holder ends the mark unless a capture
+		// of the namespace runs). An edge on a node without an agent has
+		// nothing else to end its hold or its mark.
 		if !slices.ContainsFunc(pods.Items, func(p corev1.Pod) bool {
 			if p.DeletionTimestamp != nil || nscapture.Terminal(&p) {
 				return false
 			}
 			_, held := p.Annotations[nscapture.HoldAnnotation]
-			return held || stillHeldEdge(&p)
+			return held || capturehold.Held(&p)
 		}) {
 			return nsDecidedRecheck
 		}
@@ -455,16 +469,6 @@ func (n *nsCapture) attempt(ctx context.Context, ns string) time.Duration {
 	return nsDecidedRecheck
 }
 
-// stillHeldEdge reports a pod its capture readiness gate still holds, not
-// marked as being captured: a decided namespace's release missed it.
-func stillHeldEdge(p *corev1.Pod) bool {
-	if !capturehold.Held(p) {
-		return false
-	}
-	c := capturehold.Get(p)
-	return c == nil || c.Reason != capturehold.CapturingReason
-}
-
 // nsEngine is nscapture.CaptureEngine over the agent.
 type nsEngine struct {
 	n   *nsCapture
@@ -489,6 +493,8 @@ type nsEngine struct {
 	// shim answered busy for scan churn (scanChurned): CommitRecord
 	// records nsScanChurnKey.
 	scanChurn bool
+	// lock is the namespace lock the attempt holds (LockNamespace).
+	lock *heldLock
 }
 
 // nsScanChurnKey, in a failed record's data, says the capture failed on
@@ -596,28 +602,43 @@ func (e *nsEngine) RecordBlocks(ctx context.Context, key, sticky string) (string
 	})
 }
 
-// LiveCapture is nscapture.LiveCaptures: the namespace and claim of the
-// capture writing record key now (state capturing, started within the
-// capture's timeout and the margin a takeover waits); "" when there is
-// none. Past that, the capture is dead whether or not an attempt is left
-// to take it over (claimAbandonedAtLimit reads the last one so too).
-func (e *nsEngine) LiveCapture(ctx context.Context, key string) (string, string, error) {
-	cm, err := e.n.a.kubeClient.CoreV1().ConfigMaps(e.n.a.criuFailedNamespace()).Get(ctx, criuGroupConfigMapName(key), metav1.GetOptions{})
-	if apierrors.IsNotFound(err) {
-		return "", "", nil
-	}
+// LiveClaims is nscapture.LiveCaptures: the claims of the captures of
+// namespace ns writing a record now, under any record key (a quorum list
+// of the records, not a cached one: it decides whether marks are ended).
+// A record counts while capturing and not past its time.
+func (e *nsEngine) LiveClaims(ctx context.Context, ns string) ([]string, error) {
+	cms, err := e.n.a.kubeClient.CoreV1().ConfigMaps(e.n.a.criuFailedNamespace()).List(ctx,
+		metav1.ListOptions{LabelSelector: "app.kubernetes.io/managed-by=nvsnap"})
 	if err != nil {
-		return "", "", err
+		return nil, err
 	}
-	d := cm.Data
+	var claims []string
+	for i := range cms.Items {
+		cm := &cms.Items[i]
+		if !strings.HasPrefix(cm.Name, criuGroupConfigMapPrefix) {
+			continue
+		}
+		if ns2, claim := liveCapture(cm.Data); ns2 == ns {
+			claims = append(claims, claim)
+		}
+	}
+	return claims, nil
+}
+
+// liveCapture names the namespace and claim of the capture writing record
+// data d (state capturing, started within the capture's timeout and the
+// margin a takeover waits); "" when there is none. Past that, the capture
+// is dead whether or not an attempt is left to take it over
+// (claimAbandonedAtLimit reads the last one so too).
+func liveCapture(d map[string]string) (ns, claim string) {
 	if d["state"] != criuGroupStateCapturing {
-		return "", "", nil
+		return "", ""
 	}
 	if started, err := time.Parse(time.RFC3339, d["startedAt"]); err != nil || time.Since(started) > criuGroupCaptureTimeout+10*time.Minute {
-		return "", "", nil
+		return "", ""
 	}
-	ns, _, _ := strings.Cut(d["source"], "/")
-	return ns, d[nsClaimKey], nil
+	ns, _, _ = strings.Cut(d["source"], "/")
+	return ns, d[nsClaimKey]
 }
 
 // recordBlocks is RecordBlocks over record data d: busy when another
