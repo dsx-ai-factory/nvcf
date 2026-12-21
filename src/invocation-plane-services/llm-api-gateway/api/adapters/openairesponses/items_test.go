@@ -673,3 +673,207 @@ func TestMCPCallInputUnmarshal(t *testing.T) {
 		require.Equal(t, "create_price", mcpCall2.Name)
 	})
 }
+
+func TestInputItemDecodeErrorFallbackCoverage(t *testing.T) {
+	t.Run("invalid envelope is preserved as a raw item", func(t *testing.T) {
+		payload := `{"type":7,"role":"user"}`
+		var item InputItem
+		require.NoError(t, json.Unmarshal([]byte(payload), &item))
+
+		assert.Empty(t, item.Type)
+		assert.Equal(t, "user", item.Role)
+		assert.Equal(t, json.RawMessage(payload), item.Raw)
+		assert.Nil(t, item.ToolCallData)
+
+		encoded, err := json.Marshal(item)
+		require.NoError(t, err)
+		assert.JSONEq(t, payload, string(encoded))
+	})
+
+	t.Run("invalid message content reports its field and is preserved publicly", func(t *testing.T) {
+		payload := `{"type":"message","role":"user","content":42}`
+		var item InputItem
+		err := item.unmarshalMessage([]byte(payload), true)
+		require.Error(t, err)
+
+		var contentErr *UnmarshalError
+		require.ErrorAs(t, err, &contentErr)
+		assert.Equal(t, "content", contentErr.Field)
+		assert.Equal(t, "must be string or array of content items", contentErr.Msg)
+
+		var fallback InputItem
+		require.NoError(t, json.Unmarshal([]byte(payload), &fallback))
+		assert.Equal(t, ItemTypeMessage, fallback.Type)
+		assert.Equal(t, "user", fallback.Role)
+		assert.Equal(t, json.RawMessage(payload), fallback.Raw)
+	})
+}
+
+func TestInputItemHelperDecodeErrorsCoverage(t *testing.T) {
+	t.Run("message status has the wrong JSON type", func(t *testing.T) {
+		var item InputItem
+		err := item.unmarshalMessage([]byte(`{"type":"message","role":"user","status":7}`), true)
+		require.Error(t, err)
+		assert.Nil(t, item.MessageContent)
+		assert.Nil(t, item.ToolCallData)
+	})
+
+	t.Run("item reference id has the wrong JSON type", func(t *testing.T) {
+		var item InputItem
+		err := item.unmarshalItemReference([]byte(`{"type":"item_reference","id":7}`))
+		require.Error(t, err)
+		assert.Empty(t, item.ID)
+	})
+
+	t.Run("typed item status has the wrong JSON type", func(t *testing.T) {
+		var item InputItem
+		err := item.unmarshalTypedItem([]byte(`{"type":"function_call","status":7}`))
+		require.Error(t, err)
+		assert.Empty(t, item.Type)
+		assert.Nil(t, item.ToolCallData)
+	})
+}
+
+func TestInputItemTypedHelperSyntaxErrorsCoverage(t *testing.T) {
+	tests := []struct {
+		name      string
+		unmarshal func(*InputItem, []byte) error
+	}{
+		{name: "function call", unmarshal: (*InputItem).unmarshalFunctionCall},
+		{name: "function call output", unmarshal: (*InputItem).unmarshalFunctionCallOutput},
+		{name: "web search call", unmarshal: (*InputItem).unmarshalWebSearchCall},
+		{name: "code interpreter call", unmarshal: (*InputItem).unmarshalCodeInterpreterCall},
+		{name: "reasoning", unmarshal: (*InputItem).unmarshalReasoning},
+		{name: "MCP approval request", unmarshal: (*InputItem).unmarshalMCPApprovalRequest},
+		{name: "MCP call", unmarshal: (*InputItem).unmarshalMCPCall},
+		{name: "MCP approval response", unmarshal: (*InputItem).unmarshalMCPApprovalResponse},
+		{name: "MCP list tools", unmarshal: (*InputItem).unmarshalMCPListTools},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var item InputItem
+			err := tt.unmarshal(&item, []byte(`{"type":`))
+			require.Error(t, err)
+			assert.Nil(t, item.ToolCallData)
+		})
+	}
+}
+
+func TestInputItemMCPListToolsToolConversionCoverage(t *testing.T) {
+	payload := `{
+		"type":"mcp_list_tools",
+		"id":"mcp_1",
+		"status":"completed",
+		"server_label":"tools-server",
+		"error":"degraded",
+		"tools":[
+			{
+				"name":"search",
+				"description":"Search records",
+				"input_schema":{"type":"object"},
+				"annotations":{"source":"backend"}
+			},
+			{"name":"plain"}
+		]
+	}`
+
+	var item InputItem
+	require.NoError(t, json.Unmarshal([]byte(payload), &item))
+	assert.Equal(t, ItemTypeMCPListTools, item.Type)
+	require.NotNil(t, item.Status)
+	assert.Equal(t, "completed", *item.Status)
+	assert.Nil(t, item.Raw)
+
+	listed, ok := item.ToolCallData.(MCPListTools)
+	require.True(t, ok)
+	assert.Equal(t, ItemTypeMCPListTools, listed.Type)
+	assert.Equal(t, "mcp_1", listed.ID)
+	assert.Equal(t, "tools-server", listed.ServerLabel)
+	require.NotNil(t, listed.Error)
+	assert.Equal(t, "degraded", *listed.Error)
+	require.Len(t, listed.Tools, 2)
+
+	annotated := listed.Tools[0]
+	assert.Equal(t, "search", annotated.Name)
+	require.NotNil(t, annotated.Description)
+	assert.Equal(t, "Search records", *annotated.Description)
+	assert.Equal(t, map[string]any{"type": "object"}, annotated.InputSchema)
+	require.NotNil(t, annotated.Annotations)
+	assert.Equal(t, "backend", (*annotated.Annotations)["source"])
+
+	plain := listed.Tools[1]
+	assert.Equal(t, "plain", plain.Name)
+	assert.Nil(t, plain.Description)
+	assert.Nil(t, plain.InputSchema)
+	assert.Nil(t, plain.Annotations)
+}
+
+func TestSSEWriterSequenceNumberInitialAndOverflowCoverage(t *testing.T) {
+	writer := &SSEWriter{}
+
+	require.Equal(t, 0, writer.getNextSequenceNumber())
+	assert.Equal(t, 1, writer.sequenceNumber)
+	require.Equal(t, 1, writer.getNextSequenceNumber())
+	assert.Equal(t, 2, writer.sequenceNumber)
+
+	// Use an architecture-independent MaxInt to exercise the explicit reset path.
+	maxInt := int(^uint(0) >> 1)
+	writer.sequenceNumber = maxInt - 1
+	require.Equal(t, maxInt-1, writer.getNextSequenceNumber())
+	assert.Equal(t, maxInt, writer.sequenceNumber)
+
+	require.Equal(t, maxInt, writer.getNextSequenceNumber())
+	assert.Zero(t, writer.sequenceNumber, "the sequence must reset after returning MaxInt")
+	require.Zero(t, writer.getNextSequenceNumber())
+	assert.Equal(t, 1, writer.sequenceNumber)
+
+	// Sequence state belongs to each writer rather than being shared globally.
+	independent := &SSEWriter{}
+	assert.Zero(t, independent.getNextSequenceNumber())
+	assert.Equal(t, 1, independent.sequenceNumber)
+	assert.Equal(t, 1, writer.sequenceNumber)
+}
+
+func TestSSEWriterSequenceNumberConcurrentUniquenessCoverage(t *testing.T) {
+	const (
+		workers   = 12
+		perWorker = 75
+		total     = workers * perWorker
+	)
+
+	writer := &SSEWriter{}
+	start := make(chan struct{})
+	done := make(chan struct{}, workers)
+	results := make(chan int, total)
+
+	for i := 0; i < workers; i++ {
+		go func() {
+			<-start
+			for j := 0; j < perWorker; j++ {
+				results <- writer.getNextSequenceNumber()
+			}
+			done <- struct{}{}
+		}()
+	}
+
+	close(start)
+	for i := 0; i < workers; i++ {
+		<-done
+	}
+	close(results)
+
+	seen := make(map[int]bool, total)
+	for sequence := range results {
+		require.GreaterOrEqual(t, sequence, 0)
+		require.Less(t, sequence, total)
+		require.False(t, seen[sequence], "duplicate sequence number %d", sequence)
+		seen[sequence] = true
+	}
+
+	require.Len(t, seen, total)
+	for expected := 0; expected < total; expected++ {
+		assert.True(t, seen[expected], "missing sequence number %d", expected)
+	}
+	assert.Equal(t, total, writer.sequenceNumber)
+}

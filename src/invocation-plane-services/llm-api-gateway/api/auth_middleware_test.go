@@ -732,3 +732,318 @@ func TestNVCFAuthHTTPErrorDoesNotLeakTransportDetail(t *testing.T) {
 		}
 	}
 }
+
+func invokeOpenAIEndpointBindCoverage(t *testing.T, body string, handler echo.HandlerFunc) error {
+	t.Helper()
+
+	e := echo.New()
+	e.Use(NewContextMiddleware(config.Default()))
+
+	var handlerErr error
+	e.POST("/", func(ec echo.Context) error {
+		handlerErr = handler(ec)
+		return nil
+	})
+
+	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+	req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+	rec := httptest.NewRecorder()
+	e.ServeHTTP(rec, req)
+
+	return handlerErr
+}
+
+func TestOpenAIEndpointBindCoverageRejectsFieldTypeErrors(t *testing.T) {
+	t.Parallel()
+
+	proxy := &OpenAIProxyHandlers{}
+	tests := []struct {
+		name    string
+		handler echo.HandlerFunc
+	}{
+		{name: "embeddings", handler: proxy.Embeddings},
+		{name: "reranking", handler: proxy.Reranking},
+		{name: "text to speech", handler: proxy.TextToSpeech},
+	}
+
+	for _, tc := range tests {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			gotErr := invokeOpenAIEndpointBindCoverage(t, `{"model":123}`, tc.handler)
+			if gotErr == nil {
+				t.Fatal("handler returned nil error for a request bind failure")
+			}
+			httpErr, ok := gotErr.(*echo.HTTPError)
+			if !ok {
+				t.Fatalf("handler error type = %T, want *echo.HTTPError", gotErr)
+			}
+			if httpErr.Code != http.StatusBadRequest {
+				t.Fatalf("handler error status = %d, want %d", httpErr.Code, http.StatusBadRequest)
+			}
+		})
+	}
+}
+
+type openAIAudioRemainingErrorBody struct {
+	err error
+}
+
+func (b *openAIAudioRemainingErrorBody) Read([]byte) (int, error) {
+	return 0, b.err
+}
+
+func (b *openAIAudioRemainingErrorBody) Close() error {
+	return nil
+}
+
+func openAIAudioRemainingProxyHandlers() *OpenAIProxyHandlers {
+	return &OpenAIProxyHandlers{handlers: &Handlers{}}
+}
+
+func openAIAudioRemainingMultipartRequest() *http.Request {
+	const boundary = "openai-audio-remaining-boundary"
+	body := "--" + boundary + "\r\n" +
+		"Content-Disposition: form-data; name=\"model\"\r\n\r\n" +
+		"fn-audio/company-name/model-name\r\n" +
+		"--" + boundary + "\r\n" +
+		"Content-Disposition: form-data; name=\"temperature\"\r\n\r\n" +
+		"not-a-number\r\n" +
+		"--" + boundary + "--\r\n"
+	req := httptest.NewRequest(http.MethodPost, chatCompletionsEndpoint, strings.NewReader(body))
+	req.Header.Set(echo.HeaderContentType, "multipart/form-data; boundary="+boundary)
+	return req
+}
+
+func openAIAudioRemainingInvokeWithAuth(
+	t *testing.T,
+	handler echo.HandlerFunc,
+	mutate func(echo.Context),
+) (error, *httptest.ResponseRecorder, *stubInvocationAuthClient) {
+	t.Helper()
+
+	authClient := &stubInvocationAuthClient{
+		authResponse: &nvcf.InvocationAuthResponse{
+			RoutingKey:   "fn-audio",
+			ClientAuthID: "audio-remaining-subject",
+			AuthContext:  map[string]string{"ncaId": "audio-remaining-org"},
+			RateLimitKey: "audio-remaining-org",
+		},
+	}
+
+	e := echo.New()
+	e.Use(NewContextMiddleware(config.Default()))
+	e.Use(NewNVCFAuthMiddleware(authClient))
+
+	var handlerErr error
+	e.POST(chatCompletionsEndpoint, func(ec echo.Context) error {
+		if mutate != nil {
+			mutate(ec)
+		}
+		handlerErr = handler(ec)
+		return nil
+	})
+
+	req := httptest.NewRequest(
+		http.MethodPost,
+		chatCompletionsEndpoint,
+		strings.NewReader(`{"model":"fn-audio/company-name/model-name","messages":[{"role":"user","content":"hello"}]}`),
+	)
+	req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+	req.Header.Set(echo.HeaderAuthorization, "Bearer sk-audio-remaining-test")
+	rec := httptest.NewRecorder()
+	e.ServeHTTP(rec, req)
+
+	return handlerErr, rec, authClient
+}
+
+func TestOpenAIAudioRemainingHandlersRequireFunctionRequestContext(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		translation bool
+	}{
+		{name: "transcriptions"},
+		{name: "translations", translation: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := openAIAudioRemainingProxyHandlers()
+			handler := h.Transcriptions
+			if tc.translation {
+				handler = h.Translations
+			}
+
+			e := echo.New()
+			e.Use(NewContextMiddleware(config.Default()))
+			var handlerErr error
+			e.POST("/audio-remaining", func(ec echo.Context) error {
+				handlerErr = handler(ec)
+				return nil
+			})
+
+			req := httptest.NewRequest(http.MethodPost, "/audio-remaining", nil)
+			rec := httptest.NewRecorder()
+			e.ServeHTTP(rec, req)
+
+			if handlerErr == nil {
+				t.Fatal("handler accepted a request without a function request context")
+			}
+		})
+	}
+}
+
+func TestOpenAIAudioRemainingProxyPropagatesRequestBodyReadError(t *testing.T) {
+	h := openAIAudioRemainingProxyHandlers()
+	readErr := status.Error(codes.Internal, "openai audio remaining forced read failure")
+
+	handlerErr, rec, authClient := openAIAudioRemainingInvokeWithAuth(
+		t,
+		h.Transcriptions,
+		func(ec echo.Context) {
+			ec.Request().Body = &openAIAudioRemainingErrorBody{err: readErr}
+		},
+	)
+
+	if handlerErr == nil {
+		t.Fatalf("handler error is nil; response status %d: %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(handlerErr.Error(), "openai audio remaining forced read failure") {
+		t.Fatalf("handler error = %v, want the request body read error", handlerErr)
+	}
+	if authClient.authorizeCalls != 1 {
+		t.Fatalf("authorize calls = %d, want 1", authClient.authorizeCalls)
+	}
+}
+
+func TestOpenAIAudioRemainingProxyRejectsNonMultipartRequests(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		translation bool
+	}{
+		{name: "transcriptions"},
+		{name: "translations", translation: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := openAIAudioRemainingProxyHandlers()
+			handler := h.Transcriptions
+			if tc.translation {
+				handler = h.Translations
+			}
+
+			handlerErr, rec, authClient := openAIAudioRemainingInvokeWithAuth(t, handler, nil)
+			if handlerErr == nil {
+				t.Fatalf("handler error is nil; response status %d: %s", rec.Code, rec.Body.String())
+			}
+			httpErr, ok := handlerErr.(*echo.HTTPError)
+			if !ok {
+				t.Fatalf("handler error type = %T, want *echo.HTTPError", handlerErr)
+			}
+			if httpErr.Code != http.StatusBadRequest {
+				t.Fatalf("HTTP error code = %d, want %d", httpErr.Code, http.StatusBadRequest)
+			}
+			if authClient.authorizeCalls != 1 {
+				t.Fatalf("authorize calls = %d, want 1", authClient.authorizeCalls)
+			}
+		})
+	}
+}
+
+func TestOpenAIAudioRemainingProxyRejectsInvalidMultipartFields(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		translation bool
+	}{
+		{name: "transcription parameters"},
+		{name: "translation parameters", translation: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := openAIAudioRemainingProxyHandlers()
+			handler := h.Transcriptions
+			if tc.translation {
+				handler = h.Translations
+			}
+
+			handlerErr, rec, authClient := openAIAudioRemainingInvokeWithAuth(
+				t,
+				handler,
+				func(ec echo.Context) {
+					ec.SetRequest(openAIAudioRemainingMultipartRequest())
+				},
+			)
+			if handlerErr == nil {
+				t.Fatalf("handler error is nil; response status %d: %s", rec.Code, rec.Body.String())
+			}
+			httpErr, ok := handlerErr.(*echo.HTTPError)
+			if !ok {
+				t.Fatalf("handler error type = %T, want *echo.HTTPError", handlerErr)
+			}
+			if httpErr.Code != http.StatusBadRequest {
+				t.Fatalf("HTTP error code = %d, want %d", httpErr.Code, http.StatusBadRequest)
+			}
+			if authClient.authorizeCalls != 1 {
+				t.Fatalf("authorize calls = %d, want 1", authClient.authorizeCalls)
+			}
+		})
+	}
+}
+
+func TestOpenAIAudioRemainingCaptureRequestBodyRestoresPayload(t *testing.T) {
+	const payload = "audio request body that must be parsed again"
+	req := httptest.NewRequest(http.MethodPost, audioTranscriptionsEndpoint, strings.NewReader(payload))
+
+	first, err := captureRequestBody(req)
+	if err != nil {
+		t.Fatalf("first captureRequestBody returned error: %v", err)
+	}
+	if string(first) != payload {
+		t.Fatalf("first captured body = %q, want %q", string(first), payload)
+	}
+
+	second, err := captureRequestBody(req)
+	if err != nil {
+		t.Fatalf("second captureRequestBody returned error: %v", err)
+	}
+	if string(second) != payload {
+		t.Fatalf("body after capture = %q, want restored payload %q", string(second), payload)
+	}
+}
+
+func TestOpenAIAudioRemainingCleanupMultipartFormRemovesTemporaryFiles(t *testing.T) {
+	const boundary = "openai-audio-remaining-cleanup"
+	body := "--" + boundary + "\r\n" +
+		"Content-Disposition: form-data; name=\"file\"; filename=\"sample.wav\"\r\n" +
+		"Content-Type: application/octet-stream\r\n\r\n" +
+		strings.Repeat("a", 64<<10) + "\r\n" +
+		"--" + boundary + "--\r\n"
+
+	req := httptest.NewRequest(http.MethodPost, audioTranscriptionsEndpoint, strings.NewReader(body))
+	req.Header.Set(echo.HeaderContentType, "multipart/form-data; boundary="+boundary)
+	if err := req.ParseMultipartForm(1024); err != nil {
+		t.Fatalf("ParseMultipartForm returned error: %v", err)
+	}
+	if req.MultipartForm == nil {
+		t.Fatal("multipart form is nil")
+	}
+	t.Cleanup(func() {
+		_ = req.MultipartForm.RemoveAll()
+	})
+
+	files := req.MultipartForm.File["file"]
+	if len(files) != 1 {
+		t.Fatalf("uploaded file count = %d, want 1", len(files))
+	}
+	file, err := files[0].Open()
+	if err != nil {
+		t.Fatalf("opening uploaded file before cleanup: %v", err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatalf("closing uploaded file before cleanup: %v", err)
+	}
+
+	cleanupMultipartForm(req.MultipartForm)
+
+	if file, err := files[0].Open(); err == nil {
+		_ = file.Close()
+		t.Fatal("temporary multipart file remained accessible after cleanup")
+	}
+}

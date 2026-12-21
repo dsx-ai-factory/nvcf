@@ -222,3 +222,137 @@ func TestValidatedPubSubWorkerConfigRequiresSubscription(t *testing.T) {
 		t.Fatal("validatedPubSubWorkerConfig() error = nil, want error")
 	}
 }
+
+// TestNewPublisherRuntimePropagatesTransportValidation covers the NATS and
+// Pub/Sub dispatch arms without performing network I/O: an empty cluster name
+// must fail validation before either runtime attempts to connect.
+func TestNewPublisherRuntimePropagatesTransportValidation(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name      string
+		transport string
+	}{
+		{name: "nats", transport: "nats"},
+		{name: "nats case insensitive", transport: "NATS"},
+		{name: "pubsub", transport: "pubsub"},
+		{name: "pubsub case insensitive", transport: "PUBSUB"},
+	}
+	for _, tc := range tests {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			cfg := config.Default()
+			cfg.RateLimitSync.Transport = tc.transport
+			cfg.RateLimitSync.ClusterName = ""
+
+			runtime, err := NewPublisherRuntime(cfg)
+			if err == nil {
+				t.Fatal("NewPublisherRuntime() error = nil, want validation error")
+			}
+			if runtime != nil {
+				t.Fatalf("NewPublisherRuntime() runtime = %#v, want nil on validation error", runtime)
+			}
+		})
+	}
+}
+
+// TestWorkersRejectMissingClusterBeforeStartup verifies that both worker
+// implementations validate their configuration before using the limiter or
+// opening a client. A nil limiter therefore makes any accidental reordering
+// of startup and validation fail loudly.
+func TestWorkersRejectMissingClusterBeforeStartup(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name      string
+		transport string
+		run       workerRunner
+	}{
+		{name: "nats", transport: "nats", run: runNATSWorker},
+		{name: "pubsub", transport: "pubsub", run: runPubSubWorker},
+	}
+	for _, tc := range tests {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			cfg := config.Default()
+			cfg.RateLimitSync.Transport = tc.transport
+			cfg.RateLimitSync.ClusterName = ""
+
+			err := tc.run(context.Background(), cfg, nil)
+			if err == nil {
+				t.Fatal("worker error = nil, want validation error")
+			}
+			if !strings.Contains(strings.ToLower(err.Error()), "cluster") {
+				t.Fatalf("worker error = %q, want missing cluster diagnostic", err.Error())
+			}
+		})
+	}
+}
+
+// TestValidatedPubSubConfigsRequireCommonFields exercises every common
+// required-field branch through both the publisher and worker entry points.
+func TestValidatedPubSubConfigsRequireCommonFields(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name  string
+		clear func(*config.Config)
+		want  string
+	}{
+		{
+			name: "cluster name",
+			clear: func(cfg *config.Config) {
+				cfg.RateLimitSync.ClusterName = ""
+			},
+			want: "cluster",
+		},
+		{
+			name: "project id",
+			clear: func(cfg *config.Config) {
+				cfg.RateLimitSync.PubSub.ProjectID = ""
+			},
+			want: "project",
+		},
+		{
+			name: "topic",
+			clear: func(cfg *config.Config) {
+				cfg.RateLimitSync.PubSub.Topic = ""
+			},
+			want: "topic",
+		},
+	}
+	for _, tc := range tests {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			cfg := config.Default()
+			cfg.RateLimitSync.Transport = "pubsub"
+			cfg.RateLimitSync.ClusterName = "cluster-a"
+			cfg.RateLimitSync.PubSub.ProjectID = "project-a"
+			cfg.RateLimitSync.PubSub.Topic = "topic-a"
+			cfg.RateLimitSync.PubSub.Subscription = "subscription-a"
+			tc.clear(cfg)
+
+			_, publisherErr := validatedPubSubPublisherConfig(cfg)
+			if publisherErr == nil {
+				t.Fatal("validatedPubSubPublisherConfig() error = nil, want validation error")
+			}
+			if !strings.Contains(strings.ToLower(publisherErr.Error()), tc.want) {
+				t.Fatalf("publisher error = %q, want diagnostic containing %q", publisherErr.Error(), tc.want)
+			}
+
+			_, workerErr := validatedPubSubWorkerConfig(cfg)
+			if workerErr == nil {
+				t.Fatal("validatedPubSubWorkerConfig() error = nil, want validation error")
+			}
+			if !strings.Contains(strings.ToLower(workerErr.Error()), tc.want) {
+				t.Fatalf("worker error = %q, want diagnostic containing %q", workerErr.Error(), tc.want)
+			}
+		})
+	}
+}
