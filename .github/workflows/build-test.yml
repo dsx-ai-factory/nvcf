@@ -194,23 +194,6 @@ jobs:
           make -C deploy/helm/nvca-operator test-render-values
           make -C deploy/stacks/nvcf-compute-plane test-nvca-default-ownership test-collector-images test-nvca-callback-ca
 
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: src/compute-plane-services/nvca/go.mod
-          cache: false
-
-      # These operator tests render the NVCA chart with helm, which the Bazel
-      # test sandbox lacks, so they run here and fail rather than skip.
-      - name: Test NVCA chart RBAC against the operator
-        working-directory: src/compute-plane-services/nvca
-        env:
-          NVCA_REQUIRE_CHART_RENDER: "1"
-        run: >-
-          go test -mod=vendor -count=1
-          -ldflags '-X github.com/NVIDIA/k8s-dra-driver-gpu/internal/info.version=v25.8.0'
-          -run '^(Test_NVCAAgentRBAC_|Test_NamespacedRole_|Test_InstanceRole_)'
-          ./pkg/operator/reconcile/
-
       - name: Test invocation-service chart rendering
         run: |
           for test in deploy/helm/http-invocation/tests/*_test.sh; do
@@ -319,6 +302,24 @@ jobs:
 
       - name: Validate worker callback proxy Envoy configuration
         run: bash deploy/helm/worker-callback-proxy/tests/chart-render/validate-envoy.sh
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: src/compute-plane-services/nvca/go.mod
+          cache: false
+
+      # Set up last, so the steps above keep the runner's Go. These operator
+      # tests render the NVCA chart with helm, which the Bazel test sandbox
+      # lacks, so they run here and fail rather than skip.
+      - name: Test NVCA chart RBAC against the operator
+        working-directory: src/compute-plane-services/nvca
+        env:
+          NVCA_REQUIRE_CHART_RENDER: "1"
+        run: >-
+          go test -mod=vendor -count=1
+          -ldflags '-X github.com/NVIDIA/k8s-dra-driver-gpu/internal/info.version=v25.8.0'
+          -run '^(Test_NVCAAgentRBAC_|Test_NamespacedRole_|Test_InstanceRole_)'
+          ./pkg/operator/reconcile/
 
       - name: Check for uncommitted helm dependency artifacts
         run: |
