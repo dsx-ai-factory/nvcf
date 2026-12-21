@@ -246,10 +246,12 @@ These cases still refuse or wait, as before:
   held (its read or patch failed) is decided again until the release
   lands (`TestDecidedNamespaceRetriesAnEdgeReleaseThatFailed`). Two
   agents that read the placement differently can both take the lead. No
-  decision releases anything while a capture of the namespace under
-  another claim writes its record and is within its timeout
-  (`Capturer.heldByAnotherCapture`, `nsEngine.LiveCapture`;
-  `TestDecisionLeavesTheHoldsOfAnotherLiveCapture`,
+  decision, and no fall back to the edge hold (for example a worker state
+  read that fails), releases anything while a capture of the namespace under
+  another claim writes its record and is within its timeout; the
+  fallback waits instead (`Capturer.heldByAnotherCapture`,
+  `nsEngine.LiveCapture`; `TestDecisionLeavesTheHoldsOfAnotherLiveCapture`,
+  `TestEdgeFallbackLeavesTheHoldsOfAnotherLiveCapture`,
   `TestNSEngineLiveCapture`). Not covered: before either claims the
   record, the second can mark the first's edge as being captured too,
   and, failing to claim, take that mark back to awaiting, so the first

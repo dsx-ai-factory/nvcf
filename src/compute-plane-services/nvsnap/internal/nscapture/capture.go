@@ -432,7 +432,18 @@ func (c *Capturer) decide(ctx context.Context, ns string, nsLabels map[string]st
 	if mode == HoldModeEdge && why != "" {
 		res.HoldDetail = why
 		if anyHeld(pods) {
-			// The fallback: no worker stays held behind an edge hold.
+			// The fallback: no worker stays held behind an edge hold,
+			// unless a capture under another claim runs under those
+			// holds (heldByAnotherCapture), whatever made this attempt
+			// fall back (e.g. a worker state read that failed while the
+			// other capture runs). Waited out.
+			prev := res.Detail
+			res.Detail = why
+			if c.heldByAnotherCapture(ctx, ns, &res) {
+				res.Outcome = CaptureWait
+				return res
+			}
+			res.Detail = prev
 			if err := c.Engine.ReleaseWorkers(context.WithoutCancel(ctx), ns); err != nil {
 				res.Outcome, res.Detail = CaptureWait, "cannot release the worker holds: "+err.Error()
 				return res

@@ -417,3 +417,56 @@ func TestDecisionLeavesTheHoldsOfAnotherLiveCapture(t *testing.T) {
 		t.Fatalf("leader %s: its own decision must clear the holds once (released %v)", res.Outcome, b.eng.releasedWorkers)
 	}
 }
+
+// A second leader whose read of a worker fails mid-capture (the worker is
+// frozen under the dump) falls back to the edge hold; that fallback must
+// not clear the worker holds a capture under another claim runs under,
+// any more than a decision may (heldByAnotherCapture).
+func TestEdgeFallbackLeavesTheHoldsOfAnotherLiveCapture(t *testing.T) {
+	b := newCaptureBed(t, shapes[2], "sr-a")
+	b.now = t0.Add(20 * time.Minute)
+	for i := range b.eng.pods {
+		if p := &b.eng.pods[i]; IsGPUPod(p) {
+			p.Spec.NodeName = "node-b"
+		}
+	}
+	names := heldWorkers(b)
+	ack(b, names, b.now.Add(-4*time.Minute))
+	peer := *b.cap // a second agent that also leads (a successor on the node)
+	b.cap.Node, peer.Node = "node-b", "node-b"
+	hook := &peerDuringCheckpoint{fakeEngine: b.eng}
+	ran := false
+	hook.peer = func(ctx context.Context) {
+		ran = true
+		b.eng.blocks, b.eng.busy = "the record is capturing", true
+		b.eng.liveNS, b.eng.liveClaim = "sr-a", "started-1" // the leader's claim
+		b.eng.workerErr = errors.New("worker state: process frozen")
+		peer.Engine = hook
+		res := peer.Attempt(ctx, "sr-a")
+		if res.HoldMode != HoldModeEdge || res.HoldDetail == "" {
+			t.Errorf("fixture: the peer must reach the edge fallback, got %+v", res)
+		}
+		if len(b.eng.releasedWorkers) != 0 {
+			t.Errorf("peer %s: the edge fallback cleared the worker holds of the capture that runs (%v)", res.Outcome, b.eng.releasedWorkers)
+		}
+		for i := range b.eng.pods {
+			if p := &b.eng.pods[i]; IsGPUPod(p) && p.Annotations[HoldAnnotation] == "" {
+				t.Errorf("worker %s: hold cleared during the checkpoint", p.Name)
+			}
+		}
+		b.eng.liveErr = errors.New("configmaps is forbidden")
+		if res := peer.Attempt(ctx, "sr-a"); res.Outcome != CaptureWait || res.HoldMode != HoldModeEdge || len(b.eng.releasedWorkers) != 0 {
+			t.Errorf("record unreadable: want a wait and no release, got %+v released %v", res, b.eng.releasedWorkers)
+		}
+		b.eng.liveErr, b.eng.workerErr = nil, nil
+		b.eng.blocks, b.eng.busy = "", false
+	}
+	b.cap.Engine = hook
+	res := b.cap.Attempt(context.Background(), "sr-a")
+	if !ran || res.HoldMode != HoldModeWorker {
+		t.Fatalf("fixture: the peer must run during a worker-mode checkpoint: %+v", res)
+	}
+	if len(b.eng.releasedWorkers) != 1 {
+		t.Fatalf("leader %s: its own decision must clear the holds once (released %v)", res.Outcome, b.eng.releasedWorkers)
+	}
+}
