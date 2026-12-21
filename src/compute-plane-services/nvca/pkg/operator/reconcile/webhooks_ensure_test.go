@@ -41,8 +41,10 @@ import (
 )
 
 func newWebhookCertTestCache() (*BackendK8sCache, *nvidiaiov1.NVCFBackend) {
+	clientset := fake.NewSimpleClientset()
+	allowAccessReviews(clientset)
 	bc := &BackendK8sCache{
-		clients: &kubeclients.KubeClients{K8s: fake.NewSimpleClientset()},
+		clients: &kubeclients.KubeClients{K8s: clientset},
 	}
 	nb := &nvidiaiov1.NVCFBackend{
 		ObjectMeta: metav1.ObjectMeta{Name: "test-backend", Namespace: "default"},

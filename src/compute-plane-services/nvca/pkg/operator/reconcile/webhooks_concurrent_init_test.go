@@ -119,8 +119,10 @@ func TestConcurrentColdStartWebhookCertsConverge(t *testing.T) {
 	for run := 0; run < runs; run++ {
 		ctx := newTestContext()
 		_, nb := newWebhookCertTestCache()
+		clientset := fake.NewSimpleClientset()
+		allowAccessReviews(clientset)
 		bc := &BackendK8sCache{clients: &kubeclients.KubeClients{K8s: gatedClientset{
-			Interface: fake.NewSimpleClientset(),
+			Interface: clientset,
 			gate:      newCreateGate(NVCAWebhookTLSCertSecretName, 2),
 		}}}
 		now := time.Now().UTC()

@@ -74,13 +74,12 @@ func (bc *BackendK8sCache) setupMiniServiceRBACConfigmap(ctx context.Context, nb
 
 func (bc *BackendK8sCache) setupMiniServiceValidatingWebhook(ctx context.Context, nb *nvidiaiov1.NVCFBackend,
 	webhookCert WebhookCert) error {
-	// Without the operator's identity, only the agent is exempt; the
-	// operator's upgrade step then waits for the webhook and retries.
+	// Without the operator's identity, only the agent is exempt, so the
+	// agent can still start. The webhook is saved that way and an error is
+	// returned, so the step is not recorded as done and is retried.
 	operatorUser := ""
-	if operator, err := bc.operatorSubject(ctx); err != nil {
-		core.GetLogger(ctx).WithError(err).Warn("Could not look up the operator identity; " +
-			"its nvca-namespaced RoleBindings will go through the Helm chart webhook")
-	} else {
+	operator, identityErr := bc.operatorSubject(ctx)
+	if identityErr == nil {
 		operatorUser = serviceAccountUsernamePrefix + operator.Namespace + ":" + operator.Name
 	}
 	sec := admissionregistrationv1.SideEffectClassNone
@@ -177,7 +176,13 @@ func (bc *BackendK8sCache) setupMiniServiceValidatingWebhook(ctx context.Context
 		},
 	}
 
-	return bc.createOrUpdateValidatingWebhookConfiguration(ctx, vw)
+	if err := bc.createOrUpdateValidatingWebhookConfiguration(ctx, vw); err != nil {
+		return err
+	}
+	if identityErr != nil {
+		return fmt.Errorf("exempting the operator's nvca-namespaced RoleBindings from the Helm chart webhook: %w", identityErr)
+	}
+	return nil
 }
 
 func (bc *BackendK8sCache) getMiniServiceRBACCmData(ctx context.Context, _ *nvidiaiov1.NVCFBackend) (map[string]string, error) {
