@@ -33,7 +33,10 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	fakek8sclient "k8s.io/client-go/kubernetes/fake"
+	corelisters "k8s.io/client-go/listers/core/v1"
 	k8stesting "k8s.io/client-go/testing"
+	"k8s.io/client-go/tools/cache"
+	"k8s.io/client-go/util/workqueue"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/kubeclients"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/util/k8sutil"
@@ -186,4 +189,50 @@ func TestEnsureHelmChartRBACFromConfigMap_BindsAgentFirst(t *testing.T) {
 	require.Error(t, err)
 	_, err = denied.K8s.RbacV1().Roles("test-ns").Get(ctx, helmChartInstanceRoleName, metav1.GetOptions{})
 	assert.True(t, k8serrors.IsNotFound(err), "no Role may be granted before the agent is bound")
+}
+
+// TestNamespaceAccessWorkerDropsGoneNamespaces checks that a failed binding
+// is retried only while the namespace exists and is not being deleted.
+func TestNamespaceAccessWorkerDropsGoneNamespaces(t *testing.T) {
+	now := metav1.Now()
+	for _, tc := range []struct {
+		name      string
+		namespace *corev1.Namespace
+		retried   bool
+	}{
+		{name: "deleted", retried: false},
+		{name: "terminating", namespace: &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "sr-1"},
+			Status: corev1.NamespaceStatus{Phase: corev1.NamespaceTerminating}}, retried: false},
+		{name: "being deleted", namespace: &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "sr-1",
+			DeletionTimestamp: &now, Finalizers: []string{"kubernetes"}}}, retried: false},
+		{name: "active", namespace: &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "sr-1"}}, retried: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(newTestContext())
+			t.Cleanup(cancel)
+			client := fakek8sclient.NewSimpleClientset()
+			client.PrependReactor("create", "rolebindings", func(k8stesting.Action) (bool, runtime.Object, error) {
+				return true, nil, k8serrors.NewForbidden(rbacv1.Resource("rolebindings"), "", assert.AnError)
+			})
+			indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+			if tc.namespace != nil {
+				require.NoError(t, indexer.Add(tc.namespace))
+			}
+			c := &BackendK8sCache{clients: &kubeclients.KubeClients{K8s: client}, systemNamespace: "nvca-system",
+				instanceNamespaceLister: corelisters.NewNamespaceLister(indexer)}
+			wq := workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[string]())
+			t.Cleanup(wq.ShutDown)
+			go c.runNamespaceAccessWorker(ctx, wq)
+
+			wq.Add("sr-1")
+			if tc.retried {
+				require.Eventually(t, func() bool { return wq.NumRequeues("sr-1") > 0 }, 5*time.Second, 10*time.Millisecond)
+				return
+			}
+			require.Eventually(t, func() bool { return wq.Len() == 0 }, 5*time.Second, 10*time.Millisecond)
+			time.Sleep(100 * time.Millisecond)
+			assert.Zero(t, wq.NumRequeues("sr-1"), "a gone namespace must not be retried")
+			assert.Zero(t, wq.Len())
+		})
+	}
 }

@@ -1722,6 +1722,17 @@ func (c *BackendK8sCache) ensureAgentNamespaceAccess(ctx context.Context, namesp
 	return nil
 }
 
+// instanceNamespaceActive reports whether the instance namespace still
+// exists and is not being deleted. A lookup error other than not found
+// counts as active, so the binding is retried.
+func (c *BackendK8sCache) instanceNamespaceActive(name string) bool {
+	ns, err := c.instanceNamespaceLister.Get(name)
+	if k8serrors.IsNotFound(err) {
+		return false
+	}
+	return err != nil || (ns.Status.Phase != corev1.NamespaceTerminating && ns.DeletionTimestamp == nil)
+}
+
 func (c *BackendK8sCache) runNamespaceAccessWorker(ctx context.Context, wq workqueue.TypedRateLimitingInterface[string]) {
 	log := core.GetLogger(ctx)
 	for {
@@ -1729,10 +1740,12 @@ func (c *BackendK8sCache) runNamespaceAccessWorker(ctx context.Context, wq workq
 		if shutdown {
 			return
 		}
-		if err := c.ensureAgentNamespaceAccess(ctx, namespace); err != nil {
+		if err := c.ensureAgentNamespaceAccess(ctx, namespace); err != nil && c.instanceNamespaceActive(namespace) {
 			log.WithError(err).WithField("namespace", namespace).Warn("Failed to grant agent access to instance namespace, will retry")
 			wq.AddRateLimited(namespace)
 		} else {
+			// Bound, or the namespace is gone or being deleted, where no
+			// binding can be created and none is needed.
 			wq.Forget(namespace)
 		}
 		wq.Done(namespace)
