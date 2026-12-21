@@ -27,56 +27,85 @@ import (
 
 	"github.com/stretchr/testify/require"
 	rbacv1 "k8s.io/api/rbac/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/yaml"
-
-	nvidiaiov1 "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/apis/nvcf/v1"
-	nvcaoptypes "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/operator/types"
 )
 
 // chartPath is the operator chart this test renders. It is the single
 // published chart; there is no second copy to keep in step.
 const chartPath = "../../../../../../deploy/helm/nvca-operator/nvca-operator"
 
-// Test_NVCAAgentRBAC_OperatorCanDelegate asserts the operator holds every
-// permission it grants to the agent.
+// Test_NVCAAgentRBAC_OperatorCanDelegate asserts the operator may bind the
+// agent to every role the chart ships for it.
 //
-// Kubernetes RBAC escalation prevention refuses a role that grants permissions
-// the granting account does not itself hold. The operator builds the agent
-// ClusterRole on every reconcile, so a rule added there without a matching
-// rule in the chart-managed operator role breaks installation outright:
-//
-//	clusterroles "nvca" is forbidden: user "system:serviceaccount:
-//	nvca-operator:nvca-operator" is attempting to grant RBAC permissions not
-//	currently held: {APIGroups:["nvsnap.nvcf.nvidia.io"], ...}
-//
-// That check runs on the delegation itself, before any feature flag is read,
-// so gating the *behaviour* behind a default-off flag does not prevent it --
-// which is exactly how the NvSnapFunctionState rule shipped broken.
-//
-// This asserts the general invariant rather than the one rule, so the next
-// resource added to the agent role is caught here instead of on a customer's
-// clean install.
+// Kubernetes RBAC escalation prevention refuses a binding to a role whose
+// permissions the caller does not hold, unless the caller has bind on that
+// role. The operator sets the subjects of the agent's ClusterRoleBindings and
+// creates the agent's RoleBindings to the read roles, so a rule added to an
+// agent role without a matching operator rule fails on a customer's clean
+// install, before any feature flag is read.
 func Test_NVCAAgentRBAC_OperatorCanDelegate(t *testing.T) {
-	agentRules := agentClusterRoleRules(t)
 	operatorRules := renderOperatorClusterRoleRules(t)
+	agentRoles := renderChartClusterRoles(t, "templates/agent-rbac.yaml")
+	require.Len(t, agentRoles, 7, "agent ClusterRoles in templates/agent-rbac.yaml")
 
 	var missing []string
-	for _, want := range agentRules {
-		for _, group := range want.APIGroups {
-			for _, resource := range want.Resources {
-				if !granted(operatorRules, group, resource) {
-					missing = append(missing,
-						fmt.Sprintf("apiGroup=%q resource=%q", group, resource))
+	for _, cr := range agentRoles {
+		if covers(operatorRules, rbacv1.GroupName, "clusterroles", "bind", cr.Name) {
+			continue
+		}
+		for _, m := range uncovered(cr.Rules, operatorRules) {
+			missing = append(missing, cr.Name+": "+m)
+		}
+	}
+	require.Emptyf(t, missing,
+		"the operator ClusterRole in %s must hold, or have bind on, every agent role.\nmissing: %s",
+		chartPath, strings.Join(missing, "\n         "))
+}
+
+// Test_AgentClusterRoles_NoClusterWideSecretsOrImpersonation is the
+// invariant the namespaced design exists for. It fails if a ClusterRole the
+// agent is bound to cluster-wide ever again grants Secrets, ConfigMaps,
+// impersonation, escalation, a bind other than nvca-namespaced, or a write on
+// a namespaced type that can run code or change access.
+func Test_AgentClusterRoles_NoClusterWideSecretsOrImpersonation(t *testing.T) {
+	roles := renderChartClusterRoles(t, "templates/agent-rbac.yaml")
+	require.NotEmpty(t, roles)
+	writeVerbs := []string{"create", "update", "patch", "delete", "deletecollection", "*"}
+	namespacedWorkloads := map[string][]string{
+		"":                          {"pods", "pods/exec", "pods/attach", "serviceaccounts", "serviceaccounts/token", "services"},
+		"apps":                      {"deployments", "replicasets", "statefulsets", "daemonsets"},
+		"batch":                     {"jobs", "cronjobs"},
+		"rbac.authorization.k8s.io": {"roles"},
+		"networking.k8s.io":         {"networkpolicies"},
+	}
+	for _, cr := range roles {
+		// The read roles are only ever bound per namespace, by RoleBindings.
+		if strings.HasSuffix(cr.Name, "-agent-read") || strings.HasSuffix(cr.Name, "-agent-mirror-read") {
+			continue
+		}
+		for _, r := range cr.Rules {
+			for _, g := range r.APIGroups {
+				for _, res := range r.Resources {
+					if g == "" && (res == "secrets" || res == "configmaps" || res == "*") {
+						t.Errorf("%s grants %v on %q cluster-wide", cr.Name, r.Verbs, res)
+					}
+					if contains(r.Verbs, "impersonate") || contains(r.Verbs, "escalate") || contains(r.Verbs, "*") {
+						t.Errorf("%s grants %v on %s/%s", cr.Name, r.Verbs, g, res)
+					}
+					if contains(r.Verbs, "bind") && (len(r.ResourceNames) != 1 || r.ResourceNames[0] != "nvca-namespaced") {
+						t.Errorf("%s grants bind on %s/%s names %v", cr.Name, g, res, r.ResourceNames)
+					}
+					if contains(namespacedWorkloads[g], res) {
+						for _, v := range writeVerbs {
+							if contains(r.Verbs, v) {
+								t.Errorf("%s grants %q on %s/%s cluster-wide", cr.Name, v, g, res)
+							}
+						}
+					}
 				}
 			}
 		}
 	}
-	require.Emptyf(t, missing,
-		"the operator ClusterRole in %s must grant every permission the agent "+
-			"ClusterRole delegates, or a clean install fails RBAC escalation "+
-			"prevention.\nmissing: %s",
-		chartPath, strings.Join(missing, "\n         "))
 }
 
 // granted reports whether the operator's rules cover this group/resource.
@@ -100,39 +129,6 @@ func contains(hay []string, needle string) bool {
 		}
 	}
 	return false
-}
-
-// agentClusterRoleRules drives the real reconcile path and reads back the
-// ClusterRole it created, so the test always sees what production emits rather
-// than a copy that can drift.
-func agentClusterRoleRules(t *testing.T) []rbacv1.PolicyRule {
-	t.Helper()
-	ctx := newTestContext()
-	clients := mockKubeClientsForIntegrationTests()
-	bc := &BackendK8sCache{clients: clients, generateImagePullSecret: true}
-	nb := &nvidiaiov1.NVCFBackend{
-		Spec: nvidiaiov1.NVCFBackendSpec{
-			NVCFBackendSpecT: nvidiaiov1.NVCFBackendSpecT{
-				AccountConfig: nvidiaiov1.AccountConfig{NCAID: "1234-5678"},
-				ClusterConfig: nvidiaiov1.ClusterConfig{
-					ClusterName:      "my-cluster",
-					ClusterGroupName: "my-cluster-group",
-					ClusterID:        "1234-45678",
-					ClusterGroupID:   "1234-5678",
-					CloudProvider:    "GCP",
-					Region:           "us-west-1",
-					LogLevel:         "info",
-				},
-			},
-		},
-	}
-	require.NoError(t, bc.setupNVCARBAC(ctx, nb))
-
-	cr, err := clients.K8s.RbacV1().ClusterRoles().
-		Get(ctx, nvcaoptypes.NVCAModuleName, metav1.GetOptions{})
-	require.NoError(t, err)
-	require.NotEmpty(t, cr.Rules, "agent ClusterRole has no rules")
-	return cr.Rules
 }
 
 // renderOperatorClusterRoleRules renders the chart and returns the rules of
@@ -216,10 +212,10 @@ func Test_NamespacedRole_CoversInstanceRole(t *testing.T) {
 		strings.Join(missing, "\n         "))
 }
 
-// Test_NamespacedRole_WithinAgentRole asserts the agent already holds every
-// permission in nvca-namespaced through its cluster-wide role. The agent binds
-// nvca-namespaced in its own namespaces without bind permission, which RBAC
-// escalation prevention allows only in that case.
+// Test_NamespacedRole_WithinAgentRole asserts nvca-namespaced grants, inside
+// one namespace, nothing the agent's earlier cluster-wide role did not grant
+// everywhere. During an upgrade the agent binds it without bind permission,
+// which RBAC escalation prevention allows only in that case.
 func Test_NamespacedRole_WithinAgentRole(t *testing.T) {
 	var namespaced []rbacv1.PolicyRule
 	for _, cr := range renderChartClusterRoles(t, "templates/namespaced-rbac.yaml") {
@@ -229,9 +225,9 @@ func Test_NamespacedRole_WithinAgentRole(t *testing.T) {
 	}
 	require.NotEmpty(t, namespaced, "nvca-namespaced not rendered from chart")
 
-	missing := uncovered(namespaced, agentClusterRoleRules(t))
+	missing := uncovered(namespaced, mainAgentRules(k8sBackend(), nil))
 	require.Emptyf(t, missing,
-		"the agent ClusterRole must hold every permission in nvca-namespaced.\nmissing: %s",
+		"nvca-namespaced must grant nothing the agent's earlier cluster-wide role did not.\nmissing: %s",
 		strings.Join(missing, "\n         "))
 }
 

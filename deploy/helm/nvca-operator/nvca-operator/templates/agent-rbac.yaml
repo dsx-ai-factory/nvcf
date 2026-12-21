@@ -22,11 +22,11 @@ bindings whose role the NVCFBackend needs, and clears the others. The roleRef
 of a binding cannot change, so the operator can only choose who holds these
 roles.
 
-None of these roles grants Secrets, ConfigMaps, impersonation, namespace
-writes, or writes to namespaced workloads. The agent gets those from
-nvca-namespaced, bound one RoleBinding per namespace NVCA owns. Until the
-agent ClusterRole the operator creates at run time is removed, it still holds
-them cluster-wide as well.
+None of these roles grants Secrets, ConfigMaps, impersonation, or writes to
+namespaced workloads. The agent gets those from nvca-namespaced, bound one
+RoleBinding per namespace NVCA owns. Only the provisioning role writes
+namespaces and RoleBindings, and the operator binds it only while the
+namespace guard is in place.
 */}}
 {{- $fullname := include "nvcaop.fullname" . }}
 {{- $read := list "get" "list" "watch" }}
@@ -173,7 +173,28 @@ rules:
 - apiGroups: ["apps"]
   resources: ["daemonsets"]
   verbs: {{ $read | toJson }}
-{{- range list "" "node-labels" "k8s" "nvlink" }}
+---
+# Bound for the Kubernetes backend only while the namespace guard is in
+# place: create function namespaces and bind nvca-namespaced in them.
+# Kubernetes RBAC cannot limit these to particular namespaces; the guard does.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "nvcaop.agentRoleName" (list . "provisioning") }}
+  labels:
+    {{- include "nvcaop.labels" . | nindent 4 }}
+rules:
+- apiGroups: [""]
+  resources: ["namespaces"]
+  verbs: ["create", "update", "patch", "delete"]
+- apiGroups: ["rbac.authorization.k8s.io"]
+  resources: ["rolebindings"]
+  verbs: ["create"]
+- apiGroups: ["rbac.authorization.k8s.io"]
+  resources: ["clusterroles"]
+  resourceNames: [{{ include "nvcaop.namespacedRoleName" . | quote }}]
+  verbs: ["bind"]
+{{- range list "" "node-labels" "k8s" "nvlink" "provisioning" }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

@@ -152,6 +152,7 @@ go_test(
         "miniservice_restrictions_test.go",
         "namespace_access_helpers_test.go",
         "namespace_access_test.go",
+        "namespace_guard_test.go",
         "namespace_helpers_test.go",
         "nvca_config_mapper_test.go",
         "nvcaagent_rbac_delegation_test.go",

@@ -1086,6 +1086,20 @@ func (r *Reconciler) doUpdateWorkload(ctx context.Context,
 	return reconcile.Result{}, nil
 }
 
+// instanceNamespaceDone reports whether the instance namespace is gone or
+// being deleted.
+func (r *Reconciler) instanceNamespaceDone(ctx context.Context, namespace string) (bool, error) {
+	ns := &corev1.Namespace{}
+	err := r.Client.Get(ctx, client.ObjectKey{Name: namespace}, ns)
+	if apierrors.IsNotFound(err) {
+		return true, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("get miniservice namespace %s: %w", namespace, err)
+	}
+	return ns.DeletionTimestamp != nil, nil
+}
+
 func (r *Reconciler) ensureNamespaceAccess(ctx context.Context, namespace string) error {
 	if r.namespaceAccess == nil {
 		return nil
@@ -1419,9 +1433,22 @@ func (r *Reconciler) doCleanup(ctx context.Context, //nolint:gocyclo
 		taskPodsToDelete, forceDeleteTaskPods = getTaskPodsToDelete(ms, podList)
 	}
 
-	// List objects for deletion and delete before the namespace.
+	// List objects for deletion and delete before the namespace. Once the
+	// namespace is terminating or gone, Kubernetes removes what is left in it,
+	// and the agent's RoleBinding there may already be deleted, so reads in it
+	// are denied rather than empty. Skip straight to the namespace cleanup.
 	var objs []client.Object
-	if objsData, isRendered, err := r.getRenderedData(ctx, ms); err != nil || !isRendered {
+	nsDone, err := r.instanceNamespaceDone(ctx, ms.Spec.Namespace)
+	if err != nil {
+		if k8sutil.IsTransientK8sError(err) {
+			log.V(1).Info("Transient error reading the miniservice namespace, will retry", "error", err)
+			return reconcile.Result{Requeue: true}, nil
+		}
+		return reconcile.Result{}, err
+	}
+	if nsDone {
+		log.V(1).Info("Namespace is terminating or gone, skipping object cleanup in it")
+	} else if objsData, isRendered, err := r.getRenderedData(ctx, ms); err != nil || !isRendered {
 		if err != nil {
 			log.V(1).Error(err, "Failed to get rendered object data, falling back on list in cleanup")
 		} else {

@@ -173,6 +173,26 @@ rules:
     verbs: ["get", "list", "watch"]
 ---
 # Source: helm-nvca-operator/templates/agent-rbac.yaml
+# Bound for the Kubernetes backend only while the namespace guard is in
+# place: create function namespaces and bind nvca-namespaced in them.
+# Kubernetes RBAC cannot limit these to particular namespaces; the guard does.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: nvca-operator-helm-nvca-operator-agent-provisioning
+rules:
+  - apiGroups: [""]
+    resources: ["namespaces"]
+    verbs: ["create", "update", "patch", "delete"]
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["rolebindings"]
+    verbs: ["create"]
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["clusterroles"]
+    resourceNames: ["nvca-namespaced"]
+    verbs: ["bind"]
+---
+# Source: helm-nvca-operator/templates/agent-rbac.yaml
 # Read access the operator grants the agent, one RoleBinding per namespace:
 # the operator namespace, for the cluster validator's ConfigMaps and the
 # Secrets the agent mirrors by default.
@@ -337,6 +357,12 @@ rules:
     resources: ["clusterroles"]
     resourceNames: ["nvca-namespaced"]
     verbs: ["bind"]
+  # The operator binds the agent's provisioning role only while the namespace
+  # guard is in place, so it reads the guard, and nothing else of its kind.
+  - apiGroups: ["admissionregistration.k8s.io"]
+    resources: ["validatingadmissionpolicies", "validatingadmissionpolicybindings"]
+    resourceNames: ["nvca-operator-helm-nvca-operator-namespace-guard"]
+    verbs: ["get"]
   - apiGroups: ["nvca.nvcf.nvidia.io"]
     resources: ["icmsrequests"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
@@ -442,6 +468,16 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
   name: nvca-operator-helm-nvca-operator-agent-nvlink
+---
+# Source: helm-nvca-operator/templates/agent-rbac.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: nvca-operator-helm-nvca-operator-agent-provisioning
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: nvca-operator-helm-nvca-operator-agent-provisioning
 ---
 # Source: helm-nvca-operator/templates/rbac_allowed_extra_types.yaml
 apiVersion: rbac.authorization.k8s.io/v1

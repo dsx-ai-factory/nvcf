@@ -29,7 +29,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -56,7 +55,6 @@ const (
 	operatorSA   = "nvca-operator-helm-nvca-operator"
 	guardName    = "nvca-operator-helm-nvca-operator-namespace-guard"
 	namespaced   = "nvca-namespaced"
-	legacyRole   = "nvca"
 	agentRole    = "nvca-operator-helm-nvca-operator-agent"
 	witKey       = "nvca.nvcf.nvidia.io/workload-instance-type"
 	instanceSA   = "miniservice-instance-permissions"
@@ -84,8 +82,7 @@ func testdata(t *testing.T, name string) string {
 }
 
 // boundary is a started API server with the chart RBAC, the agent bound to
-// the cluster-wide ClusterRole the operator creates for it, and the namespace
-// guard installed and enforcing.
+// its ClusterRoles, and the namespace guard installed and enforcing.
 type boundary struct {
 	t     *testing.T
 	ctx   context.Context
@@ -117,22 +114,10 @@ func newBoundary(t *testing.T) *boundary {
 		render = testdata(t, "chart-rbac.yaml")
 	}
 	b.apply(render)
-	// The operator of this release creates the agent's ClusterRole at run
-	// time, for a Kubernetes backend with dynamic GPU discovery, and binds it
-	// cluster-wide. The guard must hold while the agent holds all of it.
-	_, err = b.admin.RbacV1().ClusterRoles().Create(ctx, &rbacv1.ClusterRole{
-		ObjectMeta: metav1.ObjectMeta{Name: legacyRole}, Rules: legacyAgentRules(),
-	}, metav1.CreateOptions{})
-	b.must(err)
-	_, err = b.admin.RbacV1().ClusterRoleBindings().Create(ctx, &rbacv1.ClusterRoleBinding{
-		ObjectMeta: metav1.ObjectMeta{Name: legacyRole},
-		RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: legacyRole},
-		Subjects:   []rbacv1.Subject{agentSubject()},
-	}, metav1.CreateOptions{})
-	b.must(err)
-	// The operator also binds the agent to the chart's agent ClusterRoles,
-	// which grant nothing beyond that role.
-	for _, suffix := range []string{"", "-node-labels", "-k8s"} {
+	// The operator binds the agent to its chart ClusterRoles for a
+	// Kubernetes backend with dynamic GPU discovery, as setAgentRoleBindings
+	// does, with the namespace guard in place.
+	for _, suffix := range []string{"", "-node-labels", "-k8s", "-provisioning"} {
 		crb, err := b.admin.RbacV1().ClusterRoleBindings().Get(ctx, agentRole+suffix, metav1.GetOptions{})
 		b.must(err)
 		crb.Subjects = []rbacv1.Subject{agentSubject()}
@@ -141,36 +126,6 @@ func newBoundary(t *testing.T) *boundary {
 	}
 	b.waitForGuard()
 	return b
-}
-
-// legacyAgentRules are the rules the operator grants the agent cluster-wide
-// for a Kubernetes backend with dynamic GPU discovery (setupNVCARBAC).
-func legacyAgentRules() []rbacv1.PolicyRule {
-	read := []string{"get", "list", "watch"}
-	crud := []string{"get", "list", "watch", "create", "update", "delete", "patch"}
-	crudCollection := append(slices.Clone(crud), "deletecollection")
-	return []rbacv1.PolicyRule{
-		{APIGroups: []string{""}, Resources: []string{"secrets", "configmaps"}, Verbs: crud},
-		{APIGroups: []string{""}, Resources: []string{"persistentvolumes"}, Verbs: crudCollection},
-		{APIGroups: []string{"nvca.nvcf.nvidia.io"}, Resources: []string{"icmsrequests"}, Verbs: crud},
-		{APIGroups: []string{"nvca.nvcf.nvidia.io"}, Resources: []string{"icmsrequests/status"}, Verbs: []string{"get", "update", "patch"}},
-		{APIGroups: []string{"nvca.nvcf.nvidia.io"}, Resources: []string{"modelcachebindings", "modelcachebindings/status",
-			"storagerequests", "storagerequests/status"}, Verbs: crud},
-		{APIGroups: []string{"storage.k8s.io"}, Resources: []string{"storageclasses", "volumeattachments"}, Verbs: crudCollection},
-		{APIGroups: []string{"storage.k8s.io"}, Resources: []string{"csidrivers"}, Verbs: read},
-		{APIGroups: []string{"nvsnap.nvcf.nvidia.io"}, Resources: []string{"nvsnapfunctionstates", "nvsnapfunctionstates/status"}, Verbs: crud},
-		{APIGroups: []string{""}, Resources: []string{"nodes"}, Verbs: []string{"get", "list", "watch", "update", "patch"}},
-		{APIGroups: []string{""}, Resources: []string{"serviceaccounts", "namespaces", "pods", "pods/log", "pods/status",
-			"events", "services", "persistentvolumes", "persistentvolumes/status", "persistentvolumeclaims",
-			"persistentvolumeclaims/status", "resourcequotas"}, Verbs: crud},
-		{APIGroups: []string{""}, Resources: []string{"serviceaccounts"}, Verbs: []string{"impersonate"}},
-		{APIGroups: []string{"batch"}, Resources: []string{"jobs", "cronjobs"}, Verbs: crud},
-		{APIGroups: []string{"apps"}, Resources: []string{"replicasets", "deployments", "statefulsets"}, Verbs: crud},
-		{APIGroups: []string{"networking.k8s.io"}, Resources: []string{"networkpolicies"}, Verbs: crudCollection},
-		{APIGroups: []string{rbacv1.GroupName}, Resources: []string{"roles", "rolebindings"}, Verbs: crud},
-		{APIGroups: []string{"coordination.k8s.io"}, Resources: []string{"leases"}, Verbs: crud},
-		{APIGroups: []string{"nvca.nvcf.nvidia.io"}, Resources: []string{"miniservices", "miniservices/status"}, Verbs: crud},
-	}
 }
 
 // systemLabels are the labels the operator puts on the agent's system
@@ -240,6 +195,25 @@ func (b *boundary) create(obj runtime.Object) error {
 
 // waitForGuard polls until the guard rejects a namespace the agent may not
 // create. A policy that never takes effect fails the test.
+// waitForGuardGone waits until admission stops applying a removed guard:
+// policy bindings are refreshed asynchronously, so a request the guard denies
+// but RBAC allows must succeed before a later denial can be credited to RBAC.
+func (b *boundary) waitForGuardGone() {
+	b.t.Helper()
+	agent := b.as(agentUser())
+	deadline := time.Now().Add(time.Minute)
+	var last error
+	for time.Now().Before(deadline) {
+		_, last = agent.CoreV1().Namespaces().Create(b.ctx,
+			&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "guard-removal-probe"}}, dryRun())
+		if last == nil {
+			return
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	b.t.Fatalf("the removed namespace guard still applies; last result: %v", last)
+}
+
 func (b *boundary) waitForGuard() {
 	b.t.Helper()
 	agent := b.as(agentUser())

@@ -23,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	authorizationv1 "k8s.io/api/authorization/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
@@ -37,11 +38,9 @@ var deleteDryRun = metav1.DeleteOptions{DryRun: []string{metav1.DryRunAll}}
 var updateDryRun = metav1.UpdateOptions{DryRun: []string{metav1.DryRunAll}}
 
 // TestNamespaceBoundary covers namespaces, RoleBindings, and the ownership
-// predicate for the agent, the operator, and an instance account, while the
-// agent and operator still hold the cluster-wide roles of this release. Every
-// denial must come from the guard, since RBAC alone allows it. Subtests share
-// one API server and run in order: later cases use the function namespace
-// earlier ones create.
+// predicate for the agent, the operator, and an instance account. Subtests
+// share one API server and run in order: later cases use the function
+// namespace earlier ones create.
 func TestNamespaceBoundary(t *testing.T) {
 	b := newBoundary(t)
 	ctx := b.ctx
@@ -57,8 +56,28 @@ func TestNamespaceBoundary(t *testing.T) {
 			t.Fatalf("operator binding nvca-namespaced in %s: %v", ns, err)
 		}
 	}
+	// It grants the agent its access in the operator namespace, as
+	// ensureAgentReadAccess does.
+	for _, rb := range []*rbacv1.RoleBinding{
+		clusterRoleBinding(operatorNS, agentRole+"-read", "ClusterRole", agentSubject()),
+		clusterRoleBinding(operatorNS, agentRole+"-validator-reset", "Role", agentSubject()),
+	} {
+		if _, err := operator.RbacV1().RoleBindings(operatorNS).Create(ctx, rb, metav1.CreateOptions{}); err != nil {
+			t.Fatalf("operator granting the agent %s: %v", rb.Name, err)
+		}
+	}
 
 	t.Run("agent", func(t *testing.T) {
+		t.Run("marks its own pod with its RBAC model", func(t *testing.T) {
+			_, err := b.admin.CoreV1().Pods(systemNS).Create(ctx, pod("nvca-self"), metav1.CreateOptions{})
+			allowed(t, err)
+			patch := []byte(`{"metadata":{"annotations":{"nvca.nvcf.nvidia.io/agent-rbac-model":"namespaced"}}}`)
+			waitFor(t, func() error {
+				_, err := agent.CoreV1().Pods(systemNS).Patch(ctx, "nvca-self", types.MergePatchType, patch,
+					metav1.PatchOptions{DryRun: []string{metav1.DryRunAll}})
+				return err
+			})
+		})
 		t.Run("creates a function namespace", func(t *testing.T) {
 			_, err := agent.CoreV1().Namespaces().Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
 				Name: fn, Labels: map[string]string{witKey: "miniservice"}}}, metav1.CreateOptions{})
@@ -72,14 +91,19 @@ func TestNamespaceBoundary(t *testing.T) {
 		})
 		t.Run("binds itself in its namespaces", func(t *testing.T) {
 			for _, ns := range []string{fn, modelCacheNS} {
-				_, err := agent.RbacV1().RoleBindings(ns).Create(ctx, namespacedBinding(ns, agentSubject()), dryRun())
-				allowed(t, err)
+				waitFor(t, func() error {
+					_, err := agent.RbacV1().RoleBindings(ns).Create(ctx, namespacedBinding(ns, agentSubject()),
+						metav1.CreateOptions{})
+					return err
+				})
 			}
 		})
 		t.Run("writes in a namespace it owns", func(t *testing.T) {
-			_, err := agent.CoreV1().Secrets(fn).Create(ctx, secret("registry"), dryRun())
-			allowed(t, err)
-			_, err = agent.CoreV1().Pods(fn).Create(ctx, pod("p"), dryRun())
+			waitFor(t, func() error {
+				_, err := agent.CoreV1().Secrets(fn).Create(ctx, secret("registry"), dryRun())
+				return err
+			})
+			_, err := agent.CoreV1().Pods(fn).Create(ctx, pod("p"), dryRun())
 			allowed(t, err)
 		})
 		t.Run("may not create an unlabelled namespace", func(t *testing.T) {
@@ -97,8 +121,10 @@ func TestNamespaceBoundary(t *testing.T) {
 			deniedByGuard(t, patchLabels(b, agent, "kube-system", systemLabels()))
 		})
 		t.Run("writes in its system namespace", func(t *testing.T) {
-			_, err := agent.CoreV1().Secrets(systemNS).Create(ctx, secret("agent"), dryRun())
-			allowed(t, err)
+			waitFor(t, func() error {
+				_, err := agent.CoreV1().Secrets(systemNS).Create(ctx, secret("agent"), dryRun())
+				return err
+			})
 		})
 		t.Run("labels its function namespace", func(t *testing.T) {
 			allowed(t, patchLabels(b, agent, fn, map[string]string{"nvca.nvcf.nvidia.io/request": "r1"}))
@@ -171,22 +197,30 @@ func TestNamespaceBoundary(t *testing.T) {
 			_, err := b.admin.CoreV1().ConfigMaps(operatorNS).Create(ctx, &corev1.ConfigMap{
 				ObjectMeta: metav1.ObjectMeta{Name: "cluster-validator-metrics-reset"}}, metav1.CreateOptions{})
 			allowed(t, err)
-			allowed(t, agent.CoreV1().ConfigMaps(operatorNS).Delete(ctx, "cluster-validator-metrics-reset", deleteDryRun))
+			waitFor(t, func() error {
+				return agent.CoreV1().ConfigMaps(operatorNS).Delete(ctx, "cluster-validator-metrics-reset", deleteDryRun)
+			})
+		})
+		t.Run("reads Secrets in the operator namespace", func(t *testing.T) {
+			waitFor(t, func() error {
+				_, err := agent.CoreV1().Secrets(operatorNS).List(ctx, metav1.ListOptions{})
+				return err
+			})
 		})
 		t.Run("may not write anything else in the operator namespace", func(t *testing.T) {
 			_, err := agent.CoreV1().ConfigMaps(operatorNS).Create(ctx, &corev1.ConfigMap{
 				ObjectMeta: metav1.ObjectMeta{Name: "x"}}, dryRun())
-			deniedByGuard(t, err)
+			denied(t, err)
 		})
 		t.Run("may not write in an unowned namespace", func(t *testing.T) {
 			_, err := agent.CoreV1().Secrets("kube-system").Create(ctx, secret("x"), dryRun())
-			deniedByGuard(t, err)
+			denied(t, err)
 			_, err = agent.CoreV1().Pods("kube-system").Create(ctx, pod("p"), dryRun())
-			deniedByGuard(t, err)
+			denied(t, err)
 		})
-		t.Run("reads everywhere its role allows", func(t *testing.T) {
+		t.Run("may not read Secrets in an unowned namespace", func(t *testing.T) {
 			_, err := agent.CoreV1().Secrets("kube-system").List(ctx, metav1.ListOptions{})
-			allowed(t, err)
+			denied(t, err)
 		})
 	})
 
@@ -229,14 +263,7 @@ func TestNamespaceBoundary(t *testing.T) {
 		t.Run("may not mark a namespace Kubernetes reserves", func(t *testing.T) {
 			deniedByGuard(t, patchLabels(b, operator, "kube-system", systemLabels()))
 		})
-		t.Run("grants the agent read access in its namespace", func(t *testing.T) {
-			for _, rb := range []*rbacv1.RoleBinding{
-				clusterRoleBinding(operatorNS, agentRole+"-read", "ClusterRole", agentSubject()),
-				clusterRoleBinding(operatorNS, agentRole+"-validator-reset", "Role", agentSubject()),
-			} {
-				_, err := operator.RbacV1().RoleBindings(operatorNS).Create(ctx, rb, metav1.CreateOptions{})
-				allowed(t, err)
-			}
+		t.Run("updates the agent's read access in its namespace", func(t *testing.T) {
 			rb, err := b.admin.RbacV1().RoleBindings(operatorNS).Get(ctx, agentRole+"-read", metav1.GetOptions{})
 			allowed(t, err)
 			_, err = operator.RbacV1().RoleBindings(operatorNS).Update(ctx, rb, updateDryRun)
@@ -311,15 +338,17 @@ func TestNamespaceBoundary(t *testing.T) {
 				ObjectMeta: metav1.ObjectMeta{Name: "custom"}}, dryRun())
 			deniedByGuard(t, err)
 		})
-		t.Run("keeps managing the agent ClusterRole of this release", func(t *testing.T) {
-			cr, err := b.admin.RbacV1().ClusterRoles().Get(ctx, legacyRole, metav1.GetOptions{})
+		t.Run("deletes the agent role and binding of an earlier release", func(t *testing.T) {
+			_, err := b.admin.RbacV1().ClusterRoles().Create(ctx,
+				&rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: "nvca"}}, metav1.CreateOptions{})
 			allowed(t, err)
-			_, err = operator.RbacV1().ClusterRoles().Update(ctx, cr, updateDryRun)
+			_, err = b.admin.RbacV1().ClusterRoleBindings().Create(ctx, &rbacv1.ClusterRoleBinding{
+				ObjectMeta: metav1.ObjectMeta{Name: "nvca"},
+				RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: "nvca"},
+			}, metav1.CreateOptions{})
 			allowed(t, err)
-			crb, err := b.admin.RbacV1().ClusterRoleBindings().Get(ctx, legacyRole, metav1.GetOptions{})
-			allowed(t, err)
-			_, err = operator.RbacV1().ClusterRoleBindings().Update(ctx, crb, updateDryRun)
-			allowed(t, err)
+			allowed(t, operator.RbacV1().ClusterRoleBindings().Delete(ctx, "nvca", deleteDryRun))
+			allowed(t, operator.RbacV1().ClusterRoles().Delete(ctx, "nvca", deleteDryRun))
 		})
 		t.Run("deletes NVCA namespaces on uninstall", func(t *testing.T) {
 			allowed(t, operator.CoreV1().Namespaces().Delete(ctx, systemNS, deleteDryRun))
@@ -333,6 +362,13 @@ func TestNamespaceBoundary(t *testing.T) {
 		})
 		t.Run("may not delete another namespace", func(t *testing.T) {
 			deniedByGuard(t, operator.CoreV1().Namespaces().Delete(ctx, "precreated", deleteDryRun))
+		})
+		t.Run("may not write cluster RBAC as the agent", func(t *testing.T) {
+			crb, err := b.admin.RbacV1().ClusterRoleBindings().Get(ctx, agentRole+"-nvlink", metav1.GetOptions{})
+			allowed(t, err)
+			crb.Subjects = []rbacv1.Subject{agentSubject()}
+			_, err = agent.RbacV1().ClusterRoleBindings().Update(ctx, crb, updateDryRun)
+			denied(t, err)
 		})
 		t.Run("may not write admission policies", func(t *testing.T) {
 			denied(t, operator.AdmissionregistrationV1().ValidatingAdmissionPolicies().Delete(ctx, guardName, deleteDryRun))
@@ -416,4 +452,15 @@ func patchLabelsLive(b *boundary, c kubernetes.Interface, ns string, labels map[
 	}
 	_, err = c.CoreV1().Namespaces().Patch(b.ctx, ns, types.MergePatchType, body, metav1.PatchOptions{})
 	return err
+}
+
+// impersonateReview asks whether the agent may impersonate a ServiceAccount.
+func impersonateReview(ns, name string) *authorizationv1.SubjectAccessReview {
+	return &authorizationv1.SubjectAccessReview{Spec: authorizationv1.SubjectAccessReviewSpec{
+		User:   agentUser(),
+		Groups: []string{"system:serviceaccounts", "system:serviceaccounts:" + systemNS, "system:authenticated"},
+		ResourceAttributes: &authorizationv1.ResourceAttributes{
+			Namespace: ns, Verb: "impersonate", Resource: "serviceaccounts", Name: name,
+		},
+	}}
 }

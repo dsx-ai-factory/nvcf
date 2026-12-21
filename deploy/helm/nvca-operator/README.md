@@ -34,7 +34,7 @@ A `values.schema.json` is included in the chart and validates the supplied value
 
 ## Prerequisites
 
-- Kubernetes cluster
+- Kubernetes 1.30 or newer for function deployment. The agent creates function namespaces only while the namespace guard, a ValidatingAdmissionPolicy (generally available from 1.30), is in place.
 - Helm 3.x
 - `kubectl`
 - A reachable NVCF control plane
@@ -88,9 +88,11 @@ The default values include development-oriented placeholders. Override them befo
 ## Agent roles
 
 The chart ships the agent's cluster-wide ClusterRoles (`templates/agent-rbac.yaml`).
-None grants Secrets, ConfigMaps, impersonation, namespace writes, or writes to
-namespaced workloads; the agent gets those from `nvca-namespaced`, bound one
-RoleBinding per namespace NVCA owns. Each ClusterRoleBinding is installed
+None grants Secrets, ConfigMaps, impersonation, or writes to namespaced
+workloads; the agent gets those from `nvca-namespaced`, bound one RoleBinding
+per namespace NVCA owns. Only `<release>-agent-provisioning` grants namespace
+and RoleBinding writes, which the namespace guard limits to namespaces NVCA
+owns, and the operator binds it only while the guard is enforced. Each ClusterRoleBinding is installed
 without subjects. The operator sets the agent ServiceAccount as the subject of
 the bindings the NVCFBackend needs and clears the others:
 
@@ -98,14 +100,21 @@ the bindings the NVCFBackend needs and clears the others:
 - `<release>-agent-node-labels`: with dynamic GPU discovery.
 - `<release>-agent-k8s`: for the Kubernetes backend. It includes the extra types the agent config allows.
 - `<release>-agent-nvlink`: for the Kubernetes backend with the NVLink-optimized attribute.
+- `<release>-agent-provisioning`: for the Kubernetes backend while the namespace guard is in place. It lets the agent create function namespaces and bind `nvca-namespaced` in them.
 
 The operator also grants the agent read access to Secrets and ConfigMaps in
 the operator namespace, read access to Secrets in a separate Secret mirror
 source, and delete of the cluster validator reset ConfigMap, each with one
 RoleBinding.
 
-These roles grant nothing beyond the agent ClusterRole `nvca` the operator
-creates at run time, which is still bound.
+### Upgrades
+
+An upgrade from a release that created the agent ClusterRole `nvca` at run
+time keeps that role until every agent pod runs the new release. The operator
+then binds the agent to `nvca-namespaced` in every namespace NVCA marked, and
+only then deletes the `nvca` ClusterRole and ClusterRoleBinding, recording a
+`LegacyAgentRBACRemoved` event on the NVCFBackend. Until then the guard keeps
+the agent's writes inside NVCA's namespaces.
 
 ## Namespace guard
 
@@ -130,8 +139,15 @@ mark a system or requests namespace created before NVCA, except the namespaces
 Kubernetes reserves.
 
 The policy's `nvca.nvcf.nvidia.io/guard-capabilities` annotation lists what it
-enforces. On an API server without the policy API the chart skips the guard,
-and NVCA runs as before. `helm template` renders the guard only when given
+enforces. The operator checks the policy, its binding, and the
+`agent-boundary/v1` capability on every sync. While any is missing it unbinds
+the agent's provisioning role and records an `AgentBoundaryNotEnforced`
+Warning event on the NVCFBackend. The agent keeps running functions in the
+namespaces it is already bound in, but cannot create new function namespaces
+until the guard is back. One exception: during an upgrade, until every agent
+pod runs the new template and the operator removes the agent ClusterRole of
+earlier releases, that role still lets the agent create namespaces. On an API server without the policy API the chart skips the guard,
+so new function deployments fail there. `helm template` renders the guard only when given
 `--api-versions admissionregistration.k8s.io/v1/ValidatingAdmissionPolicy`.
 
 ## Notes
