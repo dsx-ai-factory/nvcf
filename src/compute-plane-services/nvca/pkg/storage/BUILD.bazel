@@ -124,6 +124,7 @@ go_test(
         "storagerequest_test.go",
         "translate_workload_test.go",
         "types_test.go",
+        "writer_credentials_test.go",
     ],
     data = [
         "//:nvca-operator-storage-capability-catalog",

@@ -23,7 +23,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/cache"
 	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/common"
 	translateutil "github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/util"
 )
@@ -70,5 +69,5 @@ func checkNoWorkerCredentialValues(envB64 string, objs []metav1.Object) error {
 	if err != nil {
 		return fmt.Errorf("decode worker environment: %v", err)
 	}
-	return common.CheckNoWorkerCredentialValues(allEnvSet, objs, cache.IsWriterJobCredentialPermitted)
+	return common.CheckNoWorkerCredentialValues(allEnvSet, objs)
 }

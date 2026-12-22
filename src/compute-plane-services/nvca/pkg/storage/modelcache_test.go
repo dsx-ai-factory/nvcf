@@ -2850,7 +2850,7 @@ func TestReconcileInitModelCacheNVMesh_PublishesPrimaryPVOnlyAfterWriterDetach(t
 	}
 
 	// Writer still attached read-write: requeue, no primary label, phase unchanged.
-	res, err := r.reconcileInitModelCacheNVMesh(ctx, st, stCopy, rwPVC.DeepCopy(), initJob.DeepCopy(), nil, HelmCacheBackendNVMesh)
+	res, err := r.reconcileInitModelCacheNVMesh(ctx, st, stCopy, rwPVC.DeepCopy(), initJob.DeepCopy(), nil, nil, HelmCacheBackendNVMesh)
 	require.NoError(t, err)
 	assert.Equal(t, volumeDetachRequeueInterval, res.RequeueAfter, "must requeue (not block) while attached")
 	assert.Equal(t, nvcav1new.StorageInitRunning, stCopy.Status.Phase)
@@ -2860,7 +2860,7 @@ func TestReconcileInitModelCacheNVMesh_PublishesPrimaryPVOnlyAfterWriterDetach(t
 
 	// Through the lease wrapper the holder's renewal deadline (half the lease
 	// duration) must not stretch the detach poll interval.
-	res, err = r.doInitModelCacheNVMesh(ctx, st, stCopy, rwPVC.DeepCopy(), initJob.DeepCopy(), nil, HelmCacheBackendNVMesh)
+	res, err = r.doInitModelCacheNVMesh(ctx, st, stCopy, rwPVC.DeepCopy(), initJob.DeepCopy(), nil, nil, HelmCacheBackendNVMesh)
 	require.NoError(t, err)
 	assert.Equal(t, volumeDetachRequeueInterval, res.RequeueAfter, "lease renewal deadline must not override the detach poll interval")
 	require.NoError(t, c.Get(ctx, client.ObjectKey{Name: pvName}, got))
@@ -2868,7 +2868,7 @@ func TestReconcileInitModelCacheNVMesh_PublishesPrimaryPVOnlyAfterWriterDetach(t
 
 	// Detached: publish the primary PV and advance.
 	require.NoError(t, c.Delete(ctx, va))
-	res, err = r.reconcileInitModelCacheNVMesh(ctx, st, stCopy, rwPVC.DeepCopy(), initJob.DeepCopy(), nil, HelmCacheBackendNVMesh)
+	res, err = r.reconcileInitModelCacheNVMesh(ctx, st, stCopy, rwPVC.DeepCopy(), initJob.DeepCopy(), nil, nil, HelmCacheBackendNVMesh)
 	require.NoError(t, err)
 	assert.True(t, res.Requeue) //nolint:staticcheck
 	assert.Equal(t, nvcav1new.StorageCreating, stCopy.Status.Phase)
@@ -2948,7 +2948,7 @@ func TestDoInitModelCacheNVMesh_TransientDetachCheckRetriesWithinPollInterval(t 
 		initStatuses:  newInitStatusCache(c),
 	}
 
-	res, err := r.doInitModelCacheNVMesh(ctx, st, stCopy, rwPVC.DeepCopy(), initJob.DeepCopy(), nil, HelmCacheBackendNVMesh)
+	res, err := r.doInitModelCacheNVMesh(ctx, st, stCopy, rwPVC.DeepCopy(), initJob.DeepCopy(), nil, nil, HelmCacheBackendNVMesh)
 	require.NoError(t, err)
 	assert.Greater(t, res.RequeueAfter, time.Duration(0), "transient error must schedule a retry")
 	assert.LessOrEqual(t, res.RequeueAfter, volumeDetachRequeueInterval,
@@ -3017,7 +3017,7 @@ func TestDoInitModelCacheNVMesh_StuckDetachKeepsWaiting(t *testing.T) {
 				nowFunc: func() time.Time { return now }, k8sTimeConfig: (&k8sutil.TimeConfig{}).Complete(),
 				initStatuses: newInitStatusCache(c)}
 
-			res, err := r.doInitModelCacheNVMesh(ctx, st, stCopy, rwPVC.DeepCopy(), initJob.DeepCopy(), nil, HelmCacheBackendNVMesh)
+			res, err := r.doInitModelCacheNVMesh(ctx, st, stCopy, rwPVC.DeepCopy(), initJob.DeepCopy(), nil, nil, HelmCacheBackendNVMesh)
 			require.NoError(t, err, "a stuck detach must never fail the init")
 			assert.Equal(t, tc.want, res.RequeueAfter)
 			got := &corev1.PersistentVolume{}
@@ -3091,7 +3091,7 @@ func TestDoInitModelCacheNVMesh_TakeoverWhileWriterDetachPending(t *testing.T) {
 		freshJob.Spec.Template.Spec.Containers = []corev1.Container{{Name: "writer", Image: "new-writer"}}
 		freshPVC := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: rwPVC.Name,
 			Namespace: ModelCacheInitNamespace, Labels: rwPVC.Labels}}
-		_, err := r.doInitModelCacheNVMesh(ctx, st, stCopy, freshPVC, freshJob, nil, HelmCacheBackendNVMesh)
+		_, err := r.doInitModelCacheNVMesh(ctx, st, stCopy, freshPVC, freshJob, nil, nil, HelmCacheBackendNVMesh)
 		require.NoError(t, err, "pass %d", pass)
 		st.Status = stCopy.Status
 	}
@@ -3114,7 +3114,7 @@ func TestDoInitModelCacheNVMesh_TakeoverWhileWriterDetachPending(t *testing.T) {
 	// Detach: the takeover request now publishes the primary PV.
 	require.NoError(t, c.Delete(ctx, va))
 	stCopy := st.DeepCopy()
-	_, err := r.doInitModelCacheNVMesh(ctx, st, stCopy, rwPVC.DeepCopy(), initJob.DeepCopy(), nil, HelmCacheBackendNVMesh)
+	_, err := r.doInitModelCacheNVMesh(ctx, st, stCopy, rwPVC.DeepCopy(), initJob.DeepCopy(), nil, nil, HelmCacheBackendNVMesh)
 	require.NoError(t, err)
 	require.NoError(t, c.Get(ctx, client.ObjectKey{Name: pvName}, gotPV))
 	assert.Contains(t, gotPV.Labels, primaryPVLabelKey, "primary PV published after detach")

@@ -317,7 +317,7 @@ func (c K8sComputeBackend) retryTaskModelCacheCleanup(ctx context.Context, req *
 	// The fallback pass may have failed to clear the reference; retry it independently of cleanup.
 	c.clearCacheReference(ctx, req)
 	// The names depend only on the cache handle, so the same objects task.Translate builds are enough.
-	objs, err := cache.Translate(spec.CacheLaunchSpecification, nil, nil, req.Spec.TaskDetails.TaskID)
+	objs, err := cache.Translate(spec.CacheLaunchSpecification, nil, nil, common.WorkerEnv{}, req.Spec.TaskDetails.TaskID)
 	if err != nil {
 		return fmt.Errorf("translate model cache objects for cleanup retry: %w", err)
 	}

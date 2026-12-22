@@ -18,7 +18,7 @@ limitations under the License.
 package cache
 
 import (
-	"strings"
+	"fmt"
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -27,9 +27,6 @@ import (
 
 	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/common"
 )
-
-// writerJobNamePrefix starts the name of every model cache writer Job.
-const writerJobNamePrefix = "writer-job-"
 
 const (
 	ModelDataVolumeName = "model-data"
@@ -40,10 +37,14 @@ const (
 // NVMesh will fail if the cache size is less than 1Gi
 const minCacheSize = 1 << 30 // 1Gi
 
+// Translate returns the model cache writer's read-write PVC and Job. The Job
+// reads its credentials from workerEnv's Secret, which must exist in the Job's
+// namespace before the Job starts.
 func Translate(
 	cacheLaunchSpec *common.CacheLaunchSpecification,
 	allEnvSet map[string]string,
 	workerImagePullSecrets []*corev1.Secret,
+	workerEnv common.WorkerEnv,
 	altCacheHandle string,
 ) (objs []metav1.Object, err error) {
 	if !cacheLaunchSpec.CacheArtifacts {
@@ -65,10 +66,13 @@ func Translate(
 	}
 
 	cachePVC := newBlockDeviceRWPVC(cls)
-	cacheInitJob := newInitJob(cls, allEnvSet,
+	cacheInitJob, err := newInitJob(cls, allEnvSet, workerEnv,
 		cachePVC,
 		imagePullSecretRefs,
 	)
+	if err != nil {
+		return nil, err
+	}
 
 	objs = append(objs, cachePVC, cacheInitJob)
 
@@ -112,9 +116,10 @@ func newBlockDeviceRWPVC(cacheLaunchSpec common.CacheLaunchSpecification) *corev
 func newInitJob(
 	cacheLaunchSpec common.CacheLaunchSpecification,
 	allEnvSet map[string]string,
+	workerEnv common.WorkerEnv,
 	cachePVC *corev1.PersistentVolumeClaim,
 	imagePullSecrets []corev1.LocalObjectReference,
-) *batchv1.Job {
+) (*batchv1.Job, error) {
 	systemID := int64(65532)
 	termGPSeconds := int64(1)
 	backoffLimit := int32(3)
@@ -171,21 +176,18 @@ func newInitJob(
 		},
 	}
 
-	// The writer job runs in a shared namespace, so it can't reference the
-	// workload's worker credentials Secret. It keeps only the credentials it
-	// reads, as literal values; see common.WorkerCacheWriterEnv.
-	envs := common.MapToEnv(common.WorkerCacheWriterEnv(allEnvSet))
-	common.SortEnvs(envs)
-
-	// The init container configured as a downloader does not need
-	// ess configuration, so delete the assertion token to prevent ess init.
-	if allEnvSet[common.SecretsAssertionTokenEnv] != "" {
-		envs = removeESSAssertionToken(envs)
+	// The writer gets only the credentials worker-init reads, as references to
+	// the worker credentials Secret. That leaves out the assertion token, so
+	// worker-init, configured as a downloader, does not start ess init.
+	envs, err := workerEnv.EnvVars(common.WorkerCacheWriterContainer, common.WorkerCacheWriterEnv(allEnvSet))
+	if err != nil {
+		return nil, fmt.Errorf("model cache writer env: %w", err)
 	}
+	common.SortEnvs(envs)
 
 	job := &batchv1.Job{
 		ObjectMeta: metav1.ObjectMeta{
-			Name: writerJobNamePrefix + cacheLaunchSpec.CacheHandle,
+			Name: "writer-job-" + cacheLaunchSpec.CacheHandle,
 		},
 		Spec: batchv1.JobSpec{
 			BackoffLimit: &backoffLimit,
@@ -219,26 +221,5 @@ func newInitJob(
 			},
 		},
 	}
-	return job
-}
-
-func removeESSAssertionToken(envs []corev1.EnvVar) []corev1.EnvVar {
-	// The env will be at the end of the sorted envs slice.
-	for i := len(envs) - 1; i >= 0; i-- {
-		if envs[i].Name == common.SecretsAssertionTokenEnv {
-			envs = append(envs[:i], envs[i+1:]...)
-			break
-		}
-	}
-	return envs
-}
-
-// IsWriterJobCredentialPermitted reports whether obj may hold worker credential
-// key as a literal value. Only a model cache writer Job may, and only for the
-// credentials named by common.IsWorkerCacheWriterCredential, because it runs in
-// a shared namespace and cannot reference the workload's worker credentials
-// Secret.
-func IsWriterJobCredentialPermitted(obj metav1.Object, key string) bool {
-	job, ok := obj.(*batchv1.Job)
-	return ok && strings.HasPrefix(job.Name, writerJobNamePrefix) && common.IsWorkerCacheWriterCredential(key)
+	return job, nil
 }

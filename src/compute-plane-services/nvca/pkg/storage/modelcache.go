@@ -266,7 +266,7 @@ func (r *Reconciler) doModelCacheSharedFS(ctx context.Context,
 		stCopy.Labels[modelCacheHandleLabelKey] = cacheHandle
 	}
 
-	rwPVC, initJob, pullSecrets, err := r.findAndDecodeCacheArtifacts(icmsReq, st.Namespace)
+	rwPVC, initJob, pullSecrets, writerCreds, err := r.findAndDecodeCacheArtifacts(icmsReq, st.Namespace)
 	if err != nil {
 		return reconcile.Result{}, r.terminalErrorWithMetricErr(modelcachetypes.ReasonCacheSpecInvalid, fmt.Errorf("find and decode artifacts: %w", err))
 	}
@@ -301,7 +301,7 @@ func (r *Reconciler) doModelCacheSharedFS(ctx context.Context,
 			// Not yet populated: populate the cache on the shared backend via
 			// the single-writer init path. Populating the writer PVC does not
 			// need the reader access-mode probe.
-			return r.doInitModelCacheNVMesh(ctx, st, stCopy, rwPVC, initJob, pullSecrets, HelmCacheBackendSharedFS)
+			return r.doInitModelCacheNVMesh(ctx, st, stCopy, rwPVC, initJob, pullSecrets, writerCreds, HelmCacheBackendSharedFS)
 		}
 		// Cache already populated (durable marker present): skip init and bind
 		// this namespace's reader below.
@@ -415,7 +415,7 @@ func (r *Reconciler) doModelCacheSamba(ctx context.Context,
 		stCopy.Labels[modelCacheHandleLabelKey] = cacheHandle
 	}
 
-	rwPVC, initJob, pullSecrets, err := r.findAndDecodeCacheArtifacts(icmsReq, st.Namespace)
+	rwPVC, initJob, pullSecrets, writerCreds, err := r.findAndDecodeCacheArtifacts(icmsReq, st.Namespace)
 	if err != nil {
 		return reconcile.Result{}, r.terminalErrorWithMetricErr(modelcachetypes.ReasonCacheSpecInvalid, fmt.Errorf("find and decode artifacts: %w", err))
 	}
@@ -506,7 +506,7 @@ func (r *Reconciler) doModelCacheSamba(ctx context.Context,
 			// Not yet populated: single-writer populate via the init lease/job.
 			// On success reconcileInitModelCacheNVMesh marks the backing PVC
 			// populated and tears down the writer (backend-aware).
-			return r.doInitModelCacheNVMesh(ctx, st, stCopy, rwPVC, initJob, pullSecrets, HelmCacheBackendSamba)
+			return r.doInitModelCacheNVMesh(ctx, st, stCopy, rwPVC, initJob, pullSecrets, writerCreds, HelmCacheBackendSamba)
 		}
 		// Cache populated: skip init and bind the per-namespace reader below.
 		r.metrics.RecordModelCacheReuse(string(HelmCacheBackendSamba))
@@ -1017,7 +1017,7 @@ func (r *Reconciler) doModelCacheNVMesh(ctx context.Context, //nolint:gocyclo
 		stCopy.Labels[modelCacheHandleLabelKey] = stCopy.Spec.ModelCache.CacheHandle
 	}
 
-	rwPVC, initJob, workerPullSecrets, err := r.findAndDecodeCacheArtifacts(icmsReq, st.Namespace)
+	rwPVC, initJob, workerPullSecrets, writerCreds, err := r.findAndDecodeCacheArtifacts(icmsReq, st.Namespace)
 	if err != nil {
 		return reconcile.Result{}, r.terminalErrorWithMetricErr(modelcachetypes.ReasonCacheSpecInvalid, fmt.Errorf("find and decode artifacts: %w", err))
 	}
@@ -1037,7 +1037,7 @@ func (r *Reconciler) doModelCacheNVMesh(ctx context.Context, //nolint:gocyclo
 	switch st.Status.Phase {
 	case nvcav1new.StorageUnknown, nvcav1new.StoragePending, nvcav1new.StorageInitRunning:
 		if apierrors.IsNotFound(ppvErr) {
-			return r.doInitModelCacheNVMesh(ctx, st, stCopy, rwPVC, initJob, workerPullSecrets, HelmCacheBackendNVMesh)
+			return r.doInitModelCacheNVMesh(ctx, st, stCopy, rwPVC, initJob, workerPullSecrets, writerCreds, HelmCacheBackendNVMesh)
 		} else if ppvErr != nil {
 			return reconcile.Result{}, ppvErr
 		}
@@ -1224,24 +1224,52 @@ func (r *Reconciler) findAndDecodeCacheArtifacts(
 	pvc *corev1.PersistentVolumeClaim,
 	job *batchv1.Job,
 	pullSecrets []*corev1.Secret,
+	writerCreds *corev1.Secret,
 	err error,
 ) {
 	objs, err := r.translateWorkload(namespace, icmsReq)
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("translate request: %v", err)
+		return nil, nil, nil, nil, fmt.Errorf("translate request: %v", err)
 	}
+	return decodeCacheArtifacts(objs)
+}
+
+// decodeCacheArtifacts finds the model cache writer objects in translated objs
+// and makes the writer's credentials Secret for ModelCacheInitNamespace.
+func decodeCacheArtifacts(objs []client.Object) (
+	pvc *corev1.PersistentVolumeClaim,
+	job *batchv1.Job,
+	pullSecrets []*corev1.Secret,
+	writerCreds *corev1.Secret,
+	err error,
+) {
 	job, pvc, pullSecrets = findModelCacheObjects(objs)
 	if pvc == nil {
-		return nil, nil, nil, fmt.Errorf("cache PVC not found")
+		return nil, nil, nil, nil, fmt.Errorf("cache PVC not found")
 	}
 	if job == nil {
-		return nil, nil, nil, fmt.Errorf("cache init Job not found")
+		return nil, nil, nil, nil, fmt.Errorf("cache init Job not found")
 	}
 	if len(pullSecrets) == 0 {
-		return nil, nil, nil, fmt.Errorf("no worker pull Secrets found")
+		return nil, nil, nil, nil, fmt.Errorf("no worker pull Secrets found")
+	}
+	if writerCreds, err = newWriterCredentialsSecret(job, objs); err != nil {
+		return nil, nil, nil, nil, err
 	}
 
-	return pvc, job, pullSecrets, nil
+	return pvc, job, pullSecrets, writerCreds, nil
+}
+
+// replaceObject deletes obj and creates it again.
+func (r *Reconciler) replaceObject(ctx context.Context, obj client.Object) error {
+	if err := r.Client.Delete(ctx, obj); err != nil && !apierrors.IsNotFound(err) {
+		return fmt.Errorf("delete %s/%s: %w", obj.GetNamespace(), obj.GetName(), err)
+	}
+	obj.SetResourceVersion("")
+	if err := r.Client.Create(ctx, obj); err != nil {
+		return fmt.Errorf("create %s/%s: %w", obj.GetNamespace(), obj.GetName(), err)
+	}
+	return nil
 }
 
 var noMutF = func() error { return nil }
@@ -1258,6 +1286,7 @@ func (r *Reconciler) doInitModelCacheNVMesh(ctx context.Context,
 	rwPVC *corev1.PersistentVolumeClaim,
 	initJob *batchv1.Job,
 	pullSecrets []*corev1.Secret,
+	writerCreds *corev1.Secret,
 	backend HelmCacheBackend,
 ) (res reconcile.Result, err error) {
 	logf.IntoContext(ctx, logf.FromContext(ctx, "namespace", ModelCacheInitNamespace))
@@ -1290,7 +1319,7 @@ func (r *Reconciler) doInitModelCacheNVMesh(ctx context.Context,
 	r.initStatuses.Lock()
 	defer r.initStatuses.Unlock()
 
-	res, err = r.reconcileInitModelCacheNVMesh(ctx, st, stCopy, rwPVC, initJob, pullSecrets, backend)
+	res, err = r.reconcileInitModelCacheNVMesh(ctx, st, stCopy, rwPVC, initJob, pullSecrets, writerCreds, backend)
 
 	// The lease holder updates the status for all non-holders (fan-out).
 	if existingStatus, ok := r.initStatuses.get(cacheHandle); !ok ||
@@ -1317,6 +1346,7 @@ func (r *Reconciler) reconcileInitModelCacheNVMesh(ctx context.Context,
 	rwPVC *corev1.PersistentVolumeClaim,
 	initJob *batchv1.Job,
 	pullSecrets []*corev1.Secret,
+	writerCreds *corev1.Secret,
 	backend HelmCacheBackend,
 ) (reconcile.Result, error) {
 	log := logf.FromContext(ctx)
@@ -1332,6 +1362,11 @@ func (r *Reconciler) reconcileInitModelCacheNVMesh(ctx context.Context,
 			pullSecret.Name = fmt.Sprintf("%s-%d-pull-worker", initJob.Name, i)
 			objsToCreate = append(objsToCreate, pullSecret)
 			initJob.Spec.Template.Spec.ImagePullSecrets[i].Name = pullSecret.Name
+		}
+		// The writer's credentials go before the Job, so its pod never starts
+		// without them.
+		if writerCreds != nil {
+			objsToCreate = append(objsToCreate, writerCreds)
 		}
 		// Add labels to Job pods for scheduling/observability.
 		if initJob.Spec.Template.Labels == nil {
@@ -1355,6 +1390,14 @@ func (r *Reconciler) reconcileInitModelCacheNVMesh(ctx context.Context,
 			labels[modelCacheHandleLabelKey] = stCopy.Spec.ModelCache.CacheHandle
 
 			if err := r.Client.Create(ctx, obj); err != nil {
+				if apierrors.IsAlreadyExists(err) && obj == client.Object(writerCreds) {
+					// Credentials left by a run that was not cleaned up may be stale.
+					if err := r.replaceObject(ctx, obj); err != nil {
+						log.Error(err, "Failed to replace model cache writer credentials Secret")
+						return reconcile.Result{}, err
+					}
+					continue
+				}
 				if apierrors.IsAlreadyExists(err) {
 					log.V(1).Error(err, "Init cache object already exists, either prior create failed "+
 						"or model cache not cleaned up on previous run")
