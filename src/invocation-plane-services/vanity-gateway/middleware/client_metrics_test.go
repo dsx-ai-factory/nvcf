@@ -707,11 +707,14 @@ func TestFirstEventRecordedWithoutCompleteHistogram(t *testing.T) {
 	}
 	resp, err := transport.RoundTrip(completeTestRequest(t))
 	require.NoError(t, err)
-	_, err = io.ReadAll(resp.Body)
+	_, err = resp.Body.Read(make([]byte, 64))
 	require.NoError(t, err)
-	require.NoError(t, resp.Body.Close())
 
-	require.Len(t, histogramPoints(t, reader, firstEventMetricName), 1)
+	points := histogramPoints(t, reader, firstEventMetricName)
+	require.Len(t, points, 1)
+	_, hasErrorType := points[0].Attributes.Value("error.type")
+	require.False(t, hasErrorType)
+	require.NoError(t, resp.Body.Close())
 }
 
 func TestFirstEventSkipsBodiesItCannotRead(t *testing.T) {
