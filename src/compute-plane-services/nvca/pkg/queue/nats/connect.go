@@ -31,7 +31,10 @@ import (
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/sirupsen/logrus"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/otel"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/queue"
 )
 
@@ -74,7 +77,12 @@ func newClientWithAuth(
 	auth := &authFailureTracker{window: authFailureWindow, gap: authFailureGap}
 	opts = append(opts, connectionLifecycleOptions(log, auth)...)
 
-	nc, err := connectWithRetry(ctx, log, defaultConnectRetryPolicy, natsURLOrDefault(natsURL), opts)
+	var nc *nats.Conn
+	err := otel.InvokeWithSpan(ctx, otel.NewTracer(), "nvca.natsConnect", func(ctx context.Context) error {
+		var err error
+		nc, err = connectWithRetry(ctx, log, defaultConnectRetryPolicy, natsURLOrDefault(natsURL), opts)
+		return err
+	}, trace.WithSpanKind(trace.SpanKindClient), trace.WithAttributes(attribute.String("nvcf.cluster.id", clusterID)))
 	if err != nil {
 		return nil, fmt.Errorf("connect to NATS: %w", err)
 	}
@@ -218,9 +226,17 @@ func connectWithRetry(
 ) (*nats.Conn, error) {
 	deadline := time.Now().Add(policy.budget)
 	delay := policy.initialDelay
+	var lastErr error
 	for attempt := 1; ; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, errors.Join(err, lastErr)
+		}
 		nc, err := nats.Connect(natsURL, opts...)
 		if err == nil {
+			if err := ctx.Err(); err != nil {
+				nc.Close()
+				return nil, err
+			}
 			if attempt > 1 {
 				log.WithField("attempts", attempt).Info("Connected to NATS after retrying")
 			}
@@ -233,6 +249,8 @@ func connectWithRetry(
 		if remaining <= 0 {
 			return nil, fmt.Errorf("gave up after %d attempts over %s: %w", attempt, policy.budget, err)
 		}
+		lastErr = err
+		trace.SpanFromContext(ctx).RecordError(err)
 		wait := min(withJitter(delay), remaining)
 		log.WithError(err).WithFields(logrus.Fields{
 			"attempt": attempt,

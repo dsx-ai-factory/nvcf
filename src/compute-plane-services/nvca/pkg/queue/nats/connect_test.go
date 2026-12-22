@@ -38,6 +38,11 @@ import (
 	"github.com/nats-io/nats.go"
 	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/auth"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/nvca/health"
@@ -190,6 +195,36 @@ func TestConnectWithRetryStopsOnContextCancel(t *testing.T) {
 	require.Less(t, time.Since(start), 5*time.Second)
 }
 
+func TestConnectWithRetrySkipsAttemptAfterCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	unexpectedAttempt := func(*nats.Options) error {
+		t.Fatal("attempted to connect with a canceled context")
+		return nil
+	}
+	nc, err := connectWithRetry(ctx, testLogEntry(), fastRetryPolicy, "", []nats.Option{unexpectedAttempt})
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, nc)
+}
+
+func TestConnectWithRetryClosesConnectionOnCancellation(t *testing.T) {
+	srv := natstest.RunRandClientPortServer()
+	t.Cleanup(srv.Shutdown)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cancelDuringConnect := func(*nats.Options) error {
+		cancel()
+		return nil
+	}
+	nc, err := connectWithRetry(ctx, testLogEntry(), fastRetryPolicy, srv.ClientURL(), []nats.Option{cancelDuringConnect})
+	if nc != nil {
+		t.Cleanup(nc.Close)
+	}
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, nc)
+	require.Eventually(t, func() bool { return srv.NumClients() == 0 }, time.Second, 10*time.Millisecond)
+}
+
 func TestConnectWithRetryFailsFastOnUntrustedCertificate(t *testing.T) {
 	srv := runTLSServer(t, newTestCA(t), 0)
 	otherCA := newTestCA(t)
@@ -201,6 +236,31 @@ func TestConnectWithRetryFailsFastOnUntrustedCertificate(t *testing.T) {
 	require.True(t, isPermanentConnectError(err), "untrusted certificate must not be retried: %v", err)
 	require.NotContains(t, err.Error(), "gave up after")
 	require.Less(t, time.Since(start), fastRetryPolicy.budget)
+}
+
+func TestNewClientWithAuthTracesConnectFailure(t *testing.T) {
+	recorder := tracetest.NewSpanRecorder()
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	previous := otel.GetTracerProvider()
+	otel.SetTracerProvider(provider)
+	t.Cleanup(func() {
+		otel.SetTracerProvider(previous)
+		require.NoError(t, provider.Shutdown(context.Background()))
+	})
+
+	srv := natstest.RunRandClientPortServer()
+	t.Cleanup(srv.Shutdown)
+	_, err := newClientWithAuth(context.Background(), tlsURL(srv), "", "test-cluster", nats.Name("test"))
+	require.ErrorIs(t, err, nats.ErrSecureConnWanted)
+	spans := recorder.Ended()
+	require.Len(t, spans, 1)
+	span := spans[0]
+	require.Equal(t, "nvca.natsConnect", span.Name())
+	require.Equal(t, codes.Error, span.Status().Code)
+	require.Contains(t, span.Attributes(), attribute.String("nvcf.cluster.id", "test-cluster"))
+	require.Contains(t, span.Attributes(), attribute.Bool("error", true))
+	require.Len(t, span.Events(), 1)
+	require.Contains(t, span.Events()[0].Attributes, attribute.String("exception.message", errors.Unwrap(err).Error()))
 }
 
 func TestConnectWithRetryFailsFastOnTLSMismatch(t *testing.T) {
@@ -261,6 +321,7 @@ func TestClientReconnectsIndefinitelyAndReportsLiveness(t *testing.T) {
 	qc, err := NewClientWithURL(context.Background(), srv.ClientURL(), "cluster", fetcher)
 	require.NoError(t, err)
 	cl := qc.(*client)
+	t.Cleanup(cl.nc.Close)
 
 	require.Equal(t, LivenessCheckName, cl.Name())
 	require.Equal(t, -1, cl.nc.Opts.MaxReconnect)
