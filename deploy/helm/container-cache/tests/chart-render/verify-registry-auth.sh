@@ -22,6 +22,7 @@
 #   - `proxy_no_cache $disable_cache` is wired alongside `proxy_cache_bypass`
 #     so a probe failure or HTML response actually blocks cache writes (not
 #     just reads).
+#   - The cache key includes the registry host the probe ran against.
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -80,5 +81,16 @@ echo "Checking text/html content-type guard..."
 # Docker Hub rate-limit pages).
 assert_count 'string.find(string.lower(ct), "text/html"' 2
 assert_count 'Upstream returned text/html on a registry' 2
+
+echo "Checking the registry host is part of every authorized cache key..."
+# The probe proves the caller may read this URI at the probed registry. A key
+# of the URI alone would let a caller who passes the probe at one registry be
+# served an entry stored from another registry under the same path.
+assert_count 'proxy_cache_key   $target_host$uri;' 1
+assert_count 'proxy_cache_key $target_host$uri;' 1
+assert_count 'proxy_cache_key $target_host$original_uri;' 1
+assert_not_has 'proxy_cache_key   $uri;'
+assert_not_has 'proxy_cache_key $uri;'
+assert_not_has 'proxy_cache_key $original_uri;'
 
 echo "Container-registry auth checks passed."
