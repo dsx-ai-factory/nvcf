@@ -328,12 +328,12 @@ func translateContainer(t CreationQueueMessage, tcfg TranslateConfig) (objs []me
 			Name:  "INSTANCE_ID",
 			Value: instanceID,
 		}
-		initEnvs, err := workerEnv.EnvVars(allEnvSet)
+		initEnvs, err := workerEnv.EnvVars(common.WorkerInitContainer, allEnvSet)
 		if err != nil {
 			return nil, err
 		}
 		initEnvs = append(initEnvs, instanceIDEnv)
-		utilsEnvs, err := workerEnv.EnvVars(allEnvSet)
+		utilsEnvs, err := workerEnv.EnvVars(common.WorkerUtilsContainer, allEnvSet)
 		if err != nil {
 			return nil, err
 		}
@@ -475,7 +475,7 @@ func translateContainer(t CreationQueueMessage, tcfg TranslateConfig) (objs []me
 			if err := common.SetupPodTelemetry(
 				pod, telLaunchSpec, allEnvSet, common.WorkloadTypeContainer,
 				tcfg.ClusterRegion, instanceID, tcfg.Namespace, common.FuncEnvVars(),
-				appName, otelCMName, common.OTelCollectorBindAllAddresses, tcfg.OTelResources,
+				appName, otelCMName, common.OTelCollectorBindAllAddresses, tcfg.OTelResources, workerEnv,
 			); err != nil {
 				return nil, err
 			}

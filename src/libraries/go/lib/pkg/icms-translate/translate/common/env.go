@@ -19,9 +19,13 @@ package common
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	translateutil "github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/util"
 )
 
 const (
@@ -242,13 +246,55 @@ var workerRegistryCredentialEnvs = map[string]bool{
 	WorkerCredentialEnvLegacy:            true,
 }
 
-// workerSecretEnvSuffixes mark a worker environment key as a credential. A key
-// is matched by suffix so that a credential added to the worker environment
-// later is kept out of pod specs without a change here. Matching a key that is
-// not a credential is harmless: the container still gets the value, read from
-// the worker credentials Secret.
+// workerSecretEnvSuffixes mark a worker environment key as a credential. This
+// is a naming rule: a credential whose name matches none of these suffixes is
+// not protected by it, and CheckNoWorkerCredentialValues does not know its value
+// either. Matching a key that is not a credential is harmless: the container
+// still gets the value, read from the worker credentials Secret.
 var workerSecretEnvSuffixes = []string{
-	"TOKEN", "CREDENTIAL", "CREDENTIALS", "SEED", "SECRET", "PASSWORD", "PRIVATE_KEY",
+	"TOKEN", "CREDENTIAL", "CREDENTIALS", "SEED", "SECRET", "PASSWORD", "KEY", "AUTH",
+}
+
+// WorkerContainer names a container that gets the worker environment.
+type WorkerContainer string
+
+const (
+	// WorkerInitContainer is the worker-init container.
+	WorkerInitContainer WorkerContainer = "init"
+	// WorkerUtilsContainer is the worker-utils container, or worker-task in a task pod.
+	WorkerUtilsContainer WorkerContainer = "utils"
+	// WorkerRouterContainer is the LLM router client, which replaces utils in LLM functions.
+	WorkerRouterContainer WorkerContainer = "llm-router"
+	// WorkerCacheWriterContainer is the model cache writer Job's container.
+	WorkerCacheWriterContainer WorkerContainer = "cache-writer"
+)
+
+// workerCredentialReaders lists the only containers that may get a credential.
+// A credential that is not listed goes to every worker container.
+var workerCredentialReaders = map[string][]WorkerContainer{
+	// Only worker-utils authenticates to NATS with the NKey seed.
+	NKeySeedEnv: {WorkerUtilsContainer},
+}
+
+const (
+	// NKeySeedEnv is the shared NATS NKey seed in nkey worker authentication mode.
+	NKeySeedEnv = "NKEY_SEED"
+	// TracingAccessTokenEnv is the access token for the tracing backend.
+	TracingAccessTokenEnv = "TRACING_ACCESS_TOKEN" //nolint:gosec // env var name, not a credential
+)
+
+// workerCredentialAllowed reports whether container c may get credential key.
+func workerCredentialAllowed(c WorkerContainer, key string) bool {
+	readers, restricted := workerCredentialReaders[key]
+	if !restricted {
+		return true
+	}
+	for _, r := range readers {
+		if r == c {
+			return true
+		}
+	}
+	return false
 }
 
 // IsWorkerRegistryCredentialEnv reports whether name is a registry credential
@@ -279,6 +325,10 @@ func WorkerCredentialsSecretName(nameBase string) string {
 
 // WorkerEnv builds worker container environments that keep credentials out of
 // pod specs. Credentials go into one Secret, and containers reference its keys.
+//
+// Values read from a Secret are not expanded by Kubernetes, unlike literal env
+// values, where $(VAR) and $$ are expanded. A container therefore gets a
+// credential exactly as the control plane sent it.
 type WorkerEnv struct {
 	secretName string
 	secret     map[string]string
@@ -316,13 +366,13 @@ func (w WorkerEnv) Secret() *corev1.Secret {
 	return s
 }
 
-// EnvVars converts envSet into container env vars. Registry credentials are
-// dropped, credentials become references to the worker credentials Secret,
-// and everything else keeps its literal value. envSet may extend the
-// environment NewWorkerEnv was built from with keys that are not credentials.
-// A credential that is not in the Secret with the same value is an error, so a
-// credential is never written into a pod spec.
-func (w WorkerEnv) EnvVars(envSet map[string]string) ([]corev1.EnvVar, error) {
+// EnvVars converts envSet into the env vars of worker container c. Registry
+// credentials are dropped, and so are credentials that c does not read.
+// Other credentials become references to the worker credentials Secret, and
+// everything else keeps its literal value. envSet may extend the environment
+// NewWorkerEnv was built from with keys that are not credentials. A credential
+// that is not in the Secret with the same value is an error.
+func (w WorkerEnv) EnvVars(c WorkerContainer, envSet map[string]string) ([]corev1.EnvVar, error) {
 	envs := make([]corev1.EnvVar, 0, len(envSet))
 	for k, v := range envSet {
 		if IsWorkerRegistryCredentialEnv(k) {
@@ -330,6 +380,9 @@ func (w WorkerEnv) EnvVars(envSet map[string]string) ([]corev1.EnvVar, error) {
 		}
 		if v == "" || !IsWorkerSecretEnv(k) {
 			envs = append(envs, corev1.EnvVar{Name: k, Value: v})
+			continue
+		}
+		if !workerCredentialAllowed(c, k) {
 			continue
 		}
 		env, err := w.EnvVar(k, v)
@@ -341,35 +394,121 @@ func (w WorkerEnv) EnvVars(envSet map[string]string) ([]corev1.EnvVar, error) {
 	return envs, nil
 }
 
-// EnvVar returns an env var named name that reads the credential value from
-// the worker credentials Secret. value must be the credential's value in the
+// EnvVar returns an env var named name that reads credential name from the
+// worker credentials Secret. value must be the credential's value in the
 // environment NewWorkerEnv was built from.
 func (w WorkerEnv) EnvVar(name, value string) (corev1.EnvVar, error) {
+	return w.EnvVarFrom(name, name, value)
+}
+
+// EnvVarFrom returns an env var named envName that reads credential key from
+// the worker credentials Secret, for a consumer that expects the credential
+// under another name. value must be the credential's value in the environment
+// NewWorkerEnv was built from. An empty value gives an empty env var.
+func (w WorkerEnv) EnvVarFrom(envName, key, value string) (corev1.EnvVar, error) {
 	if value == "" {
-		return corev1.EnvVar{Name: name}, nil
+		return corev1.EnvVar{Name: envName}, nil
 	}
-	if stored, ok := w.secret[name]; !ok || stored != value {
-		return corev1.EnvVar{}, fmt.Errorf("worker credential %s is not in Secret %s", name, w.secretName)
+	if stored, ok := w.secret[key]; !ok || stored != value {
+		return corev1.EnvVar{}, fmt.Errorf("worker credential %s is not in Secret %s", key, w.secretName)
 	}
 	return corev1.EnvVar{
-		Name: name,
+		Name: envName,
 		ValueFrom: &corev1.EnvVarSource{
 			SecretKeyRef: &corev1.SecretKeySelector{
 				LocalObjectReference: corev1.LocalObjectReference{Name: w.secretName},
-				Key:                  name,
+				Key:                  key,
 			},
 		},
 	}, nil
 }
 
-// WithoutWorkerRegistryCredentials returns a copy of envSet without registry
-// credentials.
-func WithoutWorkerRegistryCredentials(envSet map[string]string) map[string]string {
+// WorkerCacheWriterEnv returns the literal environment of a model cache writer
+// Job. The Job runs in a shared namespace and cannot reference the workload's
+// worker credentials Secret, so it keeps the credentials it reads as literal
+// values. Registry credentials and credentials it does not read are dropped.
+func WorkerCacheWriterEnv(envSet map[string]string) map[string]string {
 	out := make(map[string]string, len(envSet))
 	for k, v := range envSet {
-		if !IsWorkerRegistryCredentialEnv(k) {
-			out[k] = v
+		if IsWorkerRegistryCredentialEnv(k) {
+			continue
 		}
+		if IsWorkerSecretEnv(k) && !workerCredentialAllowed(WorkerCacheWriterContainer, k) {
+			continue
+		}
+		out[k] = v
 	}
 	return out
+}
+
+// minCheckedCredentialLength is the shortest credential value that
+// CheckNoWorkerCredentialValues looks for. Shorter values are placeholders,
+// such as the "unused" tracing key of self-managed installs, and searching for
+// them would reject unrelated settings that happen to contain them.
+const minCheckedCredentialLength = 16
+
+// CheckNoWorkerCredentialValues returns an error if a translated object holds
+// the value of a credential from allEnvSet: in a container's env value,
+// command or args, or in ConfigMap data. Registry credentials and credentials
+// matched by IsWorkerSecretEnv are checked, including where the value is part
+// of a longer string. Secrets are not checked. permitted reports the
+// credentials that an object may hold as literal values; it may be nil.
+// Errors name the object, the field and the credential, never the value.
+func CheckNoWorkerCredentialValues(
+	allEnvSet map[string]string,
+	objs []metav1.Object,
+	permitted func(obj metav1.Object, key string) bool,
+) error {
+	keys := make([]string, 0, len(allEnvSet))
+	for k, v := range allEnvSet {
+		if len(v) >= minCheckedCredentialLength && (IsWorkerSecretEnv(k) || IsWorkerRegistryCredentialEnv(k)) {
+			keys = append(keys, k)
+		}
+	}
+	if len(keys) == 0 {
+		return nil
+	}
+	sort.Strings(keys)
+
+	check := func(obj metav1.Object, where, text string) error {
+		for _, k := range keys {
+			if !strings.Contains(text, allEnvSet[k]) {
+				continue
+			}
+			if permitted != nil && permitted(obj, k) {
+				continue
+			}
+			return fmt.Errorf("%T %s: %s holds the value of worker credential %s", obj, obj.GetName(), where, k)
+		}
+		return nil
+	}
+
+	for _, obj := range objs {
+		if cm, ok := obj.(*corev1.ConfigMap); ok {
+			for name, data := range cm.Data {
+				if err := check(obj, "data "+name, data); err != nil {
+					return err
+				}
+			}
+			continue
+		}
+		spec := translateutil.PodSpecOf(obj)
+		if spec == nil {
+			continue
+		}
+		containers := append(append([]corev1.Container{}, spec.InitContainers...), spec.Containers...)
+		for _, c := range containers {
+			for _, e := range c.Env {
+				if err := check(obj, "container "+c.Name+" env "+e.Name, e.Value); err != nil {
+					return err
+				}
+			}
+			for i, a := range append(append([]string{}, c.Command...), c.Args...) {
+				if err := check(obj, fmt.Sprintf("container %s command or arg %d", c.Name, i), a); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
 }

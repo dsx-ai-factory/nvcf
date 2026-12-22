@@ -319,7 +319,7 @@ func newLLMRouterClientContainer(
 	setPylonReadinessGateDefault(llmEnvSet, llmRouterClientImage)
 
 	// The calling translator creates the worker credentials Secret.
-	envs, err := common.NewWorkerEnv(tcfg.ObjectNameBase, allEnvSet).EnvVars(llmEnvSet)
+	envs, err := common.NewWorkerEnv(tcfg.ObjectNameBase, allEnvSet).EnvVars(common.WorkerRouterContainer, llmEnvSet)
 	if err != nil {
 		return corev1.Container{}, err
 	}

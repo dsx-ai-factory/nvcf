@@ -241,12 +241,12 @@ func translateHelmChartUtilsDeploy(t CreationQueueMessage, tcfg TranslateConfig)
 		Name:  "HELM_CHART_NAMESPACE",
 		Value: tcfg.ObjectNameBase,
 	}
-	initEnvs, err := workerEnv.EnvVars(allEnvSet)
+	initEnvs, err := workerEnv.EnvVars(common.WorkerInitContainer, allEnvSet)
 	if err != nil {
 		return nil, err
 	}
 	initEnvs = append(initEnvs, instanceIDEnv)
-	utilsEnvs, err := workerEnv.EnvVars(allEnvSet)
+	utilsEnvs, err := workerEnv.EnvVars(common.WorkerUtilsContainer, allEnvSet)
 	if err != nil {
 		return nil, err
 	}

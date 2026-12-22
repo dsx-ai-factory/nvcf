@@ -442,79 +442,103 @@ func testDockerConfig(host, password string) string {
 	return fmt.Sprintf(`{"auths":{%q:{"auth":%q}}}`, host, auth)
 }
 
-// TestTranslateKeepsWorkerCredentialsOutOfTaskPodSpecs checks that no task
-// translation writes a credential value into a pod spec, that registry
-// credentials reach no container, and that the init and utils containers read
-// the task's credentials from the worker credentials Secret.
+// TestTranslateKeepsWorkerCredentialsOutOfTaskPodSpecs checks container and
+// Helm tasks, with and without telemetry and with both collector versions: no
+// credential value is in any object, registry credentials reach no container,
+// init and utils read their credentials from the worker credentials Secret,
+// and the collector reads the tracing token from it too.
 func TestTranslateKeepsWorkerCredentialsOutOfTaskPodSpecs(t *testing.T) {
+	enc := base64.RawURLEncoding.EncodeToString
+	assertionToken := enc([]byte(`{"alg":"none","typ":"JWT"}`)) + "." +
+		enc([]byte(`{"assertion":{"namespace":"nvct","secretPaths":["accounts/nca-id/secrets","tasks/task-id/secrets"]}}`)) + "."
 	secretEnv := map[string]string{
-		"NVCT_WORKER_TOKEN":             "task-token-value",
-		common.SecretsAssertionTokenEnv: "assertion-token-value",
-		"TRACING_ACCESS_TOKEN":          "tracing-token-value",
+		"NVCT_WORKER_TOKEN":             "task-token-value-0123456789",
+		common.SecretsAssertionTokenEnv: assertionToken,
+		common.TracingAccessTokenEnv:    "tracing-token-value-0123456789",
 	}
 	registryEnv := map[string]string{
 		common.ContainerRegistriesCredentialsEnv: base64.StdEncoding.EncodeToString(
 			[]byte(`{"k8sSecrets":[` + testDockerConfig("nvcr.io", "workload-pw") + `]}`)),
 		common.SidecarRegistryCredentialEnv: base64.StdEncoding.EncodeToString(
 			[]byte(testDockerConfig("nvcr.io", "sidecar-pw"))),
-		common.TaskContainerCredentialEnvLegacy: "legacy-task-cred-value",
+		common.TaskContainerCredentialEnvLegacy: "legacy-task-cred-value-0123",
+	}
+	collectorImages := map[string]string{
+		"v1": "registry.example.com/org/byoo-otel-collector:0.100.0",
+		"v2": "registry.example.com/org/byoo-otel-collector:1.2.3",
 	}
 	for _, helm := range []bool{false, true} {
-		t.Run(fmt.Sprintf("helm=%t", helm), func(t *testing.T) {
-			msg := newTaskMessage(helm)
-			env, err := common.DecodeEnvironmentB64(msg.LaunchSpecification.EnvironmentB64, common.EnvDecoderText)
-			require.NoError(t, err)
-			for _, m := range []map[string]string{secretEnv, registryEnv} {
-				for k, v := range m {
-					env[k] = v
+		for _, telemetry := range []string{"", "v1", "v2"} {
+			t.Run(fmt.Sprintf("helm=%t collector=%q", helm, telemetry), func(t *testing.T) {
+				msg := newTaskMessage(helm)
+				env, err := common.DecodeEnvironmentB64(msg.LaunchSpecification.EnvironmentB64, common.EnvDecoderText)
+				require.NoError(t, err)
+				for _, m := range []map[string]string{secretEnv, registryEnv} {
+					for k, v := range m {
+						env[k] = v
+					}
 				}
-			}
-			msg.LaunchSpecification.EnvironmentB64 = encodeTaskTextEnv(env)
+				if telemetry != "" {
+					env[common.OTelContainerEnv] = collectorImages[telemetry]
+					telemetries := &common.TelemetriesLaunchSpecification{}
+					telemetries.Telemetries.Logs = &common.Telemetry{Protocol: "http", Provider: "SPLUNK", Endpoint: "endpoint", Name: "logs"}
+					msg.LaunchSpecification.Telemetries = telemetries
+				}
+				msg.LaunchSpecification.EnvironmentB64 = encodeTaskTextEnv(env)
 
-			objs, err := Translate(msg, newTaskTranslateConfig())
-			require.NoError(t, err)
+				objs, err := Translate(msg, newTaskTranslateConfig())
+				require.NoError(t, err)
 
-			secretName := common.WorkerCredentialsSecretName("request")
-			var secret *corev1.Secret
-			for _, obj := range objs {
-				if s, ok := obj.(*corev1.Secret); ok && s.Name == secretName {
-					secret = s
+				secretName := common.WorkerCredentialsSecretName("request")
+				var secret *corev1.Secret
+				for _, obj := range objs {
+					if s, ok := obj.(*corev1.Secret); ok && s.Name == secretName {
+						secret = s
+					}
 				}
-			}
-			require.NotNil(t, secret, "worker credentials Secret not translated")
-			assert.Equal(t, secretEnv, secret.StringData)
+				require.NotNil(t, secret, "worker credentials Secret not translated")
+				assert.Equal(t, secretEnv, secret.StringData)
 
-			credentialValues := map[string]bool{}
-			for _, m := range []map[string]string{secretEnv, registryEnv} {
-				for _, v := range m {
-					credentialValues[v] = true
-				}
-			}
-			checked := 0
-			for _, obj := range objs {
-				pod, ok := obj.(*corev1.Pod)
-				if !ok {
-					continue
-				}
-				for _, c := range append(append([]corev1.Container{}, pod.Spec.InitContainers...), pod.Spec.Containers...) {
-					refs := map[string]bool{}
-					for _, e := range c.Env {
-						assert.False(t, credentialValues[e.Value], "%s: env %s holds a credential value", c.Name, e.Name)
-						assert.NotContains(t, registryEnv, e.Name, "%s: registry credential in env", c.Name)
-						if e.ValueFrom != nil && e.ValueFrom.SecretKeyRef != nil && e.ValueFrom.SecretKeyRef.Name == secretName {
-							refs[e.Name] = true
+				refs := map[string]map[string]string{}
+				for _, obj := range objs {
+					if cm, ok := obj.(*corev1.ConfigMap); ok {
+						for name, data := range cm.Data {
+							for k, v := range secretEnv {
+								assert.NotContains(t, data, v, "ConfigMap %s %s holds %s", cm.Name, name, k)
+							}
 						}
 					}
-					if c.Name != common.InitContainerName && c.Name != common.UtilsContainerName {
+					pod, ok := obj.(*corev1.Pod)
+					if !ok {
 						continue
 					}
-					checked++
-					for k := range secretEnv {
-						assert.True(t, refs[k], "%s: %s must reference the worker credentials Secret", c.Name, k)
+					for _, c := range append(append([]corev1.Container{}, pod.Spec.InitContainers...), pod.Spec.Containers...) {
+						refs[c.Name] = map[string]string{}
+						for _, e := range c.Env {
+							for _, m := range []map[string]string{secretEnv, registryEnv} {
+								for k, v := range m {
+									assert.NotContains(t, e.Value, v, "%s: env %s holds %s", c.Name, e.Name, k)
+								}
+							}
+							assert.NotContains(t, registryEnv, e.Name, "%s: registry credential in env", c.Name)
+							if e.ValueFrom != nil && e.ValueFrom.SecretKeyRef != nil && e.ValueFrom.SecretKeyRef.Name == secretName {
+								refs[c.Name][e.Name] = e.ValueFrom.SecretKeyRef.Key
+							}
+						}
 					}
 				}
-			}
-			assert.Equal(t, 2, checked, "init and utils containers checked")
-		})
+				for _, c := range []string{common.InitContainerName, common.UtilsContainerName} {
+					require.Contains(t, refs, c)
+					for k := range secretEnv {
+						assert.Equal(t, k, refs[c][k], "%s: %s must reference the worker credentials Secret", c, k)
+					}
+				}
+				if telemetry != "" {
+					require.Contains(t, refs, common.ByooOTelCollectorPodNameBase)
+					assert.Equal(t, common.TracingAccessTokenEnv,
+						refs[common.ByooOTelCollectorPodNameBase]["OTEL_TRACING_ACCESS_TOKEN"])
+				}
+			})
+		}
 	}
 }

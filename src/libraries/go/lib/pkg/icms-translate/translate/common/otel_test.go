@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 )
@@ -302,8 +303,11 @@ func TestNewOTelContainer(t *testing.T) {
 					Value: "us-west",
 				},
 				{
-					Name:  "OTEL_TRACING_ACCESS_TOKEN",
-					Value: "test-trace-token-v2",
+					Name: "OTEL_TRACING_ACCESS_TOKEN",
+					ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
+						LocalObjectReference: corev1.LocalObjectReference{Name: WorkerCredentialsSecretName("test")},
+						Key:                  TracingAccessTokenEnv,
+					}},
 				},
 				{
 					Name:  "OTEL_EXPORTER_OTLP_ENDPOINT",
@@ -412,8 +416,11 @@ func TestNewOTelContainer(t *testing.T) {
 					Value: "us-west",
 				},
 				{
-					Name:  "OTEL_TRACING_ACCESS_TOKEN",
-					Value: "test-trace-token-v2",
+					Name: "OTEL_TRACING_ACCESS_TOKEN",
+					ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
+						LocalObjectReference: corev1.LocalObjectReference{Name: WorkerCredentialsSecretName("test")},
+						Key:                  TracingAccessTokenEnv,
+					}},
 				},
 				{
 					Name:  "OTEL_EXPORTER_OTLP_ENDPOINT",
@@ -505,8 +512,11 @@ func TestNewOTelContainer(t *testing.T) {
 					Value: "test-instance",
 				},
 				{
-					Name:  "OTEL_TRACING_ACCESS_TOKEN",
-					Value: "test-trace-token-v1",
+					Name: "OTEL_TRACING_ACCESS_TOKEN",
+					ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
+						LocalObjectReference: corev1.LocalObjectReference{Name: WorkerCredentialsSecretName("test")},
+						Key:                  TracingAccessTokenEnv,
+					}},
 				},
 				{
 					Name:  "OTEL_EXPORTER_OTLP_ENDPOINT",
@@ -548,7 +558,8 @@ func TestNewOTelContainer(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			container := NewOTelContainer(tc.allEnvSet, tc.workloadType, tc.clusterRegion, tc.instanceID, tc.telemetries, tc.namespace, tc.addtlOtelEnvs, tc.otelPodIPOverride, GetDefaultContainerResourcesBYOO())
+			container, err := NewOTelContainer(tc.allEnvSet, tc.workloadType, tc.clusterRegion, tc.instanceID, tc.telemetries, tc.namespace, tc.addtlOtelEnvs, tc.otelPodIPOverride, GetDefaultContainerResourcesBYOO(), NewWorkerEnv("test", tc.allEnvSet))
+			require.NoError(t, err)
 
 			assert.Equal(t, ByooOTelCollectorPodNameBase, container.Name)
 			assert.Equal(t, tc.allEnvSet[OTelContainerEnv], container.Image)
@@ -605,8 +616,9 @@ func TestNewOTelContainerOmitsUnsetOTLPEndpoint(t *testing.T) {
 				}
 				assert.Equal(t, version, OTelVersion(image))
 
-				container := NewOTelContainer(allEnvSet, WorkloadTypeContainer, "us-west", "test-instance",
-					"test-telemetries", "test-ns", nil, "", GetDefaultContainerResourcesBYOO())
+				container, err := NewOTelContainer(allEnvSet, WorkloadTypeContainer, "us-west", "test-instance",
+					"test-telemetries", "test-ns", nil, "", GetDefaultContainerResourcesBYOO(), NewWorkerEnv("test", allEnvSet))
+				require.NoError(t, err)
 
 				for _, env := range container.Env {
 					assert.NotEqual(t, OTelExporterEndpointEnv, env.Name)

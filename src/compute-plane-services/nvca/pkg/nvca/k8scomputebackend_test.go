@@ -962,6 +962,34 @@ func Test_translateFunctionLaunchSpecification(t *testing.T) {
 	gotReq, err := kc.clients.BART.NvcaV2beta1().ICMSRequests(reqContainer.Namespace).Get(ctx, reqContainer.Name, metav1.GetOptions{})
 	require.NoError(t, err)
 	assert.Len(t, gotReq.Spec.CreationMsgInfo.LaunchArtifacts, 4)
+
+	// If the worker credentials Secret cannot be created, the deployment
+	// fails and no pod is created: credentials never fall back to pod env.
+	failReq := reqContainer.DeepCopy()
+	failReq.Name = "sr-secret-fail"
+	failReq.ResourceVersion = ""
+	failReq.Spec.CreationMsgInfo.LaunchArtifacts = nil
+	failSecretName := common.WorkerCredentialsSecretName(failReq.Name)
+	fakeK8s := kc.clients.K8s.(*fakek8sclient.Clientset)
+	fakeK8s.PrependReactor("create", "secrets", func(action ktesting.Action) (bool, runtime.Object, error) {
+		secret := action.(ktesting.CreateAction).GetObject().(*corev1.Secret)
+		if secret.Name == failSecretName {
+			return true, nil, errors.NewForbidden(corev1.Resource("secrets"), secret.Name, fmt.Errorf("denied"))
+		}
+		return false, nil, nil
+	})
+	_, err = kc.clients.BART.NvcaV2beta1().ICMSRequests(failReq.Namespace).Create(ctx, failReq, metav1.CreateOptions{})
+	require.NoError(t, err)
+	require.NoError(t, kc.ApplyCreationMessage(ctx, failReq), "translation stores the artifacts")
+	failReq, err = kc.clients.BART.NvcaV2beta1().ICMSRequests(failReq.Namespace).Get(ctx, failReq.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	err = kc.ApplyCreationMessage(ctx, failReq)
+	require.ErrorContains(t, err, failSecretName)
+	pods, err := kc.clients.K8s.CoreV1().Pods(metav1.NamespaceAll).List(ctx, metav1.ListOptions{})
+	require.NoError(t, err)
+	for _, pod := range pods.Items {
+		assert.NotContains(t, pod.Name, failReq.Name, "no pod may be created without its credentials Secret")
+	}
 }
 
 func Test_parseHelmChartURL(t *testing.T) {

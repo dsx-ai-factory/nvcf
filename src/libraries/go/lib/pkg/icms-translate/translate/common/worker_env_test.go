@@ -24,6 +24,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/validation"
 )
 
@@ -41,6 +42,9 @@ func TestWorkerEnvClassification(t *testing.T) {
 		// A credential added later is protected by its name alone.
 		{key: "FUTURE_DEBUG_TOKEN", wantSecret: true},
 		{key: "SOME_CLIENT_SECRET", wantSecret: true},
+		{key: "SERVICE_API_KEY", wantSecret: true},
+		{key: "REGISTRY_AUTH", wantSecret: true},
+		{key: "PRIVATE_KEY", wantSecret: true},
 		{key: ContainerRegistriesCredentialsEnv, wantRegistry: true},
 		{key: HelmRegistriesCredentialsEnv, wantRegistry: true},
 		{key: SidecarRegistryCredentialEnv, wantRegistry: true},
@@ -50,6 +54,7 @@ func TestWorkerEnvClassification(t *testing.T) {
 		// Names that only contain a credential word are plain settings.
 		{key: "FUNCTION_SECRETS_PRESENT"},
 		{key: "TOKEN_ENDPOINT"},
+		{key: "LLM_CREDENTIAL_MANAGER_IMAGE"},
 		{key: "FUNCTION_ID"},
 	}
 	for _, tt := range tests {
@@ -76,7 +81,7 @@ func TestWorkerEnvEnvVars(t *testing.T) {
 	assert.Equal(t, corev1.SecretTypeOpaque, secret.Type)
 	assert.Equal(t, map[string]string{"NVCF_WORKER_TOKEN": "wt-123", "NKEY_SEED": "seed-123"}, secret.StringData)
 
-	envs, err := w.EnvVars(all)
+	envs, err := w.EnvVars(WorkerUtilsContainer, all)
 	require.NoError(t, err)
 	byName := map[string]corev1.EnvVar{}
 	for _, e := range envs {
@@ -97,16 +102,16 @@ func TestWorkerEnvEnvVars(t *testing.T) {
 
 	// Extra settings that are not credentials are allowed.
 	extended := map[string]string{"NVCF_WORKER_TOKEN": "wt-123", "LLM_REQUEST_ROUTER_ADDRESS": "router:443"}
-	_, err = w.EnvVars(extended)
+	_, err = w.EnvVars(WorkerRouterContainer, extended)
 	require.NoError(t, err)
 }
 
 func TestWorkerEnvRejectsCredentialsMissingFromSecret(t *testing.T) {
 	w := NewWorkerEnv("request", map[string]string{"NVCF_WORKER_TOKEN": "wt-123"})
 
-	_, err := w.EnvVars(map[string]string{"NVCF_WORKER_TOKEN": "other-value"})
+	_, err := w.EnvVars(WorkerUtilsContainer, map[string]string{"NVCF_WORKER_TOKEN": "other-value"})
 	require.ErrorContains(t, err, "NVCF_WORKER_TOKEN")
-	_, err = w.EnvVars(map[string]string{"NEW_TOKEN": "new-value"})
+	_, err = w.EnvVars(WorkerUtilsContainer, map[string]string{"NEW_TOKEN": "new-value"})
 	require.ErrorContains(t, err, "NEW_TOKEN")
 	_, err = w.EnvVar("NEW_TOKEN", "new-value")
 	require.Error(t, err)
@@ -122,8 +127,165 @@ func TestWorkerCredentialsSecretNameIsValid(t *testing.T) {
 	assert.Empty(t, validation.IsDNS1123Subdomain(name))
 }
 
-func TestWithoutWorkerRegistryCredentials(t *testing.T) {
-	in := map[string]string{"FUNCTION_ID": "fn-123", SidecarRegistryCredentialEnv: "cred", "NVCF_WORKER_TOKEN": "wt"}
-	assert.Equal(t, map[string]string{"FUNCTION_ID": "fn-123", "NVCF_WORKER_TOKEN": "wt"}, WithoutWorkerRegistryCredentials(in))
-	assert.Contains(t, in, SidecarRegistryCredentialEnv, "the input is not modified")
+func TestWorkerEnvKeepsNKeySeedForUtilsOnly(t *testing.T) {
+	all := map[string]string{NKeySeedEnv: "seed-123", "NVCF_WORKER_TOKEN": "wt-123"}
+	w := NewWorkerEnv("request", all)
+	require.Contains(t, w.Secret().StringData, NKeySeedEnv)
+
+	names := func(c WorkerContainer) map[string]bool {
+		envs, err := w.EnvVars(c, all)
+		require.NoError(t, err)
+		m := map[string]bool{}
+		for _, e := range envs {
+			m[e.Name] = true
+		}
+		return m
+	}
+	assert.True(t, names(WorkerUtilsContainer)[NKeySeedEnv])
+	for _, c := range []WorkerContainer{WorkerInitContainer, WorkerRouterContainer, WorkerCacheWriterContainer} {
+		got := names(c)
+		assert.False(t, got[NKeySeedEnv], "%s must not get %s", c, NKeySeedEnv)
+		assert.True(t, got["NVCF_WORKER_TOKEN"], "%s keeps the other credentials", c)
+	}
+}
+
+func TestWorkerEnvEnvVarFrom(t *testing.T) {
+	w := NewWorkerEnv("request", map[string]string{TracingAccessTokenEnv: "trace-123"})
+
+	e, err := w.EnvVarFrom("OTEL_TRACING_ACCESS_TOKEN", TracingAccessTokenEnv, "trace-123")
+	require.NoError(t, err)
+	assert.Equal(t, "OTEL_TRACING_ACCESS_TOKEN", e.Name)
+	assert.Empty(t, e.Value)
+	require.NotNil(t, e.ValueFrom)
+	assert.Equal(t, TracingAccessTokenEnv, e.ValueFrom.SecretKeyRef.Key)
+	assert.Equal(t, WorkerCredentialsSecretName("request"), e.ValueFrom.SecretKeyRef.Name)
+
+	e, err = w.EnvVarFrom("OTEL_TRACING_ACCESS_TOKEN", TracingAccessTokenEnv, "")
+	require.NoError(t, err)
+	assert.Equal(t, corev1.EnvVar{Name: "OTEL_TRACING_ACCESS_TOKEN"}, e, "an empty credential stays an empty env var")
+
+	_, err = w.EnvVarFrom("OTEL_TRACING_ACCESS_TOKEN", TracingAccessTokenEnv, "other")
+	require.Error(t, err)
+}
+
+// TestWorkerEnvDeliversCredentialsVerbatim records that a credential read from
+// the Secret is not expanded by Kubernetes, unlike a literal env value, where
+// $(VAR) is replaced and $$ becomes $. The Secret holds the value unchanged.
+func TestWorkerEnvDeliversCredentialsVerbatim(t *testing.T) {
+	value := "a$(FUNCTION_ID)b$$c"
+	w := NewWorkerEnv("request", map[string]string{"NVCF_WORKER_TOKEN": value})
+	assert.Equal(t, value, w.Secret().StringData["NVCF_WORKER_TOKEN"])
+	envs, err := w.EnvVars(WorkerUtilsContainer, map[string]string{"NVCF_WORKER_TOKEN": value})
+	require.NoError(t, err)
+	require.Len(t, envs, 1)
+	assert.Empty(t, envs[0].Value, "no literal value for Kubernetes to expand")
+	require.NotNil(t, envs[0].ValueFrom)
+}
+
+func TestWorkerCacheWriterEnv(t *testing.T) {
+	in := map[string]string{
+		"FUNCTION_ID":                "fn-123",
+		"NVCF_WORKER_TOKEN":          "wt",
+		TracingAccessTokenEnv:        "trace",
+		NKeySeedEnv:                  "seed",
+		SidecarRegistryCredentialEnv: "cred",
+	}
+	assert.Equal(t, map[string]string{
+		"FUNCTION_ID":         "fn-123",
+		"NVCF_WORKER_TOKEN":   "wt",
+		TracingAccessTokenEnv: "trace",
+	}, WorkerCacheWriterEnv(in))
+	assert.Contains(t, in, NKeySeedEnv, "the input is not modified")
+}
+
+func TestCheckNoWorkerCredentialValues(t *testing.T) {
+	const (
+		token    = "worker-token-0123456789"
+		registry = "registry-cred-0123456789"
+	)
+	all := map[string]string{
+		"NVCF_WORKER_TOKEN":               token,
+		ContainerRegistriesCredentialsEnv: registry,
+		TracingAccessTokenEnv:             "unused",
+		"FUNCTION_ID":                     "function-id-0123456789",
+	}
+	pod := func(c corev1.Container) *corev1.Pod {
+		p := &corev1.Pod{}
+		p.Name = "utils"
+		p.Spec.Containers = []corev1.Container{c}
+		return p
+	}
+	tests := []struct {
+		name    string
+		obj     metav1.Object
+		wantErr string
+	}{
+		{name: "plain settings", obj: pod(corev1.Container{Name: "utils", Env: []corev1.EnvVar{{Name: "FUNCTION_ID", Value: "function-id-0123456789"}}})},
+		{name: "reference", obj: pod(corev1.Container{Name: "utils", Env: []corev1.EnvVar{{Name: "NVCF_WORKER_TOKEN", ValueFrom: &corev1.EnvVarSource{}}}})},
+		{name: "short placeholder", obj: pod(corev1.Container{Name: "utils", Env: []corev1.EnvVar{{Name: "MODE", Value: "unused"}}})},
+		{
+			name:    "copy under another name",
+			obj:     pod(corev1.Container{Name: "utils", Env: []corev1.EnvVar{{Name: "OTHER", Value: token}}}),
+			wantErr: "container utils env OTHER holds the value of worker credential NVCF_WORKER_TOKEN",
+		},
+		{
+			name:    "embedded in a longer value",
+			obj:     pod(corev1.Container{Name: "utils", Env: []corev1.EnvVar{{Name: "AUTH_HEADER", Value: "Bearer " + token}}}),
+			wantErr: "NVCF_WORKER_TOKEN",
+		},
+		{
+			name:    "registry credential under another name",
+			obj:     pod(corev1.Container{Name: "init", Env: []corev1.EnvVar{{Name: "PULL", Value: registry}}}),
+			wantErr: ContainerRegistriesCredentialsEnv,
+		},
+		{
+			name:    "container argument",
+			obj:     pod(corev1.Container{Name: "utils", Args: []string{"--token=" + token}}),
+			wantErr: "container utils command or arg 0",
+		},
+		{
+			name: "ConfigMap data",
+			obj: func() metav1.Object {
+				cm := &corev1.ConfigMap{Data: map[string]string{"config.yaml": "token: " + token}}
+				cm.Name = "otel-config"
+				return cm
+			}(),
+			wantErr: "data config.yaml",
+		},
+		{
+			name: "Secrets are not checked",
+			obj: func() metav1.Object {
+				s := &corev1.Secret{StringData: map[string]string{"NVCF_WORKER_TOKEN": token}}
+				s.Name = "creds"
+				return s
+			}(),
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := CheckNoWorkerCredentialValues(all, []metav1.Object{tt.obj}, nil)
+			if tt.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, tt.wantErr)
+			assert.NotContains(t, err.Error(), token, "the error must not contain the value")
+			assert.NotContains(t, err.Error(), registry, "the error must not contain the value")
+		})
+	}
+}
+
+func TestCheckNoWorkerCredentialValuesPermitted(t *testing.T) {
+	const token = "worker-token-0123456789"
+	all := map[string]string{"NVCF_WORKER_TOKEN": token, NKeySeedEnv: "nkey-seed-0123456789"}
+	p := &corev1.Pod{}
+	p.Name = "writer"
+	p.Spec.Containers = []corev1.Container{{Name: "init", Env: []corev1.EnvVar{
+		{Name: "NVCF_WORKER_TOKEN", Value: token},
+	}}}
+	permitted := func(_ metav1.Object, key string) bool { return key == "NVCF_WORKER_TOKEN" }
+	require.NoError(t, CheckNoWorkerCredentialValues(all, []metav1.Object{p}, permitted))
+
+	p.Spec.Containers[0].Env = append(p.Spec.Containers[0].Env, corev1.EnvVar{Name: NKeySeedEnv, Value: "nkey-seed-0123456789"})
+	require.ErrorContains(t, CheckNoWorkerCredentialValues(all, []metav1.Object{p}, permitted), NKeySeedEnv)
 }

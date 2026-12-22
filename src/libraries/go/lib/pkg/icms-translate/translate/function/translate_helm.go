@@ -267,12 +267,12 @@ func translateHelmChart(t CreationQueueMessage, tcfg TranslateConfig) (objs []me
 		Name:  "INSTANCE_ID",
 		Value: instanceID,
 	}
-	initEnvs, err := workerEnv.EnvVars(allEnvSet)
+	initEnvs, err := workerEnv.EnvVars(common.WorkerInitContainer, allEnvSet)
 	if err != nil {
 		return nil, err
 	}
 	initEnvs = append(initEnvs, instanceIDEnv)
-	utilsEnvs, err := workerEnv.EnvVars(allEnvSet)
+	utilsEnvs, err := workerEnv.EnvVars(common.WorkerUtilsContainer, allEnvSet)
 	if err != nil {
 		return nil, err
 	}
@@ -409,7 +409,7 @@ func translateHelmChart(t CreationQueueMessage, tcfg TranslateConfig) (objs []me
 		if err := common.SetupPodTelemetry(
 			utilsPod, telLaunchSpec, allEnvSet, common.WorkloadTypeHelm,
 			tcfg.ClusterRegion, instanceID, tcfg.Namespace, common.FuncEnvVars(),
-			"", otelConfigCMName, common.OTelCollectorBindAllAddresses, tcfg.OTelResources,
+			"", otelConfigCMName, common.OTelCollectorBindAllAddresses, tcfg.OTelResources, workerEnv,
 		); err != nil {
 			return nil, err
 		}

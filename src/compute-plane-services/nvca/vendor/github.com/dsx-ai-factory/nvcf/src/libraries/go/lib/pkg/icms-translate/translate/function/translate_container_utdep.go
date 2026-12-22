@@ -212,7 +212,7 @@ func translateContainerUtilsDeploy(t CreationQueueMessage, tcfg TranslateConfig)
 			Value: instanceID,
 		}
 		// The utils objects below include the worker credentials Secret.
-		initEnvs, err := common.NewWorkerEnv(tcfg.ObjectNameBase, allEnvSet).EnvVars(allEnvSet)
+		initEnvs, err := common.NewWorkerEnv(tcfg.ObjectNameBase, allEnvSet).EnvVars(common.WorkerInitContainer, allEnvSet)
 		if err != nil {
 			return nil, err
 		}
@@ -472,12 +472,12 @@ func getUtilsDeploymentAndSecrets(t CreationQueueMessage, tcfg TranslateConfig) 
 			Value: "inference-service",
 		},
 	}
-	initEnvs, err := workerEnv.EnvVars(allEnvSet)
+	initEnvs, err := workerEnv.EnvVars(common.WorkerInitContainer, allEnvSet)
 	if err != nil {
 		return nil, err
 	}
 	initEnvs = append(initEnvs, instanceIDEnv)
-	utilsEnvs, err := workerEnv.EnvVars(allEnvSet)
+	utilsEnvs, err := workerEnv.EnvVars(common.WorkerUtilsContainer, allEnvSet)
 	if err != nil {
 		return nil, err
 	}

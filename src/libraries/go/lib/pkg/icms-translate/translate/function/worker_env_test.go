@@ -20,6 +20,7 @@ package function
 import (
 	"encoding/base64"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -49,15 +50,25 @@ var (
 		[]byte(testDockerConfig("nvcr.io", "sidecar-pw")))
 )
 
+// testAssertionToken returns an unsigned JWT in the shape of a secrets
+// assertion token. Telemetry translation reads its secret paths.
+func testAssertionToken() string {
+	enc := base64.RawURLEncoding.EncodeToString
+	header := enc([]byte(`{"alg":"none","typ":"JWT"}`))
+	claims := enc([]byte(`{"assertion":{"namespace":"nvcf","secretPaths":["accounts/nca-id/secrets","functions/function-id/versions/function-version-id"]}}`))
+	return header + "." + claims + "."
+}
+
 // testWorkerSecretEnv holds credentials that containers must read from the
 // worker credentials Secret. FUTURE_DEBUG_TOKEN stands for a credential added
 // to the worker environment later: it must be protected without a code change.
+// Every value is long enough for CheckNoWorkerCredentialValues to look for it.
 var testWorkerSecretEnv = map[string]string{
-	"NVCF_WORKER_TOKEN":             "worker-token-value",
-	common.SecretsAssertionTokenEnv: "assertion-token-value",
-	"TRACING_ACCESS_TOKEN":          "tracing-token-value",
-	"NKEY_SEED":                     "nkey-seed-value",
-	"FUTURE_DEBUG_TOKEN":            "future-token-value",
+	"NVCF_WORKER_TOKEN":             "worker-token-value-0123456789",
+	common.SecretsAssertionTokenEnv: testAssertionToken(),
+	common.TracingAccessTokenEnv:    "tracing-token-value-0123456789",
+	common.NKeySeedEnv:              "nkey-seed-value-0123456789",
+	"FUTURE_DEBUG_TOKEN":            "future-token-value-0123456789",
 }
 
 // testWorkerRegistryEnv holds registry credentials that no container may get.
@@ -79,10 +90,27 @@ func withWorkerCredentials(base map[string]string) map[string]string {
 	return env
 }
 
+// testCollectorImages selects the BYOO collector version: v1 at or below
+// common.ByooVersionCutOff, v2 above it.
+var testCollectorImages = map[string]string{
+	"v1": "registry.example.com/org/byoo-otel-collector:0.100.0",
+	"v2": "registry.example.com/org/byoo-otel-collector:1.2.3",
+}
+
+func withTelemetry(msg *CreationQueueMessage, env map[string]string, version string) {
+	env[common.OTelContainerEnv] = testCollectorImages[version]
+	telemetries := &common.TelemetriesLaunchSpecification{}
+	telemetries.Telemetries.Logs = &common.Telemetry{Protocol: "http", Provider: "SPLUNK", Endpoint: "endpoint", Name: "logs"}
+	telemetries.Telemetries.Metrics = &common.Telemetry{Protocol: "http", Provider: "GRAFANA_CLOUD", Endpoint: "endpoint", Name: "metrics"}
+	msg.LaunchSpecification.Telemetries = telemetries
+}
+
 // TestTranslateKeepsWorkerCredentialsOutOfPodSpecs checks every function
-// translation path: no credential value is written into a pod spec, registry
-// credentials reach no container, and the init and worker containers still get
-// every other credential through the worker credentials Secret.
+// translation path, with and without telemetry and with both collector
+// versions: no credential value is in any object, registry credentials reach no
+// container, worker containers read their credentials from the worker
+// credentials Secret, NKEY_SEED reaches only worker-utils, and the collector
+// reads the tracing token from the Secret too.
 func TestTranslateKeepsWorkerCredentialsOutOfPodSpecs(t *testing.T) {
 	llmEnv := map[string]string{
 		"LLM_REQUEST_ROUTER_ADDRESS":        "llm-router.example.com:443",
@@ -91,119 +119,220 @@ func TestTranslateKeepsWorkerCredentialsOutOfPodSpecs(t *testing.T) {
 		"NVCF_FQDN_GRPC":                    "grpc.example.com",
 		"FUNCTION_ID":                       "function-id",
 	}
-	tests := []struct {
+	paths := []struct {
 		name              string
 		msg               func() CreationQueueMessage
 		sidecarDeployment bool
-		workerContainer   string
+		llm               bool
 		// The Helm utils Deployment has no init container.
 		noInitContainer bool
+		// Only the bare-pod translators run the BYOO collector.
+		noTelemetry bool
 	}{
-		{name: "container", msg: newContainerFunctionMessage, workerContainer: common.UtilsContainerName},
-		{name: "helm", msg: newHelmFunctionMessage, workerContainer: common.UtilsContainerName},
-		{
-			name: "container with sidecar deployment", msg: newContainerFunctionMessage,
-			sidecarDeployment: true, workerContainer: common.UtilsContainerName,
-		},
-		{
-			name: "helm with sidecar deployment", msg: newHelmFunctionMessage,
-			sidecarDeployment: true, workerContainer: common.UtilsContainerName, noInitContainer: true,
-		},
-		{
-			name: "container LLM",
-			msg: func() CreationQueueMessage {
-				msg := newContainerFunctionMessage()
-				msg.Details.FunctionType = FunctionTypeLLM
-				return msg
-			},
-			workerContainer: LLMWorkerContainerName,
-		},
-		{
-			name: "helm LLM",
-			msg: func() CreationQueueMessage {
-				msg := newHelmFunctionMessage()
-				msg.Details.FunctionType = FunctionTypeLLM
-				return msg
-			},
-			workerContainer: LLMWorkerContainerName,
-		},
+		{name: "container", msg: newContainerFunctionMessage},
+		{name: "helm", msg: newHelmFunctionMessage},
+		{name: "container with sidecar deployment", msg: newContainerFunctionMessage, sidecarDeployment: true, noTelemetry: true},
+		{name: "helm with sidecar deployment", msg: newHelmFunctionMessage, sidecarDeployment: true, noInitContainer: true, noTelemetry: true},
+		{name: "container LLM", msg: newContainerFunctionMessage, llm: true},
+		{name: "helm LLM", msg: newHelmFunctionMessage, llm: true},
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			msg := tt.msg()
-			base, err := common.DecodeEnvironmentB64(msg.LaunchSpecification.EnvironmentB64, common.EnvDecoderText)
-			require.NoError(t, err)
-			if msg.Details.FunctionType == FunctionTypeLLM {
-				for k, v := range llmEnv {
-					base[k] = v
+	for _, p := range paths {
+		for _, telemetry := range []string{"", "v1", "v2"} {
+			if telemetry != "" && p.noTelemetry {
+				continue
+			}
+			name := p.name
+			if telemetry != "" {
+				name += " with collector " + telemetry
+			}
+			t.Run(name, func(t *testing.T) {
+				msg := p.msg()
+				base, err := common.DecodeEnvironmentB64(msg.LaunchSpecification.EnvironmentB64, common.EnvDecoderText)
+				require.NoError(t, err)
+				workerContainer := common.UtilsContainerName
+				if p.llm {
+					msg.Details.FunctionType = FunctionTypeLLM
+					workerContainer = LLMWorkerContainerName
+					for k, v := range llmEnv {
+						base[k] = v
+					}
 				}
-			}
-			msg.LaunchSpecification.EnvironmentB64 = encodeTextEnv(withWorkerCredentials(base))
+				env := withWorkerCredentials(base)
+				if telemetry != "" {
+					withTelemetry(&msg, env, telemetry)
+				}
+				msg.LaunchSpecification.EnvironmentB64 = encodeTextEnv(env)
 
-			objs, err := Translate(msg, TranslateConfig{
-				TranslateConfig:     newFunctionTranslateConfig(nil),
-				SidecarAsDeployment: tt.sidecarDeployment,
-			})
-			require.NoError(t, err)
+				tcfg := TranslateConfig{
+					TranslateConfig:     newFunctionTranslateConfig(nil),
+					SidecarAsDeployment: p.sidecarDeployment,
+				}
+				tcfg.FluentbitEnabled = telemetry != ""
+				objs, err := Translate(msg, tcfg)
+				require.NoError(t, err)
 
-			assertNoCredentialValuesInPodSpecs(t, objs)
+				assertNoCredentialValues(t, objs)
 
-			secret := findWorkerCredentialsSecret(t, objs)
-			assert.Equal(t, testWorkerSecretEnv, secret.StringData)
-			for k := range testWorkerRegistryEnv {
-				assert.NotContains(t, secret.StringData, k)
-			}
+				secret := findWorkerCredentialsSecret(t, objs)
+				assert.Equal(t, testWorkerSecretEnv, secret.StringData)
 
-			specs := podSpecs(objs)
-			require.NotEmpty(t, specs)
-			checked := []corev1.Container{findContainerInSpecs(t, specs, tt.workerContainer, false)}
-			if !tt.noInitContainer {
-				checked = append(checked, findContainerInSpecs(t, specs, common.InitContainerName, true))
-			}
-			for _, c := range checked {
+				specs := podSpecs(objs)
+				require.NotEmpty(t, specs)
+				worker := findContainerInSpecs(t, specs, workerContainer, false)
 				for k, v := range testWorkerSecretEnv {
-					assertEnvFromWorkerSecret(t, objs, c.Env, k, v)
+					if k == common.NKeySeedEnv && p.llm {
+						continue
+					}
+					assertEnvFromWorkerSecret(t, objs, worker.Env, k, v)
 				}
-				assert.Equal(t, "true", envSliceToMap(c.Env)["FUNCTION_SECRETS_PRESENT"],
-					"%s: plain settings keep their literal value", c.Name)
+				if p.llm {
+					assertNoEnv(t, worker, common.NKeySeedEnv)
+				}
+				assert.Equal(t, "true", envSliceToMap(worker.Env)["FUNCTION_SECRETS_PRESENT"],
+					"plain settings keep their literal value")
+
+				if !p.noInitContainer {
+					init := findContainerInSpecs(t, specs, common.InitContainerName, true)
+					for k, v := range testWorkerSecretEnv {
+						if k == common.NKeySeedEnv {
+							continue
+						}
+						assertEnvFromWorkerSecret(t, objs, init.Env, k, v)
+					}
+					assertNoEnv(t, init, common.NKeySeedEnv)
+				}
+
+				if telemetry != "" {
+					collector := findContainerInSpecs(t, specs, common.ByooOTelCollectorPodNameBase, false)
+					assertEnvRefsWorkerSecretKey(t, collector.Env, "OTEL_TRACING_ACCESS_TOKEN",
+						secret.Name, common.TracingAccessTokenEnv)
+				}
+			})
+		}
+	}
+}
+
+// TestTranslateWithoutCredentialsCreatesNoSecret checks that a workload whose
+// environment has no credentials, or only empty ones, gets no worker
+// credentials Secret and no references to one.
+func TestTranslateWithoutCredentialsCreatesNoSecret(t *testing.T) {
+	for _, empty := range []bool{false, true} {
+		t.Run(fmt.Sprintf("empty credentials=%t", empty), func(t *testing.T) {
+			msg := newContainerFunctionMessage()
+			if empty {
+				env, err := common.DecodeEnvironmentB64(msg.LaunchSpecification.EnvironmentB64, common.EnvDecoderText)
+				require.NoError(t, err)
+				for k := range testWorkerSecretEnv {
+					env[k] = ""
+				}
+				msg.LaunchSpecification.EnvironmentB64 = encodeTextEnv(env)
+			}
+			objs, err := Translate(msg, TranslateConfig{TranslateConfig: newFunctionTranslateConfig(nil)})
+			require.NoError(t, err)
+			for _, obj := range objs {
+				if s, ok := obj.(*corev1.Secret); ok {
+					assert.NotEqual(t, common.WorkerCredentialsSecretName("request"), s.Name)
+				}
+			}
+			for _, spec := range podSpecs(objs) {
+				for _, c := range append(append([]corev1.Container{}, spec.InitContainers...), spec.Containers...) {
+					for _, e := range c.Env {
+						if e.ValueFrom != nil {
+							assert.Nil(t, e.ValueFrom.SecretKeyRef, "%s: env %s", c.Name, e.Name)
+						}
+					}
+				}
 			}
 		})
 	}
 }
 
-// TestTranslateWithoutCredentialsCreatesNoSecret checks that a workload whose
-// environment has no credentials gets no worker credentials Secret.
-func TestTranslateWithoutCredentialsCreatesNoSecret(t *testing.T) {
-	objs, err := Translate(newContainerFunctionMessage(), TranslateConfig{
-		TranslateConfig: newFunctionTranslateConfig(nil),
-	})
+// TestTranslateCacheWriterKeepsOnlyPermittedCredentials checks the one
+// permitted exception: the model cache writer Job runs in a shared namespace,
+// so it keeps the worker and tracing tokens as literal values. It never gets
+// registry credentials or NKEY_SEED.
+func TestTranslateCacheWriterKeepsOnlyPermittedCredentials(t *testing.T) {
+	msg := newContainerFunctionMessage()
+	env, err := common.DecodeEnvironmentB64(msg.LaunchSpecification.EnvironmentB64, common.EnvDecoderText)
 	require.NoError(t, err)
+	msg.LaunchSpecification.EnvironmentB64 = encodeTextEnv(withWorkerCredentials(env))
+	msg.LaunchSpecification.CacheLaunchSpecification = &common.CacheLaunchSpecification{
+		CacheArtifacts: true, CacheHandle: "handle", CacheSize: 1,
+	}
+
+	objs, err := Translate(msg, TranslateConfig{TranslateConfig: newFunctionTranslateConfig(nil)})
+	require.NoError(t, err)
+
+	var job *batchv1.Job
 	for _, obj := range objs {
-		if s, ok := obj.(*corev1.Secret); ok {
-			assert.NotEqual(t, common.WorkerCredentialsSecretName("request"), s.Name)
+		if j, ok := obj.(*batchv1.Job); ok {
+			job = j
 		}
 	}
+	require.NotNil(t, job, "cache writer Job")
+	jobEnv := envSliceToMap(job.Spec.Template.Spec.Containers[0].Env)
+	assert.Equal(t, testWorkerSecretEnv["NVCF_WORKER_TOKEN"], jobEnv["NVCF_WORKER_TOKEN"])
+	assert.Equal(t, testWorkerSecretEnv[common.TracingAccessTokenEnv], jobEnv[common.TracingAccessTokenEnv])
+	for k := range testWorkerRegistryEnv {
+		assert.NotContains(t, jobEnv, k)
+	}
+	assert.NotContains(t, jobEnv, common.NKeySeedEnv)
+	assert.NotContains(t, jobEnv, common.SecretsAssertionTokenEnv)
+
+	// Everything outside the cache writer Job is still free of credentials.
+	var others []metav1.Object
+	for _, obj := range objs {
+		if obj != metav1.Object(job) {
+			others = append(others, obj)
+		}
+	}
+	assertNoCredentialValues(t, others)
 }
 
-func assertNoCredentialValuesInPodSpecs(t *testing.T, objs []metav1.Object) {
+// assertNoCredentialValues independently checks that no credential value from
+// the test environment appears in any object other than a Secret: not in env
+// values, commands, args or ConfigMap data, and not as part of a longer string.
+func assertNoCredentialValues(t *testing.T, objs []metav1.Object) {
 	t.Helper()
 	credentials := map[string]string{}
 	for _, m := range []map[string]string{testWorkerSecretEnv, testWorkerRegistryEnv} {
 		for k, v := range m {
-			credentials[v] = k
+			credentials[k] = v
+		}
+	}
+	check := func(where, text string) {
+		for k, v := range credentials {
+			if strings.Contains(text, v) {
+				t.Errorf("%s holds the value of %s", where, k)
+			}
+		}
+	}
+	for _, obj := range objs {
+		if cm, ok := obj.(*corev1.ConfigMap); ok {
+			for name, data := range cm.Data {
+				check("ConfigMap "+cm.Name+" "+name, data)
+			}
 		}
 	}
 	for _, spec := range podSpecs(objs) {
 		for _, c := range append(append([]corev1.Container{}, spec.InitContainers...), spec.Containers...) {
 			for _, e := range c.Env {
-				if key, ok := credentials[e.Value]; ok {
-					t.Errorf("container %s: env %s holds the value of %s in the pod spec", c.Name, e.Name, key)
-				}
+				check("container "+c.Name+" env "+e.Name, e.Value)
 				if _, ok := testWorkerRegistryEnv[e.Name]; ok {
 					t.Errorf("container %s: registry credential %s is in its environment", c.Name, e.Name)
 				}
 			}
+			for _, a := range append(append([]string{}, c.Command...), c.Args...) {
+				check("container "+c.Name+" arg", a)
+			}
 		}
+	}
+}
+
+func assertNoEnv(t *testing.T, c corev1.Container, name string) {
+	t.Helper()
+	for _, e := range c.Env {
+		assert.NotEqual(t, name, e.Name, "container %s must not get %s", c.Name, name)
 	}
 }
 
@@ -265,16 +394,21 @@ func assertEnvFromWorkerSecret(t *testing.T, objs []metav1.Object, envs []corev1
 
 func assertEnvRefsWorkerSecret(t *testing.T, envs []corev1.EnvVar, key, secretName string) {
 	t.Helper()
+	assertEnvRefsWorkerSecretKey(t, envs, key, secretName, key)
+}
+
+func assertEnvRefsWorkerSecretKey(t *testing.T, envs []corev1.EnvVar, name, secretName, key string) {
+	t.Helper()
 	for _, e := range envs {
-		if e.Name != key {
+		if e.Name != name {
 			continue
 		}
-		assert.Empty(t, e.Value, "%s must not have a literal value", key)
-		require.NotNil(t, e.ValueFrom, "%s must reference the worker credentials Secret", key)
-		require.NotNil(t, e.ValueFrom.SecretKeyRef, "%s must reference the worker credentials Secret", key)
+		assert.Empty(t, e.Value, "%s must not have a literal value", name)
+		require.NotNil(t, e.ValueFrom, "%s must reference the worker credentials Secret", name)
+		require.NotNil(t, e.ValueFrom.SecretKeyRef, "%s must reference the worker credentials Secret", name)
 		assert.Equal(t, secretName, e.ValueFrom.SecretKeyRef.Name)
 		assert.Equal(t, key, e.ValueFrom.SecretKeyRef.Key)
 		return
 	}
-	t.Errorf("env %s not found", key)
+	t.Errorf("env %s not found", name)
 }
