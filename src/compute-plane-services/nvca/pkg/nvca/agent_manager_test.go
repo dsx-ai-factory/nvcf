@@ -20,12 +20,15 @@ package nvca
 import (
 	"testing"
 
+	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
+	mscontroller "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/miniservice"
 	nvcav1new "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/apis/nvca/v1"
+	nvcaconfig "github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/types/nvca/config"
 )
 
 func TestStorageControllerTypes(t *testing.T) {
@@ -65,5 +68,19 @@ func TestAgentManagerCacheOptionsStripManagedFields(t *testing.T) {
 	// A ByObject entry with a transform of its own would not inherit DefaultTransform.
 	for obj, byObject := range opts.ByObject {
 		assert.Nil(t, byObject.Transform, "%T sets its own transform", obj)
+	}
+}
+
+func TestUtilsHAModeFrom(t *testing.T) {
+	log := logrus.New()
+	for in, want := range map[string]string{
+		"":           mscontroller.UtilsHAModeNone,
+		"none":       mscontroller.UtilsHAModeNone,
+		"preferred":  mscontroller.UtilsHAModePreferred,
+		" Enforced ": mscontroller.UtilsHAModeEnforced,
+		"true":       mscontroller.UtilsHAModeNone,
+		"required":   mscontroller.UtilsHAModeNone,
+	} {
+		assert.Equal(t, want, utilsHAModeFrom(log, nvcaconfig.WorkloadConfig{UtilsHAMode: in}), "value %q", in)
 	}
 }

@@ -1074,6 +1074,7 @@ const (
 	UtilsHAModeEnforced = "enforced"
 
 	// utilsHAReplicaCount is the number of utils replicas of an HA instance.
+	// TODO(#4351): make the replica count configurable per cluster, default 2.
 	utilsHAReplicaCount int32 = 2
 )
 
