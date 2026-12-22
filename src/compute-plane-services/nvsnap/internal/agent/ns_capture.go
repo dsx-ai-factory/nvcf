@@ -34,6 +34,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -98,6 +99,10 @@ type nsCapture struct {
 	sessions *nscapture.Sessions
 	scale    nscapture.ScaleReader
 
+	// placed: node name -> time.Time AgentPlaced last read an agent
+	// there, AgentPlaced's cache.
+	placed sync.Map
+
 	// running: namespace -> an attempt of it runs on this agent.
 	running sync.Map
 	// next: namespace -> time.Time before which it is not attempted again.
@@ -114,6 +119,16 @@ type nsCapture struct {
 	// deferred: namespace -> the reason its last attempt was deferred for,
 	// so that a deferral is logged at Info once per reason.
 	deferred sync.Map
+	// lockOnce, lockID: this agent process's namespace lock identity
+	// (lockIdentity); lockSeen: namespace -> the holder and renew time
+	// last seen on its lock (lockObs), to judge it expired; lockSwept:
+	// when stale locks were last swept (sweepLocks); lockSightings: lock
+	// name -> how sweepLocks last saw it changed (lockSighting).
+	lockOnce      sync.Once
+	lockID        string
+	lockSeen      sync.Map
+	lockSwept     atomic.Value
+	lockSightings sync.Map
 	// lapsed: pod UID -> its lapsed worker hold was counted toward
 	// spending a rule recapture (considerWorkerHoldLapse); dropped when
 	// the pod is deleted (forgetPod).
@@ -130,6 +145,7 @@ func (n *nsCapture) seenAt(key string) time.Time {
 // decided.
 func (n *nsCapture) forget(ns string) {
 	n.deferred.Delete(ns)
+	n.lockSeen.Delete(ns)
 	n.seen.Range(func(k, _ any) bool {
 		if strings.HasPrefix(k.(string), ns+"/") {
 			n.seen.Delete(k)
@@ -367,6 +383,7 @@ func (n *nsCapture) attempt(ctx context.Context, ns string) time.Duration {
 	if why := n.a.driverGate(ctx); why != "" {
 		return nsDecidedRecheck
 	}
+	n.sweepLocks(ctx)
 	eng := &nsEngine{n: n, log: log, containers: map[string]string{}}
 	pods, err := n.a.kubeClient.CoreV1().Pods(ns).List(ctx, metav1.ListOptions{})
 	if err != nil {
@@ -374,12 +391,21 @@ func (n *nsCapture) attempt(ctx context.Context, ns string) time.Duration {
 	}
 	snap := nscapture.Snapshot(n.cfg.Members(pods.Items).Members)
 	if d, ok := n.decided.Load(ns); ok && d.(string) == snap {
-		// A replacement utils worker can still be held even though it
-		// is excluded from the capture snapshot. Reconcile its hold
-		// through the normal leader and record checks.
+		// A decision leaves nothing held. A pod still held is decided
+		// again, through the normal leader and record checks: a
+		// replacement utils worker (excluded from the snapshot) with a
+		// worker hold, an edge pod the decision's release did not reach
+		// (its read or patch failed), or one left marked as being
+		// captured (a capture that lost the namespace's lock, its unmark
+		// not landed; the next lock holder ends the mark unless a capture
+		// of the namespace runs). An edge on a node without an agent has
+		// nothing else to end its hold or its mark.
 		if !slices.ContainsFunc(pods.Items, func(p corev1.Pod) bool {
+			if p.DeletionTimestamp != nil || nscapture.Terminal(&p) {
+				return false
+			}
 			_, held := p.Annotations[nscapture.HoldAnnotation]
-			return held && p.DeletionTimestamp == nil && !nscapture.Terminal(&p)
+			return held || capturehold.Held(&p)
 		}) {
 			return nsDecidedRecheck
 		}
@@ -469,6 +495,8 @@ type nsEngine struct {
 	// shim answered busy for scan churn (scanChurned): CommitRecord
 	// records nsScanChurnKey.
 	scanChurn bool
+	// lock is the namespace lock the attempt holds (LockNamespace).
+	lock *heldLock
 }
 
 // nsScanChurnKey, in a failed record's data, says the capture failed on
@@ -576,6 +604,45 @@ func (e *nsEngine) RecordBlocks(ctx context.Context, key, sticky string) (string
 	})
 }
 
+// LiveClaims is nscapture.LiveCaptures: the claims of the captures of
+// namespace ns writing a record now, under any record key (a quorum list
+// of the records, not a cached one: it decides whether marks are ended).
+// A record counts while capturing and not past its time.
+func (e *nsEngine) LiveClaims(ctx context.Context, ns string) ([]string, error) {
+	cms, err := e.n.a.kubeClient.CoreV1().ConfigMaps(e.n.a.criuFailedNamespace()).List(ctx,
+		metav1.ListOptions{LabelSelector: "app.kubernetes.io/managed-by=nvsnap"})
+	if err != nil {
+		return nil, err
+	}
+	var claims []string
+	for i := range cms.Items {
+		cm := &cms.Items[i]
+		if !strings.HasPrefix(cm.Name, criuGroupConfigMapPrefix) {
+			continue
+		}
+		if ns2, claim := liveCapture(cm.Data); ns2 == ns {
+			claims = append(claims, claim)
+		}
+	}
+	return claims, nil
+}
+
+// liveCapture names the namespace and claim of the capture writing record
+// data d (state capturing, started within the capture's timeout and the
+// margin a takeover waits); "" when there is none. Past that, the capture
+// is dead whether or not an attempt is left to take it over
+// (claimAbandonedAtLimit reads the last one so too).
+func liveCapture(d map[string]string) (ns, claim string) {
+	if d["state"] != criuGroupStateCapturing {
+		return "", ""
+	}
+	if started, err := time.Parse(time.RFC3339, d["startedAt"]); err != nil || time.Since(started) > criuGroupCaptureTimeout+10*time.Minute {
+		return "", ""
+	}
+	ns, _, _ = strings.Cut(d["source"], "/")
+	return ns, d[nsClaimKey]
+}
+
 // recordBlocks is RecordBlocks over record data d: busy when another
 // capture is writing it (state capturing, not yet stale: recaptures says
 // it may not be taken over), which ends.
@@ -657,6 +724,70 @@ func memberIPs(plan *nscapture.Plan) map[string]bool {
 	}
 	return out
 }
+
+// placedTTL is how long AgentPlaced keeps a node's "an agent runs here":
+// every agent with a member asks for every member's node on every attempt,
+// and the answer, from the node's labels and taints, rarely changes. A
+// node without an agent is never kept (AgentPlaced).
+const placedTTL = time.Minute
+
+// placedNow is AgentPlaced's clock.
+var placedNow = time.Now
+
+// AgentPlaced is nscapture.AgentPlacement: whether an agent runs on node,
+// or will: node is one the agent DaemonSet runs on (nodeInAgentPlacement,
+// whether or not its agent pod is there yet), or an agent pod runs on it
+// all the same (a NoSchedule taint added after the agent started, which
+// the DaemonSet does not evict it for). Only "placed" is kept, for
+// placedTTL; "not placed" and an error are read again at the next ask.
+// Every agent chooses a namespace's leader from these answers (leaderNode,
+// which passes over a member on a node without an agent), so they must
+// agree whenever an agent leads a capture: a kept "not placed" for a node
+// whose agent has since started would let a second agent take the lead
+// and refuse the namespace (no-node-agent), clearing the worker holds of
+// the capture the first agent runs. Read fresh, it is stale only until
+// that agent's pod is bound there (agentPodOn), before the agent runs;
+// nscapture reads the node again just before refusing on it
+// (offPlacement), so the race left is that read against an agent
+// starting, holding and capturing in the moment before the refusal.
+func (e *nsEngine) AgentPlaced(ctx context.Context, node string) (bool, error) {
+	if v, ok := e.n.placed.Load(node); ok {
+		if placedNow().Sub(v.(time.Time)) < placedTTL {
+			return true, nil
+		}
+	}
+	placed, err := e.n.a.nodeInAgentPlacement(ctx, node)
+	if err != nil {
+		return false, err
+	}
+	if !placed {
+		if placed, err = e.n.a.agentPodOn(ctx, node); err != nil {
+			return false, err
+		}
+	}
+	if placed {
+		e.n.placed.Store(node, placedNow())
+	}
+	return placed, nil
+}
+
+// agentPodOn reports whether a node agent pod that is not terminating is
+// bound to node.
+func (a *Agent) agentPodOn(ctx context.Context, node string) (bool, error) {
+	pods, err := a.kubeClient.CoreV1().Pods(a.criuFailedNamespace()).List(ctx, metav1.ListOptions{
+		LabelSelector: agentLabelSelector, FieldSelector: "spec.nodeName=" + node})
+	if err != nil {
+		return false, fmt.Errorf("list the node agents on %s: %w", node, err)
+	}
+	for i := range pods.Items {
+		if p := &pods.Items[i]; p.Spec.NodeName == node && p.DeletionTimestamp == nil {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+var _ nscapture.AgentPlacement = (*nsEngine)(nil)
 
 func (e *nsEngine) Preflight(ctx context.Context, plan *nscapture.Plan) *nscapture.Refusal {
 	a := e.n.a

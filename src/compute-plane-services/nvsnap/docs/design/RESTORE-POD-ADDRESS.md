@@ -142,7 +142,11 @@ kubelet rewrites the file whenever a container of the pod starts, which drops th
 (`runHostAliasKeeper`) checks the file every `hostAliasKeepInterval` (1 s) and appends the block again. That is how
 often it checks, not a bound on how long a lookup can miss the names: a check can fail, and a resolver may cache the
 file (Go's for up to 5 s). The keeper's records (`hostAliasRecords`) are recovery
-records: an agent restarted after a data root change, forward or back, takes up the keeping. Every read and append goes through
+records: an agent restarted after a data root change, forward or back, takes up the keeping. A record is bounded
+written and read alike (`maxHostAliasRecordBytes`, four times the hosts file's bound and over eight times the
+block's, since the aliases' JSON is larger than their lines): one too large is refused when written, failing the restore, never skipped by a later start
+(`TestHostAliasRecordOfALargeBlockIsReadBack`); each alias keeps its Service across the record and the restore
+request (`TestHostAliasesKeepTheirServiceAcrossJSON`). Every read and append goes through
 one handle on `/proc/<pid>`, opened first and proven to be the placeholder by its start time (`openPlaceholderEtc`): a
 pid another process takes later cannot redirect a write into that process's `/etc/hosts`. The placeholder is gone, so
 nothing is written and the keeping ends, only on proof that its whole thread group is: its pid is free, it started at
@@ -169,10 +173,27 @@ threads is in exit (`PF_EXITING`) or has the exit's SIGKILL pending, and the che
 
 The block is only ever appended, never written over the file (`appendHostsFile`): a write over the file could drop a line
 a sidecar added after the agent read it. A block that is there but not as wanted is refused, not rewritten, and the file
-is read back after the append to check the block. A kubelet rewrite around the append (its truncate before it, its
-write at offset 0 after) can cut the block, leaving its tail after kubelet's lines; the block is appended again from a
-fresh read, in the same call or at the keeper's next check. The tail stays, as another writer's lines; a tail that names a
-restored name with another address is a collision, reported and left as it is.
+is read back after the append to check the block. kubelet rewrites the file by truncating it and writing its lines from
+offset 0; an append between the two lands at offset 0 and kubelet's lines then overwrite its start. So each append puts
+padding (twice the file appended to, at least 4 KiB, at most 64 KiB; `hostsCutPadBytes`) ahead of the block, as lines
+of 64 bytes, `#` and spaces (`hostsPadding`): resolvers read a hosts line into a buffer (Go's resolver stops reading the
+file at a line over 64 KiB, and glibc's `gethostbyname_r` fails on one longer than its caller's buffer), so no line the
+restore writes is long (`TestHostAliasesWriteNoLongLine`). kubelet's lines are the start of the file appended to: kubelet's lines are the start of that file, so the cut lands in the padding, and the block is whole
+(`TestKubeletRewriteDuringTheAppendNeverMisnamesAName`: every kubelet file length from 217 to 616 bytes, cut mid-line
+too, leaves every name resolving first to its address; without the padding 7 of the 400 left a piece of an address,
+`0.1.1.12` of `10.1.1.12`, and the repair was refused for good). kubelet's lines over 64 KiB (a host-network pod's
+copy of a node's file that lists many hosts) are refused before anything is written, the restore failing
+(`TestHostAliasesRefuseKubeletLinesOverTheReserve`). Only kubelet lines grown past the padding after the install cut the block, leaving its tail after them; the block is then appended
+again from a fresh read, in the same call or at the keeper's next check. The tail stays, as another writer's lines, so
+the file then holds at most two appends (kubelet's lines replace the start of the first): a block is accepted only if
+two appends of it, padding included, fit in the hosts file's bound (`maxHostsBlockBytes`, about 448 KiB, 96 headless
+Services of 64 endpoints each); a larger one fails the restore before anything is written, rather than leave a cut
+block the keeper cannot repair (`TestHostAliasesRepairTheLargestAcceptedBlockAfterACut`). A tail that gives a
+restored name an address the block does not give it is a collision, reported and left as it is. The block's own tail cut
+at a line boundary, a headless Service's endpoint lines among it, gives only the block's addresses and is repaired
+(`TestWithHostAliasesRepairsACutTailOfServiceLines`); one cut mid-line whose first piece still reads as an address (a
+leading digit gone, possible only past the padding) gives a name a wrong one above the block, which no append can undo,
+and is refused (`TestEnsureHostAliases_RefusesACutThatMisnamesAPeer`).
 
 A name the plan cannot place fails the group restore before any member restores (`groupHostAliases` in
 `internal/agent/restore_hostnames.go`): a name two captured pods claim for different new addresses (the same name at
@@ -183,7 +204,9 @@ a sidecar's) gives a captured name another address, that member's restore fails.
 first line naming it and `getaddrinfo` and Go every line's address, so no line the restore writes makes the restored
 peer the only answer. The restore writes nothing (no partial block), records nothing, and fails with the colliding names
 as its reason (`hostNameCollision`). The pod then falls back to its cachedir or a cold start. A name the destination
-gives the same address is no collision. Names are matched as both resolvers match them: without case and without a
+gives the same address is no collision, nor are a headless Service's names at each of its endpoints (one line per
+address of each selected pod, as cluster DNS answers them; `hostAlias.Service`); a pod's name at another address than a Service line
+gives it is. Names are matched as both resolvers match them: without case and without a
 trailing dot (`hostNameKey`); the group plan matches them the same way.
 
 After a successful restore, a collision a sidecar adds is logged by the keeper, which then leaves the file as it is; it

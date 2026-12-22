@@ -187,8 +187,8 @@ func TestPlanLeaderAndControllers(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The leader is the lowest slot, whatever its role or GPU.
-	if p.Leader().Name != "etcd-0" {
-		t.Fatalf("leader %s", p.Leader().Name)
+	if p.Members[0].Pod.Name != "etcd-0" {
+		t.Fatalf("first member %s", p.Members[0].Pod.Name)
 	}
 	if p.Controllers["apps/StatefulSet/worker"] != 2 || p.Controllers["apps/StatefulSet/etcd"] != 1 {
 		t.Fatalf("controllers %v", p.Controllers)

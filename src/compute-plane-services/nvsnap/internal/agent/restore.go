@@ -487,7 +487,7 @@ func (a *Agent) Restore(ctx context.Context, req RestoreRequest) (*RestoreResult
 		// there when kubelet rewrites the pod's /etc/hosts. A restore that
 		// cannot write them would leave the processes reaching the
 		// captured instance by name, so it fails instead.
-		if err := a.pointRestoredHostNames(hostNamesProcBase(), placeholderMntnsPID, placeholderStart, req.HostAliases, log); err != nil {
+		if err := a.pointRestoredHostNames(hostNamesProcBase(), req.PlaceholderNamespace, placeholderMntnsPID, placeholderStart, req.HostAliases, log); err != nil {
 			return nil, fmt.Errorf("restore: point the captured instance's names at the new pods: %w", err)
 		}
 		if len(req.HostAliases) > 0 {

@@ -19,8 +19,10 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/nscapture"
 )
@@ -257,7 +259,10 @@ func TestCaptureDecisionReleasesReplacementWorker(t *testing.T) {
 			Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1")}}}}},
 		Status: corev1.PodStatus{Phase: corev1.PodRunning},
 	}
-	kc := fake.NewSimpleClientset(gpu, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns, UID: "ns-uid", Labels: map[string]string{"function-version-id": "version"}}})
+	// n1, a GPU node: the agent runs there (AgentPlaced), so its agent decides.
+	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "n1"},
+		Status: corev1.NodeStatus{Allocatable: corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1")}}}
+	kc := fake.NewSimpleClientset(gpu, node, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns, UID: "ns-uid", Labels: map[string]string{"function-version-id": "version"}}})
 	a := &Agent{kubeClient: kc, log: quietLog(), config: Config{CheckpointDir: t.TempDir(), NodeName: "n1"}}
 	n := a.namespaceCapture()
 	pods := kc.CoreV1().Pods(ns)
@@ -279,5 +284,38 @@ func TestCaptureDecisionReleasesReplacementWorker(t *testing.T) {
 		if err := pods.Delete(ctx, p.Name, metav1.DeleteOptions{}); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+// A release removes only the hold it read: one set or renewed between its
+// read and its patch (a write landing late, after another decision) is
+// left for that decision, and the release reports it.
+func TestReleaseWorkersRemovesOnlyTheHoldItRead(t *testing.T) {
+	p := heldPod("w", "node-a", time.Now().Add(time.Minute), time.Minute)
+	kc := fake.NewSimpleClientset(p)
+	renewed := nscapture.FormatHold(time.Now().Add(nscapture.HoldLease))
+	once := false
+	kc.PrependReactor("patch", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+		if !once {
+			once = true
+			cur, err := kc.Tracker().Get(corev1.SchemeGroupVersion.WithResource("pods"), "sr-a", "w")
+			if err != nil {
+				t.Fatal(err)
+			}
+			q := cur.(*corev1.Pod).DeepCopy()
+			q.Annotations[nscapture.HoldAnnotation] = renewed
+			if err := kc.Tracker().Update(corev1.SchemeGroupVersion.WithResource("pods"), q, "sr-a"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return false, nil, nil
+	})
+	e := &nsEngine{n: &nsCapture{a: &Agent{kubeClient: kc, log: logrus.New()}}, log: logrus.NewEntry(logrus.New())}
+	if err := e.ReleaseWorkers(context.Background(), "sr-a"); err == nil {
+		t.Error("a release whose hold changed under it reported success")
+	}
+	got, _ := kc.CoreV1().Pods("sr-a").Get(context.Background(), "w", metav1.GetOptions{})
+	if got.Annotations[nscapture.HoldAnnotation] != renewed {
+		t.Fatalf("the hold set after the release's read was removed (%q)", got.Annotations[nscapture.HoldAnnotation])
 	}
 }
