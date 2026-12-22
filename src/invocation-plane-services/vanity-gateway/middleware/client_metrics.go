@@ -252,8 +252,10 @@ func (s *sseDataScanner) scan(p []byte) bool {
 	return false
 }
 
-// Bounded values of the error.type label on the response complete histogram.
-// A body that reaches EOF carries no error.type.
+// Bounded values of the error.type label on the response complete and first
+// event histograms. A body that reaches EOF carries no error.type on the
+// response complete histogram, and no_data on the first event histogram if no
+// event came first.
 const (
 	completeErrorAborted   = "aborted"
 	completeErrorReadError = "read_error"
