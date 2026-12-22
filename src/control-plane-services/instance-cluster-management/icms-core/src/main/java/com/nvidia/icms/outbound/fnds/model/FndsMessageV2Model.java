@@ -35,6 +35,8 @@ public class FndsMessageV2Model {
 
     private String functionVersionId;
 
+    private String taskId;
+
     private UUID deploymentId; // new for V2
 
     private UUID gpuSpecificationId;
