@@ -169,6 +169,11 @@ func translateHelmChartUtilsDeploy(t CreationQueueMessage, tcfg TranslateConfig)
 		imagePullSecrets = append(imagePullSecrets, corev1.LocalObjectReference{Name: pullSecret.Name})
 	}
 
+	workerEnv := common.NewWorkerEnv(tcfg.ObjectNameBase, allEnvSet)
+	if s := workerEnv.Secret(); s != nil {
+		objs = append(objs, s)
+	}
+
 	if cls := t.LaunchSpecification.CacheLaunchSpecification; cls != nil {
 		cacheObjs, err := cache.Translate(cls, allEnvSet, workerImagePullSecrets, t.Details.FunctionVersionID)
 		if err != nil {
@@ -236,9 +241,15 @@ func translateHelmChartUtilsDeploy(t CreationQueueMessage, tcfg TranslateConfig)
 		Name:  "HELM_CHART_NAMESPACE",
 		Value: tcfg.ObjectNameBase,
 	}
-	initEnvs := common.MapToEnv(allEnvSet)
+	initEnvs, err := workerEnv.EnvVars(allEnvSet)
+	if err != nil {
+		return nil, err
+	}
 	initEnvs = append(initEnvs, instanceIDEnv)
-	utilsEnvs := common.MapToEnv(allEnvSet)
+	utilsEnvs, err := workerEnv.EnvVars(allEnvSet)
+	if err != nil {
+		return nil, err
+	}
 	utilsEnvs = append(utilsEnvs, instanceIDEnv)
 	utilsEnvs = append(utilsEnvs, namespaceEnv)
 

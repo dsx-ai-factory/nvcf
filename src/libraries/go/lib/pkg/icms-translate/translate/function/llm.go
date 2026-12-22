@@ -318,7 +318,11 @@ func newLLMRouterClientContainer(
 	llmEnvSet[llmWorkerDrainTimeoutEnv] = strconv.FormatInt(drain.Milliseconds(), 10)
 	setPylonReadinessGateDefault(llmEnvSet, llmRouterClientImage)
 
-	envs := common.MapToEnv(llmEnvSet)
+	// The calling translator creates the worker credentials Secret.
+	envs, err := common.NewWorkerEnv(tcfg.ObjectNameBase, allEnvSet).EnvVars(llmEnvSet)
+	if err != nil {
+		return corev1.Container{}, err
+	}
 	envs = append(envs,
 		corev1.EnvVar{
 			Name:  "INSTANCE_ID",
@@ -421,19 +425,22 @@ func newLLMRouterClientContainer(
 	return c, nil
 }
 
-func newLLMCredentialManagerContainer(allEnvSet map[string]string, _ TranslateConfig) (corev1.Container, error) {
+func newLLMCredentialManagerContainer(allEnvSet map[string]string, tcfg TranslateConfig) (corev1.Container, error) {
 	llmCredentialManagerImage := allEnvSet[llmCredentialManagerImageEnv]
 	if llmCredentialManagerImage == "" {
 		llmCredentialManagerImage = llmCredentialManagerImageDefault
 		// return corev1.Container{}, fmt.Errorf("LLM credential manager image is not set")
 	}
 
+	// The calling translator creates the worker credentials Secret.
+	workerTokenEnv, err := common.NewWorkerEnv(tcfg.ObjectNameBase, allEnvSet).
+		EnvVar("NVCF_WORKER_TOKEN", allEnvSet["NVCF_WORKER_TOKEN"])
+	if err != nil {
+		return corev1.Container{}, err
+	}
 	envs := common.MakeWorkloadEnvVars(common.FunctionCreationAction)
 	envs = append(envs,
-		corev1.EnvVar{
-			Name:  "NVCF_WORKER_TOKEN",
-			Value: allEnvSet["NVCF_WORKER_TOKEN"],
-		},
+		workerTokenEnv,
 		corev1.EnvVar{
 			Name:  "NVCF_FQDN_GRPC",
 			Value: allEnvSet["NVCF_FQDN_GRPC"],

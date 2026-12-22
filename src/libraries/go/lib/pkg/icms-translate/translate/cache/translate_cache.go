@@ -166,7 +166,9 @@ func newInitJob(
 		},
 	}
 
-	envs := common.MapToEnv(allEnvSet)
+	// The writer job runs in a shared namespace, so it can't reference the
+	// workload's worker credentials Secret. Registry credentials are still dropped.
+	envs := common.MapToEnv(common.WithoutWorkerRegistryCredentials(allEnvSet))
 	common.SortEnvs(envs)
 
 	// The init container configured as a downloader does not need

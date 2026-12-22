@@ -433,3 +433,88 @@ func TestTranslateContainerWithEmptyHelmChartKey(t *testing.T) {
 		})
 	}
 }
+
+// testDockerConfig returns a docker config with a made-up login for host. The
+// auth value is built at runtime so that secret scanners do not take the
+// fixture for a real credential.
+func testDockerConfig(host, password string) string {
+	auth := base64.StdEncoding.EncodeToString([]byte("user:" + password))
+	return fmt.Sprintf(`{"auths":{%q:{"auth":%q}}}`, host, auth)
+}
+
+// TestTranslateKeepsWorkerCredentialsOutOfTaskPodSpecs checks that no task
+// translation writes a credential value into a pod spec, that registry
+// credentials reach no container, and that the init and utils containers read
+// the task's credentials from the worker credentials Secret.
+func TestTranslateKeepsWorkerCredentialsOutOfTaskPodSpecs(t *testing.T) {
+	secretEnv := map[string]string{
+		"NVCT_WORKER_TOKEN":             "task-token-value",
+		common.SecretsAssertionTokenEnv: "assertion-token-value",
+		"TRACING_ACCESS_TOKEN":          "tracing-token-value",
+	}
+	registryEnv := map[string]string{
+		common.ContainerRegistriesCredentialsEnv: base64.StdEncoding.EncodeToString(
+			[]byte(`{"k8sSecrets":[` + testDockerConfig("nvcr.io", "workload-pw") + `]}`)),
+		common.SidecarRegistryCredentialEnv: base64.StdEncoding.EncodeToString(
+			[]byte(testDockerConfig("nvcr.io", "sidecar-pw"))),
+		common.TaskContainerCredentialEnvLegacy: "legacy-task-cred-value",
+	}
+	for _, helm := range []bool{false, true} {
+		t.Run(fmt.Sprintf("helm=%t", helm), func(t *testing.T) {
+			msg := newTaskMessage(helm)
+			env, err := common.DecodeEnvironmentB64(msg.LaunchSpecification.EnvironmentB64, common.EnvDecoderText)
+			require.NoError(t, err)
+			for _, m := range []map[string]string{secretEnv, registryEnv} {
+				for k, v := range m {
+					env[k] = v
+				}
+			}
+			msg.LaunchSpecification.EnvironmentB64 = encodeTaskTextEnv(env)
+
+			objs, err := Translate(msg, newTaskTranslateConfig())
+			require.NoError(t, err)
+
+			secretName := common.WorkerCredentialsSecretName("request")
+			var secret *corev1.Secret
+			for _, obj := range objs {
+				if s, ok := obj.(*corev1.Secret); ok && s.Name == secretName {
+					secret = s
+				}
+			}
+			require.NotNil(t, secret, "worker credentials Secret not translated")
+			assert.Equal(t, secretEnv, secret.StringData)
+
+			credentialValues := map[string]bool{}
+			for _, m := range []map[string]string{secretEnv, registryEnv} {
+				for _, v := range m {
+					credentialValues[v] = true
+				}
+			}
+			checked := 0
+			for _, obj := range objs {
+				pod, ok := obj.(*corev1.Pod)
+				if !ok {
+					continue
+				}
+				for _, c := range append(append([]corev1.Container{}, pod.Spec.InitContainers...), pod.Spec.Containers...) {
+					refs := map[string]bool{}
+					for _, e := range c.Env {
+						assert.False(t, credentialValues[e.Value], "%s: env %s holds a credential value", c.Name, e.Name)
+						assert.NotContains(t, registryEnv, e.Name, "%s: registry credential in env", c.Name)
+						if e.ValueFrom != nil && e.ValueFrom.SecretKeyRef != nil && e.ValueFrom.SecretKeyRef.Name == secretName {
+							refs[e.Name] = true
+						}
+					}
+					if c.Name != common.InitContainerName && c.Name != common.UtilsContainerName {
+						continue
+					}
+					checked++
+					for k := range secretEnv {
+						assert.True(t, refs[k], "%s: %s must reference the worker credentials Secret", c.Name, k)
+					}
+				}
+			}
+			assert.Equal(t, 2, checked, "init and utils containers checked")
+		})
+	}
+}

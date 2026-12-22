@@ -43,8 +43,10 @@ func TestTranslateCreatesPVCAndInitJob(t *testing.T) {
 			CacheSize:      1,
 		},
 		map[string]string{
-			common.InitImageEnv:             "nvcr.io/nvidia/init:latest",
-			common.SecretsAssertionTokenEnv: "assertion-token",
+			common.InitImageEnv:                      "nvcr.io/nvidia/init:latest",
+			common.SecretsAssertionTokenEnv:          "assertion-token",
+			common.ContainerRegistriesCredentialsEnv: "registry-cred",
+			common.SidecarRegistryCredentialEnv:      "sidecar-cred",
 		},
 		[]*corev1.Secret{{ObjectMeta: metav1ObjectMeta("pull-secret")}},
 		"task-id",
@@ -64,7 +66,11 @@ func TestTranslateCreatesPVCAndInitJob(t *testing.T) {
 	assert.Equal(t, "writer-job-task-id", job.Name)
 	assert.Equal(t, "nvcr.io/nvidia/init:latest", job.Spec.Template.Spec.Containers[0].Image)
 	assert.Equal(t, "pull-secret", job.Spec.Template.Spec.ImagePullSecrets[0].Name)
-	assert.NotContains(t, envNames(job.Spec.Template.Spec.Containers[0].Env), common.SecretsAssertionTokenEnv)
+	jobEnv := envNames(job.Spec.Template.Spec.Containers[0].Env)
+	assert.NotContains(t, jobEnv, common.SecretsAssertionTokenEnv)
+	assert.NotContains(t, jobEnv, common.ContainerRegistriesCredentialsEnv)
+	assert.NotContains(t, jobEnv, common.SidecarRegistryCredentialEnv)
+	assert.Contains(t, jobEnv, common.InitImageEnv)
 }
 
 func TestNewModelDataVolumeMounts(t *testing.T) {
