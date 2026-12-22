@@ -28,9 +28,8 @@ const (
 )
 
 var (
-	stableStackVersionRE = regexp.MustCompile(`^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$`)
-	stackVersionRE       = regexp.MustCompile(`^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$`)
-	numericIdentifierRE  = regexp.MustCompile(`^[0-9]+$`)
+	stackVersionRE      = regexp.MustCompile(`^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$`)
+	numericIdentifierRE = regexp.MustCompile(`^[0-9]+$`)
 )
 
 // githubClient reads immutable stack release refs from GitHub.
@@ -440,10 +439,10 @@ func validStackVersion(version string) bool {
 	if match == nil {
 		return false
 	}
-	if match[1] == "" {
+	if match[4] == "" {
 		return true
 	}
-	for _, identifier := range strings.Split(match[1], ".") {
+	for _, identifier := range strings.Split(match[4], ".") {
 		if len(identifier) > 1 && identifier[0] == '0' && numericIdentifierRE.MatchString(identifier) {
 			return false
 		}
@@ -452,8 +451,17 @@ func validStackVersion(version string) bool {
 }
 
 func validStableStackVersion(version string) bool {
+	_, ok := parseStableStackVersion(version)
+	return ok
+}
+
+// Build metadata is valid on a stable version but does not affect ordering.
+func parseStableStackVersion(version string) (stableStackVersion, bool) {
 	match := stackVersionRE.FindStringSubmatch(version)
-	return match != nil && match[1] == ""
+	if match == nil || match[4] != "" {
+		return stableStackVersion{}, false
+	}
+	return stableStackVersion{major: match[1], minor: match[2], patch: match[3]}, true
 }
 
 // parseStableStackRef parses a stable stack tag ref for numeric ordering.
@@ -467,22 +475,27 @@ func parseStableStackRefForSpec(spec stackInventorySpec, ref string) (string, st
 		return "", stableStackVersion{}, false
 	}
 	version := strings.TrimPrefix(ref, refPrefix)
-	match := stableStackVersionRE.FindStringSubmatch(version)
-	if match == nil {
+	parsed, ok := parseStableStackVersion(version)
+	// Discovery only selects plain X.Y.Z tags.
+	if !ok || strings.Contains(version, "+") {
 		return "", stableStackVersion{}, false
 	}
-	return version, stableStackVersion{major: match[1], minor: match[2], patch: match[3]}, true
+	return version, parsed, true
 }
 
 // less reports whether a stable stack version precedes another version.
 func (version stableStackVersion) less(other stableStackVersion) bool {
+	return version.compare(other) < 0
+}
+
+func (version stableStackVersion) compare(other stableStackVersion) int {
 	if comparison := compareNumericIdentifier(version.major, other.major); comparison != 0 {
-		return comparison < 0
+		return comparison
 	}
 	if comparison := compareNumericIdentifier(version.minor, other.minor); comparison != 0 {
-		return comparison < 0
+		return comparison
 	}
-	return compareNumericIdentifier(version.patch, other.patch) < 0
+	return compareNumericIdentifier(version.patch, other.patch)
 }
 
 // compareNumericIdentifier compares arbitrarily large decimal SemVer components.

@@ -10,6 +10,7 @@ workflow_has() { grep -Fq -- "$1" "$workflow" || { echo "missing workflow contra
 workflow_has '  pull_request:'
 workflow_has "      - 'deploy/releases/**'"
 workflow_has "      - 'tools/docs-version-sync/**'"
+workflow_has "      - 'src/libraries/go/preflightrules/**'"
 workflow_has "      - 'tools/ci/assemble-umbrella-candidate'"
 workflow_has "      - 'tools/scripts/test/test-umbrella-candidate'"
 workflow_has '  push:'
@@ -248,6 +249,11 @@ new_case uncommitted-preflight
 git -C "$case_dir/repo" rm --cached -q deploy/releases/9.0.0/upgrade-preflight.yaml
 git -C "$case_dir/repo" commit -qm 'omit candidate rules'
 reject 'deploy/releases/9.0.0/upgrade-preflight.yaml'
+
+new_case incomplete-preflight
+printf 'schema_version: 1\ntarget: "9.0.0"\n' > "$case_dir/repo/deploy/releases/9.0.0/upgrade-preflight.yaml"
+git -C "$case_dir/repo" commit -qam 'omit required fields from candidate rules'
+reject 'rule_version, target and guide are required'
 
 for failure in missing-release draft prerelease unpublished wrong-release missing-asset incomplete-asset missing-inventory corrupt-inventory; do
   new_case "$failure"

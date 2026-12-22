@@ -4,108 +4,69 @@
 package main
 
 import (
-	"bytes"
 	"fmt"
-	"io"
 	"path"
-	"regexp"
 	"strings"
 
-	"gopkg.in/yaml.v3"
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/preflightrules"
 )
 
 const umbrellaPreflightName = "upgrade-preflight.yaml"
-
-var umbrellaPreflightPath = regexp.MustCompile(`^upgrade-preflight/from-[a-zA-Z0-9][a-zA-Z0-9._+-]*\.yaml$`)
 
 func requiresUmbrellaPreflight(version string) bool {
 	// The published 1.1.1 archive predates bundled preflight rules.
 	return compareVersions(version, "1.1.1") > 0
 }
 
-// The CLI owns check semantics. Assembly and offline verification need only
-// the target and the set of files the CLI will open relative to the index.
+// Retain exactly the bytes the shared loader validated. The reader supplies
+// either committed Git blobs or files from the verified archive index.
 func umbrellaPreflightFiles(version string, read func(string) ([]byte, error)) (map[string]umbrellaFile, error) {
 	files := map[string]umbrellaFile{}
-	load := func(name string) ([]string, error) {
+	collect := func(name string) ([]byte, error) {
 		data, err := read(name)
 		if err != nil {
 			return nil, err
 		}
-		var header struct {
-			SchemaVersion int                  `yaml:"schema_version"`
-			Target        string               `yaml:"target"`
-			Paths         []string             `yaml:"paths"`
-			Fields        map[string]yaml.Node `yaml:",inline"`
-		}
-		decoder := yaml.NewDecoder(bytes.NewReader(data))
-		if err := decoder.Decode(&header); err != nil {
-			return nil, fmt.Errorf("%s: %w", name, err)
-		}
-		if decoder.Decode(new(yaml.Node)) != io.EOF {
-			return nil, fmt.Errorf("%s: expected one YAML document", name)
-		}
-		if header.Target != version {
-			return nil, fmt.Errorf("%s: target %q differs from umbrella version %s", name, header.Target, version)
-		}
-		switch header.SchemaVersion {
-		case 1:
-			if header.Paths != nil {
-				return nil, fmt.Errorf("%s: only a schema 2 index can list paths", name)
-			}
-		case 2:
-			if name != umbrellaPreflightName {
-				return nil, fmt.Errorf("%s: nested preflight indexes are not supported", name)
-			}
-			if len(header.Paths) == 0 {
-				return nil, fmt.Errorf("%s: schema 2 index requires nonempty paths", name)
-			}
-			for field := range header.Fields {
-				return nil, fmt.Errorf("%s: unknown schema 2 index field %q", name, field)
-			}
-		default:
-			return nil, fmt.Errorf("%s: unsupported schema_version %d", name, header.SchemaVersion)
-		}
 		files[name] = umbrellaFile{data: data, mode: 0o644}
-		return header.Paths, nil
+		return data, nil
 	}
-	paths, err := load(umbrellaPreflightName)
+	root, err := collect(umbrellaPreflightName)
 	if err != nil {
 		return nil, err
 	}
-	for _, name := range paths {
-		if !umbrellaPreflightPath.MatchString(name) {
-			return nil, fmt.Errorf("%s: expected upgrade-preflight/from-<source>.yaml, got %q", umbrellaPreflightName, name)
-		}
-		if _, exists := files[name]; exists {
-			return nil, fmt.Errorf("%s: duplicate path %s", umbrellaPreflightName, name)
-		}
-		if _, err := load(name); err != nil {
-			return nil, err
-		}
+	set, err := preflightrules.LoadWithReader(umbrellaPreflightName, root, collect)
+	if err != nil {
+		return nil, err
+	}
+	if set.Target != version {
+		return nil, fmt.Errorf("%s: target %q differs from umbrella version %s", umbrellaPreflightName, set.Target, version)
 	}
 	return files, nil
+}
+
+// Released versions use the product tag. Candidates use the checked-out
+// commit, which can contain rules added after manifest.source_commit.
+func umbrellaProductCommit(root, version string) (string, error) {
+	ref, err := publishedUmbrellaRef(root, version)
+	if err != nil {
+		return "", err
+	}
+	if ref == "" {
+		ref = "HEAD"
+	}
+	commit, err := gitOutput(root, "rev-parse", "--verify", ref+"^{commit}")
+	if err != nil {
+		return "", err
+	}
+	return trimOutput(commit), nil
 }
 
 func committedUmbrellaPreflight(root, version, target string) (map[string]umbrellaFile, error) {
 	if !requiresUmbrellaPreflight(version) {
 		return nil, nil
 	}
-	// Candidate CI stages the manifest outside the checkout. Read the rules
-	// from the product commit, which can be newer than manifest.source_commit.
-	if target == "" {
-		ref, err := publishedUmbrellaRef(root, version)
-		if err != nil {
-			return nil, err
-		}
-		if ref == "" {
-			ref = "HEAD"
-		}
-		commit, err := gitOutput(root, "rev-parse", "--verify", ref+"^{commit}")
-		if err != nil {
-			return nil, err
-		}
-		target = trimOutput(commit)
+	if !fullLowercaseCommitSHARe.MatchString(target) {
+		return nil, fmt.Errorf("umbrella preflight requires a full product commit SHA")
 	}
 	return umbrellaPreflightFiles(version, func(name string) ([]byte, error) {
 		source := path.Join(path.Dir(umbrellaManifestPath(version)), name)

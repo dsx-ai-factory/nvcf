@@ -89,7 +89,8 @@ go run -C tools/docs-version-sync . umbrella bundle \
   --inventories /path/to/exact-inventories --out /tmp/product-assets
 ```
 
-Candidate assembly stops if the required rules or an indexed file is missing.
+Candidate assembly uses the same rules loader as the preflight CLI.
+It stops if the root or any indexed file is missing or invalid.
 Pull requests changing candidate metadata and pushes to the matching
 `release-nvcf/X.Y.Z` branch run candidate CI. It validates the selected
 stacks and uploads a QA artifact

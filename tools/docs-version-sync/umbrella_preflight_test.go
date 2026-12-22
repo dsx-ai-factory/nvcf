@@ -67,6 +67,22 @@ func TestUmbrellaPreflightBundle(t *testing.T) {
 	if _, ok := legacy.files[umbrellaPreflightName]; ok {
 		t.Fatal("changed the layout of the published 1.1.1 bundle")
 	}
+	manifest.Version = "1.1.1+build.1"
+	withMetadata, _ := assemble()
+	if _, ok := withMetadata.files[umbrellaPreflightName]; ok {
+		t.Fatal("build metadata changed the preflight cutoff")
+	}
+	manifest.Version = "1.1.2+build.1"
+	metadata, err := marshalUmbrellaManifest(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyUmbrellaPreflight(manifest.Version, nil); err == nil || !strings.Contains(err.Error(), umbrellaPreflightName) {
+		t.Fatalf("missing rules for %s: %v", manifest.Version, err)
+	}
+	if _, _, err := umbrellaBundleFiles(fixture.root, fixture.inventories, manifest, metadata); err == nil || !strings.Contains(err.Error(), umbrellaPreflightName) {
+		t.Fatalf("assembled %s without committed rules: %v", manifest.Version, err)
+	}
 
 	manifest.Version = "1.1.2"
 	data, err := marshalUmbrellaManifest(manifest)
@@ -91,6 +107,9 @@ func TestUmbrellaPreflightBundle(t *testing.T) {
 	editionGit(t, fixture.root, "add", ".")
 	editionGit(t, fixture.root, "commit", "-m", "review product rules")
 	target := editionGit(t, fixture.root, "rev-parse", "HEAD")
+	if _, err := committedUmbrellaPreflight(fixture.root, manifest.Version, ""); err == nil || !strings.Contains(err.Error(), "product commit") {
+		t.Fatalf("expected explicit product commit, got %v", err)
+	}
 	release, out := assemble()
 	var index umbrellaFileIndex
 	if err := json.Unmarshal(release.files["bundle-files.json"].data, &index); err != nil {
@@ -124,6 +143,12 @@ func TestUmbrellaPreflightBundle(t *testing.T) {
 	}
 	if err := publish(editionGit(t, fixture.root, "rev-parse", "HEAD")); err == nil || !strings.Contains(err.Error(), second) {
 		t.Fatalf("expected a release target mismatch for %s, got %v", second, err)
+	}
+	// An incomplete rule must fail before the publisher compares the bytes.
+	writeFile(t, filepath.Join(dir, second), incompletePreflightRule)
+	editionGit(t, fixture.root, "commit", "-am", "omit required fields")
+	if err := publish(editionGit(t, fixture.root, "rev-parse", "HEAD")); err == nil || !strings.Contains(err.Error(), "rule_version") {
+		t.Fatalf("expected invalid committed rule, got %v", err)
 	}
 	editionGit(t, fixture.root, "tag", umbrellaTag(manifest.Version), target)
 	tagged, _ := assemble()
@@ -164,17 +189,23 @@ func verifyBrokenPreflight(t *testing.T, files map[string]umbrellaFile, manifest
 	}
 }
 
+const incompletePreflightRule = "schema_version: 1\ntarget: '1.1.2'\n"
+
 func TestUmbrellaPreflightInputs(t *testing.T) {
 	const name = "upgrade-preflight/from-1.0.4.yaml"
 	const index = "schema_version: 2\ntarget: '1.1.2'\npaths: [" + name + "]\n"
 	rule := preflightTestRule("1.0.4")
 	for _, tc := range []struct{ test, root, child, want string }{
 		{"standalone", rule, "", ""},
+		{"incomplete root", incompletePreflightRule, "", "rule_version"},
+		{"incomplete child", index, incompletePreflightRule, "rule_version"},
+		{"bad trailing YAML", rule + "---\nbad: [\n", "", "yaml: line"},
+		{"invalid location", index, rule + "locations: {unknown: {}}\n", "field unknown"},
 		{"missing root", "", "", umbrellaPreflightName},
 		{"wrong target", strings.Replace(rule, "1.1.2", "1.1.3", 1), "", "target"},
 		{"unknown schema", "schema_version: 3\ntarget: '1.1.2'", "", "schema_version"},
 		{"multiple documents", rule + "---\n{}\n", "", "one YAML document"},
-		{"empty index", strings.Replace(index, name, "", 1), "", "nonempty paths"},
+		{"empty index", strings.Replace(index, name, "", 1), "", "requires target and paths"},
 		{"unknown index field", index + "typo: 1\n", "", "typo"},
 		{"duplicate", strings.Replace(index, name, name+", "+name, 1), rule, "duplicate"},
 		{"traversal", strings.Replace(index, name, "../notes.md", 1), "", "expected upgrade-preflight"},
@@ -205,7 +236,8 @@ func TestUmbrellaPreflightInputs(t *testing.T) {
 	}
 	editionGit(t, root, "add", ".")
 	editionGit(t, root, "commit", "-m", "link rule")
-	if _, err := committedUmbrellaPreflight(root, "1.1.2", ""); err == nil || !strings.Contains(err.Error(), "regular file") {
+	commit := editionGit(t, root, "rev-parse", "HEAD")
+	if _, err := committedUmbrellaPreflight(root, "1.1.2", commit); err == nil || !strings.Contains(err.Error(), "regular file") {
 		t.Fatalf("expected rejection of symlink, got %v", err)
 	}
 }

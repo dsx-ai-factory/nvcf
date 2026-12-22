@@ -487,6 +487,8 @@ deploy/stacks/observability/
 The root `upgrade-preflight.yaml` contains either schema 1 rules or a
 schema 2 index. Only an index adds the listed `from-<source>.yaml` files.
 Assembly requires committed regular files and preserves their bytes.
+Assembly, verification and publication use the same rules loader as the
+CLI. It validates the root and every indexed file without cluster access.
 The file index records their SHA-256 digests and mode 0644. These files
 stay inside the archive. The publisher checks them against `--target`.
 Archives through 1.1.1 retain their original layout without rules.
