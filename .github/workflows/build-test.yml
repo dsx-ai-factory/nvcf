@@ -183,6 +183,7 @@ jobs:
         run: |
           make -C deploy/helm/nvca-operator test-default-ownership
           make -C deploy/helm/nvca-operator test-collector-image-tag
+          make -C deploy/helm/nvca-operator test-otel-collector-defaults
           make -C deploy/helm/nvca-operator test-resource-quantity-schema
           make -C deploy/helm/nvca-operator test-sibling-image-repositories
           make -C deploy/helm/nvca-operator test-worker-timeouts-schema

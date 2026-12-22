@@ -47,6 +47,10 @@ export function Pagination({
 		}
 	}, [pageIndex, lastPageIndex, table]);
 
+	if (table.getVisibleLeafColumns().length === 0) {
+		return null;
+	}
+
 	return (
 		<PaginationRoot
 			className="nv-pagination nv-pagination--kind-tabs"

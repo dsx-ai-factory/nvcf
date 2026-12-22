@@ -85,7 +85,12 @@ func TracedRoundTripper(rt http.RoundTripper) http.RoundTripper {
 	if rt == nil {
 		rt = http.DefaultTransport
 	}
-	metrics := clientMetricsRoundTripper{RoundTripper: rt, complete: newResponseCompleteHistogram(otel.GetMeterProvider())}
+	mp := otel.GetMeterProvider()
+	metrics := clientMetricsRoundTripper{
+		RoundTripper: rt,
+		complete:     newUpstreamHistogram(mp, responseCompleteMetricName, responseCompleteDescription),
+		firstEvent:   newUpstreamHistogram(mp, firstEventMetricName, firstEventDescription),
+	}
 	traced := otelhttp.NewTransport(metrics, spanNameFormatter, otelhttp.WithMetricAttributesFn(shadowMetricAttributes))
 	return dispatchRoundTripper{traced}
 }
