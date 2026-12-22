@@ -57,6 +57,7 @@ func concurrencyShareOf(p *corev1.Pod) int32 {
 // one. Only one replica may hold the larger share; a second one is moved to the smaller share. New replicas are given
 // the larger share first while nobody holds it, oldest first. pods are the live replicas.
 func planConcurrencyShares(total int32, pods []*corev1.Pod) map[string]int32 {
+	// TODO(#4351): the split assumes two replicas (utilsHAReplicaCount); generalize it when the count is configurable.
 	small := total / 2
 	large := total - small
 	sorted := append([]*corev1.Pod(nil), pods...)
