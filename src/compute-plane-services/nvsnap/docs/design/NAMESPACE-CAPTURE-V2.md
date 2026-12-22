@@ -34,6 +34,7 @@ resource name of each controller kind's `/scale`.
 - [Worker hold](#worker-hold)
 - [Edge hold](#edge-hold)
 - [Sequence](#sequence)
+  - [Agent placement](#agent-placement)
   - [Ordered start](#ordered-start)
   - [No harm after the dump](#no-harm-after-the-dump)
 - [Slots and the restore session](#slots-and-the-restore-session)
@@ -241,8 +242,22 @@ These cases still refuse or wait, as before:
   that fails is decided again. A decision that leaves the members running
   (not applicable, skipped, refused, failed before the stop) also releases
   every pod the edge readiness gate still holds (`Capturer.releaseHeld`),
-  whatever admission gated it as. If nvsnap stops, the hold ends at most
-  5 min after the last renewal.
+  whatever admission gated it as; a decided namespace with a pod still so
+  held (its read or patch failed) is decided again until the release
+  lands (`TestDecidedNamespaceRetriesAnEdgeReleaseThatFailed`). Two
+  agents that read the placement differently can both take the lead. No
+  decision, and no fall back to the edge hold (for example a worker state
+  read that fails), releases anything while a capture of the namespace under
+  another claim writes a record, under any record key, and is within its
+  timeout; the fallback waits instead (`Capturer.heldByAnotherCapture`,
+  `nsEngine.LiveClaims`; `TestDecisionLeavesTheHoldsOfAnotherLiveCapture`,
+  `TestEdgeFallbackLeavesTheHoldsOfAnotherLiveCapture`,
+  `TestNSEngineLiveClaims`). Both are second lines: the namespace lock
+  ([Agent placement](#agent-placement)) keeps two leaders from deciding
+  the namespace at once, so neither marks, unmarks nor releases while the
+  other holds it.
+
+  If nvsnap stops, the hold ends at most 5 min after the last renewal.
 - **Coming up.** Nothing is decided while a function namespace comes up:
   while any controller of the configured kinds wants more pods than it
   has live (`missingPods`: a controller that runs its pods through another,
@@ -359,6 +374,7 @@ member:
 | Step | What | Reused code |
 |---|---|---|
 | Plan | members, slots, edge, member addresses | `internal/nscapture` |
+| Placement | the leader is the first member on a node the agent runs on; a member on a node outside the agent's placement refuses the namespace before the warm wait ([Agent placement](#agent-placement)) | `nscapture.leaderNode`, `offPlacement` |
 | Ordered start | refuse, before anything stops, a namespace whose controllers start its members in order ([Ordered start](#ordered-start)) | `nscapture.StartsInOrder` |
 | Preflight | the v1 capture preflight on every member | `capture_preflight.go` |
 | Hold mode | every worker reports itself held, or fall back to the edge hold | `Capturer.holdMode`, `/v1/pods/{ns}/{pod}/worker-state` |
@@ -375,6 +391,136 @@ Member addresses are every member's pod IPs plus the cluster IPs of every
 Service whose selected pods are all members, so a worker's connection to
 its etcd through the etcd Service is kept. The v1 single-backend Service
 aliases (`serviceAddrs`) are kept for the restore.
+
+### Agent placement
+
+One agent decides a namespace: the agent of the leader's node. The leader
+is the first member, in slot order, on a node the agent runs on: the agent
+DaemonSet's placement (its node selector, affinity and tolerations, the
+chart's `--webhook-agent-placement`; without one, a node with GPUs), read
+from the node's labels and taints (`AgentPlacement`), so every agent picks
+the same leader. A node outside the placement that an agent pod runs on all
+the same (a NoSchedule taint added after the agent started) counts as one
+the agent runs on. A member on a node outside the placement (a CPU frontend,
+etcd or a telemetry collector the scheduler put on a CPU node) is passed
+over: were it the leader, no agent would ever decide the namespace, and
+its edge would stay held. A member not scheduled yet ahead of the first
+placed one leaves the leader open, so nothing is decided until it is
+placed. A node whose placement cannot be read is waited on.
+
+No agent can capture a member outside the placement, and none will come,
+so the namespace is refused (`no-node-agent`, transient) before the warm
+wait, its edge released at once: it serves cold, and another pod set,
+placed elsewhere, may be captured. A member left out (it would not be
+captured anyway) does not count, and one that may yet be left out (it
+restarted, or whether a kept member reaches it could not be read) is
+waited on as any settling member is, up to the transient bound, not
+refused at once (`TestSettlingMemberWhereNoAgentRunsIsWaitedOn`). A node inside the placement whose agent
+pod is not there yet (a rollout, a new node) is not this: it is
+`agents-unsettled`, waited out.
+
+Every agent chooses the leader from these answers, so they must agree
+while a capture runs: an agent that passes over a member whose node's
+agent has started takes the lead too, and its refusal clears the worker
+holds of the capture that agent leads. An agent keeps a node's "an agent
+runs here" for a minute but never its "no agent"
+(`TestNSEngineAgentPlacedRereadsANodeWithoutAnAgent`), and reads that
+node again just before refusing on it: an agent found there now makes
+the attempt wait, and the next chooses the leader again
+(`TestNoAgentRefusalRereadsTheNodeBeforeRefusing`). This does not make
+the agents agree: the read and the refusal are not atomic, agents can
+read the placement differently (an upgrade that changes it, while old and
+new agents both run; an agent pod terminating outside the placement while
+its agent still captures), and a passed-over member that the attempt then
+leaves out (crash-looping, no GPU, not the edge) is not read again.
+
+What keeps a second leader from harming a capture is the namespace lock:
+one Lease per namespace (`nvsnap-ns-<namespace>` in the agent's
+namespace), keyed by the namespace alone, never by the record key (which
+carries the driver major an agent reads, so two agents can key one
+namespace differently). An attempt that leads takes it right after the
+leader check and keeps it to the end of the attempt, the capture
+included; an attempt that decides without leading (not applicable)
+takes it before it releases anything, and only when a pod of the
+namespace is held or marked: an idle namespace that is not a capture
+takes no lock and reads no record (`TestIdleNotApplicableNamespaceTakesNoLock`).
+An attempt that takes it also looks for a capture of the namespace
+still running under any record key (its agent lost the lock while it
+dumps). The capture path treats one as a busy record: no mark, claim or
+dump is made over it, and it is waited out as a busy record is, up to
+`transientWait` from warm and then refused, its marked pods never
+released (`TestNextHolderStartsNoCaptureOverOneUnderAnotherRecordKey`,
+`TestLiveCaptureIsWaitedOutAsABusyRecord`). Every write that removes a hold
+or a mark, marks the edge, claims or refuses the record is made only
+under it (`Capturer.lead`, `Capturer.mayWrite`): an attempt that finds
+it held by another waits and releases nothing, so a release and a
+capture never overlap, whatever each agent read
+(`TestReleaseLeavesTheHoldsOfTheLockHolder`,
+`TestLeaderWaitsWhileAnotherHoldsTheLock`,
+`TestPeerWithAnotherRecordKeyLeavesTheLockHoldersHold`).
+
+The holder renews it every 10 s. Another agent takes it over only after
+seeing its renew time stand still for the Lease's 120 s, judged on its
+own clock as client-go's leader election does: longer than the holder's
+30 s validity plus the API server's 60 s request timeout, so a write the
+holder sent before its validity ended has been applied or ended by the
+server before anyone else holds the lock
+(`TestNamespaceLockTakeoverOutlastsTheHoldersLastWrite`; a cluster whose
+API server request timeout is raised above 90 s loses that guarantee).
+A worker-hold
+release removes only the hold value it read, so a hold set or renewed
+after its read stays (`TestReleaseWorkersRemovesOnlyTheHoldItRead`); an
+edge release and an unmark are bound to the pod's resource version read
+just before them. The holder counts it
+valid only for 30 s past the send of its last renewal that succeeded,
+on its own monotonic clock: each write is checked against that when it
+is made and bounded by it (a write that cannot finish by then fails),
+so a write delayed by a stall, a pause or a slow API server cannot land
+under the next holder. Once it runs out,
+or the holder finds another holding it, the attempt is cancelled and
+makes no more writes. That is final: a renewal that gets through only
+after the lock ran out does not make it valid again, and neither the
+attempt nor the renewer counts it held after
+(`TestLockThatRanOutStaysLost`, `TestNamespaceLockThatRanOutStaysLost`).
+A capture that loses it is committed failed,
+never restorable, and its stopped members are deleted as for any
+capture that failed after the stop
+(`TestCaptureThatLosesTheLockIsNotRestored`,
+`TestWritesStopOnceTheLockRunsOutBeforeItsLossIsSignalled`,
+`TestNamespaceLockLostWhenItCannotBeRenewed`). The edge marks it could
+not end are ended by the next attempt that takes the lock, unless a
+capture of the namespace still runs under a claim of a record of any
+record key: the next holder may read another driver major than the
+capture (the dying agent was the last to report it), so the capture is
+looked up by its namespace (`TestNextHolderClearsMarksNoLiveCaptureBacks`,
+`TestNextHolderUnderAnotherRecordKeyLeavesARunningCapturesMarks`). A
+decided namespace with a pod still marked is decided again, so such a
+mark ends even on a node without an agent, where no capturing hold limit
+runs (`TestDecidedNamespaceEndsACapturingMarkNoCaptureBacks`). The lock is deleted when the attempt ends, but only if every
+write made under it succeeded and it was never lost. A write that did
+not succeed (its context ended before it returned, or it failed without
+the API server's answer) may still be applied, so then, and after a
+loss, the agent stops renewing the Lease and leaves it to expire: the
+next holder takes it only after the same 120 s as from a holder that
+died, by when that write was applied or dropped
+(`TestWriteThatMayStillLandLeavesTheLockToExpire`,
+`TestLockThatRanOutIsLeftNotGivenUp`,
+`TestLeftNamespaceLockIsTakenOverOnlyOnceExpired`). One an agent died
+holding is taken over once it expires, and one an agent has seen
+unchanged (same UID and resource version) for ten minutes on its own
+clock is deleted by it, never judged from the renew time another node's
+clock wrote (`TestSweepDeletesOnlyLocksSeenUnchangedForTheirStaleTime`). A leader that waits (warm
+wait, every 15 s) takes and deletes the Lease each attempt: four calls,
+and one renewal per 10 s while it decides. The live-capture check on
+every release (see the worker hold above) stays as a second line, for a
+capture whose agent lost the lock while its dump still runs.
+
+Known misses: a member on a node labelled for the agent only after the
+member landed (a new GPU node before its labels), and before its agent
+pod starts, is refused. A held edge on a node without an agent is still held with no bound
+when nothing can decide the namespace: no member is on a node the agent
+runs on, a member that never schedules sorts first, or the leader node's
+agent never starts.
 
 ### Ordered start
 
@@ -1004,7 +1150,10 @@ cannot serve again.
   anything is restored. A headless Service's names (`<svc>.<captured ns>`,
   `.svc`, `.svc.<domain>`) go into every restored pod's `/etc/hosts`, as
   the captured pod names are (v1's rule), at the restore's own pods its
-  counterpart selects. A Service with a cluster address gets no
+  counterpart selects: one line per address of each selected pod, so a Service of several
+  pods (a StatefulSet's ranks, a Grove gang) has its names at each, as
+  cluster DNS answers them with each
+  (`TestWithHostAliasesGivesAHeadlessServiceNameEveryEndpoint`). A Service with a cluster address gets no
   `/etc/hosts` line: pinned to the counterpart's address, the line would
   outlive that Service (deleted and created again, its address given to
   an unrelated Service) and send fresh lookups to whatever holds the
@@ -1040,9 +1189,19 @@ cannot serve again.
   (`TestKnownLimitNoNATOnServiceAddressesAfterACrossNamespaceRestore`,
   `TestNSRestoreElsewhereWritesNoHostsLineForAClusterIPServiceName`).
   The cluster domain is the one the captured
-  pod names carry; when none does, each restoring agent reads it from
-  its pod's resolver search list (`svc.<domain>`), and a pod without one
-  fails the restore rather than guess it. A captured Service the new
+  pod names carry, read by label position
+  (`<host>.<subdomain>.<namespace>.svc.<domain>`), so a Service or
+  namespace named `svc` does not move it
+  (`TestRestoreClusterDomainWithLabelsNamedSvc`,
+  `TestCrossNamespaceHeadlessServiceGetsEveryFormAtEveryRank`); when none does, each restoring agent reads it from
+  its pod's resolver search list: what follows the destination
+  namespace's own entry (`<namespace>.svc.<domain>`), which kubelet
+  writes first and nvcf-unbound's DNS policy for NVCF workload namespaces
+  writes alone, so a destination namespace named `svc` (its own entry
+  `svc.svc.<domain>`) does not move it either (`searchClusterDomain`;
+  `TestServiceNamesTakeTheClusterDomainInADestinationNamedSvc`,
+  `TestSearchClusterDomain`), and a pod without that entry fails the
+  restore rather than guess it. A captured Service the new
   namespace lacks, a headless one whose counterpart has a cluster address
   or selects none of the restore's pods, a cluster address with no
   counterpart of its family, or a captured address that moves while
@@ -1291,7 +1450,8 @@ unused; v1 records are untouched by v2.
 | `member-changed` | transient | a member added, removed or restarted during the attempt |
 | `edge-not-held` | transient | an edge pod received data from a non-member before the vote (a kubelet probe is not; [Edge hold](#edge-hold)), or its connections could not be read |
 | `edge-dependency` | transient | a member has not started while the edge is held |
-| `agents-unsettled` | transient | the members' node agents are not settled: two revisions (a rollout in progress), one terminating, not Ready, or missing; or a member's agent cannot be connected to for a preflight, peers or edge-sample call (dial refused, unroutable or timed out: an agent restarting after the settled check) |
+| `agents-unsettled` | transient | the members' node agents are not settled: two revisions (a rollout in progress), one terminating, not Ready, or not there yet on a node in the agent's placement; or a member's agent cannot be connected to for a preflight, peers or edge-sample call (dial refused, unroutable or timed out: an agent restarting after the settled check) |
+| `no-node-agent` | transient | a member runs on a node outside the agent's placement (a CPU node outside the agent DaemonSet's affinity): no agent can capture it and none will come, so it is decided before the warm wait ([Agent placement](#agent-placement)); counted toward spending a rule recapture; another pod set may be placed where agents run |
 | `member-settling` | transient | a member that restarted may be crash-looping (read between two back-offs), or whether a member reaches it could not be read: waited on, `not-warm` past the bound ([Left-out members](#left-out-members)) |
 | `record-busy` | transient | another capture of the function version is writing the record |
 | `not-warm` | transient | a member restarted before the capture: it is never warm, so its pod set is never captured. A crash-looping member with no GPU that is not the edge is left out instead ([Left-out members](#left-out-members)) |

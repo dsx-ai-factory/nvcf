@@ -56,6 +56,7 @@ func main() {
 	rootCmd.Flags().String("address", ":8080", "Server listen address")
 	rootCmd.Flags().String("kubeconfig", "", "Path to kubeconfig (auto-detects in-cluster or ~/.kube/config)")
 	rootCmd.Flags().Int("agent-port", 8081, "Agent HTTP port on nodes")
+	rootCmd.Flags().String("tenant-label", "", "Namespace label used by the agents for capture sharing")
 	rootCmd.Flags().String("log-level", "info", "Log level (debug, info, warn, error)")
 	rootCmd.Flags().String("db-path", "./nvsnap.db", "Path to SQLite database file")
 
@@ -101,6 +102,15 @@ func run(cmd *cobra.Command, args []string) error {
 	defer func() { _ = catalog.Close() }()
 	logrus.WithField("path", dbPath).Info("Opened checkpoint catalog database")
 
+	agentToken := os.Getenv("NVSNAP_AGENT_TOKEN")
+	// Only when the agents refuse unauthenticated callers does the server
+	// ask its own callers for the token on the routes that use it
+	// (requireAgentToken). A mode it cannot read stops it: it would
+	// otherwise lend the token to anyone.
+	requireCallerToken, err := server.CallerTokenRequired(os.Getenv("NVSNAP_AGENT_AUTH_MODE"), agentToken)
+	if err != nil {
+		logrus.WithError(err).Fatal("Invalid agent auth configuration")
+	}
 	srv := server.New(server.Config{
 		Address:   address,
 		AgentPort: agentPort,
@@ -108,9 +118,11 @@ func run(cmd *cobra.Command, args []string) error {
 		// nvsnap-agent-token Secret, and a flag would put the credential in
 		// the process argv where any pod-reading client can see it.
 		// Empty when auth is off, which sends no header (nvsnap#736).
-		AgentToken: os.Getenv("NVSNAP_AGENT_TOKEN"),
+		AgentToken:         agentToken,
+		L2Namespace:        os.Getenv("NVSNAP_L2_NAMESPACE"),
+		RequireCallerToken: requireCallerToken,
 		// The chart runs the agent in the server's own namespace.
-		AgentNamespace: inClusterNamespace(),
+		AgentNamespace: inClusterNamespace(), ManifestNamespace: inClusterNamespace(), TenantLabel: cmd.Flag("tenant-label").Value.String(),
 	}, kubeClient, dynClient, catalog)
 
 	// Embed React UI — serves at / with SPA fallback

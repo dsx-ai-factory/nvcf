@@ -33,6 +33,8 @@ assume the chart's default namespace, `nvsnap-system`.
 - [Checkpoint disk (`agent.captureDiskKeepPercent`)](#checkpoint-disk-agentcapturediskkeeppercent)
   - [Record retirement](#record-retirement)
   - [Rule recapture spent](#rule-recapture-spent)
+  - [Member on a node without an agent](#member-on-a-node-without-an-agent)
+- [GPU driver changes](#gpu-driver-changes)
 - [Agent not ready: data on the image filesystem](#agent-not-ready-data-on-the-image-filesystem)
 - [Old data directories after a move](#old-data-directories-after-a-move)
 - [Rails fetch on device-plugin NICs (`agent.rails.nicMode: resource`)](#rails-fetch-on-device-plugin-nics-agentrailsnicmode-resource)
@@ -422,10 +424,21 @@ A build that changes the slot or namespace-dependence rule captures each older-r
 new namespaces of the configuration for it; their held pods carry `nvsnap.io/held-for-rule`. When those namespaces are
 refused (one structural refusal, or 3 of them with transient ones; a held namespace never decided whose hold ends counts
 as a transient `hold-expired` refusal: the edge gate's expiry, or in worker hold mode the worker hold lapsing after 2 h;
-`agents-unsettled` and `record-busy` refusals are not counted), the recapture is spent: warning `the recapture for the current rule was refused`,
+`agents-unsettled` and `record-busy` refusals are not counted; `no-node-agent` is), the recapture is spent: warning `the recapture for the current rule was refused`,
 event `NvsnapRuleRecaptureSpent` on the held pod, `nvsnap_namespace_capture_rule_recapture_spent_total{class}`. The
 configuration then starts cold until its record is retired. The record's `ruleRecaptureRefused` says which namespace
 and why; once the cause is fixed, delete the record to capture the configuration again.
+
+### Member on a node without an agent
+
+Warning `namespace capture: not captured; the namespace serves cold` with `reason=no-node-agent`: a member of the
+function's namespace (often a CPU-only pod: a Dynamo frontend, etcd, NATS, a telemetry collector) runs on a node
+outside the agent DaemonSet's placement (`agent.nodeSelector`, `agent.nodeAffinity`, `agent.tolerations`), usually a
+CPU node. No agent can capture it, so the namespace is refused at once and serves cold; nothing is held for it. The
+next scale-up is tried again, and is captured if all its members land on nodes the agent runs on. If the same
+function is refused this way every time, either keep its pods on the agent's nodes (the function's own node
+selector) or widen the agent's placement to the nodes its CPU pods use. Three such refusals of namespaces held for a
+rule recapture spend that recapture ([Rule recapture spent](#rule-recapture-spent)).
 
 A `verifying` record whose namespace has ended (deleted, or created again under the same name) becomes `abandoned`, a
 final state, in the same sweep. It does not block the configuration's next capture: abandoned captures are not
@@ -442,6 +455,25 @@ refusal whose write failed is written again by the sweep, as the refusal, only w
 running: the retry is held in that agent's memory. If the agent restarts first, the refusal is lost; the claim goes
 stale and the configuration is captured again (one more freeze before the refusal is recorded). A configuration abandoned 3 times starts cold until its record retires as `idle`; to capture it
 sooner, delete the record.
+
+## GPU driver changes
+
+Not an alert. Change a node's GPU driver only with the node drained: cordon, drain, upgrade, uncordon. Never change
+it under running pods. CRIU serves only while every agent reports the same driver major, at least
+`agent.criuMinDriverMajor` (default 610). Below it, or while the majors differ during a rolling upgrade, every GPU
+pod starts cold from the cachedir (`nvsnap.io/fallback-reason: driver`) and no pod is held for a capture. Once every
+node runs the new major, each configuration is captured once more: record keys name the driver.
+
+A pod awaiting its first capture starts cold without a hold if the agent cannot list nodes or agents, or if
+a GPU node matching the agent's node selector and required affinity lacks a driver report. This includes the
+gap between agent pods during a restart. A taint can lift while a pod waits for a GPU, so taints alone do
+not exclude a GPU pool from this check. Existing restores still check the destination node's driver.
+
+A node without GPUs reports `none`. Each agent checks its driver every minute, so an upgrade on a drained
+node is reported without restarting the agent. Add nodes with the same driver major as the others.
+
+Each agent's reported major:
+`kubectl -n nvsnap-system get pods -l app=nvsnap-agent -o jsonpath='{range .items[*]}{.spec.nodeName} {.metadata.annotations.nvsnap\.io/driver-major}{"\n"}{end}'`.
 
 ## Agent not ready: data on the image filesystem
 

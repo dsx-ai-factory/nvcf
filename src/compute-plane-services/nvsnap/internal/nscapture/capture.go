@@ -19,6 +19,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"sort"
 	"strings"
@@ -158,6 +159,21 @@ type CaptureResult struct {
 	// stopped: the attempt stopped the members (dumped them); they are
 	// deleted, not released into service.
 	stopped bool
+	// idle: no live pod of the namespace carries a worker hold, a gate
+	// hold or a capturing mark, as read; a decision has nothing to release.
+	idle bool
+	// claim is the record claim this attempt took ("" for none).
+	claim string
+}
+
+// LiveCaptures is a CaptureEngine that tells the captures of a namespace
+// writing a record now, under any record key: their claims, none when no
+// capture of it writes one (or each is past its time, and may be taken
+// over). Any key: the attempts that decide a namespace may each read
+// another record key (the driver major comes from the nodes that report
+// one), so a capture is looked up by its namespace, not by a key.
+type LiveCaptures interface {
+	LiveClaims(ctx context.Context, ns string) (claims []string, err error)
 }
 
 // Capturer captures namespaces.
@@ -224,12 +240,40 @@ func (c *Capturer) sleep(ctx context.Context, d time.Duration) error {
 // before the stop) also releases every pod of the namespace still held by
 // its readiness gate (releaseHeld), whatever admission gated it as: the
 // edge, or every member while the edge was unknown.
+//
+// Every write is made under the namespace's lock (NamespaceLocks): the
+// attempt that leads takes it after the leader check (lead), a decision
+// made without leading takes it before it releases, and an attempt that
+// finds it held by another, or loses it, releases nothing (the namespace
+// is decided again). Nothing is released either while another claim's
+// capture of ns writes its record (heldByAnotherCapture): the holds are
+// that capture's, for one whose agent lost the lock while it dumps.
 func (c *Capturer) Attempt(ctx context.Context, ns string) CaptureResult {
+	ctx, unlock := c.withLock(ctx, ns)
+	defer unlock()
 	res := c.attempt(ctx, ns)
 	switch res.Outcome {
 	case CaptureWait, CaptureDeferred, CaptureNotLeader:
 	default:
-		if err := c.Engine.ReleaseWorkers(context.WithoutCancel(ctx), ns); err != nil {
+		if res.idle {
+			// Nothing held: no lock taken and no record read, so an idle
+			// namespace that is not a capture costs nothing each recheck.
+			return res
+		}
+		if lockLost(ctx) {
+			res.ReleaseErr = "the attempt lost the namespace's lock; its holder decides it"
+			return res
+		}
+		lctx, r, ok := c.lead(ctx, res.Key, nil)
+		if !ok {
+			res.ReleaseErr = r.Detail
+			return res
+		}
+		ctx = lctx
+		if c.heldByAnotherCapture(ctx, ns, &res) {
+			return res
+		}
+		if err := c.releaseWorkers(context.WithoutCancel(ctx), ns); err != nil {
 			res.ReleaseErr = err.Error()
 		}
 		if res.Outcome != CaptureCaptured && !res.stopped {
@@ -237,6 +281,29 @@ func (c *Capturer) Attempt(ctx context.Context, ns string) CaptureResult {
 		}
 	}
 	return res
+}
+
+// heldByAnotherCapture reports whether a capture of ns under another claim
+// than res's writes a record now (under any key): its holds are not res's to clear.
+// A record that cannot be read is reported so too (res.ReleaseErr: the
+// namespace is decided again).
+func (c *Capturer) heldByAnotherCapture(ctx context.Context, ns string, res *CaptureResult) bool {
+	lc, ok := c.Engine.(LiveCaptures)
+	if !ok {
+		return false
+	}
+	claims, err := lc.LiveClaims(context.WithoutCancel(ctx), ns)
+	if err != nil {
+		res.ReleaseErr = "cannot read whether another capture of the namespace runs: " + err.Error()
+		return true
+	}
+	for _, claim := range claims {
+		if claim != res.claim {
+			res.Detail += "; its holds are left to the capture of it that runs"
+			return true
+		}
+	}
+	return false
 }
 
 // releaseHeld releases into service every live pod of namespace ns that
@@ -271,7 +338,7 @@ func (c *Capturer) releaseHeld(ctx context.Context, ns string, res CaptureResult
 	if res.Detail != "" {
 		why += ": " + res.Detail
 	}
-	c.Engine.ReleaseEdge(ctx, held, "NotCaptured", why)
+	c.releaseEdge(ctx, held, "NotCaptured", why)
 }
 
 func (c *Capturer) attempt(ctx context.Context, ns string) CaptureResult {
@@ -283,8 +350,11 @@ func (c *Capturer) attempt(ctx context.Context, ns string) CaptureResult {
 	// Every refusal comes before the claim (refuse): the engine is told
 	// how admission let the namespace in, so that only a namespace held
 	// for a due rule recapture spends it (RuleRecaptureRefusals).
-	if rr, ok := c.Engine.(RuleRecaptureRefusals); ok && res.Outcome == CaptureRefused && res.Key != "" && res.Refusal != nil {
-		if err := rr.RefusedBeforeClaim(ctx, res.Key, AdmissionOf(ns, pods), res.Refusal); err != nil {
+	if rr, ok := c.Engine.(RuleRecaptureRefusals); ok && res.Outcome == CaptureRefused && res.Key != "" && res.Refusal != nil && c.mayWrite(ctx) {
+		wctx, done := writeCtx(ctx)
+		err := rr.RefusedBeforeClaim(wctx, res.Key, AdmissionOf(ns, pods), res.Refusal)
+		done(err)
+		if err != nil {
 			res.RuleRecaptureErr = err.Error()
 		}
 	}
@@ -304,27 +374,47 @@ func (c *Capturer) decide(ctx context.Context, ns string, nsLabels map[string]st
 		}
 	}
 	if errors.Is(err, ErrNotQualified) {
-		return CaptureResult{Outcome: CaptureNotApplicable}
+		return CaptureResult{Outcome: CaptureNotApplicable, idle: !anyHoldOrMark(pods)}
 	}
 	key := ""
 	if scope, ok := c.Config.Scope(nsLabels); ok {
 		key = RecordKey(scope, c.Driver)
 	}
+	place := c.placement(ctx)
 	var ref *Refusal
 	if errors.As(err, &ref) {
-		// Only the node of the lowest member by name speaks for a
-		// namespace it cannot plan: one decision, not one per node.
+		// Only the leader's node (leaderNode, over the members by name)
+		// speaks for a namespace it cannot plan: one decision, not one
+		// per node.
 		ms := c.Config.Members(pods)
-		if len(ms.Members) > 0 && ms.Members[0].Spec.NodeName != c.Node {
-			return CaptureResult{Outcome: CaptureNotLeader}
+		if len(ms.Members) > 0 {
+			node, lerr := leaderNode(place, ms.Members)
+			if lerr != nil {
+				return CaptureResult{Outcome: CaptureWait, Detail: lerr.Error()}
+			}
+			if node != c.Node {
+				return CaptureResult{Outcome: CaptureNotLeader}
+			}
+		}
+		ctx, r, ok := c.lead(ctx, key, pods)
+		if !ok {
+			return r
 		}
 		return c.refuse(ctx, key, ms.Members, ref)
 	}
 	if err != nil {
 		return CaptureResult{Outcome: CaptureWait, Detail: err.Error()}
 	}
-	if plan.Leader().Spec.NodeName != c.Node {
+	if node, lerr := leaderNode(place, plan.Pods()); lerr != nil {
+		return CaptureResult{Outcome: CaptureWait, Key: key, Detail: lerr.Error()}
+	} else if node != c.Node {
 		return CaptureResult{Outcome: CaptureNotLeader, Key: key}
+	}
+	// The leader decides under the namespace's lock, to the end of the
+	// attempt: another agent that also leads waits meanwhile.
+	ctx, locked, leads := c.lead(ctx, key, pods)
+	if !leads {
+		return locked
 	}
 	// The leader is the whole namespace's, so one node decides whatever
 	// each reads of a broken member. A member broken on its own (no GPU,
@@ -340,7 +430,7 @@ func (c *Capturer) decide(ctx context.Context, ns string, nsLabels map[string]st
 	// readiness gate (held as if at the edge) is released now.
 	for i, p := range plan.leftOutPods {
 		if capturehold.Held(p) {
-			c.Engine.ReleaseEdge(ctx, []*corev1.Pod{p}, "NotCaptured", plan.LeftOut[i].Why)
+			c.releaseEdge(ctx, []*corev1.Pod{p}, "NotCaptured", plan.LeftOut[i].Why)
 		}
 	}
 	// A record another capture is writing is waited out once the
@@ -350,16 +440,43 @@ func (c *Capturer) decide(ctx context.Context, ns string, nsLabels map[string]st
 		res.Outcome, res.Detail = CaptureWait, "cannot read the record: "+err.Error()
 		return res
 	} else if why != "" && !busy {
-		c.Engine.ReleaseEdge(ctx, plan.Edge, "NotCaptured", why)
+		c.releaseEdge(ctx, plan.Edge, "NotCaptured", why)
 		res.Outcome, res.Detail = CaptureSkipped, why
 		return res
 	}
 	recordBusy := why
+	if recordBusy == "" && liveCapture(ctx) {
+		// A capture whose agent lost the lock still dumps, under a record
+		// key perhaps not this attempt's (the driver major it read): no
+		// mark, claim or dump is made over it, and it is waited out as a
+		// busy record is (refuseOrWait), its marked pods never released.
+		recordBusy = "a capture of the namespace still runs (its agent lost the namespace's lock)"
+	}
 	// A namespace whose controllers start its members in order is never
 	// restored (StartsInOrder): decided now, before anything stops, from
 	// the controllers' spec, never from when pods were created (a pod
 	// replaced late is no ordered start), and before the warm wait, so
 	// the edge is not held for a capture that will not happen.
+	// A member where no agent runs can never be captured: decided now,
+	// before the warm wait, so the edge is not held for nothing either;
+	// but not a member that may yet be left out (settling: restarting,
+	// or whether a kept member reaches it not read yet). Such a member is
+	// never warm, so it is waited on below as any settling member is, up
+	// to the transient bound: left out by then, it does not count; not,
+	// the namespace is refused not-warm.
+	settlingNow := c.settling(plan, notLeftOut, undecided)
+	var decidedPods []*corev1.Pod
+	for _, p := range plan.Pods() {
+		if settlingNow[p.Name] == "" {
+			decidedPods = append(decidedPods, p)
+		}
+	}
+	if off, perr := offPlacement(place, decidedPods); perr != nil {
+		res.Outcome, res.Detail = CaptureWait, perr.Error()
+		return res
+	} else if off != "" {
+		return c.with(res, c.refuse(ctx, key, plan.Edge, refuse(ReasonNoNodeAgent, "%s; not captured", off)))
+	}
 	if lister, ok := c.Scale.(ControllerLister); ok {
 		ctrls, err := c.listControllers(ctx, lister, ns)
 		if err != nil {
@@ -375,8 +492,19 @@ func (c *Capturer) decide(ctx context.Context, ns string, nsLabels map[string]st
 	if mode == HoldModeEdge && why != "" {
 		res.HoldDetail = why
 		if anyHeld(pods) {
-			// The fallback: no worker stays held behind an edge hold.
-			if err := c.Engine.ReleaseWorkers(context.WithoutCancel(ctx), ns); err != nil {
+			// The fallback: no worker stays held behind an edge hold,
+			// unless a capture under another claim runs under those
+			// holds (heldByAnotherCapture), whatever made this attempt
+			// fall back (e.g. a worker state read that failed while the
+			// other capture runs). Waited out.
+			prev := res.Detail
+			res.Detail = why
+			if c.heldByAnotherCapture(ctx, ns, &res) {
+				res.Outcome = CaptureWait
+				return res
+			}
+			res.Detail = prev
+			if err := c.releaseWorkers(context.WithoutCancel(ctx), ns); err != nil {
 				res.Outcome, res.Detail = CaptureWait, "cannot release the worker holds: "+err.Error()
 				return res
 			}
@@ -457,6 +585,9 @@ func (c *Capturer) decide(ctx context.Context, ns string, nsLabels map[string]st
 	if r := c.Config.SameMembers(plan, now); r != nil {
 		return c.with(res, c.refuseOrWait(ctx, key, plan.Edge, asRefusal(r), warmAt))
 	}
+	if mode == HoldModeWorker && !c.workersStillHeld(ctx, plan, now, held) {
+		return c.with(res, c.refuse(ctx, key, plan.Edge, refuse(ReasonEdgeNotHeld, "the worker holds changed during capture preflight")))
+	}
 	// The Services the record names (Record.Services) are the ones the
 	// namespace still has: one added or changed since the plan's read
 	// could be a name a member holds that a restore elsewhere would not
@@ -490,36 +621,67 @@ func (c *Capturer) decide(ctx context.Context, ns string, nsLabels map[string]st
 	// The edge's hold runs out from when it became warm; a capture that
 	// starts late (after a wait) must not outlive it, so the hold is
 	// restarted for the capture's timeout from now.
-	serving, err := c.Engine.MarkCapturing(ctx, plan.Edge)
+	if !c.mayWrite(ctx) {
+		res.Outcome, res.Detail = CaptureWait, errLockLost.Error()
+		return res
+	}
+	mctx, mdone := writeCtx(ctx)
+	serving, err := c.Engine.MarkCapturing(mctx, plan.Edge)
+	mdone(err)
 	if err != nil {
-		c.Engine.UnmarkCapturing(context.WithoutCancel(ctx), plan.Edge)
+		c.unmarkCapturing(context.WithoutCancel(ctx), plan.Edge)
 		return c.with(res, c.refuseOrWait(ctx, key, plan.Edge, refuse(ReasonMemberChanged, "mark the edge as being captured: %v", err), warmAt))
 	}
 	if serving != "" && mode == HoldModeEdge {
-		c.Engine.UnmarkCapturing(context.WithoutCancel(ctx), plan.Edge)
+		c.unmarkCapturing(context.WithoutCancel(ctx), plan.Edge)
 		return c.with(res, c.refuse(ctx, key, plan.Edge, refuse(ReasonEdgeNotHeld, "edge pod %s already serves", serving)))
 	}
 	// Which members that may start cold in another namespace another
 	// member is a client of: read with the edge held, while they run.
 	clients, r := c.clientsOfDependent(ctx, plan, ns, nowSvcs, refs)
 	if r != nil {
-		c.Engine.UnmarkCapturing(context.WithoutCancel(ctx), plan.Edge)
+		c.unmarkCapturing(context.WithoutCancel(ctx), plan.Edge)
 		return c.with(res, c.refuseOrWait(ctx, key, plan.Edge, r, warmAt))
 	}
-	claimed, claim, err := c.Engine.ClaimRecord(ctx, key, plan)
+	if !c.mayWrite(ctx) {
+		c.unmarkCapturing(context.WithoutCancel(ctx), plan.Edge)
+		res.Outcome, res.Detail = CaptureWait, errLockLost.Error()
+		return res
+	}
+	cctx, cdone := writeCtx(ctx)
+	claimed, claim, err := c.Engine.ClaimRecord(cctx, key, plan)
+	cdone(err)
 	if err != nil {
-		c.Engine.UnmarkCapturing(context.WithoutCancel(ctx), plan.Edge)
+		c.unmarkCapturing(context.WithoutCancel(ctx), plan.Edge)
 		res.Outcome, res.Detail = CaptureWait, "cannot claim the record: "+err.Error()
 		return res
 	}
 	if !claimed {
-		c.Engine.UnmarkCapturing(context.WithoutCancel(ctx), plan.Edge)
+		c.unmarkCapturing(context.WithoutCancel(ctx), plan.Edge)
 		return c.with(res, c.refuseOrWait(ctx, key, plan.Edge, refuse(ReasonRecordBusy, "another capture holds the record"), warmAt))
 	}
+	res.claim = claim
 	addrs := c.Engine.ServiceAddrs(ctx, plan)
+	if mode == HoldModeWorker {
+		// Claiming the record and looking up Services can outlast a
+		// lease. The edge was never sampled in worker mode, so losing
+		// even one acknowledgement cannot fall back to the edge here.
+		_, latest, _, readErr := c.Engine.Read(ctx, ns)
+		if readErr != nil || c.Config.SameMembers(plan, latest) != nil || !c.workersStillHeld(ctx, plan, latest, held) {
+			r := refuse(ReasonEdgeNotHeld, "cannot confirm the worker holds before the checkpoint")
+			c.Engine.EndCapture(context.WithoutCancel(ctx), key, claim, r.Error())
+			c.unmarkCapturing(context.WithoutCancel(ctx), plan.Edge)
+			return c.with(res, c.refuse(ctx, key, plan.Edge, r))
+		}
+	}
 	results, stopped, err := c.Engine.Checkpoint(ctx, plan)
 	if err == nil && len(results) != len(plan.Members) {
 		err = fmt.Errorf("%d checkpoints for %d members", len(results), len(plan.Members))
+	}
+	if err == nil && lockLost(ctx) {
+		// Another agent may have decided the namespace (and released its
+		// holds) while it was dumped: never offered for a restore.
+		err = errors.New("the attempt lost the namespace's lock during the capture")
 	}
 	var f *Refusal
 	var q *Refusal
@@ -532,8 +694,8 @@ func (c *Capturer) decide(ctx context.Context, ns string, nsLabels map[string]st
 		// (the engine keys it sticky and gives the attempt back), so the
 		// configuration's later instances are neither held nor frozen.
 		_, _ = c.Engine.CommitRecord(context.WithoutCancel(ctx), key, claim, Record{Key: key, State: StateFailed, Scope: plan.Scope, Slots: plan.Slots()}, q)
-		c.Engine.UnmarkCapturing(context.WithoutCancel(ctx), plan.Edge)
-		c.Engine.ReleaseEdge(ctx, plan.Edge, "NotCaptured", q.Error())
+		c.unmarkCapturing(context.WithoutCancel(ctx), plan.Edge)
+		c.releaseEdge(ctx, plan.Edge, "NotCaptured", q.Error())
 		res.Outcome, res.Refusal, res.Detail = CaptureRefused, q, q.Error()
 		return res
 	case err != nil:
@@ -572,8 +734,8 @@ func (c *Capturer) decide(ctx context.Context, ns string, nsLabels map[string]st
 			c.Engine.DeleteMembers(context.WithoutCancel(ctx), Deletion{Record: key, Why: "the capture failed after it stopped the members: " + f.Error()}, plan.Pods())
 			res.stopped = true
 		} else {
-			c.Engine.UnmarkCapturing(context.WithoutCancel(ctx), plan.Edge)
-			c.Engine.ReleaseEdge(ctx, plan.Edge, "NotCaptured", f.Error())
+			c.unmarkCapturing(context.WithoutCancel(ctx), plan.Edge)
+			c.releaseEdge(ctx, plan.Edge, "NotCaptured", f.Error())
 		}
 		res.Outcome, res.Refusal, res.Detail = CaptureFailed, f, f.Error()
 		return res
@@ -673,8 +835,8 @@ func (c *Capturer) decide(ctx context.Context, ns string, nsLabels map[string]st
 // into service, so they serve again once ready.
 func (c *Capturer) captureNotRestored(ctx context.Context, res CaptureResult, plan *Plan, why string) CaptureResult {
 	ctx = context.WithoutCancel(ctx)
-	c.Engine.UnmarkCapturing(ctx, plan.Edge)
-	c.Engine.ReleaseEdge(ctx, plan.Edge, "NotCaptured", why)
+	c.unmarkCapturing(ctx, plan.Edge)
+	c.releaseEdge(ctx, plan.Edge, "NotCaptured", why)
 	res.Outcome, res.Detail = CaptureFailed, "captured, but not restored: "+why
 	return res
 }
@@ -1115,7 +1277,7 @@ func asRefusal(err error) *Refusal {
 // with is r, an outcome of an attempt that got as far as res, with res's
 // counts and hold mode.
 func (c *Capturer) with(res, r CaptureResult) CaptureResult {
-	r.Members, r.HoldMode, r.HoldDetail, r.LeftOut = res.Members, res.HoldMode, res.HoldDetail, res.LeftOut
+	r.Members, r.HoldMode, r.HoldDetail, r.LeftOut, r.claim = res.Members, res.HoldMode, res.HoldDetail, res.LeftOut, res.claim
 	return r
 }
 
@@ -1177,10 +1339,11 @@ func AdmissionOf(ns string, pods []corev1.Pod) NamespaceAdmission {
 // refuse ends an attempt before anything stopped: the edge serves, and a
 // structural refusal is recorded for the configuration.
 func (c *Capturer) refuse(ctx context.Context, key string, edge []*corev1.Pod, r *Refusal) CaptureResult {
-	if r.Class() == Structural && key != "" {
-		_ = c.Engine.RecordRefusal(ctx, key, c.Engine.Sticky(key), r)
+	if r.Class() == Structural && key != "" && c.mayWrite(ctx) {
+		wctx, done := writeCtx(ctx)
+		done(c.Engine.RecordRefusal(wctx, key, c.Engine.Sticky(key), r))
 	}
-	c.Engine.ReleaseEdge(ctx, edge, "NotCaptured", r.Error())
+	c.releaseEdge(ctx, edge, "NotCaptured", r.Error())
 	return CaptureResult{Outcome: CaptureRefused, Key: key, Refusal: r, Detail: r.Error()}
 }
 
@@ -1369,7 +1532,7 @@ func (c *Capturer) holdMode(ctx context.Context, plan *Plan, pods []corev1.Pod) 
 			return HoldModeEdge, nil, fmt.Sprintf("pod %s: cannot read worker %s's state: %v", p.Name, w, err), false
 		}
 		if present && st.Held {
-			held[p.Name] = HeldWorker{Container: w, Since: st.Since}
+			held[p.Name] = HeldWorker{PodUID: string(p.UID), Container: w, Since: st.Since}
 			continue
 		}
 		if !inferenceReady || !ownContainersReady(p, w) {
@@ -1389,6 +1552,25 @@ func (c *Capturer) holdMode(ctx context.Context, plan *Plan, pods []corev1.Pod) 
 		return HoldModeEdge, nil, "no worker container in the namespace", false
 	}
 	return HoldModeWorker, held, why, wait
+}
+
+// workersStillHeld checks the active lease and the same worker's
+// acknowledgement, including workers outside the captured members.
+func (c *Capturer) workersStillHeld(ctx context.Context, plan *Plan, pods []corev1.Pod, held map[string]HeldWorker) bool {
+	mode, current, _, wait := c.holdMode(ctx, plan, pods)
+	if mode != HoldModeWorker || wait || !maps.Equal(current, held) {
+		return false
+	}
+	// Peer state reads can themselves outlast a worker's deadline.
+	now := c.now()
+	for i := range pods {
+		if _, ok := held[pods[i].Name]; ok {
+			if deadline, ok := HoldDeadline(&pods[i]); !ok || !deadline.After(now) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // anyHeld reports whether a pod carries a worker hold.
@@ -1427,4 +1609,19 @@ func (c *Capturer) comingUp(ctx context.Context, ns string, pods []corev1.Pod) s
 		return fmt.Sprintf("coming up: %s %s wants %d pods", ct.Kind, ct.Name, ct.Replicas)
 	}
 	return ""
+}
+
+// anyHoldOrMark reports a live pod among pods that carries a worker hold
+// or a capture readiness gate hold (a capturing mark included).
+func anyHoldOrMark(pods []corev1.Pod) bool {
+	for i := range pods {
+		p := &pods[i]
+		if p.DeletionTimestamp != nil || Terminal(p) {
+			continue
+		}
+		if _, held := p.Annotations[HoldAnnotation]; held || capturehold.Held(p) {
+			return true
+		}
+	}
+	return false
 }

@@ -35,7 +35,7 @@ nvcaImage:
 ## @param otelCollector.resources.requests.cpu CPU request for the OTel collector container
 ## @param otelCollector.resources.requests.memory Memory request for the OTel collector container
 otelCollector:
-  enabled: false
+  enabled: true
   imageRepository: ""
   imageTag: 0.160.0-nv-0.4.8
   resources:
@@ -100,7 +100,7 @@ ddcsIPAllowList: ""
 ## @param byoo.resources Resource requests and limits for the BYOO OTel collector container. Leave unset to keep the agent's built-in defaults.
 ## @param byoo.logChunking BYOO log chunking overrides: `maxPayloadBytes` (maximum log chunk payload size in bytes) and `dryRun` (record chunking metrics without modifying log payloads). Leave unset to keep the agent's built-in defaults.
 ## @param byoo.otelCollector Structured BYOO OTel collector rendering overrides. `platformMetricsFederation.target` (host:port serving Prometheus `/federate`) and `platformMetricsFederation.enabled` configure the platform metrics federation scrape. Self-managed clusters disable federation unless either key is set.
-## @param byoo.additionalResourceOverhead Cluster capacity reserved for BYOO and related DaemonSet overhead. Leave unset to keep the agent's built-in defaults. The operator does not apply a value that leaves no room in an instance type with active instances; the NVCFBackend reports Unhealthy until the instances are gone or the value is lowered.
+## @param byoo.additionalResourceOverhead Node capacity reserved for DaemonSets and other cluster infrastructure, for example `ephemeral-storage: 10Gi`. When the `InfraResourceOverhead` feature gate is on, NVCA subtracts it from every dynamically discovered instance type, including each smaller instance type divided from a multi-GPU node. Set it to the largest per-node total of DaemonSet requests. Leave unset to keep the agent's built-in defaults. The operator does not apply a value that leaves no room in an instance type with active instances; the NVCFBackend reports Unhealthy until the instances are gone or the value is lowered.
 ## @param byoo.fluentbit.resources Resource requests and limits for the BYOO FluentBit container. Leave unset to keep the agent's built-in defaults.
 byoo:
   resources: {}
@@ -433,7 +433,7 @@ helmManaged:
   ## @param helmManaged.otelCollector.imageRepository (OPTIONAL) Image repository of "otel-collector". Only override this if you know what you are doing. If not specified, it is nvcf-otel-collector under the registry path of image.repository (nvcr.io/nvidia/nvcf-byoc when image.repository has none).
   ## @param helmManaged.otelCollector.imageTag (REQUIRED) Image tag of "otel-collector". Only override this if you know what you are doing.
   otelCollector:
-    enabled: false
+    enabled: true
     imageRepository: ""
     imageTag: 0.160.0-nv-0.4.8
 ## @section Self Managed NVCF Backend Configuration
@@ -470,7 +470,7 @@ selfManaged:
   revalServiceURL: ""
   ## @param selfManaged.revalServiceHostHeaderOverride Optional Host header override for selfManaged.revalServiceURL.
   revalServiceHostHeaderOverride: ""
-  ## @param selfManaged.natsURL (REQUIRED for self-managed clusters) URL of the NATS service. Set the endpoint generated during cluster registration.
+  ## @param selfManaged.natsURL (REQUIRED for self-managed clusters) URL of the NATS service. Set the endpoint generated during cluster registration. Use one URL that load-balances across the NATS servers.
   natsURL: ""
   ## @param selfManaged.natsHostOverride Optional TLS SNI host override for selfManaged.natsURL when using a tls or wss NATS URL.
   natsHostOverride: ""

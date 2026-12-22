@@ -71,13 +71,16 @@ func (e *nsEngine) ReleaseWorkers(ctx context.Context, ns string) error {
 		return err
 	}
 	path := "/metadata/annotations/" + strings.ReplaceAll(nscapture.HoldAnnotation, "/", "~1")
-	patch, _ := json.Marshal([]map[string]string{{"op": "remove", "path": path}})
 	var errs []error
 	for i := range pods.Items {
 		p := &pods.Items[i]
-		if _, ok := p.Annotations[nscapture.HoldAnnotation]; !ok {
+		v, ok := p.Annotations[nscapture.HoldAnnotation]
+		if !ok {
 			continue
 		}
+		// Only the hold read is removed: a hold set or renewed since is
+		// another decision's to clear.
+		patch, _ := json.Marshal([]map[string]string{{"op": "test", "path": path, "value": v}, {"op": "remove", "path": path}})
 		if _, err := e.n.a.kubeClient.CoreV1().Pods(ns).Patch(ctx, p.Name, types.JSONPatchType, patch, metav1.PatchOptions{}); err != nil {
 			errs = append(errs, fmt.Errorf("pod %s: %w", p.Name, err))
 		}

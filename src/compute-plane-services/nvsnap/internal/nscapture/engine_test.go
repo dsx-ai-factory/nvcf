@@ -38,11 +38,30 @@ type fakeEngine struct {
 
 	blocks string
 	busy   bool
+	// liveNS, liveClaim: the capture writing the record now
+	// (LiveCapture); liveErr its read's error.
+	liveNS, liveClaim string
+	liveErr           error
+	// locks: namespace -> the owner holding its lock (NamespaceLocks),
+	// lost its channel, closed by loseLock; lockErr fails LockNamespace.
+	locks   map[string]string
+	lost    map[string]chan struct{}
+	expired map[string]bool
+	left    []string // namespaces whose lock was left to expire (LeaveNamespace)
+	// validFor, when set, is how long a held lock stays valid from now.
+	validFor time.Duration
+	lockErr  error
 	// serving: MarkCapturing's answer; marks counts its calls, unmarks
 	// UnmarkCapturing's.
 	serving        string
 	marks, unmarks int
 	preflight      *Refusal
+	// unplaced: nodes outside the agent's placement (AgentPlaced);
+	// placementErr: AgentPlaced's error; onPlaced runs after each
+	// AgentPlaced answer (an agent starting on a node meanwhile).
+	unplaced     map[string]bool
+	placementErr error
+	onPlaced     func(node string)
 	// inbound: pod name -> its successive connection samples.
 	inbound map[string][][]Conn
 	sampled map[string]int
@@ -166,6 +185,96 @@ func (e *fakeEngine) RecordBlocks(_ context.Context, key, _ string) (string, boo
 	return "", false, nil
 }
 
+func (e *fakeEngine) LiveClaims(_ context.Context, ns string) ([]string, error) {
+	if e.liveErr != nil || e.liveNS != ns || e.liveClaim == "" {
+		return nil, e.liveErr
+	}
+	return []string{e.liveClaim}, nil
+}
+
+func (e *fakeEngine) LockNamespace(_ context.Context, ns, owner string) (NamespaceLock, string, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.lockErr != nil {
+		return nil, "", e.lockErr
+	}
+	if e.locks == nil {
+		e.locks, e.lost = map[string]string{}, map[string]chan struct{}{}
+	}
+	if h := e.locks[ns]; h != "" && h != owner {
+		return nil, h, nil
+	}
+	if e.locks[ns] == "" {
+		e.locks[ns], e.lost[ns] = owner, make(chan struct{})
+	}
+	return &fakeLock{e: e, ns: ns, lost: e.lost[ns]}, "", nil
+}
+
+// fakeLock is a held fake lock: valid until lost, or until expireLock.
+type fakeLock struct {
+	e    *fakeEngine
+	ns   string
+	lost chan struct{}
+}
+
+func (l *fakeLock) Lost() <-chan struct{} { return l.lost }
+
+func (l *fakeLock) ValidUntil() time.Time {
+	l.e.mu.Lock()
+	defer l.e.mu.Unlock()
+	if l.e.expired[l.ns] {
+		return time.Time{}
+	}
+	if l.e.validFor > 0 {
+		return time.Now().Add(l.e.validFor)
+	}
+	return time.Now().Add(time.Hour)
+}
+
+func (e *fakeEngine) UnlockNamespace(_ context.Context, ns, owner string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.locks[ns] == owner {
+		delete(e.locks, ns)
+		delete(e.lost, ns)
+		delete(e.expired, ns)
+	}
+}
+
+// LeaveNamespace keeps the lock held in the fake: left to expire, it is
+// not free to another until it does (it never does here).
+func (e *fakeEngine) LeaveNamespace(ns, owner string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.locks[ns] == owner {
+		e.left = append(e.left, ns)
+	}
+}
+
+// expireLock has the holder of ns's lock run past its validity (its
+// renewals stalled) before its loss is signalled.
+func (e *fakeEngine) expireLock(ns string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.expired == nil {
+		e.expired = map[string]bool{}
+	}
+	e.expired[ns] = true
+}
+
+// loseLock has the holder of ns's lock lose it (a renewal that failed
+// past its bound), and frees it for another.
+func (e *fakeEngine) loseLock(ns string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if ch := e.lost[ns]; ch != nil {
+		close(ch)
+	}
+	delete(e.locks, ns)
+	delete(e.lost, ns)
+	delete(e.expired, ns)
+}
+
 func (e *fakeEngine) MarkCapturing(_ context.Context, edge []*corev1.Pod) (string, error) {
 	e.marks++
 	if e.serving == "" {
@@ -200,6 +309,17 @@ func (e *fakeEngine) setHold(edge []*corev1.Pod, status corev1.ConditionStatus, 
 			q.Status.Conditions = append(conds, corev1.PodCondition{Type: capturehold.Condition, Status: status, Reason: reason})
 		}
 	}
+}
+
+func (e *fakeEngine) AgentPlaced(_ context.Context, node string) (bool, error) {
+	if e.placementErr != nil {
+		return false, e.placementErr
+	}
+	placed := !e.unplaced[node]
+	if e.onPlaced != nil {
+		e.onPlaced(node)
+	}
+	return placed, nil
 }
 
 func (e *fakeEngine) Preflight(_ context.Context, plan *Plan) *Refusal {

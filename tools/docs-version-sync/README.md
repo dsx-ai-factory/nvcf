@@ -896,6 +896,13 @@ text may change; artifact versions, distribution locations, compatibility, and
 product inputs may not. Carry applicable fixes into Development and other supported versions
 through separate reviewed changes; do not copy unrelated next-release prose.
 
+Schema 2 revisions may also add optional supplemental service images registered
+in the immutable product catalog but excluded from its selected inventories.
+These images must have no stack ownership. Their independent versions may
+advance with exact publication records, while their registered identities,
+repositories, registries, and optional classifications remain unchanged.
+Selected inventory artifacts and the product manifest remain immutable.
+
 Run `go test -C tools/docs-version-sync -run TestUmbrellaDocsRevisionE2E -v`.
 The test uses the real binary and temporary Git remotes for a mixed registry,
 same-version correction, unapproved branch advancement, rollback, product-pin

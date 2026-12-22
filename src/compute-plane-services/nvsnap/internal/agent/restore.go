@@ -185,6 +185,9 @@ type RestoreRequest struct {
 	// placeholder container of another pod under the same name (replaced
 	// since) is refused (errPlaceholderReplaced).
 	PlaceholderPodUID string `json:"placeholderPodUid,omitempty"`
+	// VerifyPlaceholder binds automatic restores to the live admission
+	// and scope after the checkpoint has reached the destination.
+	VerifyPlaceholder bool `json:"verifyPlaceholder,omitempty"`
 }
 
 // errPlaceholderReplaced marks a restore refused before anything ran: the
@@ -417,6 +420,23 @@ func (a *Agent) Restore(ctx context.Context, req RestoreRequest) (*RestoreResult
 		if err := placeholderOfPod(placeholderInfo, req.PlaceholderPodUID); err != nil {
 			return nil, err
 		}
+		if req.VerifyPlaceholder {
+			if verifyErr := a.verifyPlaceholder(ctx, req); verifyErr != nil {
+				return nil, verifyErr
+			}
+			// Authorization can block on Kubernetes. A restart can reuse a PID
+			// even within the same pod, so require the same running container.
+			current, verifyErr := a.runtime.FindContainerByPod(ctx, req.PlaceholderNamespace, req.PlaceholderPodName, req.PlaceholderContainerName)
+			if verifyErr != nil {
+				return nil, fmt.Errorf("%w: cannot recheck the placeholder: %w", errCheckpointUnavailable, verifyErr)
+			}
+			if current.ID != placeholderInfo.ID || current.PID != placeholderInfo.PID {
+				return nil, errPlaceholderReplaced
+			}
+			if uidErr := placeholderOfPod(current, req.PlaceholderPodUID); uidErr != nil {
+				return nil, uidErr
+			}
+		}
 		// The placeholder as found: its start time tells it from a later
 		// process given its pid, for the names written into it.
 		if len(req.HostAliases) > 0 {
@@ -467,7 +487,7 @@ func (a *Agent) Restore(ctx context.Context, req RestoreRequest) (*RestoreResult
 		// there when kubelet rewrites the pod's /etc/hosts. A restore that
 		// cannot write them would leave the processes reaching the
 		// captured instance by name, so it fails instead.
-		if err := a.pointRestoredHostNames(hostNamesProcBase(), placeholderMntnsPID, placeholderStart, req.HostAliases, log); err != nil {
+		if err := a.pointRestoredHostNames(hostNamesProcBase(), req.PlaceholderNamespace, placeholderMntnsPID, placeholderStart, req.HostAliases, log); err != nil {
 			return nil, fmt.Errorf("restore: point the captured instance's names at the new pods: %w", err)
 		}
 		if len(req.HostAliases) > 0 {

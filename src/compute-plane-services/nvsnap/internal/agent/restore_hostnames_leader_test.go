@@ -176,7 +176,7 @@ func TestHostAliasKeeper_LeaderExitedWorkerLivesKeepsTheNames(t *testing.T) {
 		{IP: "10.1.0.10", Names: []string{"ldr-0.gang.ns.svc.cluster.local", "ldr-0"}},
 		{IP: "10.1.0.11", Names: []string{"wkr-0.gang.ns.svc.cluster.local", "wkr-0"}},
 	}
-	if err := a.pointRestoredHostNames(base, pid, 777, aliases, quietFabricLog()); err != nil {
+	if err := a.pointRestoredHostNames(base, "sr-b", pid, 777, aliases, quietFabricLog()); err != nil {
 		t.Fatalf("restore into a placeholder whose leader exited: %v", err)
 	}
 	t.Cleanup(func() {

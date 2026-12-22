@@ -31,8 +31,8 @@ type Member struct {
 type Plan struct {
 	Namespace string
 	Scope     string
-	// Members in slot order; Members[0] is the leader, whose node's agent
-	// drives the capture.
+	// Members in slot order. The agent of the first member's node that
+	// the agent runs on drives the capture (leaderNode).
 	Members []Member
 	// Edge are the members traffic enters by, held out of service until
 	// the capture is decided; EdgeKnown is false when no edge Service
@@ -51,9 +51,6 @@ type Plan struct {
 	// leftOutPods are the left-out members' pods.
 	leftOutPods []*corev1.Pod
 }
-
-// Leader is the member whose node's agent drives the capture.
-func (p *Plan) Leader() *corev1.Pod { return p.Members[0].Pod }
 
 // Pods are the members' pods, in slot order.
 func (p *Plan) Pods() []*corev1.Pod {
