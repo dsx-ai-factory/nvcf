@@ -506,6 +506,25 @@ Any value other than `nkey` or `token` fails the deployment with `nats.workerAut
 
 Switching back to `nkey` restores the shared key for new workers and restarts the auth callout the same way.
 
+### Delegated worker tokens need `nkey` mode
+
+Delegated worker tokens and `token` mode are mutually exclusive. A worker that finds a mounted ServiceAccount token uses it as its NVCF credential, and never sends that token to NATS. Such a worker needs `NKEY_SEED`, so it only starts in `nkey` mode. In `token` mode the API sends no `NKEY_SEED`, and the worker stops at start-up with an error that says delegated worker tokens require NATS nkey authentication.
+
+Before you turn on delegated worker tokens on an install that uses `token` mode:
+
+1. Set `nats.workerAuth: nkey` and sync the stack.
+2. Replace the running workers right away, for example by redeploying their functions, so every worker receives `NKEY_SEED`.
+3. Make sure the NVCF and NVCT endpoints the workers call use `https`. A worker sends a mounted token only over TLS, so with an `http://` endpoint it stops at start-up with an error that the mounted token requires TLS.
+4. Turn on delegated worker tokens in the control plane: set `security.delegatedWorkerTokens.enabled: true` in the stack environment, sync the stack, then restart the NVCF API with `kubectl rollout restart deployment/nvcf-api -n nvcf`. The sync updates its remote configuration but does not restart it. NVCA provides the mounted ServiceAccount token on self-hosted clusters that use projected ServiceAccount tokens.
+5. Replace the running workers again, so every worker presents its mounted ServiceAccount token.
+
+<Warning>
+The sync in step 1 removes token authentication from NATS. A token-mode worker stays connected until its connection drops. If it reconnects before it is replaced, its login is refused and it stops receiving requests. Plan step 2 to follow step 1 immediately.
+
+</Warning>
+
+Self-hosted clusters that use projected ServiceAccount tokens keep delegated worker tokens on, so they stay in `nkey` mode.
+
 ### Verifying
 
 The auth callout logs successful logins, with the account and the user it assigned. Worker logins in token mode show the account `APP` and a user named after the function version:
