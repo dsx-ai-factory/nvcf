@@ -104,9 +104,9 @@ spec:
 
 ## Security constraints
 
-The supported object types and the object count limit below apply to all
-policies. The remaining rules (volume types, hooks, CRDs) apply only when using
-the `Default` policy; `Unrestricted` bypasses those checks.
+The supported object types, the object count limit, and hook handling below
+apply to all policies. The remaining rules (volume types, CRDs) apply only when
+using the `Default` policy; `Unrestricted` bypasses those checks.
 
 <Warning>
 `Unrestricted` also skips all Pod security checks. ReVal does not validate

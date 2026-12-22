@@ -30,8 +30,11 @@ Static validation cannot see every object that reaches the cluster:
 - Container functions and tasks do not use ReVal object validation.
 
 An admission controller evaluates each object when it is created, whatever
-created it. The Kyverno Pod Security Standards policies cover the Pod security
-fields that ReVal checks, on every Pod in the namespace. ReVal still renders
+created it. The Kyverno Pod Security Standards policies check the Pod Security
+Standards controls that ReVal `Default` also checks, on every Pod in the
+namespace. ReVal `Default` also requires `readOnlyRootFilesystem: true` and
+rejects `automountServiceAccountToken: true`; the Pod Security Standards do not
+require either. ReVal still renders
 charts for NVCA, checks the Helm chart registry, and limits the object types a
 chart can create. Keep it deployed.
 
@@ -129,8 +132,11 @@ The policy below:
 - Sets `allowPrivilegeEscalation: false` on every container that leaves it
   unset, and adds `ALL` to each container's `capabilities.drop`.
 - Sets uid and gid 1000 on the containers NVCF adds, whose images run as that
-  user. It does not set a user on your containers: their images must run as a
-  non-root user.
+  user, unless the container or the Pod already sets them. In `nvcf-backend`,
+  NVCA names every container. In Helm namespaces, only `model-cache-init` and
+  `nvcf-trust-bundle-install` get these defaults. NVCA injects both into chart
+  Pods; do not use these names for chart containers. The policy does not set a
+  user on your containers: their images must run as a non-root user.
 - Never replaces an explicit setting. A workload that sets a field to a
   non-conforming value still fails validation, with a message that names the
   field.
@@ -140,7 +146,26 @@ The policy below:
   admission webhook, such as the NVCA webhook that injects the
   `model-cache-init` container into Helm chart Pods, changes the Pod.
 
-Save it as `nvcf-restricted-defaults.yaml` and apply it with
+<Warning>
+The mutating policy changes new Pods in NVCF workload namespaces as soon as you
+install it, whatever the validation mode of the other policies. A container
+whose image runs as root, or as a non-numeric user, does not start: the kubelet
+rejects it because of `runAsNonRoot: true`, and the Pod stays in
+`CreateContainerConfigError`. Audit mode does not prevent this. Install the
+policy on a test cluster with representative functions first, then on
+production clusters.
+</Warning>
+
+To find Pods that the kubelet rejected for this reason:
+
+```bash
+kubectl get pods -A -o json | jq -r '.items[] |
+  select([.status.initContainerStatuses[]?, .status.containerStatuses[]?] |
+    any(.state.waiting.message // "" | test("runAsNonRoot"))) |
+  "\(.metadata.namespace)/\(.metadata.name)"'
+```
+
+Save the policy as `nvcf-restricted-defaults.yaml` and apply it with
 `kubectl apply -f nvcf-restricted-defaults.yaml`:
 
 ```yaml
@@ -189,6 +214,8 @@ spec:
               (request.namespace == 'nvcf-backend' &&
                 (object.metadata.name.startsWith('writer-job-') || object.metadata.name.endsWith('-cred-init'))))) ||
           (object.kind == 'Pod' &&
+            request.userInfo.username in ['system:serviceaccount:kube-system:job-controller',
+              'system:kube-controller-manager'] &&
             object.metadata.?ownerReferences.orValue([]).exists(o, o.kind == 'Job' &&
               (o.name == request.namespace + '-cred-init' ||
                 (request.namespace == 'nvcf-backend' &&
@@ -205,10 +232,14 @@ spec:
         object.kind == 'CronJob' ? object.spec.jobTemplate.spec.template.spec :
         object.spec.template.spec
     # Containers NVCF adds to workload Pods. Their images run as uid 1000.
+    # NVCA names every container in nvcf-backend. In Helm namespaces the chart
+    # names its containers, so list only the containers NVCA injects there.
     - name: nvcfContainers
       expression: >-
-        ['init', 'utils', 'ess-init', 'ess', 'byoo-otel-collector', 'llm-worker',
-         'llm-credential-manager', 'nvcf-trust-bundle-install', 'model-cache-init']
+        request.namespace == 'nvcf-backend' ?
+          ['init', 'utils', 'ess-init', 'ess', 'byoo-otel-collector', 'llm-worker',
+           'llm-credential-manager', 'nvcf-trust-bundle-install', 'model-cache-init'] :
+          ['nvcf-trust-bundle-install', 'model-cache-init']
   mutations:
     - patchType: JSONPatch
       jsonPatch:
@@ -225,24 +256,25 @@ spec:
             variables.podSpec[?kind].orValue([]).map(c,
               [variables.base + '/' + kind + '/' + string(variables.podSpec[kind].indexOf(c)) + '/securityContext']
               .map(sc,
-                !c.?securityContext.hasValue() ?
+                (!c.?securityContext.hasValue() ?
                   [JSONPatch{op: 'add', path: sc,
-                    value: c.name in variables.nvcfContainers ?
-                      {'allowPrivilegeEscalation': dyn(false), 'capabilities': dyn({'drop': ['ALL']}),
-                       'runAsUser': dyn(1000), 'runAsGroup': dyn(1000)} :
-                      {'allowPrivilegeEscalation': dyn(false), 'capabilities': dyn({'drop': ['ALL']})}}] :
+                    value: {'allowPrivilegeEscalation': dyn(false), 'capabilities': dyn({'drop': ['ALL']})}}] :
                   (c.securityContext.?allowPrivilegeEscalation.hasValue() ? [] :
                     [JSONPatch{op: 'add', path: sc + '/allowPrivilegeEscalation', value: false}]) +
-                  (c.name in variables.nvcfContainers && !c.securityContext.?runAsUser.hasValue() ?
-                    [JSONPatch{op: 'add', path: sc + '/runAsUser', value: 1000}] : []) +
-                  (c.name in variables.nvcfContainers && !c.securityContext.?runAsGroup.hasValue() ?
-                    [JSONPatch{op: 'add', path: sc + '/runAsGroup', value: 1000}] : []) +
                   (!c.securityContext.?capabilities.hasValue() ?
                     [JSONPatch{op: 'add', path: sc + '/capabilities', value: {'drop': ['ALL']}}] :
                    !c.securityContext.capabilities.?drop.hasValue() ?
                     [JSONPatch{op: 'add', path: sc + '/capabilities/drop', value: ['ALL']}] :
                    c.securityContext.capabilities.drop.exists(d, d == 'ALL') ? [] :
-                    [JSONPatch{op: 'add', path: sc + '/capabilities/drop/-', value: 'ALL'}])
+                    [JSONPatch{op: 'add', path: sc + '/capabilities/drop/-', value: 'ALL'}])) +
+                (c.name in variables.nvcfContainers &&
+                  !c.?securityContext.?runAsUser.hasValue() &&
+                  !variables.podSpec.?securityContext.?runAsUser.hasValue() ?
+                  [JSONPatch{op: 'add', path: sc + '/runAsUser', value: 1000}] : []) +
+                (c.name in variables.nvcfContainers &&
+                  !c.?securityContext.?runAsGroup.hasValue() &&
+                  !variables.podSpec.?securityContext.?runAsGroup.hasValue() ?
+                  [JSONPatch{op: 'add', path: sc + '/runAsGroup', value: 1000}] : [])
               )[0]
             ).flatten()
           ).flatten()
@@ -258,11 +290,11 @@ policies in this guide skip these Pods:
 | Pod | Namespace | How it is identified |
 | --- | --- | --- |
 | Helm `utils` Pod and `nvcf-smb-server` shared storage Pod | Helm function or task namespace | Created by the NVCA service account with that name. Later updates are skipped unless they come from a service account in the same namespace. |
-| Image credential Job `<namespace>-cred-init` and its Pods | Helm function or task namespace | Job created by the NVCA service account. Pods owned by that Job. |
-| Model cache writer Jobs `writer-job-*` and credential Jobs `*-cred-init`, and their Pods | `nvcf-backend` | Job created by the NVCA service account. Pods owned by those Jobs. |
+| Image credential Job `<namespace>-cred-init` and its Pods | Helm function or task namespace | Job created by the NVCA service account. Pods that the Kubernetes Job controller creates for that Job. |
+| Model cache writer Jobs `writer-job-*` and credential Jobs `*-cred-init`, and their Pods | `nvcf-backend` | Job created by the NVCA service account. Pods that the Kubernetes Job controller creates for those Jobs. |
 | Samba model cache and writer Jobs | `nvca-modelcache-init` | The whole namespace |
 
-These checks rely on two facts:
+These checks rely on these facts:
 
 - Workload objects cannot use these identities. With the `HelmRBACEnforcement`
   feature gate, which is on by default, NVCA applies Helm chart objects as the
@@ -271,6 +303,13 @@ These checks rely on two facts:
 - The NVCA agent runs as `system:serviceaccount:nvca-system:nvca`. If you
   install NVCA in another namespace, change the service account name in both
   policies.
+- Job Pods are skipped only when the Kubernetes Job controller creates them,
+  as `system:serviceaccount:kube-system:job-controller`, or as
+  `system:kube-controller-manager` when the controller manager does not use
+  per-controller service accounts. A Pod that another user creates with the
+  same owner reference is still checked. A Job with one of these names is
+  skipped only when NVCA creates it. A chart Job that reuses the name is
+  checked at the Job level, including its Pod template.
 
 <Warning>
 Do not disable `HelmRBACEnforcement` on a cluster that uses these policies.
@@ -348,6 +387,8 @@ vpolExclude:
               (request.namespace == 'nvcf-backend' &&
                 (object.metadata.name.startsWith('writer-job-') || object.metadata.name.endsWith('-cred-init'))))) ||
           (object.kind == 'Pod' &&
+            request.userInfo.username in ['system:serviceaccount:kube-system:job-controller',
+              'system:kube-controller-manager'] &&
             object.metadata.?ownerReferences.orValue([]).exists(o, o.kind == 'Job' &&
               (o.name == request.namespace + '-cred-init' ||
                 (request.namespace == 'nvcf-backend' &&
@@ -552,8 +593,10 @@ terminal error and fails the instance. The instance failure details include
 the admission denial message, which names the policy and the failing field.
 See [Instance health](../../overview/helm-functions.md#instance-health).
 
-Audit mode never fails an instance. NVCA ignores the `PolicyViolation` events
-that Kyverno emits in Audit mode.
+In Audit mode, Kyverno admission never fails an instance. NVCA ignores the
+`PolicyViolation` events that Kyverno emits in Audit mode. The mutating policy
+still applies in Audit mode, so a container whose image runs as root fails to
+start. See [Add Restricted defaults to NVCF workloads](#add-restricted-defaults-to-nvcf-workloads).
 
 ## Make Helm charts conform
 

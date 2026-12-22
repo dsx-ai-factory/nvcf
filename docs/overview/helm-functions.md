@@ -284,10 +284,14 @@ Write charts that pass both. The `Default` policy checks these fields:
 The Pod-level `securityContext` can set `runAsNonRoot`, `runAsUser`, and
 `seccompProfile` for all containers.
 
-All containers should also set
+All containers must also set
 [resource limits](https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/#requests-and-limits)
 for at least `cpu` and `memory`, plus `nvidia.com/gpu` and `ephemeral-storage`
-where needed. NVCF does not enforce resource limits today.
+where needed. The NVCF compute plane stack turns on the NVCA
+`EnforceHelmFunctionResourceLimits` and `EnforceHelmTaskResourceLimits` feature
+gates by default. With them on, NVCA rejects chart Pods and Pod templates whose
+containers do not set `cpu` and `memory` limits, and sets each container's
+resource requests to its limits.
 
 ## Helm Chart Overrides
 
