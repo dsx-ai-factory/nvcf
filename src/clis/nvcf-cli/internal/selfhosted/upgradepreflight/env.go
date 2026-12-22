@@ -21,7 +21,6 @@ limitations under the License.
 package upgradepreflight
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"path/filepath"
@@ -30,13 +29,12 @@ import (
 	"strings"
 	"time"
 
-	"gopkg.in/yaml.v3"
+	rules "github.com/dsx-ai-factory/nvcf/src/libraries/go/preflightrules"
 
 	"nvcf-cli/internal/selfhosted"
 	"nvcf-cli/internal/selfhosted/upgradepreflight/kube"
 	"nvcf-cli/internal/selfhosted/upgradepreflight/release"
 	"nvcf-cli/internal/selfhosted/upgradepreflight/report"
-	"nvcf-cli/internal/selfhosted/upgradepreflight/rules"
 	"nvcf-cli/internal/selfhosted/upgradepreflight/values"
 )
 
@@ -53,7 +51,7 @@ type Env struct {
 	Run     Runner
 	Control kube.Reader
 	Compute []Compute
-	Loc     Locations
+	Loc     rules.Locations
 	// Resolve asks a registry whether an image exists.
 	Resolve func(ctx context.Context, image string) (selfhosted.ManifestStatus, string)
 
@@ -80,113 +78,28 @@ type Env struct {
 	controlNodes     *nodeList
 	receiptVersion   string
 	oldStackVerified bool
-	ruleIndex        map[string]ruleChoice
+	ruleIndex        map[string]*rules.File
 }
 
-type ruleChoice struct {
-	file *rules.File
-	loc  Locations
+func (e *Env) useRules(file *rules.File, rep *report.Report) {
+	e.Rules, e.Loc = file, file.Locations
+	rep.RulesPath, rep.RulesDigest = file.Path, file.Digest
+	rep.RuleVersion, rep.GuidePage = file.RuleVersion, file.Guide
 }
 
-func (e *Env) useRules(choice ruleChoice, rep *report.Report) {
-	e.Rules, e.Loc = choice.file, choice.loc
-	rep.RulesPath, rep.RulesDigest = choice.file.Path, choice.file.Digest
-	rep.RuleVersion, rep.GuidePage = choice.file.RuleVersion, choice.file.Guide
-}
-
-// ConfigureRules validates the receipt location before contacting the cluster.
-// All paths must agree on where to read it, even if other locations differ.
-func (e *Env) ConfigureRules(set *rules.Set, rep *report.Report) error {
+// ConfigureRules maps each validated source to its rules before receipt selection.
+func (e *Env) ConfigureRules(set *rules.Set, rep *report.Report) {
+	if set.IndexDigest == "" {
+		e.useRules(set.Files[0], rep)
+		return
+	}
+	e.Loc.Receipt = set.Files[0].Locations.Receipt
+	e.ruleIndex = make(map[string]*rules.File)
 	for _, file := range set.Files {
-		loc, err := LocationsFrom(file.Locations)
-		if err != nil {
-			return fmt.Errorf("%s: %w", file.Path, err)
-		}
-		choice := ruleChoice{file: file, loc: loc}
-		if set.IndexDigest == "" {
-			e.useRules(choice, rep)
-			return nil
-		}
-		if e.ruleIndex == nil {
-			e.ruleIndex = make(map[string]ruleChoice)
-			e.Loc.Receipt = loc.Receipt
-		} else if e.Loc.Receipt != loc.Receipt {
-			return fmt.Errorf("%s: indexed rules must use the same receipt location", file.Path)
-		}
 		for _, source := range file.Sources {
-			e.ruleIndex[source.ControlPlane] = choice
+			e.ruleIndex[source.ControlPlane] = file
 		}
 	}
-	return nil
-}
-
-// Locations names the product objects the checks read. Defaults match
-// Self-Managed 1.0.10 to 1.1.9; a rules file overrides a field in its
-// `locations` block when a release renames something.
-type Locations struct {
-	Cassandra struct {
-		Namespace   string `yaml:"namespace"`
-		Selector    string `yaml:"selector"`
-		Container   string `yaml:"container"`
-		StatefulSet string `yaml:"statefulset"`
-		AdminUser   string `yaml:"admin_user"`
-	} `yaml:"cassandra"`
-	OpenBao struct {
-		Namespace   string `yaml:"namespace"`
-		Selector    string `yaml:"selector"`
-		Container   string `yaml:"container"`
-		StatefulSet string `yaml:"statefulset"`
-		Address     string `yaml:"address"`
-	} `yaml:"openbao"`
-	NATS struct {
-		Namespace   string `yaml:"namespace"`
-		Container   string `yaml:"container"`
-		MonitorPort int    `yaml:"monitor_port"`
-	} `yaml:"nats"`
-	Receipt struct {
-		Namespace string `yaml:"namespace"`
-		ConfigMap string `yaml:"configmap"`
-		Key       string `yaml:"key"`
-	} `yaml:"receipt"`
-	ComputePlane struct {
-		Namespace   string `yaml:"namespace"`
-		IdentityMap string `yaml:"identity_configmap"`
-		IdentityKey string `yaml:"identity_key"`
-		ChartPrefix string `yaml:"operator_chart_prefix"`
-	} `yaml:"compute_plane"`
-}
-
-// DefaultLocations returns the defaults.
-func DefaultLocations() Locations {
-	var l Locations
-	l.Cassandra.Namespace, l.Cassandra.Selector = "cassandra-system", "app.kubernetes.io/name=cassandra"
-	l.Cassandra.Container, l.Cassandra.StatefulSet, l.Cassandra.AdminUser = "cassandra", "cassandra", "cassandra"
-	l.OpenBao.Namespace, l.OpenBao.Selector = "vault-system", "app.kubernetes.io/name=openbao,component=server"
-	l.OpenBao.Container, l.OpenBao.StatefulSet, l.OpenBao.Address = "openbao", "openbao-server", "http://127.0.0.1:8200"
-	l.NATS.Namespace, l.NATS.Container, l.NATS.MonitorPort = "nats-system", "nats", 8222
-	l.Receipt.Namespace, l.Receipt.ConfigMap, l.Receipt.Key = "nvcf", "nvcf-upgrade-receipt", "installed_stack_version"
-	l.ComputePlane.Namespace, l.ComputePlane.IdentityMap, l.ComputePlane.IdentityKey = "nvca-operator", "nvcfbackend-self-managed", "cluster-dto.yaml"
-	l.ComputePlane.ChartPrefix = "helm-nvca-operator-"
-	return l
-}
-
-// LocationsFrom applies a rules file's overrides to the defaults. Unknown
-// keys are an error, so a misspelled override is not silently ignored.
-func LocationsFrom(overrides map[string]any) (Locations, error) {
-	l := DefaultLocations()
-	if len(overrides) == 0 {
-		return l, nil
-	}
-	raw, err := yaml.Marshal(overrides)
-	if err != nil {
-		return l, err
-	}
-	dec := yaml.NewDecoder(bytes.NewReader(raw))
-	dec.KnownFields(true)
-	if err := dec.Decode(&l); err != nil {
-		return l, fmt.Errorf("locations: %w", err)
-	}
-	return l, nil
 }
 
 // Group names, in report order.

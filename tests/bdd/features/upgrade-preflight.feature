@@ -36,6 +36,25 @@ Feature: Read-only upgrade preflight against a prepared installation
     And the command output should not contain "migration-ledger-clean"
     And the command output should not contain "from-"
 
+  Scenario: Incomplete rules stop preflight before it reads the upgrade receipt
+    When I successfully run command:
+      """
+      /bin/sh -eu -c '
+      bundle="$PREFLIGHT_INDEX_DIR/incomplete"
+      mkdir "$bundle"
+      cp "$PREFLIGHT_RELEASE_DIR/manifest.json" "$bundle/"
+      printf "schema_version: 1\ntarget: %s\n" "$(jq -r .version "$bundle/manifest.json")" > "$bundle/upgrade-preflight.yaml"
+      '
+      """
+    When I run command:
+      """
+      env CONTROL_KUBECONFIG="${PREFLIGHT_INDEX_DIR}/absent.conf" "${NVCF_CLI}" self-hosted upgrade preflight --release-dir "${PREFLIGHT_INDEX_DIR}/incomplete" --non-interactive --json
+      """
+    Then the command exit code should be 1
+    And the command output should contain "rule_version, target and guide are required"
+    And the command output should not contain "upgrade receipt"
+    And the command output should not contain "check_completed"
+
   Scenario: An invalid report path identifies the requested file before checks run
     When I run command:
       """

@@ -31,11 +31,12 @@ import (
 	"sync"
 	"testing"
 
+	rules "github.com/dsx-ai-factory/nvcf/src/libraries/go/preflightrules"
+
 	"nvcf-cli/internal/selfhosted"
 	"nvcf-cli/internal/selfhosted/upgradepreflight/kube"
 	"nvcf-cli/internal/selfhosted/upgradepreflight/release"
 	"nvcf-cli/internal/selfhosted/upgradepreflight/report"
-	"nvcf-cli/internal/selfhosted/upgradepreflight/rules"
 )
 
 const ruleFixture = "../../../../../../docs/overview/samples/scripts/upgrade-preflight-1.0.4-to-1.1.1.yaml"
@@ -241,7 +242,7 @@ func newEnv(t *testing.T, f *fake) *Env {
 	}
 	client := f
 	return &Env{
-		Rules: r, Release: pkg, Run: f.run, Control: client, Loc: DefaultLocations(),
+		Rules: r, Release: pkg, Run: f.run, Control: client, Loc: r.Locations,
 		Compute: []Compute{{Name: "poc-gpu", Kube: client}},
 		Resolve: func(context.Context, string) (selfhosted.ManifestStatus, string) { return selfhosted.Present, "" },
 		EnvName: "poc", OldControlStack: old, ControlStack: cp, ComputeStack: compute,
@@ -415,9 +416,7 @@ func TestBundleIndexSelectsPublishedRules(t *testing.T) {
 			f.answers["get configmap nvcf-upgrade-receipt"] = fmt.Sprintf(`{"data":{"installed_stack_version":%q}}`, receipt)
 			e := &Env{Control: f, Installed: map[string]string{}}
 			rep := &report.Report{}
-			if err := e.ConfigureRules(set, rep); err != nil {
-				t.Fatal(err)
-			}
+			e.ConfigureRules(set, rep)
 			if !e.SelectRules(t.Context(), rep) || rep.RulesDigest != want.Digest || rep.GuidePage != want.Guide {
 				t.Fatal("wrong rules", rep)
 			}
@@ -426,10 +425,6 @@ func TestBundleIndexSelectsPublishedRules(t *testing.T) {
 				t.Fatal(result, f.seen)
 			}
 		})
-	}
-	set.Files[1].Locations = map[string]any{"receipt": map[string]any{"namespace": "other"}}
-	if err := (&Env{}).ConfigureRules(set, &report.Report{}); err == nil {
-		t.Fatal("accepted conflicting receipt locations")
 	}
 }
 

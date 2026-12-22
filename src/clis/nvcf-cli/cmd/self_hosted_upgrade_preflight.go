@@ -29,6 +29,7 @@ import (
 	"syscall"
 	"time"
 
+	rules "github.com/dsx-ai-factory/nvcf/src/libraries/go/preflightrules"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 
@@ -39,7 +40,6 @@ import (
 	"nvcf-cli/internal/selfhosted/upgradepreflight/kube"
 	"nvcf-cli/internal/selfhosted/upgradepreflight/release"
 	"nvcf-cli/internal/selfhosted/upgradepreflight/report"
-	"nvcf-cli/internal/selfhosted/upgradepreflight/rules"
 	"nvcf-cli/internal/selfhosted/upgradepreflight/secretinput"
 )
 
@@ -205,9 +205,7 @@ func (o preflightOptions) inputs(debug func(string, ...any)) (*pf.Env, *report.R
 	if set.IndexDigest != "" {
 		rep.IndexPath, rep.IndexDigest = path, set.IndexDigest
 	}
-	if err := e.ConfigureRules(set, rep); err != nil {
-		return nil, nil, err
-	}
+	e.ConfigureRules(set, rep)
 	return e, rep, nil
 }
 

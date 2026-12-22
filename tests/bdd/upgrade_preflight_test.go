@@ -146,6 +146,9 @@ func TestUpgradePreflightFeatureFileWiresToSteps(t *testing.T) {
 		if strings.HasPrefix(command, "/bin/sh ") {
 			return harness.Result{}, true
 		}
+		if strings.Contains(command, "/incomplete") {
+			return harness.Result{ExitCode: 1, Stderr: "preflight rules: rule_version, target and guide are required"}, true
+		}
 		if strings.HasPrefix(command, "env CONTROL_KUBECONFIG=") && strings.Contains(command, "absent.conf") {
 			return harness.Result{ExitCode: 4, Stderr: "installed-version unknown: missing upgrade receipt"}, true
 		}
