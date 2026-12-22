@@ -251,6 +251,9 @@ func TestNewPublisherRuntimePropagatesTransportValidation(t *testing.T) {
 			if err == nil {
 				t.Fatal("NewPublisherRuntime() error = nil, want validation error")
 			}
+			if !strings.Contains(strings.ToLower(err.Error()), "cluster") {
+				t.Fatalf("NewPublisherRuntime() error = %q, want missing cluster diagnostic", err.Error())
+			}
 			if runtime != nil {
 				t.Fatalf("NewPublisherRuntime() runtime = %#v, want nil on validation error", runtime)
 			}

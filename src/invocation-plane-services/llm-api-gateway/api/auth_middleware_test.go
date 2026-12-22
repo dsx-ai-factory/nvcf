@@ -18,8 +18,10 @@ limitations under the License.
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -782,6 +784,9 @@ func TestOpenAIEndpointBindCoverageRejectsFieldTypeErrors(t *testing.T) {
 			if httpErr.Code != http.StatusBadRequest {
 				t.Fatalf("handler error status = %d, want %d", httpErr.Code, http.StatusBadRequest)
 			}
+			if httpErr.Message != `field "model" must be a string` {
+				t.Fatalf("handler error message = %v, want model field decoding error", httpErr.Message)
+			}
 		})
 	}
 }
@@ -802,17 +807,30 @@ func openAIAudioRemainingProxyHandlers() *OpenAIProxyHandlers {
 	return &OpenAIProxyHandlers{handlers: &Handlers{}}
 }
 
-func openAIAudioRemainingMultipartRequest() *http.Request {
-	const boundary = "openai-audio-remaining-boundary"
-	body := "--" + boundary + "\r\n" +
-		"Content-Disposition: form-data; name=\"model\"\r\n\r\n" +
-		"fn-audio/company-name/model-name\r\n" +
-		"--" + boundary + "\r\n" +
-		"Content-Disposition: form-data; name=\"temperature\"\r\n\r\n" +
-		"not-a-number\r\n" +
-		"--" + boundary + "--\r\n"
-	req := httptest.NewRequest(http.MethodPost, chatCompletionsEndpoint, strings.NewReader(body))
-	req.Header.Set(echo.HeaderContentType, "multipart/form-data; boundary="+boundary)
+func openAIAudioRemainingMultipartRequest(t *testing.T) *http.Request {
+	t.Helper()
+
+	var body bytes.Buffer
+	form := multipart.NewWriter(&body)
+	if err := form.WriteField("model", "fn-audio/company-name/model-name"); err != nil {
+		t.Fatal(err)
+	}
+	if err := form.WriteField("temperature", "not-a-number"); err != nil {
+		t.Fatal(err)
+	}
+	file, err := form.CreateFormFile("file", "sample.wav")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := file.Write([]byte("audio fixture")); err != nil {
+		t.Fatal(err)
+	}
+	if err := form.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, chatCompletionsEndpoint, &body)
+	req.Header.Set(echo.HeaderContentType, form.FormDataContentType())
 	return req
 }
 
@@ -887,6 +905,13 @@ func TestOpenAIAudioRemainingHandlersRequireFunctionRequestContext(t *testing.T)
 
 			if handlerErr == nil {
 				t.Fatal("handler accepted a request without a function request context")
+			}
+			httpErr, ok := handlerErr.(*echo.HTTPError)
+			if !ok {
+				t.Fatalf("handler error type = %T, want *echo.HTTPError", handlerErr)
+			}
+			if httpErr.Code != http.StatusBadRequest || httpErr.Message != "model prefix is required" {
+				t.Fatalf("handler error = %v, want missing model-prefix context", httpErr)
 			}
 		})
 	}
@@ -963,11 +988,12 @@ func TestOpenAIAudioRemainingProxyRejectsInvalidMultipartFields(t *testing.T) {
 				handler = h.Translations
 			}
 
+			multipartRequest := openAIAudioRemainingMultipartRequest(t)
 			handlerErr, rec, authClient := openAIAudioRemainingInvokeWithAuth(
 				t,
 				handler,
 				func(ec echo.Context) {
-					ec.SetRequest(openAIAudioRemainingMultipartRequest())
+					ec.SetRequest(multipartRequest)
 				},
 			)
 			if handlerErr == nil {
@@ -979,6 +1005,9 @@ func TestOpenAIAudioRemainingProxyRejectsInvalidMultipartFields(t *testing.T) {
 			}
 			if httpErr.Code != http.StatusBadRequest {
 				t.Fatalf("HTTP error code = %d, want %d", httpErr.Code, http.StatusBadRequest)
+			}
+			if httpErr.Message != "`temperature` must be a number" {
+				t.Fatalf("HTTP error message = %v, want invalid temperature diagnostic", httpErr.Message)
 			}
 			if authClient.authorizeCalls != 1 {
 				t.Fatalf("authorize calls = %d, want 1", authClient.authorizeCalls)
