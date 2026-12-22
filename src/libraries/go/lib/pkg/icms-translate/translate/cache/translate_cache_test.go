@@ -94,3 +94,21 @@ func envNames(envs []corev1.EnvVar) []string {
 func metav1ObjectMeta(name string) metav1.ObjectMeta {
 	return metav1.ObjectMeta{Name: name}
 }
+
+func TestIsWriterJobCredentialPermitted(t *testing.T) {
+	writer := &batchv1.Job{ObjectMeta: metav1ObjectMeta("writer-job-handle")}
+	other := &batchv1.Job{ObjectMeta: metav1ObjectMeta("other-job")}
+	pod := &corev1.Pod{ObjectMeta: metav1ObjectMeta("writer-job-handle")}
+
+	for _, k := range []string{"NVCF_WORKER_TOKEN", "NVCT_WORKER_TOKEN", common.TracingAccessTokenEnv} {
+		assert.True(t, IsWriterJobCredentialPermitted(writer, k), k)
+		assert.False(t, IsWriterJobCredentialPermitted(other, k), "only writer Jobs: %s", k)
+		assert.False(t, IsWriterJobCredentialPermitted(pod, k), "only Jobs: %s", k)
+	}
+	for _, k := range []string{
+		common.NKeySeedEnv, common.SecretsAssertionTokenEnv, "FUTURE_DEBUG_TOKEN",
+		common.ContainerRegistriesCredentialsEnv, common.SidecarRegistryCredentialEnv,
+	} {
+		assert.False(t, IsWriterJobCredentialPermitted(writer, k), k)
+	}
+}

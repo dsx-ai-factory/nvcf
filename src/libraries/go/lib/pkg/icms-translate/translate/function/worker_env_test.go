@@ -249,8 +249,8 @@ func TestTranslateWithoutCredentialsCreatesNoSecret(t *testing.T) {
 
 // TestTranslateCacheWriterKeepsOnlyPermittedCredentials checks the one
 // permitted exception: the model cache writer Job runs in a shared namespace,
-// so it keeps the worker and tracing tokens as literal values. It never gets
-// registry credentials or NKEY_SEED.
+// so it keeps the worker and tracing tokens as literal values. It gets no other
+// credential: not registry credentials, NKEY_SEED, or one added later.
 func TestTranslateCacheWriterKeepsOnlyPermittedCredentials(t *testing.T) {
 	msg := newContainerFunctionMessage()
 	env, err := common.DecodeEnvironmentB64(msg.LaunchSpecification.EnvironmentB64, common.EnvDecoderText)
@@ -278,6 +278,7 @@ func TestTranslateCacheWriterKeepsOnlyPermittedCredentials(t *testing.T) {
 	}
 	assert.NotContains(t, jobEnv, common.NKeySeedEnv)
 	assert.NotContains(t, jobEnv, common.SecretsAssertionTokenEnv)
+	assert.NotContains(t, jobEnv, "FUTURE_DEBUG_TOKEN", "credentials the writer does not read never reach it")
 
 	// Everything outside the cache writer Job is still free of credentials.
 	var others []metav1.Object

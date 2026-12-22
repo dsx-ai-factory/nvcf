@@ -265,8 +265,6 @@ const (
 	WorkerUtilsContainer WorkerContainer = "utils"
 	// WorkerRouterContainer is the LLM router client, which replaces utils in LLM functions.
 	WorkerRouterContainer WorkerContainer = "llm-router"
-	// WorkerCacheWriterContainer is the model cache writer Job's container.
-	WorkerCacheWriterContainer WorkerContainer = "cache-writer"
 )
 
 // workerCredentialReaders lists the only containers that may get a credential.
@@ -423,17 +421,33 @@ func (w WorkerEnv) EnvVarFrom(envName, key, value string) (corev1.EnvVar, error)
 	}, nil
 }
 
+// workerCacheWriterCredentials are the only credentials a model cache writer
+// Job gets: the ones worker-init reads. The writer Job runs in a shared
+// namespace and cannot reference the workload's worker credentials Secret, so
+// it gets them as literal values.
+var workerCacheWriterCredentials = map[string]bool{
+	"NVCF_WORKER_TOKEN":   true,
+	"NVCT_WORKER_TOKEN":   true,
+	TracingAccessTokenEnv: true,
+}
+
+// IsWorkerCacheWriterCredential reports whether credential key may be given to
+// a model cache writer Job as a literal value.
+func IsWorkerCacheWriterCredential(key string) bool {
+	return workerCacheWriterCredentials[key]
+}
+
 // WorkerCacheWriterEnv returns the literal environment of a model cache writer
-// Job. The Job runs in a shared namespace and cannot reference the workload's
-// worker credentials Secret, so it keeps the credentials it reads as literal
-// values. Registry credentials and credentials it does not read are dropped.
+// Job: every setting except credentials, plus the credentials the writer reads.
+// Registry credentials and every other credential, including ones added to
+// the worker environment later, are dropped.
 func WorkerCacheWriterEnv(envSet map[string]string) map[string]string {
 	out := make(map[string]string, len(envSet))
 	for k, v := range envSet {
 		if IsWorkerRegistryCredentialEnv(k) {
 			continue
 		}
-		if IsWorkerSecretEnv(k) && !workerCredentialAllowed(WorkerCacheWriterContainer, k) {
+		if IsWorkerSecretEnv(k) && !IsWorkerCacheWriterCredential(k) {
 			continue
 		}
 		out[k] = v
@@ -441,19 +455,30 @@ func WorkerCacheWriterEnv(envSet map[string]string) map[string]string {
 	return out
 }
 
-// minCheckedCredentialLength is the shortest credential value that
-// CheckNoWorkerCredentialValues looks for. Shorter values are placeholders,
-// such as the "unused" tracing key of self-managed installs, and searching for
-// them would reject unrelated settings that happen to contain them.
-const minCheckedCredentialLength = 16
+// workerCredentialPlaceholders are configured values of a credential that are
+// not secret, so CheckNoWorkerCredentialValues does not look for them. The
+// self-managed control plane sends the tracing key "unused" by default, and the
+// nvcf-api Vault Agent template sets "dummy-worker-tracing".
+var workerCredentialPlaceholders = map[string]map[string]bool{
+	TracingAccessTokenEnv: {"unused": true, "dummy-worker-tracing": true},
+}
+
+// minEmbeddedCredentialLength is the shortest credential value that
+// CheckNoWorkerCredentialValues also looks for inside longer strings. Shorter
+// values are only matched as a whole value: a short, word-like value such as
+// "worker-token" also occurs in fixed settings like a file path, and matching
+// it there would reject a valid workload. Real tokens are far longer.
+const minEmbeddedCredentialLength = 16
 
 // CheckNoWorkerCredentialValues returns an error if a translated object holds
 // the value of a credential from allEnvSet: in a container's env value,
 // command or args, or in ConfigMap data. Registry credentials and credentials
-// matched by IsWorkerSecretEnv are checked, including where the value is part
-// of a longer string. Secrets are not checked. permitted reports the
-// credentials that an object may hold as literal values; it may be nil.
-// Errors name the object, the field and the credential, never the value.
+// matched by IsWorkerSecretEnv are checked. A value of at least
+// minEmbeddedCredentialLength characters is also found inside a longer string;
+// a shorter one only as a whole value. Empty values and known placeholders are
+// not checked, and neither are Secrets. permitted reports the credentials that
+// an object may hold as literal values; it may be nil. Errors name the object,
+// the field and the credential, never the value.
 func CheckNoWorkerCredentialValues(
 	allEnvSet map[string]string,
 	objs []metav1.Object,
@@ -461,7 +486,10 @@ func CheckNoWorkerCredentialValues(
 ) error {
 	keys := make([]string, 0, len(allEnvSet))
 	for k, v := range allEnvSet {
-		if len(v) >= minCheckedCredentialLength && (IsWorkerSecretEnv(k) || IsWorkerRegistryCredentialEnv(k)) {
+		if v == "" || workerCredentialPlaceholders[k][v] {
+			continue
+		}
+		if IsWorkerSecretEnv(k) || IsWorkerRegistryCredentialEnv(k) {
 			keys = append(keys, k)
 		}
 	}
@@ -472,7 +500,8 @@ func CheckNoWorkerCredentialValues(
 
 	check := func(obj metav1.Object, where, text string) error {
 		for _, k := range keys {
-			if !strings.Contains(text, allEnvSet[k]) {
+			v := allEnvSet[k]
+			if text != v && (len(v) < minEmbeddedCredentialLength || !strings.Contains(text, v)) {
 				continue
 			}
 			if permitted != nil && permitted(obj, k) {

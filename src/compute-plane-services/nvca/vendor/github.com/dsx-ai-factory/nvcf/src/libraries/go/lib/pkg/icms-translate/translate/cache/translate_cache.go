@@ -172,8 +172,8 @@ func newInitJob(
 	}
 
 	// The writer job runs in a shared namespace, so it can't reference the
-	// workload's worker credentials Secret. It keeps the credentials it reads
-	// as literal values; see IsWriterJobCredentialPermitted.
+	// workload's worker credentials Secret. It keeps only the credentials it
+	// reads, as literal values; see common.WorkerCacheWriterEnv.
 	envs := common.MapToEnv(common.WorkerCacheWriterEnv(allEnvSet))
 	common.SortEnvs(envs)
 
@@ -235,16 +235,10 @@ func removeESSAssertionToken(envs []corev1.EnvVar) []corev1.EnvVar {
 
 // IsWriterJobCredentialPermitted reports whether obj may hold worker credential
 // key as a literal value. Only a model cache writer Job may, and only for the
-// credentials WorkerCacheWriterEnv keeps, because it runs in a shared namespace
-// and cannot reference the workload's worker credentials Secret.
+// credentials named by common.IsWorkerCacheWriterCredential, because it runs in
+// a shared namespace and cannot reference the workload's worker credentials
+// Secret.
 func IsWriterJobCredentialPermitted(obj metav1.Object, key string) bool {
 	job, ok := obj.(*batchv1.Job)
-	if !ok || !strings.HasPrefix(job.Name, writerJobNamePrefix) || key == common.SecretsAssertionTokenEnv {
-		return false
-	}
-	if !common.IsWorkerSecretEnv(key) {
-		return false
-	}
-	_, kept := common.WorkerCacheWriterEnv(map[string]string{key: key})[key]
-	return kept
+	return ok && strings.HasPrefix(job.Name, writerJobNamePrefix) && common.IsWorkerCacheWriterCredential(key)
 }

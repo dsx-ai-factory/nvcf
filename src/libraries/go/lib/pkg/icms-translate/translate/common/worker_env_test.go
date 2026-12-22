@@ -142,7 +142,7 @@ func TestWorkerEnvKeepsNKeySeedForUtilsOnly(t *testing.T) {
 		return m
 	}
 	assert.True(t, names(WorkerUtilsContainer)[NKeySeedEnv])
-	for _, c := range []WorkerContainer{WorkerInitContainer, WorkerRouterContainer, WorkerCacheWriterContainer} {
+	for _, c := range []WorkerContainer{WorkerInitContainer, WorkerRouterContainer} {
 		got := names(c)
 		assert.False(t, got[NKeySeedEnv], "%s must not get %s", c, NKeySeedEnv)
 		assert.True(t, got["NVCF_WORKER_TOKEN"], "%s keeps the other credentials", c)
@@ -186,16 +186,27 @@ func TestWorkerCacheWriterEnv(t *testing.T) {
 	in := map[string]string{
 		"FUNCTION_ID":                "fn-123",
 		"NVCF_WORKER_TOKEN":          "wt",
+		"NVCT_WORKER_TOKEN":          "tt",
 		TracingAccessTokenEnv:        "trace",
 		NKeySeedEnv:                  "seed",
+		SecretsAssertionTokenEnv:     "assertion",
+		"FUTURE_DEBUG_TOKEN":         "future",
 		SidecarRegistryCredentialEnv: "cred",
 	}
 	assert.Equal(t, map[string]string{
 		"FUNCTION_ID":         "fn-123",
 		"NVCF_WORKER_TOKEN":   "wt",
+		"NVCT_WORKER_TOKEN":   "tt",
 		TracingAccessTokenEnv: "trace",
-	}, WorkerCacheWriterEnv(in))
+	}, WorkerCacheWriterEnv(in), "only the credentials the writer reads, never ones added later")
 	assert.Contains(t, in, NKeySeedEnv, "the input is not modified")
+
+	for _, k := range []string{"NVCF_WORKER_TOKEN", "NVCT_WORKER_TOKEN", TracingAccessTokenEnv} {
+		assert.True(t, IsWorkerCacheWriterCredential(k), k)
+	}
+	for _, k := range []string{NKeySeedEnv, SecretsAssertionTokenEnv, "FUTURE_DEBUG_TOKEN", SidecarRegistryCredentialEnv} {
+		assert.False(t, IsWorkerCacheWriterCredential(k), k)
+	}
 }
 
 func TestCheckNoWorkerCredentialValues(t *testing.T) {
@@ -222,7 +233,7 @@ func TestCheckNoWorkerCredentialValues(t *testing.T) {
 	}{
 		{name: "plain settings", obj: pod(corev1.Container{Name: "utils", Env: []corev1.EnvVar{{Name: "FUNCTION_ID", Value: "function-id-0123456789"}}})},
 		{name: "reference", obj: pod(corev1.Container{Name: "utils", Env: []corev1.EnvVar{{Name: "NVCF_WORKER_TOKEN", ValueFrom: &corev1.EnvVarSource{}}}})},
-		{name: "short placeholder", obj: pod(corev1.Container{Name: "utils", Env: []corev1.EnvVar{{Name: "MODE", Value: "unused"}}})},
+		{name: "tracing placeholder", obj: pod(corev1.Container{Name: "utils", Env: []corev1.EnvVar{{Name: "MODE", Value: "unused"}}})},
 		{
 			name:    "copy under another name",
 			obj:     pod(corev1.Container{Name: "utils", Env: []corev1.EnvVar{{Name: "OTHER", Value: token}}}),
@@ -288,4 +299,45 @@ func TestCheckNoWorkerCredentialValuesPermitted(t *testing.T) {
 
 	p.Spec.Containers[0].Env = append(p.Spec.Containers[0].Env, corev1.EnvVar{Name: NKeySeedEnv, Value: "nkey-seed-0123456789"})
 	require.ErrorContains(t, CheckNoWorkerCredentialValues(all, []metav1.Object{p}, permitted), NKeySeedEnv)
+}
+
+// TestCheckNoWorkerCredentialValuesShortValues checks that short credentials
+// are checked too: as a whole value at any length, and inside longer strings
+// from minEmbeddedCredentialLength characters. Only the known tracing key
+// placeholders are skipped, and only for the tracing key.
+func TestCheckNoWorkerCredentialValuesShortValues(t *testing.T) {
+	podWithEnv := func(value string) []metav1.Object {
+		p := &corev1.Pod{}
+		p.Name = "utils"
+		p.Spec.Containers = []corev1.Container{{Name: "utils", Env: []corev1.EnvVar{{Name: "OTHER", Value: value}}}}
+		return []metav1.Object{p}
+	}
+	tests := []struct {
+		name    string
+		key     string
+		value   string
+		envVal  string
+		wantErr bool
+	}{
+		{name: "5 characters, whole value", key: "SERVICE_PASSWORD", value: "pa55w", envVal: "pa55w", wantErr: true},
+		{name: "5 characters, inside a longer value", key: "SERVICE_PASSWORD", value: "pa55w", envVal: "xpa55wx"},
+		{name: "8 characters, whole value", key: "SERVICE_PASSWORD", value: "pa55word", envVal: "pa55word", wantErr: true},
+		// A documented limit: below minEmbeddedCredentialLength, only whole values match.
+		{name: "8 characters, inside a longer value", key: "SERVICE_PASSWORD", value: "pa55word", envVal: "user:pa55word"},
+		{name: "15 characters, whole value", key: "NVCF_WORKER_TOKEN", value: "token-123456789", envVal: "token-123456789", wantErr: true},
+		{name: "16 characters, inside a longer value", key: "NVCF_WORKER_TOKEN", value: "token-1234567890", envVal: "Bearer token-1234567890", wantErr: true},
+		{name: "tracing placeholder unused", key: TracingAccessTokenEnv, value: "unused", envVal: "unused"},
+		{name: "tracing placeholder from the Vault template", key: TracingAccessTokenEnv, value: "dummy-worker-tracing", envVal: "dummy-worker-tracing"},
+		{name: "placeholder text is checked for other credentials", key: "NVCF_WORKER_TOKEN", value: "unused", envVal: "unused", wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := CheckNoWorkerCredentialValues(map[string]string{tt.key: tt.value}, podWithEnv(tt.envVal), nil)
+			if tt.wantErr {
+				require.ErrorContains(t, err, tt.key)
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
 }
