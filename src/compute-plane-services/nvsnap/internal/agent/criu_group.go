@@ -4138,8 +4138,8 @@ func (c *criuAutoRestorer) deleteEngines(ctx context.Context, pods []*corev1.Pod
 	}
 }
 
-// deleteMembers deletes an ending attempt's members, each by its UID, a
-// companion only unless another leader claimed it. On a retry issue
+// deleteMembers deletes an ending attempt's members, each by its UID and
+// resourceVersion, unless another attempt claimed it. On a retry issue
 // every delete within the same leaving window, as deleteInstance does.
 func (c *criuAutoRestorer) deleteMembers(ctx context.Context, members []*corev1.Pod, leader *corev1.Pod, parallel bool, log *logrus.Entry) {
 	remove := func(p *corev1.Pod) {
@@ -4149,7 +4149,7 @@ func (c *criuAutoRestorer) deleteMembers(ctx context.Context, members []*corev1.
 			// delete (grove_replicas.go).
 			del = deleteCompanionUnlessClaimed(ctx, c.a.kubeClient, p, leader, log)
 		} else {
-			del = c.a.deletePodRetrying(ctx, p.Namespace, p.Name, p.UID)
+			del = c.deleteRankUnlessClaimed(ctx, p)
 		}
 		if del != nil {
 			log.WithError(del).WithField("placeholder", p.Name).Error("CRIU group restore: could not delete the placeholder")
@@ -4164,6 +4164,49 @@ func (c *criuAutoRestorer) deleteMembers(ctx context.Context, members []*corev1.
 		}
 	}
 	wg.Wait()
+}
+
+// A new driver may take a chosen rank as soon as the last restored pod
+// starts terminating. Keep the version checked by endGroup until a delete
+// conflicts, then distinguish a status update from a takeover.
+func (c *criuAutoRestorer) deleteRankUnlessClaimed(ctx context.Context, p *corev1.Pod) error {
+	b := deleteRetryBounds()
+	ctx, cancel := context.WithTimeout(ctx, b.total)
+	defer cancel()
+	pods := c.a.kubeClient.CoreV1().Pods(p.Namespace)
+	cur := p
+	return retryUntil(ctx, b.first, b.max, b.total, func() (bool, error) {
+		if cur == nil {
+			q, err := pods.Get(ctx, p.Name, metav1.GetOptions{})
+			if apierrors.IsNotFound(err) {
+				return true, nil
+			}
+			if err != nil {
+				return false, err
+			}
+			// A new restore can already have published and released its claim.
+			if q.UID != p.UID || q.DeletionTimestamp != nil || coldStarted(q) ||
+				q.Annotations[webhook.CRIURestoredAnnotation] != p.Annotations[webhook.CRIURestoredAnnotation] {
+				return true, nil
+			}
+			if claim := q.Annotations[restoreClaimAnnotation]; claim != "" && claim != p.Annotations[restoreClaimAnnotation] {
+				_, token := podClaim(q)
+				if token == "" {
+					return true, nil
+				}
+				if live, err := c.claimLive(ctx, q, token); live || err != nil {
+					return true, nil // spare a rank whose owner may still need it
+				}
+			}
+			cur = q
+		}
+		opts := metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &p.UID, ResourceVersion: &cur.ResourceVersion}}
+		err := pods.Delete(ctx, p.Name, opts)
+		if apierrors.IsConflict(err) {
+			cur = nil
+		}
+		return err == nil || apierrors.IsNotFound(err), err
+	})
 }
 
 // failedRestoreBlocks records on group record key that a restore of

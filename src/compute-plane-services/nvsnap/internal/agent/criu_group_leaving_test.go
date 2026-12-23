@@ -421,6 +421,85 @@ func TestFailRestored_SparesLiveClaimFromRetry(t *testing.T) {
 	}
 }
 
+// The old driver is gone, but its follower's delete has to retry. Another
+// driver can take over the follower's dead chosen claim in that interval.
+func TestFailRestored_RankTakenDuringDelete(t *testing.T) {
+	for _, mode := range []string{"live", "unknown", "malformed", "status", "dead", "replaced", "restored"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := t.Context()
+			c, kc, _ := rev4171Restored(t)
+			setDeleteRetry(t, time.Millisecond, 5*time.Millisecond, time.Second)
+			pods := kc.CoreV1().Pods("fn")
+			ranks := namedPods(t, kc, "fn", "kimi-0", "kimi-1")
+			ref, ok, watchErr := c.restoredBy(ctx, ranks[0])
+			if watchErr != nil || !ok {
+				t.Fatalf("no restore watch: %v", watchErr)
+			}
+			p := ranks[1]
+			delete(p.Annotations, webhook.CRIURestoredAnnotation)
+			p.Annotations[restoreClaimAnnotation] = claimChosen + " fn/old@expired"
+			p.ResourceVersion = "11"
+			if _, err := pods.Update(ctx, p, metav1.UpdateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			const token = "fn/replacement@new"
+			if mode == "live" {
+				setRecord(t, kc, map[string]string{leaseKey(token): leaseValue()})
+			}
+			deletes := 0
+			kc.PrependReactor("get", "configmaps", func(a k8stesting.Action) (bool, runtime.Object, error) {
+				if mode == "unknown" && deletes > 0 && a.(k8stesting.GetAction).GetName() == criuGroupConfigMapName("k1") {
+					return true, nil, errors.New("cannot read the new lease")
+				}
+				return false, nil, nil
+			})
+			kc.PrependReactor("delete", "pods", func(a k8stesting.Action) (bool, runtime.Object, error) {
+				d := a.(k8stesting.DeleteAction)
+				if d.GetName() != p.Name {
+					return false, nil, nil
+				}
+				if _, err := kc.Tracker().Get(a.GetResource(), p.Namespace, ranks[0].Name); !apierrors.IsNotFound(err) {
+					return true, nil, errors.New("delay until the restored rank leaves")
+				}
+				deletes++
+				if deletes == 1 {
+					cur := p.DeepCopy()
+					cur.ResourceVersion = "12"
+					switch mode {
+					case "replaced":
+						cur.UID = "new-uid"
+					case "restored":
+						cur.Annotations[webhook.CRIURestoredAnnotation] = "new"
+						delete(cur.Annotations, restoreClaimAnnotation)
+					case "malformed":
+						cur.Annotations[restoreClaimAnnotation] = claimChosen
+					case "live", "unknown", "dead":
+						cur.Annotations[restoreClaimAnnotation] = claimChosen + " " + token
+					}
+					if err := kc.Tracker().Update(a.GetResource(), cur, cur.Namespace); err != nil {
+						t.Errorf("change follower: %v", err)
+					}
+					return true, nil, errors.New("temporary delete failure")
+				}
+				// The fake tracker does not enforce either precondition.
+				pre := d.GetDeleteOptions().Preconditions
+				if pre == nil || pre.UID == nil || *pre.UID != p.UID {
+					t.Error("delete missing UID precondition")
+				} else if mode == "replaced" || (pre.ResourceVersion != nil && *pre.ResourceVersion != "12") {
+					return true, nil, apierrors.NewConflict(corev1.Resource("pods"), p.Name, errors.New("pod changed"))
+				}
+				return false, nil, nil
+			})
+			c.failRestored(ctx, ranks[0], ref, errors.New("engine gone"))
+			_, err := pods.Get(ctx, p.Name, metav1.GetOptions{})
+			wantDeleted := mode == "status" || mode == "dead"
+			if deletes < 2 || (wantDeleted && !apierrors.IsNotFound(err)) || (!wantDeleted && err != nil) {
+				t.Fatalf("delete attempts=%d, want deleted=%v, get=%v", deletes, wantDeleted, err)
+			}
+		})
+	}
+}
+
 // A controller with generated pod names can have a full set of fresh
 // placeholders while a delete of the previous restore still hangs.
 func TestRestoreGroup_RetryWaitsForTheOldRank(t *testing.T) {
