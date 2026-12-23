@@ -94,3 +94,46 @@ Port rates include all traffic on the selected ports. Report application
 transfer results alongside them. A local GPU test, a TCP run, or a
 separate bandwidth tool started after restore cannot demonstrate that
 the restored workers use RDMA.
+
+## Verify the vLLM RDMA handoff
+
+Run the following cases separately with the same build and the RDMA checks
+above. Keep the old address unreachable from the test peer after replacement.
+Record the capture ID, pod UID change, engine identity change, container
+restart counts and the peer's transfer results for each case.
+
+| Case | Configuration | Evidence after replacement |
+|---|---|---|
+| `plain` | A gpushare workload with NCCL over IB and no pause requested | The restored communicator completes a collective with a checked result. Exercise a new connection after restore too. |
+| `mx` | ModelExpress 0.7 or later, vLLM `--load-format mx` and an active remote weight consumer | Require `mx-pause` to release a worker and `mx-resume` to advertise the replacement address. A fresh peer must pull the weights from that worker, with source identity and contents checked. A local model load cannot satisfy this test. |
+| `nixl` | One vLLM prefill pod and one decode pod on different nodes. Each uses the GPU-buffer pull-mode `NixlConnector`. Enable [NIXL pause](../../../docs/design/NIXL-PAUSE.md#opt-in) for both. | Restore prefill while decode stays up, then repeat with the roles reversed. Check a new engine ID and side-channel address before Ready. A new uncached prompt must increase the successful KV transfer count with no failures or expirations and reproduce the reference answer. |
+
+For every completed PID namespace capture, run this read-only check on
+the test host with access to the corresponding checkpoint directory.
+`MODE` is the case name above. Inspect only that capture.
+
+```bash
+python3 -IB tests/gpushare/k8s/check_rdma_capture.py "$MODE" "$CHECKPOINT_DIR"
+```
+
+The check uses the marker named by `pidNSMarkerName` in
+`internal/agent/pidns_capture.go` and the pause record written by
+`dumpAroundSuspend` in `internal/agent/checkpoint_v2.go`. Only a paused
+NIXL capture should carry `pidns-restore-nixl.json`. As a rollback test
+in an isolated environment, present a copy of that capture to an agent
+predating `nixl-resume`, with an ordinary capture as a control. Require
+the older agent to refuse the fenced capture before CRIU and verify
+the control can restore. Record both build IDs. Never rename the marker.
+
+Repeat with active requests at capture and a leave-running source. Verify
+that the source resumes serving and peers can still make new transfers.
+For release qualification, run the group conformance tests including
+loss of the companion lease. On a multi-node production-sized model,
+run at least five in-place cycles and one restore into a new instance.
+Check answers and zero container restarts after a soak on every cycle.
+
+These procedures do not qualify SGLang or TRT-LLM. Their ModelExpress
+loaders do not use the vLLM registry inspected by `mx_py` in
+`docker/agent/gpushare/gpushare.c`. A multi-node engine using the vLLM
+pause or a worker combining ModelExpress with NIXL KV remains outside
+the [supported configurations](../../../docs/SUPPORT.md).
