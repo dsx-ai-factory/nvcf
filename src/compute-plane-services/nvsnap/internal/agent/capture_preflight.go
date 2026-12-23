@@ -141,6 +141,9 @@ func (a *Agent) podPreflight(pod *corev1.Pod, container string, rank bool) []Pre
 	add := func(c, sev, check, detail string) {
 		fs = append(fs, PreflightFinding{Pod: pod.Name, Container: c, Severity: sev, Check: check, Detail: detail})
 	}
+	if webhook.EnvSourcesUnresolved(pod.Annotations[webhook.ProcessConfigAnnotation]) {
+		add(container, preflightBlock, "environment", "cannot verify the environment sources at admission")
+	}
 	if err := freezeTolerated([]*corev1.Pod{pod}, a.config.Webhook.CaptureLivenessBudget); err != nil {
 		detail := err.Error() + "; the kubelet would restart it during the capture"
 		if !rank {

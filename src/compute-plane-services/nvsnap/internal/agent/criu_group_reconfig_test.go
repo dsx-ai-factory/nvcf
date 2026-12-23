@@ -161,6 +161,35 @@ func TestProcessConfigChangedMatchesACompanionAgainstAnySlot(t *testing.T) {
 	}
 }
 
+func TestCRIUFallbackPreservedOnUnresolvedConfigMap(t *testing.T) {
+	a, _ := fallbackAgent(t)
+	own := fnKey(t, a)
+	was := stamped(stsRank("eng-0", "0", "1", "sts-c", true), "")
+	ctr := gpuContainer(was)
+	pc := was.Annotations[webhook.ProcessConfigAnnotation] + " " + ctr + "/envSources="
+	was.Annotations[webhook.ProcessConfigAnnotation] = pc + strings.Repeat("a", 64)
+	data := reconfigRecord([]*corev1.Pod{was}, 1, nil)
+	data["state"], data["captures"], data["startedAt"], data[groupAgentBundleKey] = "gpushare-failed", "3", time.Now().Add(-2*recordReplaceCooldown).UTC().Format(time.RFC3339), fbBundle
+	r := record(criuGroupConfigMapName(own), data)
+	cms := a.kubeClient.CoreV1().ConfigMaps(a.criuFailedNamespace())
+	if _, err := cms.Create(t.Context(), &r, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	for _, value := range []string{was.Annotations[webhook.ProcessConfigAnnotation], pc + "unknown"} {
+		if _, ok := a.criuFallbackFor(t.Context(), "fn", "cache://cfg", 0, value); !ok {
+			t.Error("a failed read must keep the fallback")
+		}
+	}
+	got, err := cms.Get(t.Context(), r.Name, metav1.GetOptions{})
+	if err != nil || got.Data[groupReconfiguredKey] != "" {
+		t.Fatal("a failed read cleared the refusal")
+	}
+	was.Annotations[webhook.ProcessConfigAnnotation] = pc + "unknown"
+	if len(processConfigChanged(data, []*corev1.Pod{was}, 1, nil)) != 0 {
+		t.Error("a failed read permitted replacing the capture")
+	}
+}
+
 // A failed record out of attempts sends the configuration's pods to the
 // fallback; a pod of another process configuration is not that
 // configuration's, and must reach the capture that replaces the record.

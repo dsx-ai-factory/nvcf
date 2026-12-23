@@ -672,7 +672,7 @@ type OverlayPreparer interface {
 func (m *Mutator) admissionIdentityPatches(ctx context.Context, pod *corev1.Pod) []PatchOp {
 	var out []PatchOp
 	out = append(out, m.admittedConfigPatches(pod)...)
-	out = append(out, m.processConfigPatches(pod)...)
+	out = append(out, m.processConfigPatches(ctx, pod)...)
 	out = append(out, m.debugEnvPatches(pod)...)
 	out = append(out, m.dynamoNamespacePatches(ctx, pod)...)
 	out = append(out, m.sharedNamespacePatches(ctx, pod)...)
@@ -752,6 +752,9 @@ func (m *Mutator) mutate(ctx context.Context, pod *corev1.Pod) ([]PatchOp, error
 
 	// Namespace capture v2 decides a pod without restore-from first: it may
 	// be its slot's restore placeholder.
+	if m.Kube != nil && (m.CRIUCapture || pod.Annotations[RestoreFromAnnotation] != "") {
+		ctx = context.WithValue(ctx, admissionProcessKey{}, m.resolvedProcessConfig(ctx, pod))
+	}
 	var nsa nsAdmission
 	if raw := pod.Annotations[RestoreFromAnnotation]; raw == "" {
 		nsa = m.nsCaptureAdmission(ctx, pod)

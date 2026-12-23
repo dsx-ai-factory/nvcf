@@ -150,7 +150,7 @@ func (m *Mutator) criuFallback(ctx context.Context, pod *corev1.Pod, nsa nsAdmis
 	if nsa.driverFallback {
 		ctx = context.WithValue(ctx, driverFallbackKey{}, true)
 	}
-	fb, ok := m.CRIUFallback(ctx, pod.Namespace, CRIUURI(uri, pod), podOrdinal(pod), ProcessConfig(pod))
+	fb, ok := m.CRIUFallback(ctx, pod.Namespace, CRIUURI(uri, pod), podOrdinal(pod), admissionProcess(ctx, pod))
 	if !ok || fb.Reason == "" {
 		if nsa.cold {
 			return m.nsColdFallback(ctx, pod, CRIUURI(uri, pod))

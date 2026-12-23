@@ -39,7 +39,7 @@ func TestTenantReadFailureDoesNotFailTheVerify(t *testing.T) {
 		Tenant: func(ns string) string { return r.Scope(context.Background(), ns) }}}
 	pod := realPod(t, "decode-leader", "sr-a")
 	identity := func() *corev1.Pod {
-		return applyPatches(t, pod, mergePatchPlan(append(m.admittedConfigPatches(pod), m.processConfigPatches(pod)...)))
+		return applyPatches(t, pod, mergePatchPlan(append(m.admittedConfigPatches(pod), m.processConfigPatches(t.Context(), pod)...)))
 	}
 	captured := identity()
 	fail = true

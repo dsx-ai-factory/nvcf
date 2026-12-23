@@ -109,6 +109,16 @@ pod is prepared for capture or restore, and every pod starts cold.
 | `agent.l2.storageClass` | | The StorageClass of the per-checkpoint volume pair; empty keeps checkpoints on their nodes |
 | `agent.auth.enabled`, `agent.auth.mode` | `false`, `permissive` | Bearer-token checks on the agent API. Turn on, run `permissive` until no unauthenticated calls are counted, then `required` |
 
+For CRIU captures that use Secrets through `env` or `envFrom`, the
+`nvsnap-agent` service account needs `get` on those Secrets in the workload
+namespace. The chart grants no Secret access. If policy permits, use a
+namespaced Role with `resourceNames` limited to the referenced objects.
+Kubernetes authorizes a metadata request with the same permission as a
+read of the value. Without access, a new pod starts cold and cannot
+produce a reusable CRIU capture. The agent requests only metadata, once
+per referenced Secret during admission, with a one-second budget across
+up to 32 distinct ConfigMap and Secret sources.
+
 ## Turning nvsnap off for some or all pods
 
 - One workload: label its pod template or its namespace

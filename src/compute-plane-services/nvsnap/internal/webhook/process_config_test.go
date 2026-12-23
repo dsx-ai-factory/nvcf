@@ -5,14 +5,149 @@ package webhook
 
 import (
 	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/rest"
 )
+
+// Start with the stamp on a real cold admission. Each later admission
+// has the same image, args and reference, but the ConfigMap can rotate.
+func TestConfigMapEnvironmentAtAdmission(t *testing.T) {
+	for _, kind := range []string{"key", "envFrom", "optional"} {
+		t.Run(kind, func(t *testing.T) {
+			p := lwsRank("0")
+			c := &p.Spec.Containers[0]
+			ref := corev1.LocalObjectReference{Name: "settings"}
+			optional := kind == "optional"
+			if kind == "envFrom" {
+				c.EnvFrom = []corev1.EnvFromSource{{Prefix: "APP_", ConfigMapRef: &corev1.ConfigMapEnvSource{LocalObjectReference: ref}}}
+			} else {
+				c.Env = []corev1.EnvVar{{Name: "MODE", ValueFrom: &corev1.EnvVarSource{ConfigMapKeyRef: &corev1.ConfigMapKeySelector{LocalObjectReference: ref, Key: "mode", Optional: &optional}}}}
+			}
+			cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: ref.Name, Namespace: p.Namespace}, Data: map[string]string{"mode": "canary-blue"}}
+			if optional {
+				delete(cm.Data, "mode")
+			}
+			kc := fake.NewSimpleClientset(cm)
+			m, _ := groupMutator(t, CRIUGroup{}, "")
+			m.Kube, m.CRIUCapture = kc, true
+			var pc string
+			m.CRIUGroups = func(_ context.Context, _, _, _ string) (CRIUGroup, bool) {
+				return CRIUGroup{Key: "group", Checkpoints: []string{"old", "worker"}, ProcessConfigs: []string{pc}}, pc != ""
+			}
+			admit := func(restore bool) string {
+				t.Helper()
+				patches, err := m.Mutate(t.Context(), p.DeepCopy())
+				if err != nil {
+					t.Fatal(err)
+				}
+				a := applyPatches(t, p, patches).Annotations
+				if got := a[CRIURestoreAnnotation]; (got == "old") != restore {
+					t.Errorf("selected %q, want restore=%t", got, restore)
+				}
+				stamp := a[ProcessConfigAnnotation]
+				if stamp == "" || strings.Contains(stamp, "canary-") {
+					t.Fatal("missing stamp or raw ConfigMap data in pod metadata")
+				}
+				return stamp
+			}
+			pc = ProcessConfigOf(admit(false), c.Name)
+			admit(true)
+			if kind == "key" {
+				cm.Data["unrelated"] = "ignored"
+				if _, err := kc.CoreV1().ConfigMaps(p.Namespace).Update(t.Context(), cm, metav1.UpdateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+				admit(true)
+			}
+			pc = CompactProcessConfig(pc)
+			admit(true)
+			cm.Data["mode"] = "canary-green"
+			if _, err := kc.CoreV1().ConfigMaps(p.Namespace).Update(t.Context(), cm, metav1.UpdateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			admit(false)
+			// Captures made before this check keep the old comparison.
+			pc = CompactProcessConfig(ProcessConfig(p))
+			admit(true)
+		})
+	}
+}
+
+func TestConfigMapSharedByContainers(t *testing.T) {
+	p := lwsRank("0")
+	cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: p.Namespace, Name: "settings"}, Data: map[string]string{"mode": strings.Repeat("x", 256<<10)}}
+	kc := fake.NewSimpleClientset(cm)
+	m := &Mutator{Kube: kc}
+	p.Spec.Containers = append(p.Spec.Containers, corev1.Container{Name: "helper"})
+	for i := range p.Spec.Containers {
+		c := &p.Spec.Containers[i]
+		c.EnvFrom = []corev1.EnvFromSource{{ConfigMapRef: &corev1.ConfigMapEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: cm.Name}}}}
+	}
+	pc := m.resolvedProcessConfig(t.Context(), p)
+	if n := len(kc.Actions()); n != 1 {
+		t.Fatalf("got %d reads for one shared source", n)
+	}
+	if len(pc) > processConfigAnnotationMax || CompactProcessConfig(pc) != CompactProcessConfig(CompactProcessConfig(pc)) {
+		t.Fatal("ConfigMap stamp is unbounded or compaction loses identity")
+	}
+	p.Spec.Containers[0].EnvFrom[0].Prefix = "NEW_"
+	// The v2 fingerprint need not compare the full process config.
+	_, a := splitProcessConfig(pc)
+	_, b := splitProcessConfig(m.resolvedProcessConfig(t.Context(), p))
+	_, before := splitEnvSources("engine", a["engine"])
+	_, after := splitEnvSources("engine", b["engine"])
+	if before == "" || before == after {
+		t.Error("the digest must distinguish different environment names from one map")
+	}
+}
+
+func TestRestoreFromConfigMapReadError(t *testing.T) {
+	p := podWithAnnotation("abc123")
+	p.Spec = criuFunctionPod().Spec
+	c := &p.Spec.Containers[1]
+	ref := corev1.LocalObjectReference{Name: "params"}
+	c.EnvFrom = []corev1.EnvFromSource{{ConfigMapRef: &corev1.ConfigMapEnvSource{LocalObjectReference: ref}}}
+	cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: p.Namespace, Name: ref.Name}, Data: map[string]string{"mode": "one"}}
+	kc := fake.NewSimpleClientset(cm)
+	man := criuCaptureRecord()
+	m := criuMutator(t, man)
+	m.CRIUCapture, m.Kube = true, kc
+	admit := func() map[string]string {
+		t.Helper()
+		ops, err := m.Mutate(t.Context(), p.DeepCopy())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return applyPatches(t, p, ops).Annotations
+	}
+	man.SourcePodMeta[ProcessConfigMeta] = ProcessConfigOf(admit()[ProcessConfigAnnotation], c.Name)
+	if man.SourcePodMeta[ProcessConfigMeta] == "" || admit()[CRIURestoreAnnotation] == "" {
+		t.Fatal("unchanged reference did not restore")
+	}
+	if err := kc.CoreV1().ConfigMaps(p.Namespace).Delete(t.Context(), ref.Name, metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	missing := admit()
+	if missing[CRIURestoreAnnotation] != "" {
+		t.Error("restored with a missing required ConfigMap")
+	}
+	man.SourcePodMeta[ProcessConfigMeta] = ProcessConfigOf(missing[ProcessConfigAnnotation], c.Name)
+	if admit()[CRIURestoreAnnotation] != "" {
+		t.Error("two unreadable values must never match")
+	}
+}
 
 // configuredWorker is a Dynamo vLLM worker in namespace ns, as the operator
 // creates it: its Dynamo namespace named after the Kubernetes one, the
@@ -356,5 +491,97 @@ func TestCRIUGroupRestore_CompanionSlotMatchesItsConfig(t *testing.T) {
 		if got != want {
 			t.Errorf("DYN_ROUTER_TEMPERATURE=%s: slot %q, want %q", temp, got, want)
 		}
+	}
+}
+
+// A real REST client must ask for metadata alone. The agent has no
+// cluster-wide permission to read Secrets.
+func TestSecretRotationAtAdmission(t *testing.T) {
+	for _, whole := range []bool{false, true} {
+		t.Run(fmt.Sprint(whole), func(t *testing.T) {
+			p := lwsRank("0")
+			ref := corev1.LocalObjectReference{Name: "identity"}
+			c := &p.Spec.Containers[0]
+			if whole {
+				c.EnvFrom = []corev1.EnvFromSource{{SecretRef: &corev1.SecretEnvSource{LocalObjectReference: ref}}}
+			} else {
+				c.Env = []corev1.EnvVar{{Name: "TOKEN", ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{LocalObjectReference: ref, Key: "token"}}}}
+			}
+			var version, reads atomic.Int32
+			version.Store(1)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/api/v1/namespaces/"+p.Namespace+"/secrets/identity" {
+					http.NotFound(w, r)
+					return
+				}
+				reads.Add(1)
+				if r.Method != "GET" || !strings.Contains(r.Header.Get("Accept"), "as=PartialObjectMetadata") {
+					t.Error("requested secret contents")
+				}
+				w.Header().Set("Content-Type", "application/json")
+				if version.Load() == 0 {
+					w.WriteHeader(http.StatusForbidden)
+					return
+				}
+				_, _ = fmt.Fprintf(w, `{"apiVersion":"meta.k8s.io/v1","kind":"PartialObjectMetadata","metadata":{"uid":"canary-owner","resourceVersion":"canary-%d"}}`, version.Load())
+			}))
+			defer server.Close()
+			kc, err := kubernetes.NewForConfig(&rest.Config{Host: server.URL, QPS: -1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			m, _ := groupMutator(t, CRIUGroup{}, "")
+			m.Kube, m.CRIUCapture = kc, true
+			var recorded string
+			m.CRIUGroups = func(_ context.Context, _, _, _ string) (CRIUGroup, bool) {
+				return CRIUGroup{Key: "group", Checkpoints: []string{"old", "worker"}, ProcessConfigs: []string{recorded}}, recorded != ""
+			}
+			admit := func(want bool) string {
+				t.Helper()
+				before := reads.Load()
+				patches, err := m.Mutate(t.Context(), p.DeepCopy())
+				if err != nil {
+					t.Fatal(err)
+				}
+				a := applyPatches(t, p, patches).Annotations
+				if got := a[CRIURestoreAnnotation] == "old"; got != want {
+					t.Errorf("restore=%t, want %t", got, want)
+				}
+				if reads.Load()-before != 1 {
+					t.Error("expected one Secret metadata read")
+				}
+				stamp := a[ProcessConfigAnnotation]
+				if stamp == "" || strings.Contains(stamp, "canary") {
+					t.Error("missing or unsafe process stamp")
+				}
+				return ProcessConfigOf(stamp, c.Name)
+			}
+			recorded = admit(false)
+			admit(true)
+			if !whole {
+				c.Env[0].ValueFrom.SecretKeyRef.Key = "another"
+				if !strings.Contains(m.resolvedProcessConfig(t.Context(), p), "/envSources=") {
+					t.Error("missing reference stamp")
+				}
+				if ProcessConfigOf(m.resolvedProcessConfig(t.Context(), p), c.Name) == recorded {
+					t.Error("key change missing from process config")
+				}
+				_, oldItems := splitProcessConfig(recorded)
+				_, newItems := splitProcessConfig(m.resolvedProcessConfig(t.Context(), p))
+				_, before := splitEnvSources(c.Name, oldItems[c.Name])
+				_, after := splitEnvSources(c.Name, newItems[c.Name])
+				if before == after {
+					t.Error("v2 accepted a different Secret key")
+				}
+				c.Env[0].ValueFrom.SecretKeyRef.Key = "token"
+			}
+			version.Store(2)
+			admit(false)
+			version.Store(0)
+			recorded = admit(false)
+			admit(false)
+			recorded = ProcessConfigOf(ProcessConfig(p), c.Name)
+			admit(true)
+		})
 	}
 }

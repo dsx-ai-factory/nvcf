@@ -532,6 +532,58 @@ func (r Record) For(ns string) (Record, bool, string) {
 	return v, true, ""
 }
 
+// EnvSourceField is the optional per-container environment-source digest in a
+// process-config stamp. Older captures recorded only the reference.
+const EnvSourceField = "/envSources="
+
+// EnvSourceDrift checks the captured container even across namespaces.
+// A pre-upgrade record has no source digest. A pre-upgrade placeholder
+// cannot stand in for a member captured with a source digest.
+func EnvSourceDrift(recorded, current, container string) bool {
+	if !strings.Contains(recorded, EnvSourceField) {
+		return false
+	}
+	// Pod-only checkpoint requests name no container and record all of
+	// them. Index once to keep the comparison linear in the stamp size.
+	digests := func(pc string) map[string]string {
+		out := make(map[string]string)
+		for _, field := range strings.Fields(pc) {
+			name, v, ok := strings.Cut(field, EnvSourceField)
+			if !ok || container != "" && name != container {
+				continue
+			}
+			if _, dup := out[name]; dup || len(v) != sha256.Size*2 || name == "" {
+				return nil
+			}
+			out[name] = v
+		}
+		return out
+	}
+	want, got := digests(recorded), digests(current)
+	if len(want) == 0 {
+		return true
+	}
+	for name, v := range want {
+		if got[name] != v {
+			return true
+		}
+	}
+	return false
+}
+
+func identityChanged(key, recorded, current string) bool {
+	if key == "nvsnap.io/process-config" && !strings.Contains(recorded, EnvSourceField) && strings.Contains(current, EnvSourceField) {
+		// A deployment may be verifying an old capture during an upgrade.
+		// Still compare every field that build could have recorded.
+		fields := slices.DeleteFunc(strings.Fields(current), func(field string) bool {
+			_, item, ok := strings.Cut(field, "/")
+			return ok && strings.HasPrefix("/"+item, EnvSourceField)
+		})
+		current = strings.Join(fields, " ")
+	}
+	return recorded != current
+}
+
 // IdentityDrift says why placeholders (by slot, Placeholders) do not carry
 // their members' admission identity as the capture recorded it, "" when
 // they do. A placeholder that lacks a recorded annotation is drift in any
@@ -560,10 +612,19 @@ func IdentityDrift(rec Record, ns string, byValue []string, placeholders []*core
 		for _, k := range keys {
 			want := rec.Identity[i][k]
 			got, ok := p.Annotations[k]
+			if k == "nvsnap.io/process-config" {
+				container := ""
+				if i < len(rec.Containers) {
+					container = rec.Containers[i]
+				}
+				if EnvSourceDrift(want, got, container) {
+					return fmt.Sprintf("slot %d has different or unverifiable environment sources", i)
+				}
+			}
 			switch {
 			case !ok:
 				return fmt.Sprintf("placeholder %s of slot %d lacks %s, which its captured member carried (%q): it would not start as the captured member did", p.Name, i, k, want)
-			case verify && compared[k] && got != want:
+			case verify && compared[k] && identityChanged(k, want, got):
 				return fmt.Sprintf("placeholder %s of slot %d has %s=%q, its captured member had %q", p.Name, i, k, got, want)
 			}
 		}

@@ -1841,6 +1841,11 @@ const recordReplaceCooldown = 30 * time.Minute
 // companion lands in which slot, and which of its containers was
 // checkpointed, may differ from instance to instance.
 func processConfigChanged(data map[string]string, members []*corev1.Pod, ranks int, companionContainers map[string]string) []string {
+	for _, m := range members {
+		if webhook.EnvSourcesUnresolved(m.Annotations[webhook.ProcessConfigAnnotation]) {
+			return nil // no basis to replace a shared capture
+		}
+	}
 	size, _ := strconv.Atoi(data["size"])
 	if size < len(members) {
 		size = len(members)
@@ -2392,6 +2397,17 @@ func (c *criuAutoRestorer) checkpointInstance(ctx context.Context, ranks, compan
 			CaptureID: capture, Companion: true})
 	}
 	if len(reqs) == 1 {
+		// Single-member captures bypass groupCheckpoint. Recheck the
+		// stamped pod before asking its agent to freeze this UID.
+		var pod *corev1.Pod
+		if len(ranks) > 0 {
+			pod = ranks[0]
+		} else {
+			pod = companions[0]
+		}
+		if !(&webhook.Mutator{Kube: c.a.kubeClient}).EnvironmentMatches(ctx, pod, reqs[0].ContainerName) {
+			return nil, false, fmt.Errorf("capture environment changed or cannot be verified")
+		}
 		// A failed dump puts the pod back as it was.
 		r, cerr := checkpointMember(c.a, ctx, reqs[0])
 		if cerr != nil {

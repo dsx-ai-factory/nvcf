@@ -18,14 +18,20 @@ package webhook
 // differs from its checkpoint's starts cold.
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/rest"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/nscapture"
 )
@@ -89,6 +95,167 @@ func placementEnv(name string) bool {
 // digest, not the value, so the annotation and the record hold no secret
 // a pod passes as a literal. "" for a pod without containers.
 func ProcessConfig(pod *corev1.Pod) string {
+	return processConfig(pod, nil)
+}
+
+type admissionProcessKey struct{}
+
+// Use the same snapshot for restore selection, fallback and the stamp.
+// Never trust an incoming process-config annotation.
+func admissionProcess(ctx context.Context, pod *corev1.Pod) string {
+	if pc, ok := ctx.Value(admissionProcessKey{}).(string); ok {
+		return pc
+	}
+	return ProcessConfig(pod)
+}
+
+type sourceKey struct {
+	name   string
+	secret bool
+}
+
+type envSource struct {
+	whole string
+	keys  map[string]string
+	err   error
+}
+
+func inputDigest(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+// secretVersion requests metadata alone. Kubernetes still authorizes this
+// as get on the named Secret. Installations may grant that permission for
+// specific objects in workload namespaces. Never request a fallback format.
+func (m *Mutator) secretVersion(ctx context.Context, namespace, name string) envSource {
+	client, ok := m.Kube.CoreV1().RESTClient().(*rest.RESTClient)
+	if !ok || client == nil {
+		return envSource{err: errors.New("no Kubernetes metadata client")}
+	}
+	data, err := client.Get().Namespace(namespace).Resource("secrets").Name(name).
+		SetHeader("Accept", "application/json;as=PartialObjectMetadata;g=meta.k8s.io;v=v1").Do(ctx).Raw()
+	if err != nil {
+		return envSource{err: err}
+	}
+	var obj metav1.PartialObjectMetadata
+	if json.Unmarshal(data, &obj) != nil || obj.Kind != "PartialObjectMetadata" || obj.UID == "" || obj.ResourceVersion == "" {
+		return envSource{err: errors.New("no Secret version")}
+	}
+	return envSource{whole: inputDigest([]byte(string(obj.UID) + "@" + obj.ResourceVersion))}
+}
+
+// One read per source per admission. Keep the source digest separate so
+// older records can still compare the references alone.
+func (m *Mutator) resolvedProcessConfig(ctx context.Context, pod *corev1.Pod) string {
+	ctx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	cache := make(map[sourceKey]envSource)
+	return processConfig(pod, func(k sourceKey) envSource {
+		if r, found := cache[k]; found {
+			return r
+		}
+		if err := ctx.Err(); err != nil {
+			return envSource{err: err}
+		}
+		if len(cache) >= 32 {
+			return envSource{err: errors.New("too many environment sources")}
+		}
+		var r envSource
+		if k.secret {
+			r = m.secretVersion(ctx, pod.Namespace, k.name)
+		} else {
+			cm, err := m.Kube.CoreV1().ConfigMaps(pod.Namespace).Get(ctx, k.name, metav1.GetOptions{})
+			r.err = err
+			if err == nil {
+				// A pod can import a large map many times under different prefixes.
+				// Retain fixed-size digests only for the selected inputs.
+				data, _ := json.Marshal(cm.Data)
+				r.whole = inputDigest(data)
+				r.keys = make(map[string]string)
+				for i := range pod.Spec.Containers {
+					for _, e := range pod.Spec.Containers[i].Env {
+						if e.ValueFrom == nil {
+							continue
+						}
+						if ref := e.ValueFrom.ConfigMapKeyRef; ref != nil && ref.Name == k.name {
+							if v, ok := cm.Data[ref.Key]; ok && r.keys[ref.Key] == "" {
+								r.keys[ref.Key] = inputDigest([]byte(v))
+							}
+						}
+					}
+				}
+			}
+		}
+		cache[k] = r
+		return r
+	})
+}
+
+const envSourceField = nscapture.EnvSourceField
+const unknownEnvSource = "unknown"
+
+// Kubelet uses ConfigMap Data, not BinaryData. Missing optional inputs
+// differ from empty values. Secret versions cover the entire object so an
+// unrelated edit can cause a cold start too.
+func resolvedEnv(c *corev1.Container, read func(sourceKey) envSource) string {
+	var inputs [][5]string
+	add := func(k sourceKey, field, selector, key string, optional *bool) bool {
+		r := read(k)
+		if r.err != nil && !apierrors.IsNotFound(r.err) {
+			return false
+		}
+		v, ok := r.whole, r.err == nil
+		if key != "" && !k.secret {
+			v, ok = r.keys[key]
+		}
+		if !ok && (optional == nil || !*optional) {
+			return false
+		}
+		inputs = append(inputs, [5]string{field, selector, k.name, key, v})
+		return true
+	}
+	for _, from := range c.EnvFrom {
+		if ref := from.ConfigMapRef; ref != nil && !add(sourceKey{name: ref.Name}, "envFrom", from.Prefix, "", ref.Optional) {
+			return unknownEnvSource
+		}
+		if ref := from.SecretRef; ref != nil && !add(sourceKey{name: ref.Name, secret: true}, "secretFrom", from.Prefix, "", ref.Optional) {
+			return unknownEnvSource
+		}
+	}
+	for _, e := range c.Env {
+		if e.ValueFrom == nil || placementEnv(e.Name) {
+			continue
+		}
+		if ref := e.ValueFrom.ConfigMapKeyRef; ref != nil && !add(sourceKey{name: ref.Name}, "env", e.Name, ref.Key, ref.Optional) {
+			return unknownEnvSource
+		}
+		if ref := e.ValueFrom.SecretKeyRef; ref != nil && !add(sourceKey{name: ref.Name, secret: true}, "secret", e.Name, ref.Key, ref.Optional) {
+			return unknownEnvSource
+		}
+	}
+	// Even the empty set has a digest. An older checkpoint without a
+	// digest may still use its previous comparison, but a new one must
+	// catch a literal replaced by a reference or a newly added envFrom.
+	data, _ := json.Marshal(inputs)
+	return inputDigest(data)
+}
+
+// EnvironmentMatches rechecks an admitted member against the live
+// sources before freezing or publishing it. The caller verifies the pod
+// UID. Compare only references, as the spec now includes our own patches.
+func (m *Mutator) EnvironmentMatches(ctx context.Context, pod *corev1.Pod, container string) bool {
+	recorded := pod.Annotations[ProcessConfigAnnotation]
+	if !strings.Contains(recorded, envSourceField) {
+		return true
+	}
+	if m.Kube == nil || EnvSourcesUnresolved(recorded) {
+		return false
+	}
+	return !nscapture.EnvSourceDrift(recorded, m.resolvedProcessConfig(ctx, pod), container)
+}
+
+func processConfig(pod *corev1.Pod, read func(sourceKey) envSource) string {
 	// A Dynamo worker that registers through Kubernetes runs under
 	// "<DYN_NAMESPACE>-<DYN_NAMESPACE_WORKER_SUFFIX>", the suffix being the
 	// operator's hash of its graph, which differs between instances of one
@@ -148,6 +315,11 @@ func ProcessConfig(pod *corev1.Pod) string {
 		if refs {
 			add(processConfigEnvOrder, strings.Join(order, ","))
 		}
+		if read != nil {
+			if stamp := resolvedEnv(c, read); stamp != "" {
+				items = append(items, c.Name+envSourceField+stamp)
+			}
+		}
 		byContainer[c.Name] = items
 	}
 	pc := joinProcessConfig(byContainer)
@@ -201,12 +373,47 @@ func isCompact(name string, items []string) bool {
 // compactContainer turns a container's items into one digest of them all,
 // "<container>/*=<digest>"; items already compact stay as they are.
 func compactContainer(name string, items []string) []string {
+	base, stamp := splitEnvSources(name, items)
+	if stamp != "" {
+		return append(compactContainer(name, base), name+envSourceField+stamp)
+	}
 	if isCompact(name, items) {
 		return items
 	}
 	s := append([]string(nil), items...)
 	sort.Strings(s)
 	return []string{name + "/" + processConfigWhole + "=" + digest(strings.Join(s, " "))}
+}
+
+func splitEnvSources(name string, items []string) (base []string, stamp string) {
+	for i, item := range items {
+		if value, ok := strings.CutPrefix(item, name+envSourceField); ok {
+			if base == nil {
+				base = append(make([]string, 0, len(items)), items[:i]...)
+			}
+			if stamp != "" || len(value) != sha256.Size*2 {
+				stamp = unknownEnvSource
+			} else {
+				stamp = value
+			}
+		} else if base != nil {
+			base = append(base, item)
+		}
+	}
+	if base == nil {
+		return items, ""
+	}
+	return base, stamp
+}
+
+// EnvSourcesUnresolved distinguishes an admission read failure from
+// evidence that the instance's configuration has actually changed.
+func EnvSourcesUnresolved(pc string) bool {
+	return strings.Contains(pc, envSourceField+unknownEnvSource)
+}
+
+func envSourcesMismatch(want, got string) bool {
+	return want != "" && (want == unknownEnvSource || want != got)
 }
 
 // ProcessConfigOf returns the part of a configuration that is about
@@ -241,7 +448,7 @@ func CompactProcessConfig(pc string) string {
 // before it was recorded) or the two agree. A container recorded as one
 // digest is compared as one.
 func ProcessConfigChanges(recorded, current string) []string {
-	if recorded == "" || recorded == current {
+	if recorded == "" || (recorded == current && !strings.Contains(recorded, envSourceField+unknownEnvSource)) {
 		return nil
 	}
 	rv, r := splitProcessConfig(recorded)
@@ -250,8 +457,12 @@ func ProcessConfigChanges(recorded, current string) []string {
 		return []string{"the recorded configuration's format (" + rv + ")"}
 	}
 	var out []string
-	for name, ritems := range r {
-		citems := c[name]
+	for name, fields := range r {
+		ritems, want := splitEnvSources(name, fields)
+		citems, got := splitEnvSources(name, c[name])
+		if envSourcesMismatch(want, got) {
+			out = append(out, name+": referenced environment")
+		}
 		if len(citems) == 0 {
 			out = append(out, name+" (no such container)")
 			continue
@@ -309,11 +520,11 @@ func describeField(k string) string {
 // template that copied another pod's annotations): it is replaced when it
 // does not match the spec, so a capture never records another
 // configuration than the one it runs.
-func (m *Mutator) processConfigPatches(pod *corev1.Pod) []PatchOp {
+func (m *Mutator) processConfigPatches(ctx context.Context, pod *corev1.Pod) []PatchOp {
 	if !m.CRIUCapture {
 		return nil
 	}
-	pc := ProcessConfig(pod)
+	pc := admissionProcess(ctx, pod)
 	supplied, has := pod.Annotations[ProcessConfigAnnotation]
 	if has && supplied == pc {
 		return nil

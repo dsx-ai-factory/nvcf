@@ -148,6 +148,9 @@ func (a *Agent) criuCaptureScope(ctx context.Context, req CheckpointRequest) (ma
 	if err != nil {
 		return nil, nil, err
 	}
+	if !(&webhook.Mutator{Kube: a.kubeClient}).EnvironmentMatches(ctx, pod, req.ContainerName) {
+		return nil, nil, fmt.Errorf("capture environment changed or cannot be verified")
+	}
 	scope := webhook.CRIUNamespaceScope(source.Namespace) + "/" + source.UID
 	if source.Function != "" {
 		scope = "function-version/" + source.Function

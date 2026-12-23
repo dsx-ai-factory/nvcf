@@ -179,7 +179,7 @@ func (m *Mutator) criuGroupRestorePatches(ctx context.Context, pod *corev1.Pod) 
 	if !ok {
 		return nil
 	}
-	g, ok := m.CRIUGroups(ctx, pod.Namespace, CRIUURI(uri, pod), ProcessConfig(pod))
+	g, ok := m.CRIUGroups(ctx, pod.Namespace, CRIUURI(uri, pod), admissionProcess(ctx, pod))
 	if !ok {
 		return nil
 	}
@@ -210,7 +210,7 @@ func (m *Mutator) criuGroupRestorePatches(ctx context.Context, pod *corev1.Pod) 
 		// pod's configuration: companions that share a cache URI can
 		// differ in fields it leaves out.
 		var changed []string
-		slots, changed = matchingSlots(slots, g.ProcessConfigs, ProcessConfig(pod))
+		slots, changed = matchingSlots(slots, g.ProcessConfigs, admissionProcess(ctx, pod))
 		if len(slots) == 0 {
 			log.WithField("changed", strings.Join(changed, ", ")).
 				Info("CRIU group restore: the companion's process configuration differs from its checkpoint's, which the restored process would keep; cold start")
@@ -238,7 +238,7 @@ func (m *Mutator) criuGroupRestorePatches(ctx context.Context, pod *corev1.Pod) 
 		// The restored process keeps the configuration it was captured
 		// with (process_config.go).
 		if ordinal < len(g.ProcessConfigs) {
-			if changed := ProcessConfigChanges(g.ProcessConfigs[ordinal], ProcessConfig(pod)); len(changed) > 0 {
+			if changed := ProcessConfigChanges(g.ProcessConfigs[ordinal], admissionProcess(ctx, pod)); len(changed) > 0 {
 				log.WithFields(logrus.Fields{"ordinal": ordinal, "changed": strings.Join(changed, ", ")}).
 					Info("CRIU group restore: the pod's process configuration differs from its checkpoint's, which the restored process would keep; cold start")
 				admit(metrics.AdmitCold, "config-changed")
