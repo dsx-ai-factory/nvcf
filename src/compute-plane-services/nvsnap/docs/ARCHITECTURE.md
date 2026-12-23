@@ -832,6 +832,13 @@ replacements (3 each), starting cold from then on (`criu_group.go`).
 A checkpoint holds the captured processes' memory, which may include tokens,
 keys and request data.
 
+Once per admitted GPU pod at Ready, the agent sums completed init container
+times and tries one asynchronous read of the GPU container's current log
+(last 2,000 lines, 1 MiB, two seconds including the wait for a scan slot).
+It retains only numeric vLLM phase durations for the `NvsnapStarted` event
+and [startup metrics](operate/METRICS.md#metrics). A failed read or a changed
+run leaves the Ready event and init timing intact.
+
 A failure's evidence on a group record (section 10) holds none of the
 workload's text: of its logs, termination messages, events and probes it keeps
 failure signatures from a fixed catalogue, where each log is (namespace, pod,

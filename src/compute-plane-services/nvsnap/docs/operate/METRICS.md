@@ -56,6 +56,7 @@ percentiles there.
 | Series | Labels | What it measures |
 |---|---|---|
 | `nvsnap_pod_start_seconds` | `method`, `gpu`, `ranks` | **Scale-up**: a GPU pod from scheduled (its GPUs given) to Ready |
+| `nvsnap_pod_start_phase_seconds` | `method`, `phase` | Startup by method (`cold`, `cachedir`, `criu`). `init` sums completed init containers. `weights`, `model`, `compile`, `graphs` and `engine` are the longest vLLM timings per phase in the GPU container. Totals overlap. A missing phase has no sample. |
 | `nvsnap_pod_ready_seconds` | `method`, `gpu`, `ranks` | A GPU pod from created to Ready, including the wait for GPUs |
 | `nvsnap_restore_phase_seconds` | `method`, `phase`, `gpu`, `ranks` | Per rank: `criu`, `gpu` (GPU reload and resume), `clock_wait`, `rank`. Per instance: `group` (placeholders running to all ranks restored), `ready` |
 | `nvsnap_restore_outcomes_total` | `method`, `outcome`, `reason`, `gpu`, `ranks` | `restored`, `failed`, `not-run` (could not run; pods replaced), `gpu-fault` (failed on a faulty GPU; not counted against the capture) |

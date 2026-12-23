@@ -372,6 +372,8 @@ type Agent struct {
 	// tenantScans bounds the tenant log scans in flight and keeps a run's
 	// scan for the next reader of the same run (tenant_text.go).
 	tenantScans tenantScanState
+	// Bound the queue of Ready events waiting for a tenant scan.
+	startupPending atomic.Int32
 
 	// identityDisabledSeen holds the identity records admission found
 	// with identity restore off, each counted once (identityRecordVisible).
