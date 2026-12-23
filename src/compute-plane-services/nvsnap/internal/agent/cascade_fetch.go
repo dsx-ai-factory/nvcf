@@ -34,6 +34,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
@@ -399,7 +401,7 @@ func (a *Agent) fetchFromPeers(ctx context.Context, checkpointID, localDir strin
 	}).Info("EnsureLocal: cascade starting")
 
 	// The catalog can still list nodes that evicted this checkpoint.
-	// Check each verified address once and use the least loaded first.
+	// Deduplicate verified addresses and use the least loaded first.
 	seen := map[string]bool{a.selfAgentURL(): true}
 	var candidates []peerInfo
 	for _, peer := range sources.Peers {
@@ -409,10 +411,24 @@ func (a *Agent) fetchFromPeers(ctx context.Context, checkpointID, localDir strin
 		}
 	}
 	sortPeersByLoad(candidates, a.peerLoad)
-	groups, err := a.probePeers(ctx, checkpointID, candidates)
-	if err != nil {
-		return err
+	probes, stop := context.WithTimeout(ctx, peerFetchTimeoutPerFile)
+	defer stop()
+	queue := newManifestQueue(candidates)
+	for pass := 0; pass < 2 && len(queue.pending) > 0; pass++ {
+		groups := a.probePeers(probes, checkpointID, queue, pass == 1)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		// Only revisit interrupted probes if no verified inventory
+		// delivered the checkpoint. Transfers keep their file deadlines.
+		if fetched, err := a.fetchPeerGroups(ctx, checkpointID, localDir, groups, register); err != nil || fetched {
+			return err
+		}
 	}
+	return fmt.Errorf("all %d peers failed for checkpoint %s", len(sources.Peers), checkpointID)
+}
+
+func (a *Agent) fetchPeerGroups(ctx context.Context, checkpointID, localDir string, groups []peerGroup, register bool) (bool, error) {
 	for _, group := range groups {
 		peer := group.peers[0]
 		log := a.log.WithFields(map[string]interface{}{
@@ -449,10 +465,10 @@ func (a *Agent) fetchFromPeers(ctx context.Context, checkpointID, localDir strin
 			log.WithError(peerErr).Warn("peer fetch failed")
 			// Retry a different complete copy only from an empty tree.
 			if err := clearFiles(localDir); err != nil {
-				return fmt.Errorf("clear partial checkpoint: %w", err)
+				return false, fmt.Errorf("clear partial checkpoint: %w", err)
 			}
 			if ctx.Err() != nil {
-				return ctx.Err()
+				return false, ctx.Err()
 			}
 			continue
 		}
@@ -460,15 +476,15 @@ func (a *Agent) fetchFromPeers(ctx context.Context, checkpointID, localDir strin
 		log.WithField("elapsed", elapsed.String()).WithField("sources", stats).Info("EnsureLocal: peer fetch complete")
 		// Register self as a new peer so future fanouts can use us.
 		if !register {
-			return nil
+			return true, nil
 		}
 		if regErr := a.registerAsPeer(ctx, checkpointID); regErr != nil {
 			a.log.WithError(regErr).Warn("peer-add to catalog failed (non-fatal — restore proceeds)")
 		}
-		return nil
+		return true, nil
 	}
 
-	return fmt.Errorf("all %d peers failed for checkpoint %s", len(sources.Peers), checkpointID)
+	return false, nil
 }
 
 // fetchCheckKey keys the check a fetch's caller has for each copy.
@@ -606,67 +622,109 @@ type peerGroup struct {
 	peers    []peerInfo
 }
 
-// probePeers groups identical inventories of immutable CRIU checkpoints.
-// Caller-verified and cachedir copies remain single-source, including on
-// retry: never mix generations, even when their sizes agree.
-func (a *Agent) probePeers(ctx context.Context, id string, peers []peerInfo) ([]peerGroup, error) {
-	if len(peers) == 0 {
-		return nil, nil
+// Keep validated inventories for both passes. A retry must not accept
+// a subset of an earlier listing, even if that peer failed mid-copy.
+type manifestQueue struct {
+	peers    []peerInfo
+	pending  []int
+	listings []*peerManifest
+}
+
+func newManifestQueue(peers []peerInfo) *manifestQueue {
+	q := &manifestQueue{peers: peers, pending: make([]int, len(peers)), listings: make([]*peerManifest, len(peers))}
+	for i := range q.pending {
+		q.pending[i] = i
 	}
-	// Give all waves one shared budget. A wave of stalled peers must
-	// leave room both for later candidates and the transfer itself.
-	var probes context.Context
-	var stop context.CancelFunc
-	if len(peers) == 1 {
-		// A cold mount may take longer than a speculative probe. There
-		// is no other peer here to spend the reserved time on.
-		probes, stop = context.WithTimeout(ctx, peerFetchTimeoutPerFile)
-	} else {
-		probes, stop = peerAttemptContext(ctx, true)
+	return q
+}
+
+// Give cold mounts the file budget until a usable inventory arrives.
+// Stop waiting for stragglers at the shared speculative deadline. If all
+// workers are busy, yield slots to untried peers and retain interrupted
+// probes for one retry.
+func (a *Agent) probePeers(ctx context.Context, id string, q *manifestQueue, retry bool) []peerGroup {
+	fast, end := peerAttemptContext(ctx, true)
+	defer end()
+	deadline, _ := fast.Deadline()
+	wave, finish := context.WithCancel(ctx)
+	stopAtLimit := sync.OnceFunc(func() { context.AfterFunc(fast, finish) })
+	waves := 1 + (len(q.pending)-1)/peerFetchConcurrency
+	if retry {
+		// No third pass: give every retry a slot before choosing a
+		// listing. With several candidates reserve one share for files.
+		deadline, _ = ctx.Deadline()
+		if len(q.pending) > 1 {
+			waves++
+		}
 	}
-	defer stop()
-	deadline, _ := probes.Deadline()
-	waves := 1 + (len(peers)-1)/peerFetchConcurrency
 	perProbe := time.Until(deadline) / time.Duration(waves)
-	listings := make([]*peerManifest, len(peers))
-	err := runPeerTasks(probes, len(peers), func(ctx context.Context, i int) error {
-		probe, cancel := context.WithTimeout(ctx, perProbe)
+	var started atomic.Int64
+	total := int64(len(q.pending))
+	// Only a parent deadline or an explicit stop ends this queue.
+	// Keep successful results from workers already in flight.
+	_ = runPeerTasks(wave, len(q.pending), func(ctx context.Context, j int) error {
+		i := q.pending[j]
+		probe, cancel := context.WithCancel(ctx)
 		defer cancel()
-		m, err := getPeerManifest(probe, peers[i].AgentURL, id)
+		started.Add(1)
+		if waves > 1 {
+			timer := time.AfterFunc(perProbe, func() {
+				if retry || started.Load() < total {
+					cancel()
+				}
+			})
+			defer timer.Stop()
+		}
+		m, err := getPeerManifest(probe, q.peers[i].AgentURL, id)
+		if err != nil && probe.Err() != nil {
+			// If a slot was reclaimed, leave time to revisit
+			// that peer even if the last wave stalls.
+			if !retry {
+				stopAtLimit()
+			}
+			return nil
+		}
 		if err == nil {
 			err = m.validate(ctx, id)
 		}
 		if err != nil {
-			a.log.WithError(err).WithField("peer_node", peers[i].NodeName).Warn("peer manifest unavailable")
+			q.pending[j] = -1
+			a.log.WithError(err).WithField("peer_node", q.peers[i].NodeName).Warn("peer manifest unavailable")
 			return nil
 		}
-		listings[i] = m
+		q.listings[i] = m
+		if !retry {
+			stopAtLimit()
+		}
 		return nil
 	})
-	// Keep all successful probes even if the probe budget ran out.
-	if err != nil && ctx.Err() != nil {
-		return nil, ctx.Err()
-	}
+	finish()
+
+	// Only identical, immutable checkpoints may share ranges.
+	// Caller-verified and cachedir copies remain single-source.
 	var groups []peerGroup
-	for i, m := range listings {
-		if m == nil {
+	for j, i := range q.pending {
+		if i < 0 || q.listings[i] == nil {
 			continue
 		}
+		q.pending[j] = -1
+		m := q.listings[i]
 		if m.Generation == "" && ctx.Value(fetchCheckKey{}) == nil {
-			if slices.ContainsFunc(listings, m.missingFilesOf) {
+			if slices.ContainsFunc(q.listings, m.missingFilesOf) {
 				continue
 			}
 			if j := slices.IndexFunc(groups, func(g peerGroup) bool { return slices.Equal(m.Files, g.manifest.Files) }); j >= 0 {
-				groups[j].peers = append(groups[j].peers, peers[i])
+				groups[j].peers = append(groups[j].peers, q.peers[i])
 				continue
 			}
 		}
-		groups = append(groups, peerGroup{manifest: m, peers: []peerInfo{peers[i]}})
+		groups = append(groups, peerGroup{manifest: m, peers: []peerInfo{q.peers[i]}})
 	}
 	// Prefer the inventory corroborated by the most peers. If a source
 	// disagrees with it, never use that source for any of its files.
 	sort.SliceStable(groups, func(i, j int) bool { return len(groups[i].peers) > len(groups[j].peers) })
-	return groups, nil
+	q.pending = slices.DeleteFunc(q.pending, func(i int) bool { return i < 0 })
+	return groups
 }
 
 func (g peerGroup) fetchPeerFiles(ctx context.Context, pool *rangePool, dir string) error {

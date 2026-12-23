@@ -277,9 +277,16 @@ bedrock-peer 0.1.0 (fd09ff3), nvstor-peer's name before its rename, one serve po
 ### Step 1: the HTTP peer tier
 
 `fetchFromPeers` in `internal/agent/cascade_fetch.go` checks the manifests of the catalog peers
-that passed node and address verification. With several candidates, probes share at most 20 s or half
-the remaining caller deadline, whichever is shorter. A sole peer has up to the five-minute file
-timeout within the caller deadline. For an immutable checkpoint, only peers listing the same
+that passed node and address verification. All probes share a five-minute limit within the caller
+deadline. Once a usable manifest arrives, the agent stops waiting for others after 20 s from
+the start of probing or half the initial caller budget, whichever comes first. A cold mount
+can take longer if no usable manifest has arrived. When probes fill every worker, the agent
+divides the shorter budget across waves to reach queued peers. If no peer delivers the
+checkpoint, even after listing it, interrupted probes can retry once within the shared limit.
+When several peers retry, the agent divides the remaining time among all retry waves and
+reserves one equal share for the copy.
+
+For an immutable checkpoint, only peers listing the same
 checkpoint ID, paths and sizes can share work. A listing that omits paths from a more complete
 copy is discarded even if the latter fails during the transfer. This relies on the existing immutable-ID contract
 and trusted peer agents. The manifest lacks per-range hashes and cannot detect a corrupt copy of

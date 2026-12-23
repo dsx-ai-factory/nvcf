@@ -23,6 +23,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -797,7 +798,6 @@ type deadlineTransport struct {
 	peer         string
 	manifest     bool
 	outer        time.Time
-	maxProbe     time.Duration
 	minDeadline  time.Time
 	tooEarly     atomic.Bool
 	failed, late atomic.Bool
@@ -813,7 +813,7 @@ func (d *deadlineTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 			return d.RoundTripper.RoundTrip(r)
 		}
 		d.failed.Store(true)
-		if end, ok := r.Context().Deadline(); !ok || !end.Before(d.outer) || (d.maxProbe > 0 && time.Until(end) > d.maxProbe) {
+		if end, ok := r.Context().Deadline(); !ok || end.After(d.outer) || (!d.manifest && !end.Before(d.outer)) {
 			d.late.Store(true)
 		}
 		return nil, context.DeadlineExceeded
@@ -955,8 +955,8 @@ func TestEnsureLocal_PeerPartialInventory(t *testing.T) {
 	}
 }
 
-// Three waves of unavailable peers must share one probe budget. Verify
-// each issued request reserves room for all three waves and the copy.
+// Even with three waves of unavailable peers, never retry failed
+// requests at the expense of a verified copy.
 func TestEnsureLocal_PeerProbeWaves(t *testing.T) {
 	peers := make([]map[string]string, 1, 2*peerFetchConcurrency+2)
 	peers[0] = new(rangePeer).catalogPeer(t, "good", []byte("good"))
@@ -969,10 +969,178 @@ func TestEnsureLocal_PeerProbeWaves(t *testing.T) {
 	deadline := time.Now().Add(15 * time.Second)
 	ctx, cancel := context.WithDeadline(t.Context(), deadline)
 	defer cancel()
-	transport := &deadlineTransport{RoundTripper: client.Transport, peer: "http://stale.test", manifest: true, outer: deadline, maxProbe: 2500 * time.Millisecond}
+	transport := &deadlineTransport{RoundTripper: client.Transport, peer: "http://stale.test", manifest: true, outer: deadline}
 	peerHTTPClient = &http.Client{Transport: transport, CheckRedirect: client.CheckRedirect}
 	defer func() { peerHTTPClient = client }()
 	if err := a.EnsureLocal(ctx, rangeID); err != nil || transport.late.Load() || !transport.failed.Load() || !localCheckpointComplete(root, rangeID) || atomic.LoadInt32(adds) != 1 {
 		t.Fatalf("probe waves could exhaust the caller deadline: %v", err)
+	}
+}
+
+// A stale catalog entry must neither shorten a cold peer's manifest
+// budget nor make a healthy fast peer wait for a stalled sibling.
+func TestPeerManifestColdMount(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		hosts            []string
+		workers, calls   int
+		budget, wantTime time.Duration
+	}{
+		{"stale", []string{"stale", "cold"}, 2, 2, 30 * time.Second, 25 * time.Second},
+		{"stale queue", []string{"cold", "stale", "stale2", "stale3"}, 2, 4, 30 * time.Second, 25 * time.Second},
+		{"cold and stalled", []string{"stalled", "cold"}, 2, 2, 30 * time.Second, 25 * time.Second},
+		{"fast and stalled", []string{"fast", "stalled"}, 2, 2, 30 * time.Second, 15 * time.Second},
+		{"later wave", []string{"stalled", "stalled2", "fast"}, 2, 3, 30 * time.Second, 15 * time.Second},
+		{"one slot retry", []string{"cold", "stale"}, 1, 3, time.Minute, 35 * time.Second},
+		{"three waves", []string{"stalled", "stalled2", "fast"}, 1, 3, 30 * time.Second, 10 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				workers, client := peerFetchConcurrency, peerHTTPClient
+				defer func() { peerFetchConcurrency, peerHTTPClient = workers, client }()
+				peerFetchConcurrency = tc.workers
+				start := time.Now()
+				ctx, cancel := context.WithTimeout(t.Context(), tc.budget)
+				defer cancel()
+				var active, calls atomic.Int32
+				peerHTTPClient = &http.Client{Transport: peerRoundTrip(func(r *http.Request) (*http.Response, error) {
+					body := "abc"
+					status := http.StatusOK
+					if strings.HasSuffix(r.URL.Path, "/manifest") {
+						calls.Add(1)
+						n := active.Add(1)
+						defer active.Add(-1)
+						if int(n) > tc.workers {
+							t.Errorf("%d probes with %d workers", n, tc.workers)
+						}
+						delay := time.Duration(0)
+						switch r.Host {
+						case "cold":
+							delay = 25 * time.Second
+						case "fast":
+						case "stalled", "stalled2":
+							delay = time.Hour
+						default:
+							status = http.StatusNotFound
+						}
+						select {
+						case <-time.After(delay):
+						case <-r.Context().Done():
+							return nil, r.Context().Err()
+						}
+						body = `{"checkpoint_id":"ckpt-range","file_count":1,"files":[{"path":"inventory.img","size":3}]}`
+					}
+					return &http.Response{StatusCode: status, ContentLength: int64(len(body)), Body: io.NopCloser(strings.NewReader(body))}, nil
+				})}
+				sources := &catalogSources{}
+				for _, host := range tc.hosts {
+					sources.Peers = append(sources.Peers, peerInfo{AgentURL: "http://" + host})
+				}
+				dst := t.TempDir()
+				a := &Agent{log: quietLog()}
+				err := a.fetchFromPeers(ctx, rangeID, dst, sources, false)
+				if err != nil || time.Since(start) > tc.wantTime || active.Load() != 0 ||
+					int(calls.Load()) != tc.calls {
+					t.Fatalf("elapsed=%s active=%d calls=%d err=%v", time.Since(start), active.Load(), calls.Load(), err)
+				}
+				if got, err := os.ReadFile(filepath.Join(dst, "inventory.img")); err != nil || string(got) != "abc" {
+					t.Fatalf("inventory.img = %q, %v", got, err)
+				}
+			})
+		})
+	}
+}
+
+func TestPeerManifestProbeCancellation(t *testing.T) {
+	for _, timeout := range []time.Duration{time.Second, peerFetchTimeoutPerFile} {
+		t.Run(timeout.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				workers, client := peerFetchConcurrency, peerHTTPClient
+				defer func() { peerFetchConcurrency, peerHTTPClient = workers, client }()
+				peerFetchConcurrency = 2
+				start := time.Now()
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				if timeout < peerFetchTimeoutPerFile {
+					time.AfterFunc(timeout, cancel)
+				}
+				var calls atomic.Int32
+				peerHTTPClient = &http.Client{Transport: peerRoundTrip(func(r *http.Request) (*http.Response, error) {
+					calls.Add(1)
+					<-r.Context().Done()
+					return nil, r.Context().Err()
+				})}
+				sources := &catalogSources{Peers: []peerInfo{{AgentURL: "http://a"}, {AgentURL: "http://b"}}}
+				a := &Agent{log: quietLog()}
+				err := a.fetchFromPeers(ctx, rangeID, t.TempDir(), sources, false)
+				if err == nil || time.Since(start) != timeout || calls.Load() > 4 || (ctx.Err() != nil && !errors.Is(err, ctx.Err())) {
+					t.Fatalf("elapsed=%s calls=%d err=%v", time.Since(start), calls.Load(), err)
+				}
+			})
+		})
+	}
+}
+
+// A peer can evict the file between listing and transfer. A slow
+// alternate remains usable unless its inventory is known to be partial.
+func TestPeerManifestRetryAfterEviction(t *testing.T) {
+	for _, tc := range []struct {
+		name                    string
+		workers                 int
+		evictedDelay, coldDelay time.Duration
+		partial, firstSubset    bool
+	}{
+		{"evicted", 2, 0, 25 * time.Second, false, false},
+		{"known subset", 2, 0, 25 * time.Second, true, false},
+		{"both interrupted", 1, 11 * time.Second, 12 * time.Second, false, false},
+		{"first subset", 1, 11 * time.Second, 12 * time.Second, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				workers, client := peerFetchConcurrency, peerHTTPClient
+				defer func() { peerFetchConcurrency, peerHTTPClient = workers, client }()
+				peerFetchConcurrency = tc.workers
+				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
+				defer cancel()
+				var manifests, files atomic.Int32
+				peerHTTPClient = &http.Client{Transport: peerRoundTrip(func(r *http.Request) (*http.Response, error) {
+					body, status := "abc", http.StatusOK
+					switch {
+					case strings.HasSuffix(r.URL.Path, "/manifest"):
+						body = `{"checkpoint_id":"ckpt-range","file_count":2,"files":[{"path":"inventory.img","size":3},{"path":"pages.img","size":3}]}`
+						delay := tc.evictedDelay
+						partial := tc.firstSubset
+						if r.Host == "cold" {
+							manifests.Add(1)
+							delay = tc.coldDelay
+							partial = tc.partial
+						}
+						if partial {
+							body = `{"checkpoint_id":"ckpt-range","file_count":1,"files":[{"path":"inventory.img","size":3}]}`
+						}
+						select {
+						case <-time.After(delay):
+						case <-r.Context().Done():
+							return nil, r.Context().Err()
+						}
+					case r.Host == "evicted":
+						if tc.firstSubset {
+							t.Error("requested a file from the partial listing")
+						} else {
+							status = http.StatusNotFound
+						}
+					default:
+						files.Add(1)
+					}
+					return &http.Response{StatusCode: status, ContentLength: int64(len(body)), Body: io.NopCloser(strings.NewReader(body))}, nil
+				})}
+				sources := &catalogSources{Peers: []peerInfo{{AgentURL: "http://evicted"}, {AgentURL: "http://cold"}}}
+				a := &Agent{log: quietLog()}
+				err := a.fetchFromPeers(ctx, rangeID, t.TempDir(), sources, false)
+				if (err != nil) != tc.partial || manifests.Load() != 2 || (files.Load() == 0) != tc.partial {
+					t.Fatalf("cold manifests=%d files=%d err=%v", manifests.Load(), files.Load(), err)
+				}
+			})
+		})
 	}
 }
