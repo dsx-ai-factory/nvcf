@@ -54,6 +54,9 @@ public class AuthChecker {
     private AuthProperties authProperties;
 
     @Autowired
+    private IssuerOriginPolicy issuerOriginPolicy;
+
+    @Autowired
     private OperatorProperties essOperatorProperties;
 
     @Autowired
@@ -184,6 +187,11 @@ public class AuthChecker {
                                 }
                                 // look up auth info for ISS/JWKS and ID
                                 return authorizationsFacade.getAuthorization(namespace, isNotary, clientID)
+                                        // a stored authorization may predate the allowed origins
+                                        .filter(authInfo -> issuerOriginPolicy.allowsStored(
+                                                authInfo.getIss(), authInfo.getJwks()))
+                                        .switchIfEmpty(Mono.error(() -> new UnauthorizedException(
+                                                Constants.MSG_ISSUER_ORIGIN_NOT_ALLOWED)))
                                         // validate token
                                         .flatMap(authInfo ->
                                                 ReactiveRequestContextHolder.getExchange()
