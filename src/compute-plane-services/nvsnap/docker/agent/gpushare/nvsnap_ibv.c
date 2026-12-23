@@ -663,19 +663,24 @@ static int rport_find(const union ibv_gid *gid, int lid)
  * and not every set has every queue pair (one that only a queue pair NCCL
  * had not connected used has its ibvi rows alone): by LID, the first set
  * with a port row whose queue pair rows (qpns; with iq, iqpns too) hold
- * qpn, else the first with the LID. */
+ * qpn can identify the peer only if it is unique. On separate subnets
+ * LIDs and even QPNs repeat. A lazy connection with a new QPN needs a
+ * unique LID to translate its address and keys. */
+enum { AMBIGUOUS_LID = -2 };
 static int rport_of(const struct ibv_ah_attr *ah, uint32_t qpn, int iq)
 {
     if (ah->is_global) return rport_find(&ah->grh.dgid, 0);
-    int first = -1;
+    int only = -1, match = -1;
     uint32_t x;
     for (int i = 0; i < n_rports; i++) {
-        if (rports[i].old_lid != ah->dlid) continue;
-        if (first < 0) first = i;
-        if (rports[i].port && (!map_get(&rports[i].qpns, qpn, &x) || (iq && !map_get(&rports[i].iqpns, qpn, &x))))
-            return i;
+        if (!rports[i].port || rports[i].old_lid != ah->dlid) continue;
+        only = only == -1 ? i : AMBIGUOUS_LID;
+        if (!map_get(&rports[i].qpns, qpn, &x) || (iq && !map_get(&rports[i].iqpns, qpn, &x))) {
+            if (match >= 0) return AMBIGUOUS_LID;
+            match = i;
+        }
     }
-    return first;
+    return match >= 0 ? match : only;
 }
 
 /* The numbers a peer translates when they come from this process's ports:
@@ -1598,6 +1603,11 @@ EXPORT int ibv_modify_qp(struct ibv_qp *qp, struct ibv_qp_attr *a, int mask)
     if (k == 1 && (mask & IBV_QP_AV)) {
         t = *a, pa = &t;
         int i = rport_of(&t.ah_attr, mask & IBV_QP_DEST_QPN ? t.dest_qp_num : 0xffffffff, 1);
+        if (i == AMBIGUOUS_LID) {
+            logf_("ambiguous destination LID %u: refusing the connection", t.ah_attr.dlid);
+            leave();
+            return EINVAL;
+        }
         if (i >= 0 && rports[i].port) {
             uint32_t x;
             if (t.ah_attr.is_global) t.ah_attr.grh.dgid = rports[i].cur;
@@ -3487,6 +3497,10 @@ static int peer_attr(struct vqp *q, struct ibv_qp_attr *a, int *ri, const char *
     *a = q->attr[1];
     int i = rport_of(&a->ah_attr, a->dest_qp_num, 0);
     uint32_t qpn;
+    if (i == AMBIGUOUS_LID) {
+        snprintf(reply, n, "err ambiguous destination LID %u for peer qpn %u", a->ah_attr.dlid, a->dest_qp_num);
+        return -1;
+    }
     if (i < 0 || !rports[i].port || map_get(&rports[i].qpns, a->dest_qp_num, &qpn)) {
         if (ferr)
             snprintf(reply, n, "err cannot read the verbs exchange %s (%s): no new number for the peer of queue pair %u",

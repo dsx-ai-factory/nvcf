@@ -1293,6 +1293,11 @@ static int reconnect_edited(const char *how, uint32_t qpn, uint32_t alt)
         if (!strncmp(w1, "ibvn:", 5) && !strcmp(how, "growcount") && !silent++)
             for (int i = 0; i < 40; i++) fprintf(o, "%.38s%d 0\n", w1, 2000 + i);
         fprintf(o, "%s %s\n", w1, w2);
+        /* A second rail with another GID and the same LID and QPN. */
+        if (!strcmp(how, "lidcollision") && !strncmp(w1, "ibv", 3)) {
+            w1[5] = w1[5] == 'f' ? 'e' : 'f';
+            fprintf(o, "%s %s\n", w1, w2);
+        }
         if (row && !strcmp(how, "dupq")) fprintf(o, "%s %u\n", w1, alt);
         if (!strcmp(how, "twice")) fprintf(o, "%s %s\n", w1, w2);
         /* "portshort": the port row again with a cut value; "maxtoken": a
@@ -2216,7 +2221,7 @@ int main(int argc, char **argv)
         printf("qp=%d qpn_free=%d mr=%d rkey_free=%d\n", qc != NULL, qc && qc->qp_num != 4242, m3 != NULL, m3 && m3->rkey != 424242);
         return 0;
     }
-    if (!strcmp(c, "lidrow")) {
+    if (!strcmp(c, "lidrow") || !strcmp(c, "lidcollision")) {
         /* A pair NCCL connected by LID alone (no GRH), and a queue pair at
          * INIT on the same port. NCCL read GID index 1 before index 0, so
          * the exchange has index 1's rows (the INIT queue pair's, with no
@@ -2245,6 +2250,14 @@ int main(int argc, char **argv)
         }
         struct ibv_qp_attr x = { .qp_state = IBV_QPS_INIT, .port_num = 1, .qp_access_flags = IBV_ACCESS_REMOTE_WRITE };
         mod |= ibv_modify_qp(qc, &x, IBV_QP_STATE | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS);
+        if (!strcmp(c, "lidcollision")) {
+            if (mod || nvsnap_ibv_suspend(rep, sizeof(rep))) return 1;
+            fake_move();
+            if (nvsnap_ibv_restore(rep, sizeof(rep))) return 1;
+            int k = reconnect_edited("lidcollision", 0, 0);
+            printf("connect=%d untouched=%d\n", k, fake_qp_state(((struct vqp *)qa)->real) == IBV_QPS_INIT);
+            return 0;
+        }
         int r = cycle();
         memcpy(buf, "ping", 4);
         memset(buf + 32, 0, 4);
@@ -4794,6 +4807,12 @@ class Ibv(unittest.TestCase):
         out = self.probe("otherdev")
         self.assertEqual((out["qp"], out["qpn_free"], out["mr"], out["rkey_free"]), ("1", "0", "1", "0"),
                          "a reservation on another NIC made this one reject its numbers: " + self.probe_stdout)
+
+    def test_repeated_lid_and_qpn_refuse_before_modifying_either_rail(self):
+        out = self.probe("lidcollision")
+        self.assertNotEqual(out["connect"], "0", out)
+        self.assertEqual(out["untouched"], "1", out)
+        self.assertIn("ambiguous", self.probe_stdout)
 
     def test_lid_addressed_peer_is_found_under_the_row_holding_its_queue_pair(self):
         out = self.probe("lidrow")

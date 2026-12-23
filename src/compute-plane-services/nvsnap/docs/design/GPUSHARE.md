@@ -816,7 +816,9 @@ library (`docker/agent/gpushare/nvsnap_ibv.c`), and:
     `ibv_modify_qp` sends the provider the current ones, from the last
     exchange's peer table, and records NCCL's for the next restore. The
     peer's rkeys are translated on that connection as on a reconnected
-    one. The local GID index is translated once, from NCCL's index, so
+    one. For an InfiniBand address with only a LID, `rport_of` rejects
+    multiple matching LID and queue pair rows, or a repeated LID when a
+    new queue pair has no row. The local GID index is translated once, from NCCL's index, so
     two entries whose indexes swapped (3 to 4, 4 to 3) each get the
     entry of their own RoCE type. The restore looks up only the entries
     a queue pair uses; an entry NCCL read but no queue pair used is
