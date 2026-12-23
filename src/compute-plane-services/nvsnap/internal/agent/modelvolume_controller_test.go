@@ -22,6 +22,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/sirupsen/logrus"
+	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
@@ -1540,7 +1541,7 @@ func TestCacheCollectionWaitsForDetach(t *testing.T) {
 }
 
 func TestCacheReaderAttachTimeout(t *testing.T) {
-	for _, mode := range []string{"timeout", "standalone", "recent", "running init", "attached", "another node", "another set", "update failed", "status race", "replaced view", "replaced primary", "replaced pod", "replaced claim", "missing init", "fresh model", "attachment race"} {
+	for _, mode := range []string{"timeout", "standalone", "recent", "running init", "attached", "another node", "another set", "update failed", "status race", "replaced view", "replaced primary", "replaced pod", "replaced claim", "missing init", "fresh model", "attachment race", "different backing", "unknown transform", "stale controller", "owner read error", "foreign selector", "foreign API", "scaled down", "replica set", "job"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := t.Context()
 			kc, cache, c := cacheController(t, "node-a")
@@ -1553,7 +1554,18 @@ func TestCacheReaderAttachTimeout(t *testing.T) {
 			old := metav1.NewTime(time.Now().Add(-30 * time.Minute))
 			p.CreationTimestamp = old
 			ctrl := true
-			p.OwnerReferences = []metav1.OwnerReference{{Kind: "StatefulSet", Name: "workers", UID: "controller", Controller: &ctrl}}
+			p.Labels["app"] = "worker"
+			p.OwnerReferences = []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "StatefulSet", Name: "omni-worker", UID: "controller", Controller: &ctrl}}
+			replicas := int32(1)
+			selector := &metav1.LabelSelector{MatchLabels: map[string]string{"app": "worker"}}
+			meta := metav1.ObjectMeta{Namespace: p.Namespace, Name: "omni-worker", UID: "controller"}
+			sts := &appsv1.StatefulSet{ObjectMeta: meta, Spec: appsv1.StatefulSetSpec{Replicas: &replicas, Selector: selector}}
+			var controller runtime.Object = sts
+			transform, txErr := checkpointstore.LookupVolumeHandleTransform("nvmesh")
+			if txErr != nil {
+				t.Fatal(txErr)
+			}
+			c.Minter = &checkpointstore.SharedVolumePromoter{KubeClient: kc, Transform: transform}
 			p.Spec.Volumes = append(p.Spec.Volumes, corev1.Volume{Name: "nvsnap-cache-seed", VolumeSource: corev1.VolumeSource{
 				PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: claim, ReadOnly: true}}})
 			p.Spec.InitContainers = []corev1.Container{{Name: "nvsnap-seed-cache", VolumeMounts: []corev1.VolumeMount{{Name: "nvsnap-cache-seed", ReadOnly: true}}}}
@@ -1569,7 +1581,7 @@ func TestCacheReaderAttachTimeout(t *testing.T) {
 			if err := kc.Tracker().Add(pvc); err != nil {
 				t.Fatal(err)
 			}
-			v.Spec.CSI = &corev1.CSIPersistentVolumeSource{ReadOnly: true, Driver: primary.Spec.CSI.Driver}
+			v.Spec.CSI = &corev1.CSIPersistentVolumeSource{ReadOnly: true, Driver: primary.Spec.CSI.Driver, VolumeHandle: "c:g1:" + p.Namespace}
 			v.Spec.ClaimRef = &corev1.ObjectReference{Name: claim, Namespace: p.Namespace, UID: "pvc"}
 			v.Status.Phase = corev1.VolumeBound
 			va := &storagev1.VolumeAttachment{ObjectMeta: metav1.ObjectMeta{Name: "attach", UID: "va", ResourceVersion: "42", CreationTimestamp: old}}
@@ -1607,12 +1619,36 @@ func TestCacheReaderAttachTimeout(t *testing.T) {
 				}
 			case "fresh model":
 				p.Labels[modelvolume.CaptureLabel] = "true"
+			case "different backing":
+				v.Spec.CSI.VolumeHandle = "c:other:" + p.Namespace
+			case "unknown transform":
+				v.Annotations = map[string]string{"nvsnap.io/volume-handle-transform": "alien"}
+			case "stale controller":
+				sts.UID = "replacement"
+			case "owner read error":
+				kc.PrependReactor("get", "statefulsets", func(k8stesting.Action) (bool, runtime.Object, error) { return true, nil, fmt.Errorf("unavailable") })
+			case "foreign selector":
+				selector.MatchLabels["app"] = "other"
+			case "foreign API":
+				p.OwnerReferences[0].APIVersion = "other/v1"
+			case "scaled down":
+				replicas = 0
+			case "replica set":
+				p.OwnerReferences[0].Kind = "ReplicaSet"
+				controller = &appsv1.ReplicaSet{ObjectMeta: meta, Spec: appsv1.ReplicaSetSpec{Replicas: &replicas, Selector: selector}}
+			case "job":
+				p.OwnerReferences[0].Kind = "Job"
+				p.OwnerReferences[0].APIVersion = "batch/v1"
+				controller = &batchv1.Job{ObjectMeta: meta, Spec: batchv1.JobSpec{Parallelism: &replicas, Selector: selector}}
 			case "missing init":
 				p.Spec.InitContainers = nil
 			case "update failed":
 				kc.PrependReactor("update", "persistentvolumes", func(k8stesting.Action) (bool, runtime.Object, error) {
 					return true, nil, fmt.Errorf("write denied")
 				})
+			}
+			if err := kc.Tracker().Add(controller); err != nil {
+				t.Fatal(err)
 			}
 			if _, err := kc.CoreV1().PersistentVolumes().Create(ctx, v, metav1.CreateOptions{}); err != nil {
 				t.Fatal(err)
@@ -1645,8 +1681,8 @@ func TestCacheReaderAttachTimeout(t *testing.T) {
 				}
 			}
 			c.Handle(ctx, p)
-			deleteReader := mode == "timeout" || mode == "fresh model"
-			failed := deleteReader || mode == "standalone" || mode == "status race"
+			deleteReader := mode == "timeout" || mode == "fresh model" || mode == "replica set" || mode == "job"
+			failed := deleteReader || mode == "standalone" || mode == "status race" || mode == "stale controller" || mode == "owner read error" || mode == "foreign selector" || mode == "foreign API" || mode == "scaled down"
 			if (events == 1) != failed {
 				t.Errorf("unexpected event count %d", events)
 			}

@@ -34,6 +34,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes"
@@ -2305,7 +2306,7 @@ func (c *ModelVolumeController) checkCacheAttachment(ctx context.Context, pod *c
 		return err
 	}
 	if primary.DeletionTimestamp != nil || primary.CreationTimestamp.After(view.CreationTimestamp.Time) || modelvolume.IsViewPV(primary) ||
-		primary.Spec.CSI == nil || primary.Spec.CSI.Driver != view.Spec.CSI.Driver || primary.Spec.PersistentVolumeReclaimPolicy != corev1.PersistentVolumeReclaimRetain ||
+		!c.Minter.Attaches(view, primary) || primary.Spec.PersistentVolumeReclaimPolicy != corev1.PersistentVolumeReclaimRetain ||
 		primary.Annotations[modelvolume.IdentityAnnotation] != uri || primary.Labels[modelvolume.CacheLabel] != key || primary.Labels[modelvolume.CompleteLabel] != "true" || modelvolume.Generation(primary) != gen {
 		return nil
 	}
@@ -2338,8 +2339,8 @@ func (c *ModelVolumeController) checkCacheAttachment(ctx context.Context, pod *c
 			c.podEvent(pod, true, eventCacheAttachFailed, report.Msg("cache set"), report.Name(key), report.Msg("generation"), report.Int(gen), report.Msg("failed to attach, later readers compile locally"))
 		}
 	}
-	if !podRecreatedOnDelete(pod) {
-		return nil
+	if ok, ownerErr := c.cacheReaderReplaceable(ctx, live); !ok {
+		return ownerErr
 	}
 	return pods.Delete(ctx, pod.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &pod.UID, ResourceVersion: &pod.ResourceVersion}})
 }
@@ -2480,4 +2481,63 @@ func (c *ModelVolumeController) deleteCacheWriter(ctx context.Context, pvc *core
 		return nil
 	}
 	return err
+}
+
+// An owner reference on a pending reader can be stale or supplied by the
+// tenant. Confirm both the live controller and its intent to replace the
+// pod. An unknown controller, a scale-down or an API error leaves it alone.
+func (c *ModelVolumeController) cacheReaderReplaceable(ctx context.Context, pod *corev1.Pod) (bool, error) {
+	ref := metav1.GetControllerOf(pod)
+	if ref == nil || ref.Name == "" || ref.UID == "" {
+		return false, nil
+	}
+	var selector *metav1.LabelSelector
+	switch {
+	case ref.APIVersion == "apps/v1" && ref.Kind == "StatefulSet":
+		sts, err := c.Kube.AppsV1().StatefulSets(pod.Namespace).Get(ctx, ref.Name, metav1.GetOptions{})
+		if err != nil {
+			return false, err
+		}
+		if sts.UID != ref.UID || sts.DeletionTimestamp != nil || sts.Spec.Replicas == nil {
+			return false, nil
+		}
+		first := int64(0)
+		if sts.Spec.Ordinals != nil {
+			first = int64(sts.Spec.Ordinals.Start)
+		}
+		ordinal, err := strconv.ParseInt(strings.TrimPrefix(pod.Name, sts.Name+"-"), 10, 32)
+		if err != nil || pod.Name != sts.Name+"-"+strconv.FormatInt(ordinal, 10) || ordinal < first || ordinal >= first+int64(*sts.Spec.Replicas) {
+			return false, nil
+		}
+		selector = sts.Spec.Selector
+	case ref.APIVersion == "apps/v1" && ref.Kind == "ReplicaSet":
+		rs, err := c.Kube.AppsV1().ReplicaSets(pod.Namespace).Get(ctx, ref.Name, metav1.GetOptions{})
+		if err != nil {
+			return false, err
+		}
+		if rs.UID != ref.UID || rs.DeletionTimestamp != nil || rs.Spec.Replicas == nil || *rs.Spec.Replicas < 1 {
+			return false, nil
+		}
+		selector = rs.Spec.Selector
+	case ref.APIVersion == "batch/v1" && ref.Kind == "Job":
+		job, err := c.Kube.BatchV1().Jobs(pod.Namespace).Get(ctx, ref.Name, metav1.GetOptions{})
+		if err != nil {
+			return false, err
+		}
+		if job.UID != ref.UID || job.DeletionTimestamp != nil || job.Status.CompletionTime != nil ||
+			job.Spec.Parallelism == nil || *job.Spec.Parallelism < 1 || (job.Spec.Suspend != nil && *job.Spec.Suspend) ||
+			(job.Spec.BackoffLimit != nil && job.Status.Failed >= *job.Spec.BackoffLimit) {
+			return false, nil
+		}
+		for _, cond := range job.Status.Conditions {
+			if cond.Status == corev1.ConditionTrue && (cond.Type == batchv1.JobComplete || cond.Type == batchv1.JobFailed || cond.Type == batchv1.JobFailureTarget || cond.Type == batchv1.JobSuccessCriteriaMet) {
+				return false, nil
+			}
+		}
+		selector = job.Spec.Selector
+	default:
+		return false, nil
+	}
+	sel, err := metav1.LabelSelectorAsSelector(selector)
+	return err == nil && !sel.Empty() && sel.Matches(labels.Set(pod.Labels)), err
 }

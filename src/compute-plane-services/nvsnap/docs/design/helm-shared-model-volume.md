@@ -351,16 +351,22 @@ not.
    An interrupted first copy leaves an hour-long failure record. An
    interrupted refresh keeps the prior generation available. Claims
    from older agents without an owner stamp require manual inspection.
+   For those claims, first confirm that no agent is still collecting
+   the generation. Match the holder's PVC owner UID to the writer claim.
+   If the PV is complete, verify its reclaim policy is `Retain`. Remove
+   the abandoned holder, wait for detach, then release the writer claim.
+   Leave the retained PV and any reader views in place.
 
    If a scheduled reader and the block cache view's pending attachment
    both wait five minutes, the node agent records
    `nvsnap.io/cache-attach-failed` on that generation's retained PV.
    The warning event `NvsnapCacheAttachFailed` names the cache key.
    Later pods compile locally until a new generation is available or
-   retention removes the failed set. The agent replaces only a
-   controller-owned pod whose containers have never started. Recreate
-   a standalone pod manually. A missing or ambiguous attachment leaves
-   the pod and set untouched.
+   retention removes the failed set. The agent checks the CSI handle
+   against the primary and replaces only a pod whose containers have
+   never started and whose live StatefulSet, ReplicaSet or active Job
+   still selects it. Other readers need manual replacement. Missing
+   or ambiguous attachment evidence leaves the pod and set untouched.
 
    Retention. Every admission against a complete set touches
    `nvsnap.io/last-used` on its PV; the reaper retires a set unused for
