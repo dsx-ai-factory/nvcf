@@ -85,6 +85,22 @@ func TestAgentStartupDoesNotCheckSubcommandEnvironments(t *testing.T) {
 	}
 }
 
+func TestAgentStartupDriverFloor(t *testing.T) {
+	for _, tt := range []struct {
+		args []string
+		want string
+	}{
+		{nil, "610"},
+		{[]string{"--criu-min-driver-major=0"}, "610"},
+		{[]string{"--criu-min-driver-major=615"}, "615"},
+	} {
+		out := startAgentForTest(t, nil, tt.args...)
+		if !slices.Contains(strings.Fields(out), "criu_min_driver_major="+tt.want) {
+			t.Errorf("with %v want effective floor %s, got %s", tt.args, tt.want, out)
+		}
+	}
+}
+
 func TestAgentStartupFetchSettings(t *testing.T) {
 	env := []string{"NVSNAP_PEER_FETCH_CONCURRENCY=17", "NVSNAP_L2_FETCH_WORKERS=19"}
 	for _, tt := range []struct {

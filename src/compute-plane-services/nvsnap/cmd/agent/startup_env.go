@@ -90,7 +90,7 @@ func logAgentConfig(log logrus.FieldLogger, cfg *agent.Config) {
 		"rootfs_default":            agent.RootfsIsDefault(),
 		"rootfs_capture":            cfg.RootfsCapture.Enabled,
 		"allow_whole_rootfs":        cfg.RootfsCapture.AllowWholeRootfs,
-		"criu_min_driver_major":     cfg.CRIUMinDriverMajor,
+		"criu_min_driver_major":     cfg.EffectiveCRIUMinDriverMajor(),
 		"capture_opt_ins":           len(cfg.CaptureOptIn),
 		"capture_hold":              cfg.Webhook.CaptureHold,
 		"nixl_pause":                cfg.Webhook.NIXLPause,
