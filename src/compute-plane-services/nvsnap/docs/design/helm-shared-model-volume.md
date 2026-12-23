@@ -365,8 +365,13 @@ not.
    retention removes the failed set. The agent checks the CSI handle
    against the primary and replaces only a pod whose containers have
    never started and whose live StatefulSet, ReplicaSet or active Job
-   still selects it. Other readers need manual replacement. Missing
-   or ambiguous attachment evidence leaves the pod and set untouched.
+   still selects it. A Job can count a deleted Pending pod as a failure.
+   The agent checks the retry budget for all active pods and the
+   affected index before deleting a reader. It leaves Jobs with custom
+   controllers, failure or success policies, or finished indexes for
+   manual recovery. If retries are exhausted or the index count is
+   unknown, check the Job before replacing the reader. Missing or
+   ambiguous attachment evidence leaves the pod and set untouched.
 
    Retention. Every admission against a complete set touches
    `nvsnap.io/last-used` on its PV; the reaper retires a set unused for

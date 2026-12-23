@@ -1541,7 +1541,7 @@ func TestCacheCollectionWaitsForDetach(t *testing.T) {
 }
 
 func TestCacheReaderAttachTimeout(t *testing.T) {
-	for _, mode := range []string{"timeout", "standalone", "recent", "running init", "attached", "another node", "another set", "update failed", "status race", "replaced view", "replaced primary", "replaced pod", "replaced claim", "missing init", "fresh model", "attachment race", "different backing", "unknown transform", "stale controller", "owner read error", "foreign selector", "foreign API", "scaled down", "replica set", "job"} {
+	for _, mode := range []string{"timeout", "standalone", "recent", "running init", "attached", "another node", "another set", "update failed", "status race", "replaced view", "replaced primary", "replaced pod", "replaced claim", "missing init", "fresh model", "attachment race", "different backing", "unknown transform", "stale controller", "owner read error", "foreign selector", "foreign API", "scaled down", "replica set", "job", "job no index retries"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := t.Context()
 			kc, cache, c := cacheController(t, "node-a")
@@ -1636,10 +1636,20 @@ func TestCacheReaderAttachTimeout(t *testing.T) {
 			case "replica set":
 				p.OwnerReferences[0].Kind = "ReplicaSet"
 				controller = &appsv1.ReplicaSet{ObjectMeta: meta, Spec: appsv1.ReplicaSetSpec{Replicas: &replicas, Selector: selector}}
-			case "job":
+			case "job", "job no index retries":
 				p.OwnerReferences[0].Kind = "Job"
 				p.OwnerReferences[0].APIVersion = "batch/v1"
-				controller = &batchv1.Job{ObjectMeta: meta, Spec: batchv1.JobSpec{Parallelism: &replicas, Selector: selector}}
+				job := &batchv1.Job{ObjectMeta: meta, Spec: batchv1.JobSpec{Parallelism: &replicas, Selector: selector}}
+				if mode == "job no index retries" {
+					job.Spec.CompletionMode = ptr(batchv1.IndexedCompletion)
+					job.Spec.Completions = &replicas
+					job.Spec.BackoffLimitPerIndex = ptr(int32(0))
+					job.Spec.BackoffLimit = ptr(int32(2147483647))
+					job.Status.Active = 1
+					p.Annotations[batchv1.JobCompletionIndexAnnotation] = "0"
+					p.Annotations[batchv1.JobIndexFailureCountAnnotation] = "0"
+				}
+				controller = job
 			case "missing init":
 				p.Spec.InitContainers = nil
 			case "update failed":
@@ -1682,7 +1692,7 @@ func TestCacheReaderAttachTimeout(t *testing.T) {
 			}
 			c.Handle(ctx, p)
 			deleteReader := mode == "timeout" || mode == "fresh model" || mode == "replica set" || mode == "job"
-			failed := deleteReader || mode == "standalone" || mode == "status race" || mode == "stale controller" || mode == "owner read error" || mode == "foreign selector" || mode == "foreign API" || mode == "scaled down"
+			failed := deleteReader || mode == "job no index retries" || mode == "standalone" || mode == "status race" || mode == "stale controller" || mode == "owner read error" || mode == "foreign selector" || mode == "foreign API" || mode == "scaled down"
 			if (events == 1) != failed {
 				t.Errorf("unexpected event count %d", events)
 			}
@@ -1691,6 +1701,98 @@ func TestCacheReaderAttachTimeout(t *testing.T) {
 			}
 			if _, err := pods.Get(ctx, p.Name, metav1.GetOptions{}); apierrors.IsNotFound(err) != deleteReader {
 				t.Errorf("unexpected reader outcome: %v", err)
+			}
+		})
+	}
+}
+
+// A pod that never started can still consume a Job retry on deletion.
+// Exercise the live owner lookup, including retries the counters have
+// not yet absorbed and policies outside the ordinary controller path.
+func TestCacheReaderJobRetryBudget(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		ok   bool
+	}{
+		{"ordinary", true}, {"global exhausted", false}, {"uncounted failure", false},
+		{"parallel shortfall", false}, {"parallel enough", true}, {"terminating", false},
+		{"work queue finished", false}, {"completions reached", false}, {"expired", false},
+		{"external", false}, {"failure policy", false}, {"suspended", false},
+		{"index last retry", true}, {"index exhausted", false}, {"index unknown", false},
+		{"index scaled down", false}, {"index global exhausted", false},
+		{"index already failed", false}, {"index already done", false}, {"index malformed", false},
+		{"index aggregate only", true}, {"unknown mode", false}, {"success policy", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			job := &batchv1.Job{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "fn", Name: "engine", UID: "live-job"},
+				Spec: batchv1.JobSpec{
+					Parallelism: ptr(int32(1)), BackoffLimit: ptr(int32(2)), ManagedBy: ptr(batchv1.JobControllerName),
+					Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "engine"}},
+				},
+				Status: batchv1.JobStatus{Active: 1, Failed: 1},
+			}
+			p := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+				Namespace: job.Namespace, Labels: job.Spec.Selector.MatchLabels, Annotations: map[string]string{},
+				OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(job, batchv1.SchemeGroupVersion.WithKind("Job"))},
+			}}
+			if strings.HasPrefix(tc.name, "index ") {
+				job.Spec.CompletionMode = ptr(batchv1.IndexedCompletion)
+				job.Spec.Completions = ptr(int32(2))
+				job.Spec.BackoffLimitPerIndex = ptr(int32(2))
+				p.Annotations[batchv1.JobCompletionIndexAnnotation] = "1"
+				p.Annotations[batchv1.JobIndexFailureCountAnnotation] = "1"
+			}
+			switch tc.name {
+			case "global exhausted", "index global exhausted":
+				job.Status.Failed = 2
+			case "uncounted failure":
+				job.Status.UncountedTerminatedPods = &batchv1.UncountedTerminatedPods{Failed: []types.UID{"previous"}}
+			case "parallel shortfall", "parallel enough":
+				job.Spec.Parallelism, job.Status.Active = ptr(int32(2)), 2
+				if tc.ok {
+					job.Spec.BackoffLimit = ptr(int32(3))
+				}
+			case "terminating":
+				job.Status.Terminating = ptr(int32(1))
+			case "work queue finished":
+				job.Status.Succeeded = 1
+			case "completions reached":
+				job.Spec.Completions = ptr(int32(1))
+				job.Status.UncountedTerminatedPods = &batchv1.UncountedTerminatedPods{Succeeded: []types.UID{"completed"}}
+			case "expired":
+				job.Status.StartTime = ptr(metav1.NewTime(time.Now().Add(-time.Hour)))
+				job.Spec.ActiveDeadlineSeconds = ptr(int64(60))
+			case "external":
+				job.Spec.ManagedBy = ptr("example.org/external")
+			case "failure policy":
+				job.Spec.PodFailurePolicy = &batchv1.PodFailurePolicy{Rules: []batchv1.PodFailurePolicyRule{{
+					Action: batchv1.PodFailurePolicyActionFailJob, OnPodConditions: []batchv1.PodFailurePolicyOnPodConditionsPattern{{Type: corev1.PodScheduled, Status: corev1.ConditionTrue}},
+				}}}
+			case "suspended":
+				job.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobSuspended, Status: corev1.ConditionTrue}}
+			case "index exhausted":
+				p.Annotations[batchv1.JobIndexFailureCountAnnotation] = "2"
+			case "index unknown":
+				delete(p.Annotations, batchv1.JobIndexFailureCountAnnotation)
+			case "index scaled down":
+				job.Spec.Completions = ptr(int32(1))
+			case "index malformed":
+				p.Annotations[batchv1.JobIndexFailureCountAnnotation] = "-1"
+			case "index already failed":
+				job.Status.FailedIndexes = ptr("1")
+			case "index already done":
+				job.Status.Succeeded, job.Status.CompletedIndexes = 1, "1"
+			case "index aggregate only":
+				job.Spec.BackoffLimitPerIndex = nil
+			case "unknown mode":
+				job.Spec.CompletionMode = ptr(batchv1.CompletionMode("other"))
+			case "success policy":
+				job.Spec.SuccessPolicy = &batchv1.SuccessPolicy{}
+			}
+			c := ModelVolumeController{Kube: fake.NewClientset(job)}
+			if got, err := c.cacheReaderReplaceable(t.Context(), p); err != nil || got != tc.ok {
+				t.Fatalf("replacement = %t, %v, want %t", got, err, tc.ok)
 			}
 		})
 	}

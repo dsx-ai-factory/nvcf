@@ -2524,15 +2524,8 @@ func (c *ModelVolumeController) cacheReaderReplaceable(ctx context.Context, pod 
 		if err != nil {
 			return false, err
 		}
-		if job.UID != ref.UID || job.DeletionTimestamp != nil || job.Status.CompletionTime != nil ||
-			job.Spec.Parallelism == nil || *job.Spec.Parallelism < 1 || (job.Spec.Suspend != nil && *job.Spec.Suspend) ||
-			(job.Spec.BackoffLimit != nil && job.Status.Failed >= *job.Spec.BackoffLimit) {
+		if job.UID != ref.UID || job.DeletionTimestamp != nil || !cacheJobCanRetry(job, pod) {
 			return false, nil
-		}
-		for _, cond := range job.Status.Conditions {
-			if cond.Status == corev1.ConditionTrue && (cond.Type == batchv1.JobComplete || cond.Type == batchv1.JobFailed || cond.Type == batchv1.JobFailureTarget || cond.Type == batchv1.JobSuccessCriteriaMet) {
-				return false, nil
-			}
 		}
 		selector = job.Spec.Selector
 	default:
@@ -2540,4 +2533,73 @@ func (c *ModelVolumeController) cacheReaderReplaceable(ctx context.Context, pod 
 	}
 	sel, err := metav1.LabelSelectorAsSelector(selector)
 	return err == nil && !sel.Empty() && sel.Matches(labels.Set(pod.Labels)), err
+}
+
+// Deleting a Pending pod can count as a failure. Only request replacement
+// when the built-in controller can retry under both applicable limits.
+// Leave custom success and failure decisions to the Job's owner.
+func cacheJobCanRetry(job *batchv1.Job, pod *corev1.Pod) bool {
+	spec, status := &job.Spec, &job.Status
+	if (spec.ManagedBy != nil && *spec.ManagedBy != batchv1.JobControllerName) ||
+		spec.PodFailurePolicy != nil || spec.SuccessPolicy != nil ||
+		spec.Parallelism == nil || *spec.Parallelism < 1 || status.Active > *spec.Parallelism ||
+		(spec.Suspend != nil && *spec.Suspend) || status.CompletionTime != nil {
+		return false
+	}
+	if limit := spec.ActiveDeadlineSeconds; limit != nil && (status.StartTime == nil || int64(time.Since(status.StartTime.Time)/time.Second) >= *limit) {
+		return false
+	}
+	for _, cond := range status.Conditions {
+		if cond.Status == corev1.ConditionTrue {
+			switch cond.Type {
+			case batchv1.JobComplete, batchv1.JobFailed, batchv1.JobFailureTarget, batchv1.JobSuccessCriteriaMet, batchv1.JobSuspended:
+				return false
+			}
+		}
+	}
+
+	// Several readers can time out together. Reserve a retry for each
+	// active pod and account for terminations still missing from Failed.
+	failed, succeeded := int64(status.Failed), int64(status.Succeeded)
+	if u := status.UncountedTerminatedPods; u != nil {
+		failed += int64(len(u.Failed))
+		succeeded += int64(len(u.Succeeded))
+	}
+	if status.Terminating != nil {
+		failed += int64(*status.Terminating)
+	}
+	active := int64(max(status.Active, 1))
+	budget := int64(6) // ordinary Job default when the API has not populated it
+	if spec.BackoffLimit != nil {
+		budget = int64(*spec.BackoffLimit)
+	}
+	if failed+active > budget {
+		return false
+	}
+	if spec.Completions == nil {
+		// A work queue stops replacing pods after the first success.
+		if succeeded > 0 {
+			return false
+		}
+	} else if succeeded+active > int64(*spec.Completions) {
+		return false
+	}
+	if spec.CompletionMode == nil || *spec.CompletionMode == batchv1.NonIndexedCompletion {
+		return spec.BackoffLimitPerIndex == nil
+	}
+	// Once an index has finished, a parallel job's aggregate counts
+	// cannot prove this particular index is still wanted.
+	if *spec.CompletionMode != batchv1.IndexedCompletion || spec.Completions == nil ||
+		succeeded != 0 || status.CompletedIndexes != "" || (status.FailedIndexes != nil && *status.FailedIndexes != "") {
+		return false
+	}
+	index, err := strconv.ParseInt(pod.Annotations[batchv1.JobCompletionIndexAnnotation], 10, 32)
+	if err != nil || index < 0 || index >= int64(*spec.Completions) {
+		return false
+	}
+	if limit := spec.BackoffLimitPerIndex; limit != nil {
+		prior, err := strconv.ParseInt(pod.Annotations[batchv1.JobIndexFailureCountAnnotation], 10, 32)
+		return err == nil && prior >= 0 && prior < int64(*limit)
+	}
+	return true
 }
