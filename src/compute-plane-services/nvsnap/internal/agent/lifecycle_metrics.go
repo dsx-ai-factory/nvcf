@@ -398,9 +398,11 @@ func (c *criuAutoRestorer) observePodReady(ctx context.Context, pod *corev1.Pod)
 // unavailable. Only that event waits for the log, never the pod informer.
 func (a *Agent) startedWithPhases(ctx context.Context, pod *corev1.Pod, method string, msg ...report.Safe) {
 	var initTime time.Duration
+	var sawInit bool
 	for i := range pod.Status.InitContainerStatuses {
 		status := &pod.Status.InitContainerStatuses[i]
-		if done := status.State.Terminated; done != nil && !done.StartedAt.IsZero() && done.FinishedAt.After(done.StartedAt.Time) {
+		if done := status.State.Terminated; done != nil && !done.StartedAt.IsZero() && !done.FinishedAt.Before(&done.StartedAt) {
+			sawInit = true
 			initTime += done.FinishedAt.Sub(done.StartedAt.Time)
 		}
 	}
@@ -408,16 +410,17 @@ func (a *Agent) startedWithPhases(ctx context.Context, pod *corev1.Pod, method s
 		for _, phase := range [...]struct {
 			name     string
 			duration time.Duration
+			seen     bool
 			field    report.Safe
 		}{
-			{"init", initTime, report.KV("init", report.Dur(initTime))},
-			{"weights", timings.weights, report.KV("weights", report.Dur(timings.weights))},
-			{"model", timings.model, report.KV("model", report.Dur(timings.model))},
-			{"compile", timings.compile, report.KV("compile", report.Dur(timings.compile))},
-			{"graphs", timings.graphs, report.KV("graphs", report.Dur(timings.graphs))},
-			{"engine", timings.engine, report.KV("engine", report.Dur(timings.engine))},
+			{"init", initTime, sawInit, report.KV("init", report.Dur(initTime))},
+			{"weights", timings.weights, timings.sawWeights, report.KV("weights", report.Dur(timings.weights))},
+			{"model", timings.model, timings.sawModel, report.KV("model", report.Dur(timings.model))},
+			{"compile", timings.compile, timings.sawCompile, report.KV("compile", report.Dur(timings.compile))},
+			{"graphs", timings.graphs, timings.sawGraphs, report.KV("graphs", report.Dur(timings.graphs))},
+			{"engine", timings.engine, timings.sawEngine, report.KV("engine", report.Dur(timings.engine))},
 		} {
-			if phase.duration > 0 {
+			if phase.seen {
 				metrics.ObservePodStartPhase(method, phase.name, phase.duration)
 				msg = append(msg, phase.field)
 			}

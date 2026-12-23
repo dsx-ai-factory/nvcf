@@ -391,6 +391,8 @@ type logScan struct {
 	seenLo, seenHi int32
 	// Startup observations never enter failure evidence or the scan cache.
 	weights, model, compile, graphs, engine time.Duration
+	// A measured phase may round to zero. Keep only scalar observations.
+	sawWeights, sawModel, sawCompile, sawGraphs, sawEngine bool
 }
 
 // One maximum per phase across ranks. The totals include other phases.
@@ -412,12 +414,14 @@ func (s *logScan) vllmTiming(line []byte) {
 	for _, phase := range [...]struct {
 		pattern *regexp.Regexp
 		maximum *time.Duration
+		seen    *bool
 	}{
-		{weightTime, &s.weights}, {modelTime, &s.model}, {compileTime, &s.compile},
-		{graphTime, &s.graphs}, {engineTime, &s.engine},
+		{weightTime, &s.weights, &s.sawWeights}, {modelTime, &s.model, &s.sawModel}, {compileTime, &s.compile, &s.sawCompile},
+		{graphTime, &s.graphs, &s.sawGraphs}, {engineTime, &s.engine, &s.sawEngine},
 	} {
 		if m := phase.pattern.FindSubmatch(line); m != nil {
 			if d, err := time.ParseDuration(string(m[1]) + "s"); err == nil {
+				*phase.seen = true
 				*phase.maximum = max(*phase.maximum, d)
 			}
 		}

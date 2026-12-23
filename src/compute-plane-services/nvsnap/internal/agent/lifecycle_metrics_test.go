@@ -454,7 +454,7 @@ INFO init engine (profile, create kv cache, warmup model) took 103.16 s (compila
 `
 
 func TestReadyStartup(t *testing.T) {
-	for _, scenario := range []string{"timings", "unknown", "restarted", "failed", "blocked", "oversize", "replaced"} {
+	for _, scenario := range []string{"timings", "zero", "unknown", "restarted", "failed", "blocked", "oversize", "replaced"} {
 		t.Run(scenario, func(t *testing.T) {
 			c, rec := lifecycleAgent(t, "startup")
 			p := admittedPod(0, 1, 180*time.Second)
@@ -465,6 +465,9 @@ func TestReadyStartup(t *testing.T) {
 				{State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{FinishedAt: p.CreationTimestamp}}},
 			}
 			p.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: gpuContainer(p), ContainerID: "containerd://engine", State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}}}
+			if scenario == "zero" {
+				p.Status.InitContainerStatuses[0].State.Terminated.FinishedAt = p.CreationTimestamp
+			}
 			pods := c.a.kubeClient.CoreV1().Pods(p.Namespace)
 			if _, err := pods.Create(t.Context(), p, metav1.CreateOptions{}); err != nil {
 				t.Fatal(err)
@@ -481,6 +484,8 @@ func TestReadyStartup(t *testing.T) {
 				}
 				started <- struct{}{}
 				switch scenario {
+				case "zero":
+					return []byte("torch.compile took 0.00 s in total\n"), nil
 				case "unknown":
 					return []byte("CANARY took 9 seconds\nLoading weights took -7 s\n"), nil
 				case "oversize":
@@ -518,14 +523,21 @@ func TestReadyStartup(t *testing.T) {
 			select {
 			case e := <-rec.Events:
 				want := 0.0
-				if scenario == "timings" {
+				if scenario == "timings" || scenario == "zero" {
 					want = 1
 				}
 				if got := metricValue(t, metrics.PodStartPhaseSeconds, labels) - before; got != want {
 					t.Errorf("compile observations %g, want %g", got, want)
 				}
-				if !strings.Contains(e, "init=11s") || !strings.Contains(e, "NvsnapStarted") || strings.Contains(e, "CANARY") || len(started) != 1 {
+				initField := "init=11s"
+				if scenario == "zero" {
+					initField = "init=0s"
+				}
+				if !strings.Contains(e, initField) || !strings.Contains(e, "NvsnapStarted") || strings.Contains(e, "CANARY") || len(started) != 1 {
 					t.Fatalf("unexpected event %q, reads %d", e, len(started))
+				}
+				if strings.Contains(e, "compile=0s") != (scenario == "zero") || strings.Contains(e, "model=0s") {
+					t.Errorf("wrong zero-valued phase in %q", e)
 				}
 				for _, part := range []string{"weights=90ms", "model=1.819s", "compile=10.07s", "graphs=10s", "engine=1m43.16s"} {
 					if strings.Contains(e, part) != (scenario == "timings") {
