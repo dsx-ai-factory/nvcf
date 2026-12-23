@@ -691,16 +691,21 @@ func (e *pendingEdge) UnmarkCapturing(ctx context.Context, edge []*corev1.Pod) e
 func TestEdgeWriteThatMayStillLandLeavesTheLockToExpire(t *testing.T) {
 	reset := errors.New("connection reset by peer")
 	conflict := apierrors.NewConflict(schema.GroupResource{Resource: "pods"}, "a", errors.New("changed"))
+	release := func(err error) func(*fakeEngine) *pendingEdge {
+		return func(f *fakeEngine) *pendingEdge { return &pendingEdge{fakeEngine: f, release: err} }
+	}
+	refused := func(b *captureBed) { b.eng.preflight = refuse(ReasonTransport, "process 7 holds RDMA devices") }
 	for _, tc := range []struct {
 		name   string
 		eng    func(*fakeEngine) *pendingEdge
 		set    func(b *captureBed)
 		leaves bool
 	}{
-		{"release fails", func(f *fakeEngine) *pendingEdge { return &pendingEdge{fakeEngine: f, release: reset} },
-			func(b *captureBed) { b.eng.preflight = refuse(ReasonTransport, "process 7 holds RDMA devices") }, true},
-		{"release refused", func(f *fakeEngine) *pendingEdge { return &pendingEdge{fakeEngine: f, release: conflict} },
-			func(b *captureBed) { b.eng.preflight = refuse(ReasonTransport, "process 7 holds RDMA devices") }, false},
+		{"release fails", release(reset), refused, true},
+		{"release refused", release(conflict), refused, false},
+		{"release conflict then reset", release(errors.Join(conflict, reset)), refused, true},
+		{"release reset then conflict", release(errors.Join(reset, conflict)), refused, true},
+		{"release all conflicts", release(errors.Join(conflict, conflict)), refused, false},
 		{"unmark fails", func(f *fakeEngine) *pendingEdge {
 			return &pendingEdge{fakeEngine: f, markErr: conflict, unmark: reset}
 		}, func(b *captureBed) {
