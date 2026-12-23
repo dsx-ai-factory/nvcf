@@ -185,6 +185,10 @@ It covers the stack combination in docs editions 1.0.2 and 1.0.3 and the
 required hostname-policy, NVCA and control-plane ordering. Older source stacks
 must complete their intermediate migration steps first.
 
+For a target stack that includes API Keys 2.0.0, follow
+[Upgrading API Keys](./api-keys-upgrade.md). Complete its prerequisites before
+starting the upgrade and observe its key-change freeze during rollout.
+
 The commands below are for targeted fixes to individual services. A spot
 upgrade bypasses the stack's coordinated versions and migrations. Review the
 specific chart's compatibility and rollback limits before using this path.
@@ -293,7 +297,15 @@ Service-specific notes:
 The commands below are not a data-downgrade procedure for OpenBao. Use a
 separately validated recovery plan for stateful data services.
 
-If an upgrade causes issues, roll back to the previous Helm revision:
+<Warning>
+After API Keys 2.0.0 creates a key, rollback to the previous API Keys version
+is unsupported. Do not use the commands below for that upgrade. See
+[Upgrading API Keys](./api-keys-upgrade.md) for the rollback boundary and
+backup requirements.
+</Warning>
+
+For other upgrades, if chart compatibility and data recovery requirements
+allow it, roll back to the previous Helm revision:
 
 ```bash
 # List revision history
