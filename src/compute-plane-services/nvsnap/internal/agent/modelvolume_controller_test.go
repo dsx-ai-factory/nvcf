@@ -1716,6 +1716,7 @@ func TestCacheReaderJobRetryBudget(t *testing.T) {
 	}{
 		{"ordinary", true}, {"global exhausted", false}, {"uncounted failure", false},
 		{"parallel shortfall", false}, {"parallel enough", true}, {"terminating", false},
+		{"parallel stale active", false}, {"one remaining", true},
 		{"work queue finished", false}, {"completions reached", false}, {"expired", false},
 		{"external", false}, {"failure policy", false}, {"suspended", false},
 		{"index last retry", true}, {"index exhausted", false}, {"index unknown", false},
@@ -1748,6 +1749,11 @@ func TestCacheReaderJobRetryBudget(t *testing.T) {
 				job.Status.Failed = 2
 			case "uncounted failure":
 				job.Status.UncountedTerminatedPods = &batchv1.UncountedTerminatedPods{Failed: []types.UID{"previous"}}
+			case "parallel stale active":
+				job.Spec.Parallelism = ptr(int32(2))
+			case "one remaining":
+				job.Spec.Parallelism, job.Spec.Completions = ptr(int32(2)), ptr(int32(2))
+				job.Status.Succeeded = 1
 			case "parallel shortfall", "parallel enough":
 				job.Spec.Parallelism, job.Status.Active = ptr(int32(2)), 2
 				if tc.ok {

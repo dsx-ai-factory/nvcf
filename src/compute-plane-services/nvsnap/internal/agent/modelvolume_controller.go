@@ -2558,8 +2558,9 @@ func cacheJobCanRetry(job *batchv1.Job, pod *corev1.Pod) bool {
 		}
 	}
 
-	// Several readers can time out together. Reserve a retry for each
-	// active pod and account for terminations still missing from Failed.
+	// Several readers can time out together before Active catches up.
+	// Reserve a retry for each possible concurrent reader and account
+	// for terminations still missing from Failed.
 	failed, succeeded := int64(status.Failed), int64(status.Succeeded)
 	if u := status.UncountedTerminatedPods; u != nil {
 		failed += int64(len(u.Failed))
@@ -2573,15 +2574,16 @@ func cacheJobCanRetry(job *batchv1.Job, pod *corev1.Pod) bool {
 	if spec.BackoffLimit != nil {
 		budget = int64(*spec.BackoffLimit)
 	}
-	if failed+active > budget {
-		return false
-	}
+	reserve := int64(*spec.Parallelism)
 	if spec.Completions == nil {
 		// A work queue stops replacing pods after the first success.
 		if succeeded > 0 {
 			return false
 		}
-	} else if succeeded+active > int64(*spec.Completions) {
+	} else {
+		reserve = min(reserve, int64(*spec.Completions)-succeeded)
+	}
+	if active > reserve || failed+reserve > budget {
 		return false
 	}
 	if spec.CompletionMode == nil || *spec.CompletionMode == batchv1.NonIndexedCompletion {

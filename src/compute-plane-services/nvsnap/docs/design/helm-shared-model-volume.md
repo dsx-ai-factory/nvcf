@@ -366,8 +366,10 @@ not.
    against the primary and replaces only a pod whose containers have
    never started and whose live StatefulSet, ReplicaSet or active Job
    still selects it. A Job can count a deleted Pending pod as a failure.
-   The agent checks the retry budget for all active pods and the
-   affected index before deleting a reader. It leaves Jobs with custom
+   The agent checks the affected index and reserves retries for the
+   configured parallelism up to the number of remaining completions.
+   This accounts for readers that can time out together before the
+   Job reports them as active. It leaves Jobs with custom
    controllers, failure or success policies, or finished indexes for
    manual recovery. If retries are exhausted or the index count is
    unknown, check the Job before replacing the reader. Missing or
