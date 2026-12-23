@@ -1673,10 +1673,12 @@ EXPORT int ibv_modify_qp(struct ibv_qp *qp, struct ibv_qp_attr *a, int mask)
                 if (c->gids[g].port == port && c->gids[g].index == a->ah_attr.grh.sgid_index) e = c->gids[g], at = g;
             omu_unlock_log();
             if (at >= 0 && e.stale && c->real) {
-                if (pick_gid(c, &e)) {
+                int match = pick_gid(c, &e);
+                if (match) {
                     none = 1;
-                    logf_("%s port %d: no GID of the address family and type (%s) index %d had could be selected unambiguously: connection refused",
-                          c->cur, port, gid_type_name(e.type), e.index);
+                    logf_("%s port %d: %s for GID index %d (%s): connection refused",
+                          c->cur, port, match == -EEXIST ? "ambiguous GID" : "no matching address",
+                          e.index, gid_type_name(e.type));
                 } else {
                     omu_lock();
                     struct vgid *x = at < c->n_gids ? &c->gids[at] : NULL;
@@ -2871,7 +2873,8 @@ static int pick_gid(struct vctx *c, struct vgid *g)
         if (score == best) tied = 1;
         if (score > best) best = score, chosen = i, selected = x, tied = 0;
     }
-    if (chosen < 0 || tied) return -1;
+    if (chosen < 0) return -1;
+    if (tied) return -EEXIST;
     g->cur = selected, g->cur_index = chosen, g->stale = 0;
     return 0;
 }
@@ -2890,18 +2893,24 @@ static const char *gid_type_name(int t)
 static int ctx_check(struct vctx *c, int by_pos, char *reply, size_t n)
 {
     if (ports_check(c, by_pos, reply, n)) return -1;
-    for (int k = 0; k < c->n_gids; k++)
-        if (gid_used(c, &c->gids[k]) && pick_gid(c, &c->gids[k])) {
-            struct vgid *g = &c->gids[k];
+    for (int k = 0; k < c->n_gids; k++) {
+        struct vgid *g = &c->gids[k];
+        if (!gid_used(c, g)) continue;
+        int match = pick_gid(c, g);
+        if (match) {
             if (g->type < 0)
                 snprintf(reply, n, "err %s port %d: GID index %d: the provider did not report its type (IB, RoCE v1 or v2) "
                          "when NCCL read it (ibv_query_gid_ex, sysfs gid_attrs/types); cannot match it",
                          c->cur, g->port, g->index);
+            else if (match == -EEXIST)
+                snprintf(reply, n, "err %s port %d: ambiguous GID for index %d (%s)",
+                         c->cur, g->port, g->index, gid_type_name(g->type));
             else
-                snprintf(reply, n, "err %s port %d: no GID of the address family and type (%s) index %d had could be selected unambiguously",
+                snprintf(reply, n, "err %s port %d: no GID of the address family and type (%s) index %d had",
                          c->cur, g->port, gid_type_name(g->type), g->index);
             return -1;
         }
+    }
     return 0;
 }
 

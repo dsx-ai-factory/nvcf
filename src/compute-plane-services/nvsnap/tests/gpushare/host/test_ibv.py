@@ -3703,7 +3703,8 @@ int main(int argc, char **argv)
         printf("restore=%d restore_gid_queries=%d\n", r, fake_gid_queries() - q0);
         printf("opens=%d open_on_closed_number=%d restore_opens=%d\n", rv_opens, rv_open_closed, rv_opens - o0);
         if (r) {
-            printf("restore_error=%s\n", strstr(rep, "did not report") ? "unknown" : strstr(rep, "no GID of") ? "nomatch" : "other");
+            printf("restore_error=%s\n", strstr(rep, "did not report") ? "unknown" : strstr(rep, "ambiguous GID") ? "ambiguous" :
+                   strstr(rep, "no GID of") ? "nomatch" : "other");
             fprintf(stderr, "%s\n", rep);
             return 0;
         }
@@ -5724,6 +5725,7 @@ class Ibv(unittest.TestCase):
     def test_gid_fallback_refuses_ambiguous_addresses(self):
         out = self.probe("roce_multi", FAKE_VLAN="1")
         self.assertNotEqual(out["restore"], "0", out)
+        self.assertEqual(out["restore_error"], "ambiguous", out)
 
     def test_restore_picks_a_gid_of_the_same_roce_type(self):
         out = self.probe("roce_type")
