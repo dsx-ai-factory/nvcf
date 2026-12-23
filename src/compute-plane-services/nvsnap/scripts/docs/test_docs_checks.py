@@ -123,6 +123,10 @@ class ReferenceTest(unittest.TestCase):
         r = ref.ROUTE.search('\trouter.HandleFunc("/v1/x/{id}", a.xHandler).Methods("GET", "POST")')
         self.assertEqual((r.group(2), r.group(3)), ("a.xHandler", '"GET", "POST"'))
 
+    def test_every_go_environment_read_has_one_role(self):
+        roles = [key for names in ref.ENV_ROLES.values() for key in names.split()]
+        self.assertCountEqual(roles, list(ref.collect_env(ref.go_files())))
+
     def test_shipped_agent_environments_are_recognized(self):
         names = set(re.findall(r'"(NVSNAP_[A-Z0-9_]+)"', ref.agent_env_source()))
         manifests = [ref.CHART_DAEMONSET, *(ref.NVSNAP / "deploy/k8s").glob("agent-daemonset*.yaml")]
