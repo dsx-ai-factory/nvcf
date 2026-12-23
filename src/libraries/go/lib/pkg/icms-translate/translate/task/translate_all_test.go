@@ -27,6 +27,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -485,6 +486,9 @@ func TestTranslateKeepsWorkerCredentialsOutOfTaskPodSpecs(t *testing.T) {
 					msg.LaunchSpecification.Telemetries = telemetries
 				}
 				msg.LaunchSpecification.EnvironmentB64 = encodeTaskTextEnv(env)
+				msg.LaunchSpecification.CacheLaunchSpecification = &common.CacheLaunchSpecification{
+					CacheArtifacts: true, CacheHandle: "handle", CacheSize: 1,
+				}
 
 				objs, err := Translate(msg, newTaskTranslateConfig())
 				require.NoError(t, err)
@@ -508,11 +512,19 @@ func TestTranslateKeepsWorkerCredentialsOutOfTaskPodSpecs(t *testing.T) {
 							}
 						}
 					}
-					pod, ok := obj.(*corev1.Pod)
-					if !ok {
+					var spec corev1.PodSpec
+					prefix := ""
+					switch o := obj.(type) {
+					case *corev1.Pod:
+						spec = o.Spec
+					case *batchv1.Job:
+						spec = o.Spec.Template.Spec
+						prefix = "writer/"
+					default:
 						continue
 					}
-					for _, c := range append(append([]corev1.Container{}, pod.Spec.InitContainers...), pod.Spec.Containers...) {
+					for _, c := range append(append([]corev1.Container{}, spec.InitContainers...), spec.Containers...) {
+						c.Name = prefix + c.Name
 						refs[c.Name] = map[string]string{}
 						for _, e := range c.Env {
 							for _, m := range []map[string]string{secretEnv, registryEnv} {
@@ -533,6 +545,12 @@ func TestTranslateKeepsWorkerCredentialsOutOfTaskPodSpecs(t *testing.T) {
 						assert.Equal(t, k, refs[c][k], "%s: %s must reference the worker credentials Secret", c, k)
 					}
 				}
+				writer := "writer/" + common.InitContainerName
+				require.Contains(t, refs, writer, "model cache writer Job not translated")
+				assert.Equal(t, map[string]string{
+					"NVCT_WORKER_TOKEN":          "NVCT_WORKER_TOKEN",
+					common.TracingAccessTokenEnv: common.TracingAccessTokenEnv,
+				}, refs[writer], "the writer reads only the credentials worker-init uses, from the Secret")
 				if telemetry != "" {
 					require.Contains(t, refs, common.ByooOTelCollectorPodNameBase)
 					assert.Equal(t, common.TracingAccessTokenEnv,

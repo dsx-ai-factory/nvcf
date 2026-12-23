@@ -130,6 +130,72 @@ func metaToClientObjs(mobjs []metav1.Object) (cobjs []client.Object) {
 	return cobjs
 }
 
+// writerJobNamePrefix starts the name of the model cache writer Job.
+const writerJobNamePrefix = "writer-job-"
+
+// writerCredentialsSecretName returns the name of the Secret in
+// ModelCacheInitNamespace that holds the credentials of writer Job jobName.
+func writerCredentialsSecretName(jobName string) string {
+	return jobName + "-worker-creds"
+}
+
+// newWriterCredentialsSecret copies the credentials that writer Job job reads
+// from a Secret in objs into a new Secret for ModelCacheInitNamespace, and
+// points the Job at the copy. A pod can only read Secrets in its own namespace,
+// and the writer runs in ModelCacheInitNamespace rather than the workload's
+// namespace. The copy holds only the keys the Job reads. It returns nil when
+// the Job reads no Secret. A Job that reads more than one Secret, or a key that
+// is not in objs, is an error.
+func newWriterCredentialsSecret(job *batchv1.Job, objs []client.Object) (*corev1.Secret, error) {
+	spec := &job.Spec.Template.Spec
+	var refs []*corev1.SecretKeySelector
+	for _, containers := range [][]corev1.Container{spec.InitContainers, spec.Containers} {
+		for i := range containers {
+			for j := range containers[i].Env {
+				if vf := containers[i].Env[j].ValueFrom; vf != nil && vf.SecretKeyRef != nil {
+					refs = append(refs, vf.SecretKeyRef)
+				}
+			}
+		}
+	}
+	if len(refs) == 0 {
+		return nil, nil
+	}
+
+	srcName := refs[0].Name
+	var src *corev1.Secret
+	for _, obj := range objs {
+		if s, ok := obj.(*corev1.Secret); ok && s.Name == srcName {
+			src = s
+		}
+	}
+	if src == nil {
+		return nil, fmt.Errorf("writer job %s reads Secret %s, which is not translated", job.Name, srcName)
+	}
+
+	creds := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: writerCredentialsSecretName(job.Name)},
+		Type:       corev1.SecretTypeOpaque,
+		Data:       map[string][]byte{},
+	}
+	for _, ref := range refs {
+		if ref.Name != srcName {
+			return nil, fmt.Errorf("writer job %s reads Secrets %s and %s, want one", job.Name, srcName, ref.Name)
+		}
+		value, ok := src.StringData[ref.Key]
+		if !ok {
+			data, inData := src.Data[ref.Key]
+			if !inData {
+				return nil, fmt.Errorf("writer job %s reads key %s, which Secret %s does not hold", job.Name, ref.Key, srcName)
+			}
+			value = string(data)
+		}
+		creds.Data[ref.Key] = []byte(value)
+		ref.Name = creds.Name
+	}
+	return creds, nil
+}
+
 func findModelCacheObjects(objs []client.Object) (
 	cacheInitJob *batchv1.Job,
 	cacheInitPVC *corev1.PersistentVolumeClaim,
@@ -143,7 +209,7 @@ func findModelCacheObjects(objs []client.Object) (
 				cacheInitPVC = t
 			}
 		case *batchv1.Job:
-			if strings.HasPrefix(t.Name, "writer-job-") {
+			if strings.HasPrefix(t.Name, writerJobNamePrefix) {
 				cacheInitJob = t
 			}
 		case *corev1.Secret:

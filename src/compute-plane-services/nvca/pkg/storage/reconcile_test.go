@@ -792,7 +792,7 @@ func Test_findAndDecodeCacheArtifacts(t *testing.T) {
 			sr.Name = "sr-foo"
 			sr.Spec = tt.icmsReqSpec
 
-			gotPVC, gotJob, pullSecret, err := r.findAndDecodeCacheArtifacts(sr, "foo")
+			gotPVC, gotJob, pullSecret, writerCreds, err := r.findAndDecodeCacheArtifacts(sr, "foo")
 			if tt.expError != nil {
 				assert.EqualError(t, err, tt.expError.Error())
 			} else {
@@ -800,6 +800,22 @@ func Test_findAndDecodeCacheArtifacts(t *testing.T) {
 				assert.NotNil(t, gotPVC)
 				assert.NotNil(t, gotJob)
 				assert.NotNil(t, pullSecret)
+
+				// The writer reads only the credentials worker-init uses, from a
+				// copy for the cache namespace.
+				require.NotNil(t, writerCreds)
+				assert.Equal(t, "writer-job-abc123handle-worker-creds", writerCreds.Name)
+				assert.Equal(t, map[string][]byte{
+					"NVCF_WORKER_TOKEN":    []byte("tok"),
+					"TRACING_ACCESS_TOKEN": []byte("trace-tok-1"),
+				}, writerCreds.Data)
+				for _, e := range gotJob.Spec.Template.Spec.Containers[0].Env {
+					if e.ValueFrom != nil {
+						assert.Equal(t, writerCreds.Name, e.ValueFrom.SecretKeyRef.Name, e.Name)
+					}
+					assert.NotEqual(t, "tok", e.Value, "%s holds the worker token", e.Name)
+					assert.NotEqual(t, "trace-tok-1", e.Value, "%s holds the tracing token", e.Name)
+				}
 			}
 		})
 	}

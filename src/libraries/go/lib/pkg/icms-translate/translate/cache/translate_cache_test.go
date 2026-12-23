@@ -30,7 +30,7 @@ import (
 )
 
 func TestTranslateReturnsNilWhenCacheArtifactsDisabled(t *testing.T) {
-	objs, err := Translate(&common.CacheLaunchSpecification{}, nil, nil, "task-id")
+	objs, err := Translate(&common.CacheLaunchSpecification{}, nil, nil, common.WorkerEnv{}, "task-id")
 
 	require.NoError(t, err)
 	assert.Nil(t, objs)
@@ -49,6 +49,7 @@ func TestTranslateCreatesPVCAndInitJob(t *testing.T) {
 			common.SidecarRegistryCredentialEnv:      "sidecar-cred",
 		},
 		[]*corev1.Secret{{ObjectMeta: metav1ObjectMeta("pull-secret")}},
+		common.WorkerEnv{},
 		"task-id",
 	)
 
@@ -95,20 +96,53 @@ func metav1ObjectMeta(name string) metav1.ObjectMeta {
 	return metav1.ObjectMeta{Name: name}
 }
 
-func TestIsWriterJobCredentialPermitted(t *testing.T) {
-	writer := &batchv1.Job{ObjectMeta: metav1ObjectMeta("writer-job-handle")}
-	other := &batchv1.Job{ObjectMeta: metav1ObjectMeta("other-job")}
-	pod := &corev1.Pod{ObjectMeta: metav1ObjectMeta("writer-job-handle")}
+func TestTranslateWriterJobReadsCredentialsFromSecret(t *testing.T) {
+	env := map[string]string{
+		common.InitImageEnv:                      "nvcr.io/nvidia/init:latest",
+		"FUNCTION_ID":                            "fn-123",
+		"NVCF_WORKER_TOKEN":                      "nvcf-worker-token-value-0001",
+		"NVCT_WORKER_TOKEN":                      "nvct-worker-token-value-0002",
+		common.TracingAccessTokenEnv:             "tracing-access-token-value-03",
+		common.NKeySeedEnv:                       "nkey-seed-value-000000000004",
+		common.SecretsAssertionTokenEnv:          "assertion-token-value-000005",
+		"FUTURE_DEBUG_TOKEN":                     "future-debug-token-value-006",
+		common.ContainerRegistriesCredentialsEnv: "registry-credential-value-07",
+	}
+	workerEnv := common.NewWorkerEnv("sr-abc", env)
+	objs, err := Translate(&common.CacheLaunchSpecification{CacheArtifacts: true},
+		env, nil, workerEnv, "handle")
+	require.NoError(t, err)
+	require.NoError(t, common.CheckNoWorkerCredentialValues(env, objs),
+		"the writer Job holds no credential value")
 
+	job := objs[1].(*batchv1.Job)
+	byName := map[string]corev1.EnvVar{}
+	for _, e := range job.Spec.Template.Spec.Containers[0].Env {
+		byName[e.Name] = e
+	}
+	secretName := workerEnv.SecretName()
 	for _, k := range []string{"NVCF_WORKER_TOKEN", "NVCT_WORKER_TOKEN", common.TracingAccessTokenEnv} {
-		assert.True(t, IsWriterJobCredentialPermitted(writer, k), k)
-		assert.False(t, IsWriterJobCredentialPermitted(other, k), "only writer Jobs: %s", k)
-		assert.False(t, IsWriterJobCredentialPermitted(pod, k), "only Jobs: %s", k)
+		e, ok := byName[k]
+		require.True(t, ok, "%s is given to the writer", k)
+		assert.Empty(t, e.Value, k)
+		require.NotNil(t, e.ValueFrom, k)
+		require.NotNil(t, e.ValueFrom.SecretKeyRef, k)
+		assert.Equal(t, secretName, e.ValueFrom.SecretKeyRef.Name, k)
+		assert.Equal(t, k, e.ValueFrom.SecretKeyRef.Key, k)
 	}
 	for _, k := range []string{
 		common.NKeySeedEnv, common.SecretsAssertionTokenEnv, "FUTURE_DEBUG_TOKEN",
-		common.ContainerRegistriesCredentialsEnv, common.SidecarRegistryCredentialEnv,
+		common.ContainerRegistriesCredentialsEnv,
 	} {
-		assert.False(t, IsWriterJobCredentialPermitted(writer, k), k)
+		assert.NotContains(t, byName, k, "the writer does not read %s", k)
 	}
+	assert.Equal(t, "fn-123", byName["FUNCTION_ID"].Value, "plain settings keep their values")
+}
+
+func TestTranslateWriterJobFailsWithoutMatchingSecret(t *testing.T) {
+	env := map[string]string{"NVCF_WORKER_TOKEN": "nvcf-worker-token-value-0001"}
+	_, err := Translate(&common.CacheLaunchSpecification{CacheArtifacts: true},
+		env, nil, common.WorkerEnv{}, "handle")
+	require.ErrorContains(t, err, "NVCF_WORKER_TOKEN",
+		"a credential the Secret does not hold fails the translation, never becomes a literal")
 }

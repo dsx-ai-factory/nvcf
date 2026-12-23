@@ -23,6 +23,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/validation"
@@ -311,7 +312,7 @@ func TestCheckNoWorkerCredentialValues(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := CheckNoWorkerCredentialValues(all, []metav1.Object{tt.obj}, nil)
+			err := CheckNoWorkerCredentialValues(all, []metav1.Object{tt.obj})
 			if tt.wantErr == "" {
 				require.NoError(t, err)
 				return
@@ -323,19 +324,18 @@ func TestCheckNoWorkerCredentialValues(t *testing.T) {
 	}
 }
 
-func TestCheckNoWorkerCredentialValuesPermitted(t *testing.T) {
+// TestCheckNoWorkerCredentialValuesNoExemptObject checks that no object may
+// hold a credential value, including a model cache writer Job.
+func TestCheckNoWorkerCredentialValuesNoExemptObject(t *testing.T) {
 	const token = "worker-token-0123456789"
-	all := map[string]string{"NVCF_WORKER_TOKEN": token, NKeySeedEnv: "nkey-seed-0123456789"}
-	p := &corev1.Pod{}
-	p.Name = "writer"
-	p.Spec.Containers = []corev1.Container{{Name: "init", Env: []corev1.EnvVar{
+	j := &batchv1.Job{}
+	j.Name = "writer-job-handle"
+	j.Spec.Template.Spec.Containers = []corev1.Container{{Name: "init", Env: []corev1.EnvVar{
 		{Name: "NVCF_WORKER_TOKEN", Value: token},
 	}}}
-	permitted := func(_ metav1.Object, key string) bool { return key == "NVCF_WORKER_TOKEN" }
-	require.NoError(t, CheckNoWorkerCredentialValues(all, []metav1.Object{p}, permitted))
-
-	p.Spec.Containers[0].Env = append(p.Spec.Containers[0].Env, corev1.EnvVar{Name: NKeySeedEnv, Value: "nkey-seed-0123456789"})
-	require.ErrorContains(t, CheckNoWorkerCredentialValues(all, []metav1.Object{p}, permitted), NKeySeedEnv)
+	require.ErrorContains(t,
+		CheckNoWorkerCredentialValues(map[string]string{"NVCF_WORKER_TOKEN": token}, []metav1.Object{j}),
+		"writer-job-handle")
 }
 
 // TestCheckNoWorkerCredentialValuesShortValues checks that short credentials
@@ -369,7 +369,7 @@ func TestCheckNoWorkerCredentialValuesShortValues(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := CheckNoWorkerCredentialValues(map[string]string{tt.key: tt.value}, podWithEnv(tt.envVal), nil)
+			err := CheckNoWorkerCredentialValues(map[string]string{tt.key: tt.value}, podWithEnv(tt.envVal))
 			if tt.wantErr {
 				require.ErrorContains(t, err, tt.key)
 				return

@@ -267,6 +267,8 @@ const (
 	WorkerUtilsContainer WorkerContainer = "utils"
 	// WorkerRouterContainer is the LLM router client, which replaces utils in LLM functions.
 	WorkerRouterContainer WorkerContainer = "llm-router"
+	// WorkerCacheWriterContainer is worker-init in a model cache writer Job.
+	WorkerCacheWriterContainer WorkerContainer = "cache-writer"
 )
 
 // workerCredentialReaders lists the only containers that may get a credential.
@@ -455,23 +457,23 @@ func (w WorkerEnv) EnvVarFrom(envName, key, value string) (corev1.EnvVar, error)
 }
 
 // workerCacheWriterCredentials are the only credentials a model cache writer
-// Job gets: the ones worker-init reads. The writer Job runs in a shared
-// namespace and cannot reference the workload's worker credentials Secret, so
-// it gets them as literal values.
+// Job gets: the ones worker-init reads. Like every worker container, the
+// writer reads them from the worker credentials Secret.
 var workerCacheWriterCredentials = map[string]bool{
 	"NVCF_WORKER_TOKEN":   true,
 	"NVCT_WORKER_TOKEN":   true,
 	TracingAccessTokenEnv: true,
 }
 
-// IsWorkerCacheWriterCredential reports whether credential key may be given to
-// a model cache writer Job as a literal value.
+// IsWorkerCacheWriterCredential reports whether a model cache writer Job gets
+// credential key.
 func IsWorkerCacheWriterCredential(key string) bool {
 	return workerCacheWriterCredentials[key]
 }
 
-// WorkerCacheWriterEnv returns the literal environment of a model cache writer
-// Job: every setting except credentials, plus the credentials the writer reads.
+// WorkerCacheWriterEnv returns the environment of a model cache writer Job,
+// for WorkerEnv.EnvVars: every setting except credentials, plus the
+// credentials the writer reads.
 // Registry credentials and every other credential, including ones added to
 // the worker environment later, are dropped.
 func WorkerCacheWriterEnv(envSet map[string]string) map[string]string {
@@ -509,14 +511,9 @@ const minEmbeddedCredentialLength = 16
 // matched by IsWorkerSecretEnv are checked. A value of at least
 // minEmbeddedCredentialLength characters is also found inside a longer string;
 // a shorter one only as a whole value. Empty values and known placeholders are
-// not checked, and neither are Secrets. permitted reports the credentials that
-// an object may hold as literal values; it may be nil. Errors name the object,
-// the field and the credential, never the value.
-func CheckNoWorkerCredentialValues(
-	allEnvSet map[string]string,
-	objs []metav1.Object,
-	permitted func(obj metav1.Object, key string) bool,
-) error {
+// not checked, and neither are Secrets. Errors name the object, the field and
+// the credential, never the value.
+func CheckNoWorkerCredentialValues(allEnvSet map[string]string, objs []metav1.Object) error {
 	keys := make([]string, 0, len(allEnvSet))
 	for k, v := range allEnvSet {
 		if v == "" || workerCredentialPlaceholders[k][v] {
@@ -535,9 +532,6 @@ func CheckNoWorkerCredentialValues(
 		for _, k := range keys {
 			v := allEnvSet[k]
 			if text != v && (len(v) < minEmbeddedCredentialLength || !strings.Contains(text, v)) {
-				continue
-			}
-			if permitted != nil && permitted(obj, k) {
 				continue
 			}
 			return fmt.Errorf("%T %s: %s holds the value of worker credential %s", obj, obj.GetName(), where, k)

@@ -304,6 +304,18 @@ func (r *Reconciler) cleanupInitModelCache(ctx context.Context, st *nvcav1new.St
 		log.Error(err, "Lease deletion failed, manual cleanup needed")
 		errs = append(errs, err)
 	}
+	// The writer's credentials Secret is deleted by name, so it goes even when
+	// the Job is already gone.
+	credsJobs := map[string]bool{writerJobNamePrefix + st.Spec.ModelCache.CacheHandle: true}
+	for _, job := range jobList.Items {
+		credsJobs[job.Name] = true
+	}
+	for jobName := range credsJobs {
+		if err := r.deleteWriterCredentials(ctx, jobName); err != nil {
+			log.Error(err, "Writer credentials secret deletion failed, manual cleanup needed")
+			errs = append(errs, err)
+		}
+	}
 	for _, job := range jobList.Items {
 		for _, pullSecretName := range job.Spec.Template.Spec.ImagePullSecrets {
 			secret := &corev1.Secret{}

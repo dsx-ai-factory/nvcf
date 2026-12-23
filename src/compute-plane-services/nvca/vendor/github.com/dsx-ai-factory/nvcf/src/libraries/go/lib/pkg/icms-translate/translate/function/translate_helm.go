@@ -205,7 +205,7 @@ func translateHelmChart(t CreationQueueMessage, tcfg TranslateConfig) (objs []me
 	}
 
 	if cls := t.LaunchSpecification.CacheLaunchSpecification; cls != nil {
-		cacheObjs, err := cache.Translate(cls, allEnvSet, workerImagePullSecrets, t.Details.FunctionVersionID)
+		cacheObjs, err := cache.Translate(cls, allEnvSet, workerImagePullSecrets, workerEnv, t.Details.FunctionVersionID)
 		if err != nil {
 			return nil, fmt.Errorf("translate cache objects: %w", err)
 		}

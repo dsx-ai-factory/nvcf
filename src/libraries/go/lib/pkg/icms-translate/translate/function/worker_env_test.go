@@ -128,10 +128,12 @@ func TestTranslateKeepsWorkerCredentialsOutOfPodSpecs(t *testing.T) {
 		noInitContainer bool
 		// Only the bare-pod translators run the BYOO collector.
 		noTelemetry bool
+		// The container sidecar Deployment translator has no model cache writer.
+		noCacheWriter bool
 	}{
 		{name: "container", msg: newContainerFunctionMessage},
 		{name: "helm", msg: newHelmFunctionMessage},
-		{name: "container with sidecar deployment", msg: newContainerFunctionMessage, sidecarDeployment: true, noTelemetry: true},
+		{name: "container with sidecar deployment", msg: newContainerFunctionMessage, sidecarDeployment: true, noTelemetry: true, noCacheWriter: true},
 		{name: "helm with sidecar deployment", msg: newHelmFunctionMessage, sidecarDeployment: true, noInitContainer: true, noTelemetry: true},
 		{name: "container LLM", msg: newContainerFunctionMessage, llm: true},
 		{name: "helm LLM", msg: newHelmFunctionMessage, llm: true},
@@ -162,6 +164,9 @@ func TestTranslateKeepsWorkerCredentialsOutOfPodSpecs(t *testing.T) {
 					withTelemetry(&msg, env, telemetry)
 				}
 				msg.LaunchSpecification.EnvironmentB64 = encodeTextEnv(env)
+				msg.LaunchSpecification.CacheLaunchSpecification = &common.CacheLaunchSpecification{
+					CacheArtifacts: true, CacheHandle: "handle", CacheSize: 1,
+				}
 
 				tcfg := TranslateConfig{
 					TranslateConfig:     newFunctionTranslateConfig(nil),
@@ -206,6 +211,10 @@ func TestTranslateKeepsWorkerCredentialsOutOfPodSpecs(t *testing.T) {
 					collector := findContainerInSpecs(t, specs, common.ByooOTelCollectorPodNameBase, false)
 					assertEnvRefsWorkerSecretKey(t, collector.Env, "OTEL_TRACING_ACCESS_TOKEN",
 						secret.Name, common.TracingAccessTokenEnv)
+				}
+
+				if !p.noCacheWriter {
+					assertCacheWriterReadsWorkerSecret(t, objs, secret.Name)
 				}
 			})
 		}
@@ -252,43 +261,29 @@ func TestTranslateWithoutCredentialsCreatesNoSecret(t *testing.T) {
 // permitted exception: the model cache writer Job runs in a shared namespace,
 // so it keeps the worker and tracing tokens as literal values. It gets no other
 // credential: not registry credentials, NKEY_SEED, or one added later.
-func TestTranslateCacheWriterKeepsOnlyPermittedCredentials(t *testing.T) {
-	msg := newContainerFunctionMessage()
-	env, err := common.DecodeEnvironmentB64(msg.LaunchSpecification.EnvironmentB64, common.EnvDecoderText)
-	require.NoError(t, err)
-	msg.LaunchSpecification.EnvironmentB64 = encodeTextEnv(withWorkerCredentials(env))
-	msg.LaunchSpecification.CacheLaunchSpecification = &common.CacheLaunchSpecification{
-		CacheArtifacts: true, CacheHandle: "handle", CacheSize: 1,
-	}
-
-	objs, err := Translate(msg, TranslateConfig{TranslateConfig: newFunctionTranslateConfig(nil)})
-	require.NoError(t, err)
-
+// assertCacheWriterReadsWorkerSecret checks that the model cache writer Job
+// reads the credentials worker-init uses from the worker credentials Secret and
+// gets no other credential.
+func assertCacheWriterReadsWorkerSecret(t *testing.T, objs []metav1.Object, secretName string) {
+	t.Helper()
 	var job *batchv1.Job
 	for _, obj := range objs {
-		if j, ok := obj.(*batchv1.Job); ok {
+		if j, ok := obj.(*batchv1.Job); ok && j.Name == "writer-job-handle" {
 			job = j
 		}
 	}
-	require.NotNil(t, job, "cache writer Job")
-	jobEnv := envSliceToMap(job.Spec.Template.Spec.Containers[0].Env)
-	assert.Equal(t, testWorkerSecretEnv["NVCF_WORKER_TOKEN"], jobEnv["NVCF_WORKER_TOKEN"])
-	assert.Equal(t, testWorkerSecretEnv[common.TracingAccessTokenEnv], jobEnv[common.TracingAccessTokenEnv])
+	require.NotNil(t, job, "model cache writer Job not translated")
+	require.Len(t, job.Spec.Template.Spec.Containers, 1)
+	writer := job.Spec.Template.Spec.Containers[0]
+	for _, k := range []string{"NVCF_WORKER_TOKEN", common.TracingAccessTokenEnv} {
+		assertEnvRefsWorkerSecret(t, writer.Env, k, secretName)
+	}
+	for _, k := range []string{common.NKeySeedEnv, common.SecretsAssertionTokenEnv, "FUTURE_DEBUG_TOKEN"} {
+		assertNoEnv(t, writer, k)
+	}
 	for k := range testWorkerRegistryEnv {
-		assert.NotContains(t, jobEnv, k)
+		assertNoEnv(t, writer, k)
 	}
-	assert.NotContains(t, jobEnv, common.NKeySeedEnv)
-	assert.NotContains(t, jobEnv, common.SecretsAssertionTokenEnv)
-	assert.NotContains(t, jobEnv, "FUTURE_DEBUG_TOKEN", "credentials the writer does not read never reach it")
-
-	// Everything outside the cache writer Job is still free of credentials.
-	var others []metav1.Object
-	for _, obj := range objs {
-		if obj != metav1.Object(job) {
-			others = append(others, obj)
-		}
-	}
-	assertNoCredentialValues(t, others)
 }
 
 // assertNoCredentialValues independently checks that no credential value from
