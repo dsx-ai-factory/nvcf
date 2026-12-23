@@ -196,7 +196,13 @@ struct u32map { struct u32tab *t; };
 /* stale: cur and cur_index are from before the last release; the restore
  * refreshes only the entries a queue pair uses, a connection made after it
  * the one it names (ibv_modify_qp). */
-struct vgid { uint8_t port; int index; union ibv_gid old, cur; int cur_index; int type; int stale; };
+struct vgid {
+    uint8_t port;
+    int index;
+    union ibv_gid old, cur;
+    int cur_index, type, stale;
+    char netdev[IBV_SYSFS_NAME_MAX]; /* the captured interface, empty if unknown */
+};
 struct vport { uint8_t port; uint16_t old_lid, cur_lid; int queried; uint8_t link_layer; /* when NCCL first read it */ };
 struct vctx {
     struct ibv_context v;
@@ -1035,6 +1041,21 @@ static int gid_type(struct vctx *c, uint8_t port, int index)
     return -1;
 }
 
+/* An interface name can disambiguate the same RoCE type on two VLANs.
+ * The index (or ifindex) alone does not identify the old interface. */
+static void gid_netdev(struct vctx *c, uint8_t port, int index, char *name)
+{
+    char path[512];
+    name[0] = 0;
+    int n = snprintf(path, sizeof(path), "%s/%s/ports/%u/gid_attrs/ndevs/%d", NVSNAP_IBV_SYSFS, c->cur, port, index);
+    if (n < 0 || (size_t)n >= sizeof(path)) return;
+    FILE *f = fopen(path, "re");
+    if (!f) return;
+    if (fgets(name, IBV_SYSFS_NAME_MAX, f) && strchr(name, '\n')) name[strcspn(name, "\n")] = 0;
+    else name[0] = 0;
+    fclose(f);
+}
+
 /* The process's RDMA devices (at most NVSNAP_IBV_MAX_DEVS) in PCI address
  * order, or by name when sysfs gives none of them an address. A pod given some of a node's
  * NICs can get another subset when it is replaced (rdma_vf_rail2 and 3 in
@@ -1214,6 +1235,7 @@ static int gid_read(struct vctx *c, uint8_t port, int index, union ibv_gid *gid)
      * queue pair's RoCE version differs from its peer's. */
     struct vgid g = { .port = port, .index = index, .old = *gid, .cur = *gid, .cur_index = index,
                       .type = gid_type(c, port, index) };
+    if (g.type >= 0 && g.type != IBV_GID_TYPE_IB) gid_netdev(c, port, index, g.netdev);
     omu_lock();
     for (int i = 0; i < c->n_gids; i++)  /* another thread recorded it meanwhile */
         if (c->gids[i].port == port && c->gids[i].index == index) { *gid = c->gids[i].old; omu_unlock_log(); return 0; }
@@ -1605,7 +1627,7 @@ EXPORT int ibv_modify_qp(struct ibv_qp *qp, struct ibv_qp_attr *a, int mask)
             if (at >= 0 && e.stale && c->real) {
                 if (pick_gid(c, &e)) {
                     none = 1;
-                    logf_("%s port %d: no GID of the address family and type (%s) index %d had: connection refused",
+                    logf_("%s port %d: no GID of the address family and type (%s) index %d had could be selected unambiguously: connection refused",
                           c->cur, port, gid_type_name(e.type), e.index);
                 } else {
                     omu_lock();
@@ -2751,7 +2773,7 @@ static int gid_kind(const union ibv_gid *g)
 {
     static const uint8_t v4[12] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff };
     if (!memcmp(g->raw, v4, 12)) return 1;
-    if (g->raw[0] == 0xfe && g->raw[1] == 0x80) return 2;
+    if (g->raw[0] == 0xfe && (g->raw[1] & 0xc0) == 0x80) return 2;
     return 3;
 }
 
@@ -2768,12 +2790,28 @@ static int pick_gid(struct vctx *c, struct vgid *g)
         g->cur = x, g->cur_index = g->index, g->stale = 0;
         return 0;
     }
-    for (int i = 0; i < 256; i++)
-        if (gid_like(c, g, i, &x)) {
-            g->cur = x, g->cur_index = i, g->stale = 0;
-            return 0;
+    /* The old index changed. Prefer the original address, then the
+     * same network interface. A tie can send writes onto the wrong
+     * VLAN, so never choose by enumeration order. */
+    struct ibv_port_attr pa = { 0 };
+    if (g->type < 0 || R.query_port(c->real, g->port, (struct _compat_ibv_port_attr *)&pa) ||
+        pa.gid_tbl_len <= 0 || pa.gid_tbl_len > 256) return -1;
+    int best = -1, chosen = -1, tied = 0;
+    union ibv_gid selected = { 0 };
+    for (int i = 0; i < pa.gid_tbl_len; i++) {
+        if (i == g->index || !gid_like(c, g, i, &x)) continue;
+        int score = !memcmp(x.raw, g->old.raw, 16) ? 2 : 0;
+        if (g->netdev[0]) {
+            char name[IBV_SYSFS_NAME_MAX];
+            gid_netdev(c, g->port, i, name);
+            if (!strcmp(name, g->netdev)) score++;
         }
-    return -1;
+        if (score == best) tied = 1;
+        if (score > best) best = score, chosen = i, selected = x, tied = 0;
+    }
+    if (chosen < 0 || tied) return -1;
+    g->cur = selected, g->cur_index = chosen, g->stale = 0;
+    return 0;
 }
 
 static const char *gid_type_name(int t)
@@ -2798,7 +2836,7 @@ static int ctx_check(struct vctx *c, int by_pos, char *reply, size_t n)
                          "when NCCL read it (ibv_query_gid_ex, sysfs gid_attrs/types); cannot match it",
                          c->cur, g->port, g->index);
             else
-                snprintf(reply, n, "err %s port %d: no GID of the address family and type (%s) index %d had",
+                snprintf(reply, n, "err %s port %d: no GID of the address family and type (%s) index %d had could be selected unambiguously",
                          c->cur, g->port, gid_type_name(g->type), g->index);
             return -1;
         }

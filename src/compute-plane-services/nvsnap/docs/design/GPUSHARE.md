@@ -1002,10 +1002,13 @@ reads the GID: IB on an InfiniBand port, otherwise from `ibv_query_gid_ex`,
 or, with a libibverbs older than rdma-core 32 or when that query fails,
 from `/sys/class/infiniband/<dev>/ports/<port>/gid_attrs/types/<index>`,
 where NCCL reads it. For each GID a queue pair uses (only those), `load`
-uses the entry at the index NCCL used if it still matches, otherwise the
-first matching index on the port, and refuses the restore when none matches
-or the type could not be told (a RoCE version that differs from the peer's
-would not connect). Other users of verbs in the process are not covered
+uses the entry at the index NCCL used if it still matches. Otherwise
+`pick_gid` in `docker/agent/gpushare/nvsnap_ibv.c` prefers the same address,
+then the interface recorded in `gid_attrs/ndevs`. The address family
+distinguishes link-local IPv6 (`fe80::/10`). An unknown type, no match or
+a tie refuses the restore. The library cannot infer a route from interface
+names alone. Multiple addresses on one interface may require an explicit
+network configuration. Other users of verbs in the process are not covered
 by this library: UCX (NIXL's) is released by gpushare itself (see
 "UCX"), and any other user's devices (an NCCL net plugin such as
 Spectrum-X's) still fail the dump, which rolls the workload back, unless

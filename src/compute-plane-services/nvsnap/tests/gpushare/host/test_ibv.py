@@ -499,6 +499,7 @@ static void gid_at(struct ibv_context *c, int p, int i, union ibv_gid *g)
     if (!gkind[i]) { g->raw[0] = 0xfe; g->raw[1] = 0x80; g->raw[12] = (uint8_t)epoch; g->raw[14] = di(c); g->raw[15] = i; }
     else gid_of(epoch, di(c), g);
     if (p == 2) g->raw[13] = 2;
+    if (i == 4 && getenv("FAKE_VLAN")) g->raw[13] = 7;
 }
 static int gid_block, gid_in;
 void fake_gid_block(int on) { __atomic_store_n(&gid_block, on, __ATOMIC_SEQ_CST); }  /* GID queries stay in the provider */
@@ -3596,6 +3597,15 @@ int main(int argc, char **argv)
         printf("fence=%d\n", fence_rc);
         return 0;
     }
+    if (!strcmp(c, "linklocal")) {
+        union ibv_gid x = { .raw = { 0xfe } };
+        for (int i = 0; i < 256; i++) {
+            x.raw[1] = i;
+            if ((gid_kind(&x) == 2) != (i >= 0x80 && i <= 0xbf))
+                return printf("mismatch=%d\n", i), 0;
+        }
+        return printf("mismatch=-1\n"), 0;
+    }
     if (!strncmp(c, "roce_", 5)) {
         /* NCCL connected through index 3, IPv4 RoCE v2. On the node of the
          * restore, index 3 holds the same IPv4 address as RoCE v1, and
@@ -3616,6 +3626,10 @@ int main(int argc, char **argv)
         fake_gid_ex_fail(0);  /* the new node's provider reports types */
         if (strcmp(c, "roce_ib")) fake_gid(3, 1 + IBV_GID_TYPE_ROCE_V1);
         if (!strcmp(c, "roce_type")) fake_gid(4, 1 + IBV_GID_TYPE_ROCE_V2);
+        if (!strcmp(c, "roce_multi")) {
+            fake_gid(4, 1 + IBV_GID_TYPE_ROCE_V2);
+            fake_gid(5, 1 + IBV_GID_TYPE_ROCE_V2);
+        }
         if (nvsnap_ibv_suspend(rep, sizeof(rep))) return printf("suspend: %s\n", rep), 1;
         fake_move();
         int q0 = fake_gid_queries(), o0 = rv_opens;
@@ -5540,6 +5554,24 @@ class Ibv(unittest.TestCase):
         self.assertNotEqual(self.probe("sge5drain")["fence"], "0",
                             "a receive cut short while the fence waited for its call was checkpointed")
 
+    def test_link_local_gid_covers_the_full_prefix(self):
+        self.assertEqual(self.probe("linklocal")["mismatch"], "-1")
+
+    def test_gid_fallback_uses_the_captured_interface(self):
+        root = self.sysfs()
+        base = os.path.join(root, "fake0/ports/1/gid_attrs/ndevs")
+        os.makedirs(base)
+        for index, nic in ((3, "net0"), (4, "net0.7"), (5, "net0")):
+            with open(os.path.join(base, str(index)), "w") as f:
+                print(nic, file=f)
+        out = self.probe("roce_multi", FAKE_SYSFS=root, FAKE_VLAN="1")
+        self.assertEqual((out["restore"], out["sgid_a"], out["sgid_b"], out["completed"]),
+                         ("0", "5", "5", "1"), out)
+
+    def test_gid_fallback_refuses_ambiguous_addresses(self):
+        out = self.probe("roce_multi", FAKE_VLAN="1")
+        self.assertNotEqual(out["restore"], "0", out)
+
     def test_restore_picks_a_gid_of_the_same_roce_type(self):
         out = self.probe("roce_type")
         self.assertEqual(out["restore"], "0", out)
@@ -5549,10 +5581,11 @@ class Ibv(unittest.TestCase):
 
     def test_restore_reads_only_the_gids_queue_pairs_use(self):
         # NCCL read 24 entries; one is in use. The others are not searched
-        # for on the new port (up to 256 reads each).
+        # for on the new port. Scan the 32-entry table once, including
+        # the type query for the two IPv4 entries, to exclude ambiguity.
         out = self.probe("roce_type")
         self.assertEqual(out["restore"], "0", out)
-        self.assertLess(int(out["restore_gid_queries"]), 16, out)
+        self.assertLess(int(out["restore_gid_queries"]), 40, out)
 
     def test_restore_without_a_gid_of_the_same_roce_type_is_refused(self):
         out = self.probe("roce_none")
