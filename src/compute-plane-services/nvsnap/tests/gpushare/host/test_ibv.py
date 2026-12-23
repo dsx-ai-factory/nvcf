@@ -243,7 +243,7 @@ static uint32_t last_qpn, last_rkey;
 void fake_on_release(void (*f)(void)) { on_release = f; }
 uint32_t fake_last_qpn(void) { return last_qpn; }
 uint32_t fake_last_rkey(void) { return last_rkey; }
-static void released(void) { void (*f)(void) = on_release; on_release = NULL; if (f) f(); }
+static void released(void) { void (*f)(void) = __atomic_exchange_n(&on_release, NULL, __ATOMIC_SEQ_CST); if (f) f(); }
 static int create_fail = -1;  /* the create (queue pair or registration) after this many fails, ENOMEM */
 void fake_create_fail(int after) { create_fail = after; }
 static int create_fails(void) { if (create_fail < 0 || create_fail--) return 0; errno = ENOMEM; return 1; }
@@ -626,6 +626,15 @@ int ibv_destroy_qp(struct ibv_qp *q)
     if (__atomic_load_n(&f->unacked, __ATOMIC_SEQ_CST)) return EBUSY;
     if (fail_destroy && destroy_skip) destroy_skip--;
     else if (fail_destroy && fail_destroy--) return EIO;
+    if (getenv("FAKE_QP_CHURN")) {
+        /* The ordinary probes inspect old QPs after destroy. In the
+         * lifetime probe the fake itself must retain no allocation. */
+        for (int i = 0; i < n_qps; i++) if (qps[i] == f) {
+            qps[i] = qps[--n_qps];
+            free(f);
+            return 0;
+        }
+    }
     f->live = 0;
     return 0;
 }
@@ -1192,6 +1201,10 @@ static void up(int qps)
     if (qps == 2) return;  /* the domain, registration and queue, no connected pair */
     struct ibv_qp_init_attr ia = { .send_cq = cq, .recv_cq = cq, .qp_type = IBV_QPT_RC,
                                    .cap = { .max_send_wr = 16, .max_recv_wr = 16, .max_send_sge = 1, .max_recv_sge = 8 } };
+    if (getenv("REUSE_BEFORE_RESTORE")) {
+        struct ibv_qp *old = ibv_create_qp(pd, &ia);
+        if (!old || ibv_destroy_qp(old)) abort();
+    }
     qa = ibv_create_qp(pd, &ia), qb = ibv_create_qp(pd, &ia);
     union ibv_gid gid;
     ibv_query_gid(ctx, 1, 3, &gid);
@@ -1389,6 +1402,29 @@ static void *event_t(void *a)
     usleep(300000);
     ibv_ack_async_event(&ev);
     return NULL;
+}
+/* Pause between the completion lookup and the last shadow read, at
+ * the same counted-call boundary as w_poll_cq. */
+static pthread_barrier_t slot_barrier;
+static void *slot_reader(void *arg)
+{
+    (void)arg;
+    enter();
+    struct vqp *q = qp_by_real_num((struct vctx *)ctx, 201);
+    pthread_barrier_wait(&slot_barrier);
+    pthread_barrier_wait(&slot_barrier);
+    int ok = q && q->v.qp_num == 201;
+    leave();
+    return (void *)(intptr_t)ok;
+}
+static void *slot_destroy(void *arg)
+{
+    enter();
+    pthread_barrier_wait(&slot_barrier);
+    int r = ibv_destroy_qp(arg);
+    pthread_barrier_wait(&slot_barrier);
+    leave();
+    return (void *)(intptr_t)r;
 }
 static int sent;
 static void *send_t(void *a)
@@ -3681,6 +3717,79 @@ int main(int argc, char **argv)
                fake_qp_sgid(((struct vqp *)qb)->real), ok);
         return 0;
     }
+    if (!strcmp(c, "slotcycles")) {
+        up(2);
+        struct ibv_qp_init_attr ia = { .send_cq = cq, .recv_cq = cq, .qp_type = IBV_QPT_RC };
+        size_t before = mallinfo2().uordblks + mallinfo2().hblkhd;
+        int first = -1, reused = 0, last = -1, done = 0, stale = 0;
+        for (int i = 0; i < 65537; i++) {
+            fake_next_qpn(i ? 202 : 201);
+            struct vqp *q = (struct vqp *)ibv_create_qp(pd, &ia);
+            if (!q || q->slot < 0) break;
+            last = q->slot;
+            if (!i) first = last;
+            if (i == 1) reused = first == last;
+            if (qp_by_real_num((struct vctx *)ctx, q->real->qp_num) != q ||
+                (i && qp_by_real_num((struct vctx *)ctx, 201))) stale++;
+            if (ibv_destroy_qp(&q->v)) return 1;
+            done++;
+        }
+        size_t after = mallinfo2().uordblks + mallinfo2().hblkhd;
+        printf("done=%d reused=%d stale=%d wrapped=%d slots=%d growth=%ld\n", done, reused, stale,
+               first == last, n_qslots, (long)after - (long)before);
+        return 0;
+    }
+    if (!strcmp(c, "slotreader")) {
+        up(2);
+        struct ibv_qp_init_attr ia = { .send_cq = cq, .recv_cq = cq, .qp_type = IBV_QPT_RC };
+        fake_next_qpn(201);
+        qa = ibv_create_qp(pd, &ia);
+        int old = ((struct vqp *)qa)->slot;
+        pthread_t t;
+        pthread_barrier_init(&slot_barrier, NULL, 2);
+        pthread_create(&t, NULL, slot_reader, NULL);
+        pthread_barrier_wait(&slot_barrier);
+        if (ibv_destroy_qp(qa)) return 1;
+        fake_next_qpn(202);
+        qb = ibv_create_qp(pd, &ia);
+        int delayed = ((struct vqp *)qb)->slot != old && !qp_by_real_num((struct vctx *)ctx, 201);
+        pthread_barrier_wait(&slot_barrier);
+        void *ok = NULL;
+        pthread_join(t, &ok);
+        fake_next_qpn(203);
+        struct vqp *q = (struct vqp *)ibv_create_qp(pd, &ia);
+        int rebound = q->slot == old && !qp_by_real_num((struct vctx *)ctx, 201) &&
+                      qp_by_real_num((struct vctx *)ctx, 203) == q;
+        printf("delayed=%d intact=%d rebound=%d\n", delayed, ok != NULL, rebound);
+        return 0;
+    }
+    if (!strcmp(c, "slotdestroy")) {
+        up(1);
+        uint32_t a = qa->qp_num, b = qb->qp_num;
+        pthread_t ta, tb;
+        pthread_barrier_init(&slot_barrier, NULL, 2);
+        pthread_create(&ta, NULL, slot_destroy, qa);
+        pthread_create(&tb, NULL, slot_destroy, qb);
+        void *ra, *rb;
+        pthread_join(ta, &ra);
+        pthread_join(tb, &rb);
+        if (ra || rb) return 1;
+        struct ibv_qp_init_attr ia = { .send_cq = cq, .recv_cq = cq, .qp_type = IBV_QPT_RC };
+        struct vqp *x = (struct vqp *)ibv_create_qp(pd, &ia);
+        struct vqp *y = (struct vqp *)ibv_create_qp(pd, &ia);
+        struct vctx *v = (struct vctx *)ctx;
+        int live = qp_by_real_num(v, x->real->qp_num) == x && qp_by_real_num(v, y->real->qp_num) == y;
+        printf("reused=%d stale=%d live=%d\n", n_qslots == 2 && x->slot != y->slot,
+               qp_by_real_num(v, a) || qp_by_real_num(v, b), live);
+        return 0;
+    }
+    if (!strcmp(c, "slotrestore")) {
+        up(1);
+        struct vqp *q = (struct vqp *)qa;
+        if (cycle()) return 1;
+        printf("slot=%d current=%d\n", q->slot, qp_by_real_num((struct vctx *)ctx, q->real->qp_num) == q);
+        return 0;
+    }
     if (!strcmp(c, "noslot")) {
         up(0);
         pd = ibv_alloc_pd(ctx);
@@ -5671,6 +5780,24 @@ class Ibv(unittest.TestCase):
         out = self.probe("roce_type", NVSNAP_IBV_REAL_LIB=self.fake_old)
         self.assertNotEqual(out["restore"], "0", out)
         self.assertEqual(out["restore_error"], "unknown", out)
+
+    def test_slot_reuse_never_wraps_or_retains_every_shadow(self):
+        out = self.probe("slotcycles", FAKE_QP_CHURN="1")
+        self.assertEqual(tuple(out[k] for k in ("done", "reused", "stale", "wrapped", "slots")),
+                         ("65537", "1", "0", "0", "2"), out)
+        self.assertLess(int(out["growth"]), 1024 * 1024, out)
+
+    def test_slot_reuse_waits_for_an_inflight_poll(self):
+        out = self.probe("slotreader")
+        self.assertEqual(tuple(out[k] for k in ("delayed", "intact", "rebound")), ("1", "1", "1"), out)
+
+    def test_slot_reuse_after_two_concurrent_destroys(self):
+        out = self.probe("slotdestroy")
+        self.assertEqual(tuple(out[k] for k in ("reused", "stale", "live")), ("1", "0", "1"), out)
+
+    def test_slot_reuse_rebinds_the_current_generation_on_restore(self):
+        out = self.probe("slotrestore", REUSE_BEFORE_RESTORE="1")
+        self.assertEqual((out["slot"], out["current"]), ("0", "1"), out)
 
     def test_untracked_queue_pair_refuses_the_checkpoint(self):
         out = self.probe("noslot")

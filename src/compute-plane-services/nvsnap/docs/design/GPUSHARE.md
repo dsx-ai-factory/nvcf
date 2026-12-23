@@ -842,6 +842,21 @@ library (`docker/agent/gpushare/nvsnap_ibv.c`), and:
     otherwise the `remap` refuses. One whose exchange cannot be opened
     refuses too, and keeps the last peer table. A `remap` that takes a peer
     table refuses an exchange with rows for a GID that has no port row.
+  - **Lifetime of a completion lookup.** In `docker/agent/gpushare/nvsnap_ibv.c`,
+    a poll counts in `inflight` from before `qp_by_real_num` through its
+    last access to the receive records. The fence drains callers and
+    serializes with object changes under `omu`. A successful provider
+    destroy, which also requires outstanding asynchronous events to be
+    acknowledged, clears the slot before retiring its shadow. A refused
+    destroy changes neither. The receive buffer is freed under the
+    same lock as completion processing. The library reclaims published
+    shadows under `omu` only when the current call is the sole counted
+    caller. Untracked QPs have no slot and no poll can observe them.
+    A later poll cannot find the retired pointer. It may still read an
+    old queue pair number mapping, so each slot carries a generation.
+    The lookup verifies both slot and generation. A slot at its last
+    generation is retired permanently. Continuous activity can delay
+    reclamation. Exhausting every slot still refuses capture.
   - **New numbers never collide with translated ones.** A queue pair or
     registration made after a restore keeps its real queue pair number or
     rkey as the one NCCL and its peers see. Peers translate the numbers

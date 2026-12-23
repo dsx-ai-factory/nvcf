@@ -231,7 +231,7 @@ struct vctx {
     /* Keys and queue pair numbers are unique on one device only. */
     struct u32map lkeys;    /* NCCL's lkey -> real lkey */
     struct u32map qpn_v;    /* real qpn -> NCCL's qpn */
-    struct u32map qpn_slot; /* real qpn -> slot in qslots, which never move (read without a lock) */
+    struct u32map qpn_slot; /* real qpn -> generation and slot (read without a lock) */
 };
 struct vpd { struct ibv_pd v; struct vctx *c; struct ibv_pd *real; };
 enum { MR_PLAIN, MR_IOVA2, MR_DMABUF };
@@ -261,6 +261,8 @@ struct vqp {
     int no_addr;     /* its port (at INIT), or at RTR its GID or LID, could not be read: not restorable */
     int path_moved;  /* an alternate path, or a port set after INIT: its port is not tracked (never cleared) */
     int slot;
+    uint32_t slot_token;  /* immutable while published, including across restore */
+    struct vqp *retired_next;
     int fresh;  /* re-created by a restore: 1 needs RTR and RTS, 2 RTS */
     /* The peer the provider installed at RTR. known lasts until this real
      * QP is replaced. set refers only to the current reconnect attempt. */
@@ -636,19 +638,56 @@ struct rport {
 };
 static struct rport *rports; static int n_rports;
 #define QCHUNK 1024
-static struct vqp **qslots[64]; static int n_qslots;
+#define QSLOTS (64 * QCHUNK)
+_Static_assert(QSLOTS == 1u << 16, "queue pair token has a 16-bit slot");
+static struct vqp **qslots[QSLOTS / QCHUNK]; static int n_qslots;
+static uint16_t generations[QSLOTS], free_qslots[QSLOTS]; static int n_free_qslots;
+static struct vqp *retired_qps;
 
-static int qslot_add(struct vqp *q)
+static void free_qp_shadow(struct vqp *q)
 {
-    if (n_qslots >= 64 * QCHUNK) return -1;
-    if (!qslots[n_qslots / QCHUNK] && !(qslots[n_qslots / QCHUNK] = calloc(QCHUNK, sizeof(struct vqp *)))) {
-        lost("queue pair slots");  /* as with no slot left: its receives are not tracked */
-        return -1;
-    }
-    qslots[n_qslots / QCHUNK][n_qslots % QCHUNK] = q;
-    return n_qslots++;
+    pthread_mutex_destroy(&q->rmu);
+    pthread_mutex_destroy(&q->v.mutex);
+    pthread_cond_destroy(&q->v.cond);
+    free(q);
 }
 
+/* Under omu, in a counted call. Clear a slot before testing inflight.
+ * enter, the slot load and clear, and the count use the same sequential
+ * ordering: an earlier poll has left or still counts, and a later one
+ * cannot see the old pointer. Never wait for a caller under omu. */
+static void qslot_reap(void)
+{
+    if (!retired_qps || __atomic_load_n(&inflight, __ATOMIC_SEQ_CST) != 1) return;
+    while (retired_qps) {
+        struct vqp *q = retired_qps;
+        retired_qps = q->retired_next;
+        /* Old real-number entries can outlive the QP. Never reuse
+         * the same token, even across contexts or on wrap. */
+        if (generations[q->slot] != UINT16_MAX) {
+            generations[q->slot]++;
+            free_qslots[n_free_qslots++] = q->slot;
+        }
+        free_qp_shadow(q);
+    }
+}
+
+static void qslot_add(struct vqp *q)
+{
+    qslot_reap();
+    if (n_free_qslots) q->slot = free_qslots[--n_free_qslots];
+    else {
+        q->slot = -1;
+        if (n_qslots >= QSLOTS) return;
+        if (!qslots[n_qslots / QCHUNK] && !(qslots[n_qslots / QCHUNK] = calloc(QCHUNK, sizeof(struct vqp *)))) {
+            lost("queue pair slots");  /* as with no slot left: its receives are not tracked */
+            return;
+        }
+        q->slot = n_qslots++;
+    }
+    q->slot_token = ((uint32_t)generations[q->slot] << 16) | (uint32_t)q->slot;
+    __atomic_store_n(&qslots[q->slot / QCHUNK][q->slot % QCHUNK], q, __ATOMIC_SEQ_CST);
+}
 
 static int rport_find(const union ibv_gid *gid, int lid)
 {
@@ -1572,9 +1611,9 @@ again:;
         return NULL;
     }
     if (PUSHP(qps, n_qps, q)) lost("queue pairs");
-    q->slot = qslot_add(q);
+    qslot_add(q);
     if (q->slot < 0) logf_("queue pair %u: no slot left to track its receives: this process cannot be checkpointed", r->qp_num);
-    if (q->slot >= 0 && map_put(&q->pd->c->qpn_slot, r->qp_num, q->slot)) lost("queue pair slots");
+    if (q->slot >= 0 && map_put(&q->pd->c->qpn_slot, r->qp_num, q->slot_token)) lost("queue pair slots");
     omu_unlock_log();
     leave();
     return &q->v;
@@ -1723,9 +1762,10 @@ EXPORT int ibv_query_qp(struct ibv_qp *qp, struct ibv_qp_attr *a, int mask, stru
 {
     NOCANCEL;
     struct vqp *q = (struct vqp *)qp;
-    enter(); int r = R.query_qp(q->real, a, mask, ia); leave();
+    enter(); int r = R.query_qp(q->real, a, mask, ia);
     if (!r && ia) ia->send_cq = q->v.send_cq, ia->recv_cq = q->v.recv_cq, ia->srq = NULL;
     if (!r && (mask & IBV_QP_DEST_QPN) && q->mask[1] & IBV_QP_DEST_QPN) a->dest_qp_num = q->attr[1].dest_qp_num;
+    leave();
     return r;
 }
 
@@ -1736,17 +1776,24 @@ EXPORT int ibv_destroy_qp(struct ibv_qp *qp)
     enter();
     int r = q->real ? R.destroy_qp(q->real) : 0;
     if (!r) {
+        /* Release the potentially large receive buffer even when another
+         * poll keeps the shadow alive. recv_done takes the same lock. */
+        pthread_mutex_lock(&q->rmu);
+        free(q->recvs);
+        q->recvs = NULL, q->n_recvs = q->cap_recvs = 0;
+        pthread_mutex_unlock(&q->rmu);
         omu_lock();
         drop((void **)qps, &n_qps, q);
-        if (q->slot >= 0) __atomic_store_n(&qslots[q->slot / QCHUNK][q->slot % QCHUNK], NULL, __ATOMIC_SEQ_CST);
+        if (q->slot < 0) free_qp_shadow(q);  /* never visible to a poll */
+        else {
+            __atomic_store_n(&qslots[q->slot / QCHUNK][q->slot % QCHUNK], NULL, __ATOMIC_SEQ_CST);
+            q->retired_next = retired_qps;
+            retired_qps = q;
+        }
+        qslot_reap();
         omu_unlock_log();
     }
     leave();
-    if (r) return r;
-    pthread_mutex_lock(&q->rmu);
-    free(q->recvs);  /* the shadow itself is kept: a poll may still be reading it */
-    q->recvs = NULL, q->n_recvs = q->cap_recvs = 0;
-    pthread_mutex_unlock(&q->rmu);
     return r;
 }
 
@@ -1987,9 +2034,11 @@ static void recv_done(struct vqp *q, uint64_t wr_id)
 
 static struct vqp *qp_by_real_num(struct vctx *c, uint32_t qpn)
 {
-    uint32_t s;
-    if (map_get(&c->qpn_slot, qpn, &s)) return NULL;
-    return __atomic_load_n(&qslots[s / QCHUNK][s % QCHUNK], __ATOMIC_SEQ_CST);
+    uint32_t token;
+    if (map_get(&c->qpn_slot, qpn, &token)) return NULL;
+    uint32_t s = token & UINT16_MAX;
+    struct vqp *q = __atomic_load_n(&qslots[s / QCHUNK][s % QCHUNK], __ATOMIC_SEQ_CST);
+    return q && q->slot_token == token ? q : NULL;
 }
 
 static uint32_t lkey_of(struct vctx *c, uint32_t k)
@@ -3130,7 +3179,7 @@ EXPORT int nvsnap_ibv_restore(char *reply, size_t n)
             }
         }
         if (map_put(&q->pd->c->qpn_v, q->real->qp_num, q->v.qp_num) ||
-            (q->slot >= 0 && map_put(&q->pd->c->qpn_slot, q->real->qp_num, q->slot))) {
+            (q->slot >= 0 && map_put(&q->pd->c->qpn_slot, q->real->qp_num, q->slot_token))) {
             snprintf(reply, n, "err queue pair %u: out of memory for its number", q->v.qp_num);
             bad = 1;
         }
