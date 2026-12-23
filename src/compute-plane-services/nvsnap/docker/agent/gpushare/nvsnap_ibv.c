@@ -641,7 +641,8 @@ static struct rport *rports; static int n_rports;
 #define QSLOTS (64 * QCHUNK)
 _Static_assert(QSLOTS == 1u << 16, "queue pair token has a 16-bit slot");
 static struct vqp **qslots[QSLOTS / QCHUNK]; static int n_qslots;
-static uint16_t generations[QSLOTS], free_qslots[QSLOTS]; static int n_free_qslots;
+static uint32_t generations[QSLOTS]; /* one past UINT16_MAX means permanently retired */
+static uint16_t free_qslots[QSLOTS]; static int n_free_qslots;
 static struct vqp *retired_qps;
 
 static void free_qp_shadow(struct vqp *q)
@@ -664,17 +665,13 @@ static void qslot_reap(void)
         retired_qps = q->retired_next;
         /* Old real-number entries can outlive the QP. Never reuse
          * the same token, even across contexts or on wrap. */
-        if (generations[q->slot] != UINT16_MAX) {
-            generations[q->slot]++;
-            free_qslots[n_free_qslots++] = q->slot;
-        }
+        if (++generations[q->slot] <= UINT16_MAX) free_qslots[n_free_qslots++] = q->slot;
         free_qp_shadow(q);
     }
 }
 
 static void qslot_add(struct vqp *q)
 {
-    qslot_reap();
     if (n_free_qslots) q->slot = free_qslots[--n_free_qslots];
     else {
         q->slot = -1;
@@ -833,6 +830,13 @@ static int same_dev(const struct vctx *a, const struct vctx *b)
 static int qpn_taken(struct vctx *c, uint32_t n)
 {
     if (avoid_hit(c, 0, n)) return 1;
+    /* A poll may already have an old completion from the provider but
+     * still need to look up this number. Publishing a replacement under
+     * it would let the old wr_id retire a new receive. Keep just that
+     * context's current mappings reserved until readers drain. */
+    qslot_reap();
+    uint32_t token;
+    if (!map_get(&c->qpn_slot, n, &token) && generations[token & UINT16_MAX] == (token >> 16)) return 1;
     for (int i = 0; i < n_qps; i++) if (same_dev(qps[i]->pd->c, c) && qps[i]->v.qp_num == n) return 1;
     return 0;
 }
@@ -1612,7 +1616,11 @@ again:;
     }
     if (PUSHP(qps, n_qps, q)) lost("queue pairs");
     qslot_add(q);
-    if (q->slot < 0) logf_("queue pair %u: no slot left to track its receives: this process cannot be checkpointed", r->qp_num);
+    if (q->slot < 0) {
+        /* An untracked completion can outlive even this queue pair. */
+        __atomic_store_n(&unsupported, 1, __ATOMIC_SEQ_CST);
+        logf_("queue pair %u: no slot left to track its receives: this process cannot be checkpointed", r->qp_num);
+    }
     if (q->slot >= 0 && map_put(&q->pd->c->qpn_slot, r->qp_num, q->slot_token)) lost("queue pair slots");
     omu_unlock_log();
     leave();

@@ -767,13 +767,11 @@ library (`docker/agent/gpushare/nvsnap_ibv.c`), and:
   restore's exchange only, never an earlier one's.
   - A `remap` with no queue pair to reconnect (none re-created since NCCL's
     calls last ran) reconnects nothing. It still reads the numbers to
-    avoid (below). `nvsnap_ibv_connect` also takes the exchange as the
-    peer table when three conditions hold: NCCL's calls are held at the
-    gate, no verbs call is still in flight (the wait for in-flight calls
-    has drained), and no live queue pair translates through the current
-    peer table. It then succeeds only if that exchange opens and passes
-    the checks below; otherwise it refuses. If any condition fails, it
-    leaves the peer table alone and returns success.
+    avoid (below). When NCCL's calls are held at the gate and all verbs
+    calls have drained, `nvsnap_ibv_connect` takes the exchange as the
+    peer table only if the exchange opens and passes the checks below,
+    including those on retained connections. Otherwise the remap fails.
+    If calls are already running, the remap leaves the peer table alone.
   - A `remap` that reconnects queue pairs checks the exchange for every
     queue pair of this restore before it changes any (`nvsnap_ibv_connect`,
     `peer_attr`). That includes queue pairs an earlier try already brought
@@ -855,8 +853,15 @@ library (`docker/agent/gpushare/nvsnap_ibv.c`), and:
     A later poll cannot find the retired pointer. It may still read an
     old queue pair number mapping, so each slot carries a generation.
     The lookup verifies both slot and generation. A slot at its last
-    generation is retired permanently. Continuous activity can delay
-    reclamation. Exhausting every slot still refuses capture.
+    generation is retired permanently. A poll may also have obtained
+    a completion without looking up its queue pair yet. Until callers
+    drain, `qpn_taken` reserves that real number in its context. A new
+    creation retries with another number, as for translated numbers.
+    Continuous activity can delay reclamation. If the provider cannot
+    supply a free number within the retry limit, creation fails and
+    NCCL may abort the connection. Exhausting every slot leaves the
+    process ineligible for capture even after an untracked queue pair
+    is destroyed, because a completion might outlive it.
   - **New numbers never collide with translated ones.** A queue pair or
     registration made after a restore keeps its real queue pair number or
     rkey as the one NCCL and its peers see. Peers translate the numbers

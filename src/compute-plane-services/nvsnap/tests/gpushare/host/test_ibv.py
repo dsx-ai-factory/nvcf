@@ -1476,6 +1476,21 @@ static int complete_one(void)
     for (int i = 0; i < n; i++) ok += wc[i].wr_id == 7 && wc[i].status == IBV_WC_SUCCESS && (wc[i].opcode & IBV_WC_RECV);
     return ok;
 }
+/* Pause after the real queue yielded an old completion, before the
+ * wrapper can look up its queue pair by number. */
+static int (*real_poll_cq)(struct ibv_cq *, int, struct ibv_wc *);
+static int delayed_poll(struct ibv_cq *real, int n, struct ibv_wc *wc)
+{
+    int r = real_poll_cq(real, n, wc);
+    pthread_barrier_wait(&slot_barrier);
+    pthread_barrier_wait(&slot_barrier);
+    return r;
+}
+static void *slot_complete(void *arg)
+{
+    (void)arg;
+    return (void *)(intptr_t)complete_one();
+}
 /* smallstack: one chain of receives, then one of sends, posted from a
  * thread with a 16 KiB stack, as an application thread may have. */
 #define BIG 4096
@@ -3740,6 +3755,55 @@ int main(int argc, char **argv)
                first == last, n_qslots, (long)after - (long)before);
         return 0;
     }
+    if (!strcmp(c, "slotwc")) {
+        if (getenv("LAST_GEN")) generations[0] = UINT16_MAX;
+        up(1);
+        uint32_t old = qa->qp_num;
+        struct ibv_sge sg = { (uintptr_t)buf, 4, mr->lkey };
+        struct ibv_recv_wr w = { .wr_id = 7, .sg_list = &sg, .num_sge = 1 }, *bad;
+        if (qa->context->ops.post_recv(qa, &w, &bad)) return 1;
+        struct ibv_context *real = ((struct vcq *)cq)->real->context;
+        real_poll_cq = real->ops.poll_cq;
+        real->ops.poll_cq = delayed_poll;
+        pthread_t t;
+        pthread_barrier_init(&slot_barrier, NULL, 2);
+        pthread_create(&t, NULL, slot_complete, NULL);
+        pthread_barrier_wait(&slot_barrier);
+        if (ibv_destroy_qp(qa)) return 1;
+        fake_next_qpn(old); /* the provider wants to recycle that number */
+        struct ibv_qp_init_attr ia = { .send_cq = cq, .recv_cq = cq, .qp_type = IBV_QPT_RC };
+        struct vqp *new = (struct vqp *)ibv_create_qp(pd, &ia);
+        if (!new || new->v.context->ops.post_recv(&new->v, &w, &bad)) return 1; /* same wr_id */
+        pthread_barrier_wait(&slot_barrier);
+        void *ok;
+        pthread_join(t, &ok);
+        real->ops.poll_cq = real_poll_cq;
+        int held = new->real->qp_num != old;
+        int kept = new->n_recvs == 1 && new->recvs[0].wr_id == 7;
+        fake_next_qpn(old);
+        struct vqp *later = (struct vqp *)ibv_create_qp(pd, &ia);
+        printf("held=%d kept=%d completed=%d reused=%d tracked=%d\n", held, kept, ok != NULL,
+               later && later->real->qp_num == old, later && qp_by_real_num((struct vctx *)ctx, old) == later);
+        return 0;
+    }
+    if (!strcmp(c, "slotlimit")) {
+        up(2);
+        struct ibv_qp_init_attr ia = { .send_cq = cq, .recv_cq = cq, .qp_type = IBV_QPT_RC };
+        qa = ibv_create_qp(pd, &ia);
+        uint32_t old = qa->qp_num;
+        if (ibv_destroy_qp(qa)) return 1;
+        qb = ibv_create_qp(pd, &ia); /* now occupies the original slot */
+        n_qslots = QSLOTS;
+        fake_next_qpn(old);
+        qa = ibv_create_qp(pd, &ia);
+        struct vctx *v = (struct vctx *)ctx;
+        int safe = qa && ((struct vqp *)qa)->slot < 0 && !qp_by_real_num(v, old) &&
+                   qp_by_real_num(v, qb->qp_num) == (struct vqp *)qb;
+        int refused = nvsnap_ibv_fence(rep, sizeof(rep));
+        if (ibv_destroy_qp(qa) || ibv_destroy_qp(qb)) return 1;
+        printf("safe=%d refused=%d after=%d\n", safe, refused != 0, nvsnap_ibv_fence(rep, sizeof(rep)) != 0);
+        return 0;
+    }
     if (!strcmp(c, "slotreader")) {
         up(2);
         struct ibv_qp_init_attr ia = { .send_cq = cq, .recv_cq = cq, .qp_type = IBV_QPT_RC };
@@ -5788,6 +5852,17 @@ class Ibv(unittest.TestCase):
         self.assertEqual(tuple(out[k] for k in ("done", "reused", "stale", "wrapped", "slots")),
                          ("65537", "1", "0", "0", "2"), out)
         self.assertLess(int(out["growth"]), 1024 * 1024, out)
+
+    def test_real_qpn_reuse_waits_for_polled_completion(self):
+        for opts in ({}, {"LAST_GEN": "1"}):
+            with self.subTest(opts=opts):
+                out = self.probe("slotwc", **opts)
+                self.assertEqual(tuple(out[k] for k in ("held", "kept", "completed", "reused", "tracked")),
+                                 ("1", "1", "1", "1", "1"), out)
+
+    def test_slot_overflow_cannot_resolve_a_recycled_real_number(self):
+        out = self.probe("slotlimit")
+        self.assertEqual((out["safe"], out["refused"], out["after"]), ("1", "1", "1"), out)
 
     def test_slot_reuse_waits_for_an_inflight_poll(self):
         out = self.probe("slotreader")
