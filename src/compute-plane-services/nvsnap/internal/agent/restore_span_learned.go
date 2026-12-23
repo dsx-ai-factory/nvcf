@@ -48,7 +48,7 @@ const (
 	learnedSpanKeep = 8
 	// learnedSpanMargin, a fraction over the learned span, covers what
 	// another checkpoint of the same size may take beyond it (more fabric
-	// handles to remap, say). spanBudget adds its own tenth and 5 s.
+	// handles to remap, say). spanBudget adds its usual margin.
 	learnedSpanMarginPct = 20
 	// learnedSpanTimeout bounds the ConfigMap read or write: a restore does
 	// not wait on the API server for its budget.

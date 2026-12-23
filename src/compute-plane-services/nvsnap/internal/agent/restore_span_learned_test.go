@@ -113,16 +113,15 @@ func TestLearnedSpan(t *testing.T) {
 
 // The Kimi-K3.1 rank: its learned span on a node new to it, from the same
 // checkpoint's first restore on another node (one unit, the checkpoint's
-// size, on both sides), budgets about 50 s; the estimate it gets today is
-// 130 s.
+// size, on both sides), budgets about 44 s.
 func TestLearnedSpanBudgetKimi(t *testing.T) {
 	ms, ok := learnedSpan([]spanSample{{kimiRankBytes, kimiRankSpanMS}}, kimiRankBytes)
 	if want := int64(kimiRankSpanMS * learnedMarginOf / 5); !ok || ms != want {
 		t.Fatalf("learned %d, %v; want %d", ms, ok, want)
 	}
 	b := spanBudget(ms)
-	if b < 45*time.Second || b > 55*time.Second {
-		t.Errorf("budget %s from a learned %d ms, want about 50 s", b, ms)
+	if b.Round(time.Second) != 44*time.Second {
+		t.Errorf("budget %s from a learned %d ms, want about 44 s", b, ms)
 	}
 }
 

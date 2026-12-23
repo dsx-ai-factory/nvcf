@@ -455,7 +455,10 @@ is a group record: a ConfigMap naming every member's checkpoint
    restored. The companions are restored once every rank has, so an etcd's
    clock starts after the reload. Then the leader unlocks every member's
    connections together (`internal/agent/gpushare_group_restore.go`
-   `groupRestore`).
+   `groupRestore`). GPU ranks share the largest [restore clock budget](design/RESTORE-CLOCK-GPU-RELOAD.md)
+   across the group. A first estimate allows 9 s for remap and resume, and a
+   measured span adds at most 5 s of margin (`internal/agent/restore_clock_gpu.go`
+   `groupClockBudget`).
 3. A member whose new address collides with an old one is replaced
    (`criu_group.go` `replaceColliding`).
    A Dynamo rank on Kubernetes discovery (`DYN_DISCOVERY_BACKEND=kubernetes`)
