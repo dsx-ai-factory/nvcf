@@ -795,12 +795,26 @@ func (c *criuAutoRestorer) Blocked(ctx context.Context, id string) bool {
 // recordCRIUCapture makes a CRIU checkpoint findable by its hash: the
 // webhook reads capture records to decide how a pod with
 // nvsnap.io/restore-from restores. The checkpoint stays where it is; only
-// the record is written. Return the same scope for the L2 manifest.
+// the record is written. Return the same restore checks for the L2 manifest.
 func (a *Agent) recordCRIUCapture(ctx context.Context, hash, checkpointID string, req CheckpointRequest, image string, gpushare bool, log *logrus.Entry) map[string]string {
 	scope, pod, err := a.criuCaptureScope(ctx, req)
 	if err != nil {
 		log.WithError(err).Warn("CRIU capture not recorded: cannot verify the source pod and namespace")
 		return nil
+	}
+	// L2 can publish this checkpoint even when the local store keeps
+	// an earlier capture of the same hash or has no manifest recorder.
+	// A dump retains gpushare mounts even if the library was never loaded.
+	scope["gpushare"] = strconv.FormatBool(gpushare || webhook.GPUShareMounted(pod, req.ContainerName))
+	if id := webhook.PodBundleID(pod); id != "" {
+		scope[webhook.BundleMeta] = id
+	}
+	pc := pod.Annotations[webhook.ProcessConfigAnnotation]
+	if req.ContainerName != "" {
+		pc = webhook.ProcessConfigOf(pc, req.ContainerName)
+	}
+	if pc != "" {
+		scope[webhook.ProcessConfigMeta] = pc
 	}
 	r, ok := a.captureBackend.(checkpointstore.ManifestRecorder)
 	if !ok || hash == "" {
@@ -828,36 +842,11 @@ func (a *Agent) recordCRIUCapture(ctx context.Context, hash, checkpointID string
 		},
 	}
 	maps.Copy(m.SourcePodMeta, scope)
-	if gpushare || webhook.GPUShareMounted(pod, req.ContainerName) {
-		// The restore mounts the checkpoint's chunk store and the library.
-		// It must also when the pod had them mounted but its processes
-		// never loaded the library (their GPU state went through the CUDA
-		// plugin): the dump saved those mounts, and CRIU cannot restore a
-		// mount whose mountpoint the placeholder lacks ("Can't stat
-		// mountpoint .../nvsnap").
-		m.SourcePodMeta["gpushare"] = "true"
-	}
-	if id := webhook.PodBundleID(pod); id != "" {
-		// ... the library of the bundle version the pod ran with.
-		m.SourcePodMeta[webhook.BundleMeta] = id
-	}
 	if entry := a.podColdEntrypoint(ctx, pod, req.ContainerName); len(entry) > 0 {
 		// A placeholder whose restore fails, in a pod nothing would
 		// recreate, starts the workload in place with it.
 		if b, err := json.Marshal(entry); err == nil {
 			m.SourcePodMeta[webhook.ColdEntrypointMeta] = string(b)
-		}
-	}
-	pc := pod.Annotations[webhook.ProcessConfigAnnotation]
-	if pc != "" {
-		// A pod restores from it only with the same process configuration
-		// of the checkpointed container (of every container when the
-		// request names none).
-		if req.ContainerName != "" {
-			pc = webhook.ProcessConfigOf(pc, req.ContainerName)
-		}
-		if pc != "" {
-			m.SourcePodMeta[webhook.ProcessConfigMeta] = pc
 		}
 	}
 	if req.CaptureID != "" {

@@ -370,6 +370,12 @@ annotate the pod `nvsnap.io/gpushare: "true"` (`internal/webhook/gpushare.go`
 `gpushareMode`). nvsnap then does the steps in Usage itself, around its
 criu-v2 capture and restore.
 
+An explicit `nvsnap.io/gpushare: "false"` also applies to restores. The
+pod starts cold if a checkpoint used gpushare or an older manifest lacks
+the information to rule it out. A checkpoint recorded without gpushare
+remains eligible. If a GPU rank opts out of a gpushare restore, the
+instance starts cold together.
+
 ![gpushare in nvsnap: admission, capture, the checkpoint, and the restore of a placeholder](../figures/nvsnap-gpushare-integration.svg)
 
 At admission, the webhook changes every container that requests GPUs: it

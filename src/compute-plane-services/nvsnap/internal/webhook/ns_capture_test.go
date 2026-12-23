@@ -446,6 +446,28 @@ func TestNSCaptureCrossNamespacePlaceholderUsesTheView(t *testing.T) {
 	}
 }
 
+func TestNSCaptureGPUShareOptOutEndsSessionCold(t *testing.T) {
+	b := newNSBed(t)
+	b.labels["sr-b"] = nsFnLabels
+	rec := recordOf(t, nsShapes[0], "sr-src", b.scale)
+	b.records[rec.Key] = rec
+	pods := nsShapes[0].pods("sr-b", "2")
+	if first := b.admit(t, pods[0]); first.Annotations[CRIURestoreAnnotation] == "" {
+		t.Fatal("first rank did not claim its slot")
+	}
+	pods[1].Annotations = map[string]string{GPUShareAnnotation: "false"}
+	for _, p := range pods[1:] {
+		got := b.admit(t, p)
+		if got.Annotations[CRIURestoreAnnotation] != "" || held(got) {
+			t.Fatalf("%s restored or held after gpushare opt-out", p.Name)
+		}
+	}
+	s, err := b.m.NamespaceCapture.Sessions.Get(t.Context(), "sr-b")
+	if err != nil || s == nil || s.State != nscapture.SessionCold {
+		t.Fatalf("session did not go cold: %+v %v", s, err)
+	}
+}
+
 func TestNSCaptureColdCases(t *testing.T) {
 	for name, set := range map[string]func(b *nsBed, rec *nscapture.Record){
 		"a blocked checkpoint": func(b *nsBed, rec *nscapture.Record) { b.blocked = rec.Checkpoints[1] },

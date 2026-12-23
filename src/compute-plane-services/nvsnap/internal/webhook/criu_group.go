@@ -274,9 +274,7 @@ func (m *Mutator) criuGroupRestorePatches(ctx context.Context, pod *corev1.Pod) 
 		}
 	}
 	man := checkpointstore.Manifest{SourcePodMeta: map[string]string{}}
-	if g.GPUShare && !companion {
-		man.SourcePodMeta["gpushare"] = "true"
-	}
+	man.SourcePodMeta["gpushare"] = strconv.FormatBool(g.GPUShare && !companion)
 	if ordinal < len(g.Nodes) && g.Nodes[ordinal] != "" {
 		man.CapturedOnNodes = []string{g.Nodes[ordinal]}
 	}

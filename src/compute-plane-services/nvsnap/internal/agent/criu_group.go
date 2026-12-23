@@ -2665,6 +2665,49 @@ func (c *criuAutoRestorer) mayRestoreShared(ctx context.Context, leader *corev1.
 // criuGroupMaxStalls retires a complete capture for good.
 var errPlaceholdersUnschedulable = report.Sentinel(report.NewCode("PLACEHOLDERS_UNSCHEDULABLE"), report.Msg("a placeholder cannot be scheduled: the cluster has no room for it"))
 
+var errRankOptedOut = report.Sentinel(report.NewCode("RANK_OPTED_OUT"), report.Msg("a GPU rank opted out of gpushare and starts cold"))
+
+// A rank admitted cold after the leader cannot fill its placeholder slot.
+// Return only the GPU placeholders waiting in that same listing. A later
+// replacement or an unclaimed companion is not this attempt's to end.
+func (c *criuAutoRestorer) ranksWaitingOnOptOut(ctx context.Context, pods []corev1.Pod, leader *corev1.Pod, key string, size int) []*corev1.Pod {
+	var g webhook.CRIUGroup
+	var waiting []*corev1.Pod
+	for i := range pods {
+		p := &pods[i]
+		if p.Annotations[webhook.GPUShareAnnotation] != "false" || p.DeletionTimestamp != nil ||
+			p.Status.Phase == corev1.PodFailed || p.Status.Phase == corev1.PodSucceeded ||
+			p.Annotations[webhook.CRIUGroupAnnotation] != "" || p.Annotations[webhook.CRIURestoreAnnotation] != "" ||
+			!sameInstance(leader, p) || !hasGPU(p) {
+			continue
+		}
+		o, n, ok := podRank(p, modelvolume.CacheOrdinalAnnotation, modelvolume.CacheGroupSizeAnnotation)
+		if !ok || o == 0 || !webhook.CRIURankMatches(p, o) {
+			continue
+		}
+		if g.Key == "" {
+			g, ok = c.a.lookupCRIUGroup(ctx, key)
+			if !ok || !g.GPUShare || g.Key != key || len(g.Checkpoints) != size || g.Checkpoints[0] != leader.Annotations[webhook.CRIURestoreAnnotation] {
+				return nil
+			}
+			waiting = slices.DeleteFunc(groupPlaceholders(pods, leader, key, false), isCompanion)
+			if !slices.ContainsFunc(waiting, func(q *corev1.Pod) bool { return q.UID == leader.UID }) {
+				return nil // another leader's listing
+			}
+		}
+		if n != g.Ranks() || c.a.leavingPod(g, p, time.Now()) || slices.ContainsFunc(waiting, func(q *corev1.Pod) bool {
+			rank, s, ok := podRank(q, webhook.CRIUGroupOrdinalAnnotation, webhook.CRIUGroupSizeAnnotation)
+			return ok && rank == o && s == size
+		}) {
+			continue
+		}
+		if why, err := c.groupKeyRefusal(ctx, p, key); err == nil && why == "" {
+			return waiting
+		}
+	}
+	return nil
+}
+
 // groupPlaceholderWait and groupPlaceholderPoll are how long restoreGroup
 // waits for an instance's placeholders to run (criuGroupPlaceholderWait)
 // and how often it looks; tests shorten them.
@@ -2764,6 +2807,10 @@ func (c *criuAutoRestorer) restoreGroup(ctx context.Context, leader *corev1.Pod,
 			})
 			if waitErr == nil {
 				break
+			}
+			if waiting := c.ranksWaitingOnOptOut(ctx, pods.Items, leader, key, size); len(waiting) != 0 {
+				c.failRanks(ctx, leader, key, waiting, false, errRankOptedOut, log)
+				return
 			}
 			// A placeholder on a node no agent will run on is never
 			// restored (a pod without GPUs on a CPU node): the restore does
@@ -4041,6 +4088,9 @@ func recordFailure(d map[string]string, id string, restoreFailed bool, cause err
 		d["state"] = criuGroupStateRestoreFailed
 		setFailure(d, "reason", report.SafeOf(cause, codeRestoreFailed))
 		return true
+	}
+	if errors.Is(cause, errRankOptedOut) {
+		return false // this instance's admission choice says nothing about the capture or the node
 	}
 	if errors.Is(cause, errNIXLResumeUnavailable) || errors.Is(cause, errPlaceholdersUnschedulable) || errors.Is(cause, errAttemptsFull) {
 		n, _ := strconv.Atoi(d[groupNodeRefusalsKey])

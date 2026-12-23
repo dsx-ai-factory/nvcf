@@ -30,6 +30,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
+	k8sevents "k8s.io/client-go/tools/record"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
@@ -845,6 +846,104 @@ func TestClaimGroupRecord_TakesOverVerifyingWithoutItsNamespace(t *testing.T) {
 	}
 }
 
+// A follower admitted cold after the leader was admitted cannot fill
+// its slot. The leader must not wait for it or charge the shared capture.
+func TestRestoreGroupColdGPUShareRank(t *testing.T) {
+	for _, mode := range []string{"opt-out", "replacement", "new leader", "other instance", "other configuration", "leaving", "wrong ordinal", "plain capture", "recaptured", "occupied", "CPU companion"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c, kc, leader := groupFixture(t)
+				c.a.events = k8sevents.NewFakeRecorder(16)
+				pods := kc.CoreV1().Pods("fn")
+				leader.Annotations[webhook.CRIUGroupOrdinalAnnotation] = "0"
+				leader.Annotations[webhook.CRIUGroupSizeAnnotation] = "3"
+				leader.Annotations[webhook.CRIURestoreContainerAnnotation] = "engine"
+				leader.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "engine", State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}}}
+				if _, err := pods.Update(t.Context(), leader, metav1.UpdateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+				follower := stsRank("kimi-1", "1", "2", "sts-a", false)
+				follower.Annotations[webhook.GPUShareAnnotation] = "false"
+				record := map[string]string{"gpushare": "true", "stalls": "1", "size": "3", "companion.2": "true", "checkpoint.2": "cc"}
+				comp := companionPlaceholder("frontend", "k1", "2")
+				comp.UID, comp.Annotations[webhook.CRIUGroupSizeAnnotation], comp.Annotations[webhook.CRIURestoreAnnotation] = "frontend", "3", "cc"
+				if _, err := pods.Create(t.Context(), comp, metav1.CreateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+				waiting := leader.DeepCopy()
+				waiting.Name, waiting.UID = "kimi-1", "new"
+				waiting.Annotations[webhook.CRIUGroupOrdinalAnnotation] = "1"
+				waiting.Annotations[webhook.CRIURestoreAnnotation] = "c1"
+				waiting.Status = corev1.PodStatus{Phase: corev1.PodPending}
+				switch mode {
+				case "new leader":
+					next := leader.DeepCopy()
+					next.UID = "new-leader"
+					if _, err := pods.Update(t.Context(), next, metav1.UpdateOptions{}); err != nil {
+						t.Fatal(err)
+					}
+				case "other instance":
+					follower.OwnerReferences[0].UID = "sts-b"
+				case "other configuration":
+					follower.Annotations[cacheURIAnnotation] = "cache://other"
+				case "leaving":
+					record[groupLeavingKey] = string(follower.UID)
+					record[groupLeavingAtKey] = time.Now().UTC().Format(time.RFC3339)
+				case "wrong ordinal":
+					follower.Labels = map[string]string{webhook.GroveScalingGroupPodLabel: "0"}
+				case "plain capture":
+					delete(record, "gpushare")
+				case "recaptured":
+					record["checkpoint.0"] = "replacement"
+				case "occupied":
+					waiting.Name = "pending-1"
+					if _, err := pods.Create(t.Context(), waiting, metav1.CreateOptions{}); err != nil {
+						t.Fatal(err)
+					}
+				case "CPU companion":
+					follower.Spec.Containers[1].Resources.Limits = nil
+				}
+				if _, err := pods.Update(t.Context(), &follower, metav1.UpdateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+				if mode == "replacement" {
+					// The cold rank is replaced between the wait and cleanup lists.
+					var lists int
+					kc.PrependReactor("list", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+						if action.GetNamespace() == "fn" {
+							lists++
+							if lists == 2 {
+								if err := kc.Tracker().Update(corev1.SchemeGroupVersion.WithResource("pods"), waiting, "fn"); err != nil {
+									t.Error(err)
+								}
+							}
+						}
+						return false, nil, nil
+					})
+				}
+				setRecord(t, kc, record)
+				ctx, cancel := context.WithTimeout(t.Context(), groupPlaceholderPoll)
+				defer cancel()
+				c.restoreGroup(ctx, leader, "k1", 3)
+				_, err := pods.Get(t.Context(), leader.Name, metav1.GetOptions{})
+				if mode == "opt-out" || mode == "replacement" {
+					if ctx.Err() != nil || !apierrors.IsNotFound(err) {
+						t.Fatalf("opt-out did not immediately retire the placeholder: ctx=%v get=%v", ctx.Err(), err)
+					}
+				} else if ctx.Err() == nil || err != nil {
+					t.Fatalf("must keep waiting: ctx=%v get=%v", ctx.Err(), err)
+				}
+				if d := groupData(t, kc); d["stalls"] != "1" || d[groupNodeRefusalsKey] != "" || d["state"] != "complete" {
+					t.Errorf("wrongly charged the capture: %v", d)
+				}
+				if left := namedPods(t, kc, "fn", "kimi-1", "other-0", "frontend"); mode == "replacement" && left[0].UID != "new" {
+					t.Fatal("replacement was not exercised")
+				}
+			})
+		})
+	}
+}
+
 // A placeholder scheduled to a node no agent will run on (a pod without
 // GPUs on a CPU node) is never restored: the restore does not run, the
 // checkpoints stay usable, and the instance starts cold at once rather than
@@ -1392,7 +1491,7 @@ func (c *criuAutoRestorer) claimGroupRecord(ctx context.Context, key string, drv
 }
 
 func TestFollowerRecoversAfterColdLeader(t *testing.T) {
-	for _, mode := range []string{"cold", "missing", "young", "running", "live-claim", "live-lease", "changed", "failed", "recaptured", "other-scope", "working", "inspect-failed"} {
+	for _, mode := range []string{"cold", "opt-out", "missing", "young", "running", "live-claim", "live-lease", "changed", "failed", "recaptured", "other-scope", "working", "inspect-failed"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := t.Context()
 			c, kc, leader, _ := kubeGroupRestoreFixture(t)
@@ -1442,6 +1541,10 @@ func TestFollowerRecoversAfterColdLeader(t *testing.T) {
 			} else if mode != "running" {
 				delete(leader.Annotations, webhook.CRIUGroupAnnotation)
 				delete(leader.Annotations, webhook.CRIURestoreAnnotation)
+				if mode == "opt-out" {
+					leader.Annotations[webhook.GPUShareAnnotation] = "false"
+					setRecord(t, kc, map[string]string{"gpushare": "true"})
+				}
 				if _, err = pods.Update(ctx, leader, metav1.UpdateOptions{}); err != nil {
 					t.Fatal(err)
 				}
@@ -1459,10 +1562,11 @@ func TestFollowerRecoversAfterColdLeader(t *testing.T) {
 				c.considerGroupRestore(ctx, follower)
 			}
 			_, err = pods.Get(ctx, follower.Name, metav1.GetOptions{})
-			if apierrors.IsNotFound(err) != (mode == "cold" || mode == "missing" || mode == "failed" || mode == "recaptured") {
+			orphan := mode == "cold" || mode == "opt-out" || mode == "missing"
+			if apierrors.IsNotFound(err) != (orphan || mode == "failed" || mode == "recaptured") {
 				t.Errorf("follower read: %v", err)
 			}
-			if mode == "cold" || mode == "missing" {
+			if orphan {
 				g, ok := parseCRIUGroup("k1", groupData(t, kc))
 				if !ok || !g.ColdUntil[groupAttemptKey(follower)].After(time.Now()) {
 					t.Fatal("replacement can be admitted as another idle follower")

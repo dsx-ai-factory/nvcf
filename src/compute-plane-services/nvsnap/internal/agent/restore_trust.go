@@ -407,7 +407,7 @@ func (c *criuAutoRestorer) forgetPod(pod *corev1.Pod) {
 // verifyPlaceholder repeats authorization on the target node after any
 // checkpoint transfer. A prior prefetch or a leader's earlier approval
 // cannot authorize the pod that now holds this name.
-func (a *Agent) verifyPlaceholder(ctx context.Context, req RestoreRequest) error {
+func (a *Agent) verifyPlaceholder(ctx context.Context, req RestoreRequest, gpuShare bool) error {
 	if a.kubeClient == nil || req.PlaceholderPodUID == "" {
 		return fmt.Errorf("%w: missing placeholder identity", errCheckpointUnavailable)
 	}
@@ -418,6 +418,11 @@ func (a *Agent) verifyPlaceholder(ctx context.Context, req RestoreRequest) error
 	}
 	if p.DeletionTimestamp != nil || coldStarted(p) || p.Annotations[webhook.CRIURestoreContainerAnnotation] != req.PlaceholderContainerName {
 		return fmt.Errorf("%w: placeholder changed", errPlaceholderReplaced)
+	}
+	// Another webhook or a later edit may have opted this pod out after
+	// admission. Check the downloaded checkpoint before starting CRIU.
+	if gpuShare && p.Annotations[webhook.GPUShareAnnotation] == "false" {
+		return errRankOptedOut.Wrap(errCheckpointUnavailable)
 	}
 	why, err := c.targetRefusal(ctx, p)
 	if err != nil {

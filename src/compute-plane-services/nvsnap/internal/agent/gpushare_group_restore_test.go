@@ -654,6 +654,47 @@ func learnedSpanForANewRank(t *testing.T, c0Span string, want time.Duration) {
 	}
 }
 
+// A later webhook may opt a rank out after it became a placeholder.
+// The member's refusal must survive the agent HTTP reply, without hiding
+// an independent restore failure on another rank.
+func TestGroupRestore_LateGPUShareOptOut(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		independent  bool
+		wantFailures string
+	}{
+		{"peer abort", false, ""},
+		{"independent failure", true, "1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newGroupRestoreHarness(t, groupCkpts())
+			h.failCkpt = "c1"
+			h.failErr = errRankOptedOut.Wrap(errCheckpointUnavailable)
+			if tc.independent {
+				h.failOther = map[string]string{"c0": "criu-v2 restore: exit status 1"}
+			}
+			groupRestoreCluster(t, h, map[string]string{"new-0": "10.1.0.10", "new-1": "10.1.0.11"})
+			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+			defer cancel()
+			req := groupRestoreReq()
+			req.KeepFailedPods, req.refusedIsFailure = true, true
+			res, err := h.a.groupRestore(ctx, req, quietFabricLog())
+			if res == nil || !errors.Is(err, errRankOptedOut) || res.Fabric.Unlocked {
+				t.Fatalf("expected a refused group with the opt-out code: result=%+v err=%v", res, err)
+			}
+			failed := errors.As(err, new(*groupRestoreFailure))
+			if failed != tc.independent || (!failed && !errors.Is(err, errCheckpointUnavailable)) {
+				t.Fatalf("wrong group classification: restore failed=%t, err=%v", failed, err)
+			}
+			c, kc, leader := groupFixture(t)
+			c.failGroup(ctx, leader, "k1", failed, err, quietFabricLog())
+			if d := groupData(t, kc); d["state"] != criuGroupStateComplete || d["stalls"] != "" || d[groupNodeRefusalsKey] != "" || d[groupRestoreFailuresKey] != tc.wantFailures {
+				t.Errorf("record = %v, want restore failures %q and no other charges", d, tc.wantFailures)
+			}
+		})
+	}
+}
+
 // A member whose node cannot bring a paused NIXL KV connector back refuses
 // before CRIU runs; the group's restore then did not run, as far as the
 // checkpoint goes: it is not counted against it (not a

@@ -195,6 +195,12 @@ func (m *Mutator) criuRestorePatches(pod *corev1.Pod, checkpointID string, man c
 // placeholder skips the init containers that would wait on its peers
 // (placeholderInitPatches).
 func (m *Mutator) criuPlaceholderPatches(pod *corev1.Pod, checkpointID string, man checkpointstore.Manifest, group bool) ([]PatchOp, error) {
+	// A restore revives the captured process, bypassing the admission
+	// decision that skips library injection. An explicit opt-out therefore
+	// needs a known plain checkpoint. Older L2 records omitted the mode.
+	if pod.Annotations[GPUShareAnnotation] == "false" && man.SourcePodMeta["gpushare"] != "false" {
+		return nil, fmt.Errorf("the pod opts out of gpushare and the checkpoint cannot be verified as plain")
+	}
 	// The capture checkpoints the first container with GPUs, or the
 	// container the record names (a companion's, captured by its
 	// connections to the ranks); that one becomes the placeholder,
