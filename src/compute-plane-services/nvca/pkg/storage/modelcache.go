@@ -1260,6 +1260,12 @@ func decodeCacheArtifacts(objs []client.Object) (
 	return pvc, job, pullSecrets, writerCreds, nil
 }
 
+// writerCredentialsRetryInterval is how soon a transient API error on the
+// writer credentials paths is retried. It is an explicit interval, not a bare
+// Requeue: doInitModelCacheNVMesh would otherwise replace a bare Requeue with
+// the lease renewal deadline, half the lease duration.
+const writerCredentialsRetryInterval = 2 * time.Second
+
 // deleteWriterCredentials deletes the credentials Secret of writer Job jobName
 // from ModelCacheInitNamespace. A Secret that is already gone is not an error.
 func (r *Reconciler) deleteWriterCredentials(ctx context.Context, jobName string) error {
@@ -1381,7 +1387,7 @@ func (r *Reconciler) reconcileInitModelCacheNVMesh(ctx context.Context,
 			case apierrors.IsNotFound(err):
 			case k8sutil.IsTransientK8sError(err):
 				log.V(1).Info("Transient error looking up the model cache writer Job, will retry", "error", err.Error())
-				return reconcile.Result{Requeue: true}, nil
+				return reconcile.Result{RequeueAfter: writerCredentialsRetryInterval}, nil
 			default:
 				return reconcile.Result{}, err
 			}
@@ -1429,7 +1435,7 @@ func (r *Reconciler) reconcileInitModelCacheNVMesh(ctx context.Context,
 						if k8sutil.IsTransientK8sError(err) {
 							log.V(1).Info("Transient error replacing model cache writer credentials Secret, will retry",
 								"error", err.Error())
-							return reconcile.Result{Requeue: true}, nil
+							return reconcile.Result{RequeueAfter: writerCredentialsRetryInterval}, nil
 						}
 						log.Error(err, "Failed to replace model cache writer credentials Secret")
 						return reconcile.Result{}, err
@@ -1472,7 +1478,7 @@ func (r *Reconciler) reconcileInitModelCacheNVMesh(ctx context.Context,
 				if k8sutil.IsTransientK8sError(err) {
 					log.V(1).Info("Transient error deleting model cache writer credentials, will retry",
 						"error", err.Error())
-					return reconcile.Result{Requeue: true}, nil
+					return reconcile.Result{RequeueAfter: writerCredentialsRetryInterval}, nil
 				}
 				return reconcile.Result{}, err
 			}

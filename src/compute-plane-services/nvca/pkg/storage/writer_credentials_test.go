@@ -436,7 +436,7 @@ func TestReconcileInitDeletesWriterCredentialsWhenJobCompletes(t *testing.T) {
 				require.Error(t, err)
 			} else {
 				require.NoError(t, err)
-				assert.True(t, res.Requeue, "a transient error requeues") //nolint:staticcheck
+				assert.Equal(t, writerCredentialsRetryInterval, res.RequeueAfter, "a transient error retries soon")
 			}
 			assert.Equal(t, nvcav1new.StorageInitRunning, stCopy.Status.Phase, "the phase must not advance")
 			require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(creds), &corev1.Secret{}))
@@ -494,7 +494,7 @@ func TestReconcileInitWriterJobLookupTransient(t *testing.T) {
 
 	res, err := r.reconcileInitModelCacheNVMesh(ctx, st, stCopy, rwPVC, job, pull, creds, HelmCacheBackendSharedFS)
 	require.NoError(t, err)
-	assert.True(t, res.Requeue) //nolint:staticcheck
+	assert.Equal(t, writerCredentialsRetryInterval, res.RequeueAfter, "a transient error retries soon")
 	assert.Equal(t, nvcav1new.StorageUnknown, stCopy.Status.Phase)
 	err = c.Get(ctx, client.ObjectKey{Namespace: ModelCacheInitNamespace, Name: "writer-job-handle-worker-creds"}, &corev1.Secret{})
 	assert.True(t, apierrors.IsNotFound(err), "no credentials may be written, got %v", err)
@@ -522,8 +522,30 @@ func TestReconcileInitStaleWriterCredentialsReplaceTransient(t *testing.T) {
 
 	res, err := r.reconcileInitModelCacheNVMesh(ctx, st, stCopy, rwPVC, job, pull, creds, HelmCacheBackendSharedFS)
 	require.NoError(t, err)
-	assert.True(t, res.Requeue) //nolint:staticcheck
+	assert.Equal(t, writerCredentialsRetryInterval, res.RequeueAfter, "a transient error retries soon")
 	assert.Equal(t, nvcav1new.StorageUnknown, stCopy.Status.Phase)
 	err = c.Get(ctx, client.ObjectKey{Namespace: ModelCacheInitNamespace, Name: job.Name}, &batchv1.Job{})
 	assert.True(t, apierrors.IsNotFound(err), "the writer Job must not be created, got %v", err)
+}
+
+// TestDoInitWriterCredentialsTransientRetryNotStretched checks that a
+// transient error retries after writerCredentialsRetryInterval even through
+// the lease wrapper, whose renewal deadline would otherwise replace a bare
+// Requeue with half the lease duration.
+func TestDoInitWriterCredentialsTransientRetryNotStretched(t *testing.T) {
+	ctx := t.Context()
+	c := fake.NewClientBuilder().WithScheme(mgrScheme).WithInterceptorFuncs(interceptor.Funcs{
+		Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, ok := obj.(*batchv1.Job); ok {
+				return apierrors.NewServiceUnavailable("unavailable")
+			}
+			return cl.Get(ctx, key, obj, opts...)
+		},
+	}).Build()
+	r := newWriterCredsTestReconciler(c)
+	st, rwPVC, job, pull, creds := writerCredsTestSetup()
+
+	res, err := r.doInitModelCacheNVMesh(ctx, st, st.DeepCopy(), rwPVC, job, pull, creds, HelmCacheBackendSharedFS)
+	require.NoError(t, err)
+	assert.Equal(t, writerCredentialsRetryInterval, res.RequeueAfter)
 }
