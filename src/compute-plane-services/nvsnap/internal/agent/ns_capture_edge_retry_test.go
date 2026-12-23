@@ -5,9 +5,12 @@ package agent
 
 import (
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/sirupsen/logrus"
+	logtest "github.com/sirupsen/logrus/hooks/test"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -19,19 +22,19 @@ import (
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/nscapture"
 )
 
-// A decided namespace whose held edge pod could not be released (its read
-// or its status patch failed, every try of the decision) is decided again
-// until the release lands: the edge is on a node without an agent, so
-// nothing else ever ends its hold. A status patch that failed without the
-// API server's answer leaves the namespace lock to expire first. Once released, the decision stands and
-// the edge is not touched again.
+// An edge on a node without an agent needs a new decision until its
+// release lands. A failed patch is reported even if a retry succeeds.
+// Without the API server's answer the namespace lock is left to expire.
 func TestDecidedNamespaceRetriesAnEdgeReleaseThatFailed(t *testing.T) {
 	for _, fail := range []struct {
 		name, verb, sub string
 		times           int
+		marked          bool
 	}{
-		{"read", "get", "", 2},
-		{"status patch", "patch", "status", 6},
+		{"read", "get", "", 2, false},
+		{"status patch", "patch", "status", 6, false},
+		{"release succeeds on retry", "patch", "status", 1, false},
+		{"clear capturing mark", "patch", "status", 1, true},
 	} {
 		t.Run(fail.name, func(t *testing.T) {
 			lockTimes(t, 100*time.Millisecond, 10*time.Millisecond, 50*time.Millisecond)
@@ -52,6 +55,9 @@ func TestDecidedNamespaceRetriesAnEdgeReleaseThatFailed(t *testing.T) {
 			edge.Spec.Containers[0].Resources = corev1.ResourceRequirements{}
 			edge.Spec.ReadinessGates = []corev1.PodReadinessGate{{ConditionType: capturehold.Condition}}
 			edge.Status.Conditions = []corev1.PodCondition{{Type: capturehold.Condition, Status: corev1.ConditionFalse, Reason: capturehold.AwaitingReason}}
+			if fail.marked {
+				edge.Status.Conditions[0].Reason = capturehold.CapturingReason
+			}
 			edge.Annotations[nscapture.FingerprintAnnotation] = nscapture.Fingerprint(&edge.Spec, ns)
 			// n1, a GPU node, runs the agent; n2, a CPU node, does not.
 			gpuNode := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "n1"},
@@ -59,6 +65,8 @@ func TestDecidedNamespaceRetriesAnEdgeReleaseThatFailed(t *testing.T) {
 			kc := fake.NewSimpleClientset(gpu, edge, gpuNode, &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "n2"}},
 				&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns, UID: "ns-uid", Labels: map[string]string{"function-version-id": "version"}}})
 			a := &Agent{kubeClient: kc, log: quietLog(), config: Config{CheckpointDir: t.TempDir(), NodeName: "n1"}}
+			logged := logtest.NewLocal(a.log)
+			unavailable := errors.New("the API is unavailable")
 			n := a.namespaceCapture()
 			failed, touched := 0, 0
 			kc.PrependReactor(fail.verb, "pods", func(act k8stesting.Action) (bool, runtime.Object, error) {
@@ -75,7 +83,7 @@ func TestDecidedNamespaceRetriesAnEdgeReleaseThatFailed(t *testing.T) {
 				touched++
 				if failed < fail.times {
 					failed++
-					return true, nil, errors.New("the API is unavailable")
+					return true, nil, unavailable
 				}
 				return false, nil, nil
 			})
@@ -87,6 +95,27 @@ func TestDecidedNamespaceRetriesAnEdgeReleaseThatFailed(t *testing.T) {
 				return capturehold.Held(p)
 			}
 			n.attempt(ctx, ns)
+			if fail.times == 1 {
+				warnings := 0
+				for _, entry := range logged.AllEntries() {
+					err, _ := entry.Data[logrus.ErrorKey].(error)
+					if errors.Is(err, unavailable) {
+						warnings++
+						if entry.Level != logrus.WarnLevel || entry.Data["namespace"] != ns || !strings.Contains(err.Error(), edge.Name) {
+							t.Errorf("patch warning missing namespace or edge: %v", entry)
+						}
+					}
+				}
+				if warnings != 1 {
+					t.Errorf("got %d patch warnings, want one", warnings)
+				}
+				if !fail.marked {
+					if held() {
+						t.Error("a successful retry did not release the edge")
+					}
+					return
+				}
+			}
 			if !held() {
 				t.Fatalf("fixture: the first decision's release must fail (%d failures)", failed)
 			}

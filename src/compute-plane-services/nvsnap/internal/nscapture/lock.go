@@ -263,14 +263,24 @@ func mayHaveLanded(err error) bool {
 func (c *Capturer) releaseEdge(ctx context.Context, edge []*corev1.Pod, reason, message string) {
 	if c.mayWrite(ctx) {
 		wctx, done := writeCtx(ctx)
-		done(c.Engine.ReleaseEdge(wctx, edge, reason, message))
+		err := c.Engine.ReleaseEdge(wctx, edge, reason, message)
+		done(err)
+		c.warn("edge release status patch failed", err)
 	}
 }
 
 func (c *Capturer) unmarkCapturing(ctx context.Context, edge []*corev1.Pod) {
 	if c.mayWrite(ctx) {
 		wctx, done := writeCtx(ctx)
-		done(c.Engine.UnmarkCapturing(wctx, edge))
+		err := c.Engine.UnmarkCapturing(wctx, edge)
+		done(err)
+		c.warn("cannot clear edge capturing marks", err)
+	}
+}
+
+func (c *Capturer) warn(what string, err error) {
+	if err != nil && c.Warn != nil {
+		c.Warn(what, err)
 	}
 }
 

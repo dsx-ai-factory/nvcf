@@ -202,8 +202,15 @@ func (c *criuAutoRestorer) holdForCapture(ctx context.Context, members []*corev1
 
 // unholdForCapture removes the capturing mark of members whose capture
 // did not start: they stay held, by the limit since they became warm.
-// The error joins those of the patches that failed.
-func (c *criuAutoRestorer) unholdForCapture(ctx context.Context, members []*corev1.Pod, log *logrus.Entry) error {
+func (c *criuAutoRestorer) unholdForCapture(ctx context.Context, members []*corev1.Pod, log *logrus.Entry) {
+	if err := c.clearCaptureMarks(ctx, members); err != nil {
+		log.WithError(err).Warn("capture hold: cannot clear capturing marks; they expire with the capture's timeout")
+	}
+}
+
+// clearCaptureMarks joins every failed patch so namespace capture can
+// fence writes whose outcome is unknown before reporting the failure.
+func (c *criuAutoRestorer) clearCaptureMarks(ctx context.Context, members []*corev1.Pod) error {
 	var errs []error
 	for _, m := range members {
 		if !capturehold.HasGate(m) {
@@ -217,7 +224,6 @@ func (c *criuAutoRestorer) unholdForCapture(ctx context.Context, members []*core
 			continue
 		}
 		if err := c.a.patchCaptureHold(ctx, cur, corev1.ConditionFalse, capturehold.AwaitingReason, "waiting for the instance's capture"); err != nil {
-			log.WithError(err).WithField("member", m.Name).Warn("capture hold: cannot clear the member's capturing mark; it expires with the capture's timeout")
 			errs = append(errs, fmt.Errorf("member %s: %w", m.Name, err))
 		}
 	}

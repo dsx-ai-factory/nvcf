@@ -610,8 +610,11 @@ func TestNSEdgeWritesReturnTheirPatchErrors(t *testing.T) {
 			if want := tc.fails > 0; (err != nil) != want || (want && !errors.Is(err, reset)) {
 				t.Fatalf("error %v, want the patch error: %v", err, want)
 			}
-			if tc.fails > 0 && (!strings.Contains(warnings.String(), p.Name) || !strings.Contains(warnings.String(), reset.Error())) {
-				t.Errorf("expected the failed patch and pod in the warning, got %q", warnings.String())
+			if err != nil && !strings.Contains(err.Error(), p.Name) {
+				t.Errorf("patch error missing pod name: %v", err)
+			}
+			if warnings.Len() != 0 {
+				t.Errorf("the engine logged a patch error it returns to the capturer: %s", warnings.String())
 			}
 			if tc.fails == 1 {
 				cur, getErr := kc.CoreV1().Pods(p.Namespace).Get(t.Context(), p.Name, metav1.GetOptions{})

@@ -411,7 +411,11 @@ func (n *nsCapture) attempt(ctx context.Context, ns string) time.Duration {
 		}
 	}
 	capt := &nscapture.Capturer{Config: n.cfg, Engine: eng, Scale: n.scale, Driver: n.a.keyDriver(ctx), Node: n.a.config.NodeName, Seen: n.seenAt,
-		ReadRef: n.a.readMemberRef, Registrations: n.a.memberRegistrations}
+		ReadRef: n.a.readMemberRef, Registrations: n.a.memberRegistrations,
+		Warn: func(what string, err error) {
+			log.WithError(err).Warn("namespace capture: " + what)
+		},
+	}
 	res := capt.Attempt(ctx, ns)
 	fields := logrus.Fields{"outcome": res.Outcome, "record": res.Key, "members": res.Members, "holdMode": res.HoldMode}
 	if res.HoldDetail != "" {
@@ -1454,9 +1458,6 @@ func (e *nsEngine) ReleaseEdge(ctx context.Context, edge []*corev1.Pod, reason, 
 				e.log.WithFields(logrus.Fields{"pod": p.Name, "reason": reason}).Info("namespace capture: edge pod released into service")
 				break
 			}
-			if attempt == 0 {
-				e.log.WithError(err).WithField("pod", p.Name).Warn("namespace capture: edge release status patch failed")
-			}
 			// Kept even if a retry succeeds: a patch that failed
 			// without the API server's answer may still be applied.
 			errs = append(errs, fmt.Errorf("pod %s: %w", p.Name, err))
@@ -1504,7 +1505,7 @@ func (e *nsEngine) ungatedServing(ctx context.Context, edge []*corev1.Pod) (stri
 
 // UnmarkCapturing removes the mark of a capture that did not start.
 func (e *nsEngine) UnmarkCapturing(ctx context.Context, edge []*corev1.Pod) error {
-	return e.n.c.unholdForCapture(ctx, edge, e.log)
+	return e.n.c.clearCaptureMarks(ctx, edge)
 }
 
 // placeholderDeleted records, before pod is deleted, the deletion of a
