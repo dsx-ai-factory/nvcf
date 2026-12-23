@@ -1260,6 +1260,18 @@ func decodeCacheArtifacts(objs []client.Object) (
 	return pvc, job, pullSecrets, writerCreds, nil
 }
 
+// deleteWriterCredentials deletes the credentials Secret of writer Job jobName
+// from ModelCacheInitNamespace. A Secret that is already gone is not an error.
+func (r *Reconciler) deleteWriterCredentials(ctx context.Context, jobName string) error {
+	secret := &corev1.Secret{}
+	secret.Name = writerCredentialsSecretName(jobName)
+	secret.Namespace = ModelCacheInitNamespace
+	if err := r.Client.Delete(ctx, secret); err != nil && !apierrors.IsNotFound(err) {
+		return fmt.Errorf("delete writer credentials secret %s/%s: %w", secret.Namespace, secret.Name, err)
+	}
+	return nil
+}
+
 // replaceObject deletes obj and creates it again.
 func (r *Reconciler) replaceObject(ctx context.Context, obj client.Object) error {
 	if err := r.Client.Delete(ctx, obj); err != nil && !apierrors.IsNotFound(err) {
@@ -1355,6 +1367,21 @@ func (r *Reconciler) reconcileInitModelCacheNVMesh(ctx context.Context,
 	case nvcav1new.StorageUnknown:
 		log.V(1).Info("Creating objects for pending model cache")
 
+		// A writer Job that already exists keeps the credentials it was created
+		// with. Its pods pair them with the function identity in the Job's own
+		// env, so a lease taken over from another request must not swap in this
+		// request's credentials.
+		if writerCreds != nil {
+			existing := &batchv1.Job{}
+			err := r.Client.Get(ctx, client.ObjectKey{Namespace: ModelCacheInitNamespace, Name: initJob.Name}, existing)
+			switch {
+			case err == nil:
+				writerCreds = nil
+			case !apierrors.IsNotFound(err):
+				return reconcile.Result{}, err
+			}
+		}
+
 		objsToCreate := []client.Object{rwPVC}
 		initJob.Spec.Template.Spec.ImagePullSecrets = make([]corev1.LocalObjectReference, len(pullSecrets))
 		for i, pullSecret := range pullSecrets {
@@ -1390,8 +1417,9 @@ func (r *Reconciler) reconcileInitModelCacheNVMesh(ctx context.Context,
 			labels[modelCacheHandleLabelKey] = stCopy.Spec.ModelCache.CacheHandle
 
 			if err := r.Client.Create(ctx, obj); err != nil {
-				if apierrors.IsAlreadyExists(err) && obj == client.Object(writerCreds) {
-					// Credentials left by a run that was not cleaned up may be stale.
+				if apierrors.IsAlreadyExists(err) && writerCreds != nil && obj == client.Object(writerCreds) {
+					// No writer Job exists, so these credentials were left by a run
+					// that was not cleaned up and may be stale.
 					if err := r.replaceObject(ctx, obj); err != nil {
 						log.Error(err, "Failed to replace model cache writer credentials Secret")
 						return reconcile.Result{}, err
@@ -1425,8 +1453,14 @@ func (r *Reconciler) reconcileInitModelCacheNVMesh(ctx context.Context,
 		}
 		switch r.getInitCacheJobState(ctx, initJob) {
 		case initCacheJobCompleted:
-			// check the RWPVC state next
 			log.V(1).Info("Cache init job completed")
+			// The writer no longer needs its credentials. Delete them before
+			// anything else and stay in this phase until they are gone: the
+			// steps below are idempotent, and the phases after this one do not
+			// run init cleanup.
+			if err := r.deleteWriterCredentials(ctx, initJob.Name); err != nil {
+				return reconcile.Result{}, err
+			}
 		case initCacheJobFailed:
 			// The caller's cleanup method will delete cache resources.
 			reason := r.getInitCacheJobFailureReason(initJob)

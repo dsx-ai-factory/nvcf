@@ -333,3 +333,102 @@ func TestReconcileInitStaleWriterCredentialsReplaceDenied(t *testing.T) {
 	err = c.Get(ctx, client.ObjectKey{Namespace: ModelCacheInitNamespace, Name: job.Name}, &batchv1.Job{})
 	assert.True(t, apierrors.IsNotFound(err), "the writer Job must not be created, got %v", err)
 }
+
+// TestReconcileInitKeepsCredentialsOfExistingWriterJob checks that a writer Job
+// created for another request, as after a lease takeover, keeps the
+// credentials it was created with.
+func TestReconcileInitKeepsCredentialsOfExistingWriterJob(t *testing.T) {
+	ctx := t.Context()
+	other := &corev1.Secret{Data: map[string][]byte{"NVCF_WORKER_TOKEN": []byte("token-of-request-a")}}
+	other.Name = "writer-job-handle-worker-creds"
+	other.Namespace = ModelCacheInitNamespace
+	existingJob := newTestWriterJob(secretKeyEnv("NVCF_WORKER_TOKEN", other.Name, "NVCF_WORKER_TOKEN"))
+	existingJob.Namespace = ModelCacheInitNamespace
+	c := fake.NewClientBuilder().WithScheme(mgrScheme).WithObjects(other, existingJob).Build()
+	r := newWriterCredsTestReconciler(c)
+	st, rwPVC, job, pull, creds := writerCredsTestSetup()
+
+	_, err := r.reconcileInitModelCacheNVMesh(ctx, st, st.DeepCopy(), rwPVC, job, pull, creds, HelmCacheBackendSharedFS)
+	require.NoError(t, err)
+
+	got := &corev1.Secret{}
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(other), got))
+	assert.Equal(t, map[string][]byte{"NVCF_WORKER_TOKEN": []byte("token-of-request-a")}, got.Data,
+		"the existing Job's credentials must not be replaced")
+}
+
+// TestReconcileInitWriterJobLookupFails checks that no credentials are written
+// when it cannot be told whether a writer Job already exists.
+func TestReconcileInitWriterJobLookupFails(t *testing.T) {
+	ctx := t.Context()
+	c := fake.NewClientBuilder().WithScheme(mgrScheme).WithInterceptorFuncs(interceptor.Funcs{
+		Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, ok := obj.(*batchv1.Job); ok {
+				return apierrors.NewForbidden(schema.GroupResource{Group: "batch", Resource: "jobs"}, key.Name, nil)
+			}
+			return cl.Get(ctx, key, obj, opts...)
+		},
+	}).Build()
+	r := newWriterCredsTestReconciler(c)
+	st, rwPVC, job, pull, creds := writerCredsTestSetup()
+
+	_, err := r.reconcileInitModelCacheNVMesh(ctx, st, st.DeepCopy(), rwPVC, job, pull, creds, HelmCacheBackendSharedFS)
+	require.Error(t, err)
+	err = c.Get(ctx, client.ObjectKey{Namespace: ModelCacheInitNamespace, Name: "writer-job-handle-worker-creds"}, &corev1.Secret{})
+	assert.True(t, apierrors.IsNotFound(err), "no credentials may be written, got %v", err)
+}
+
+// writerCompletedObjects returns a completed writer Job, its bound writer
+// claim and its credentials Secret in ModelCacheInitNamespace.
+func writerCompletedObjects() (*batchv1.Job, *corev1.PersistentVolumeClaim, *corev1.Secret) {
+	now := metav1.Now()
+	job := newTestWriterJob(secretKeyEnv("NVCF_WORKER_TOKEN", "writer-job-handle-worker-creds", "NVCF_WORKER_TOKEN"))
+	job.Namespace = ModelCacheInitNamespace
+	job.Status.CompletionTime = &now
+	job.Status.Succeeded = 1
+	pvc := &corev1.PersistentVolumeClaim{}
+	pvc.Name = "rw-pvc-handle"
+	pvc.Namespace = ModelCacheInitNamespace
+	pvc.Spec.VolumeName = "pv-handle"
+	pvc.Status.Phase = corev1.ClaimBound
+	creds := &corev1.Secret{Data: map[string][]byte{"NVCF_WORKER_TOKEN": []byte("worker-token-value")}}
+	creds.Name = "writer-job-handle-worker-creds"
+	creds.Namespace = ModelCacheInitNamespace
+	return job, pvc, creds
+}
+
+// TestReconcileInitDeletesWriterCredentialsWhenJobCompletes checks that the
+// writer's credentials are deleted once it completes, and that a failed delete
+// keeps the request in the init phase so the delete is retried.
+func TestReconcileInitDeletesWriterCredentialsWhenJobCompletes(t *testing.T) {
+	ctx := t.Context()
+	job, pvc, creds := writerCompletedObjects()
+	failDeletes := 1
+	c := fake.NewClientBuilder().WithScheme(mgrScheme).WithObjects(job, pvc, creds).
+		WithStatusSubresource(&batchv1.Job{}).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Delete: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+				if obj.GetName() == creds.Name && failDeletes > 0 {
+					failDeletes--
+					return apierrors.NewTimeoutError("delete timed out", 1)
+				}
+				return cl.Delete(ctx, obj, opts...)
+			},
+		}).Build()
+	r := newWriterCredsTestReconciler(c)
+	st, _, _, _, _ := writerCredsTestSetup()
+	st.Status.Phase = nvcav1new.StorageInitRunning
+
+	stCopy := st.DeepCopy()
+	_, err := r.reconcileInitModelCacheNVMesh(ctx, st, stCopy, pvc.DeepCopy(), job.DeepCopy(), nil, nil, HelmCacheBackendSharedFS)
+	require.Error(t, err, "a failed delete must not be ignored")
+	assert.Equal(t, nvcav1new.StorageInitRunning, stCopy.Status.Phase, "the phase must not advance")
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(creds), &corev1.Secret{}))
+
+	stCopy = st.DeepCopy()
+	_, err = r.reconcileInitModelCacheNVMesh(ctx, st, stCopy, pvc.DeepCopy(), job.DeepCopy(), nil, nil, HelmCacheBackendSharedFS)
+	require.NoError(t, err)
+	assert.Equal(t, nvcav1new.StorageCreating, stCopy.Status.Phase)
+	err = c.Get(ctx, client.ObjectKeyFromObject(creds), &corev1.Secret{})
+	assert.True(t, apierrors.IsNotFound(err), "writer credentials must be deleted, got %v", err)
+}
