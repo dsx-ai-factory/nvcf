@@ -77,7 +77,9 @@ func TestWorkerEnvEnvVars(t *testing.T) {
 
 	secret := w.Secret()
 	require.NotNil(t, secret)
-	assert.Equal(t, WorkerCredentialsSecretName("request"), secret.Name)
+	assert.Equal(t, w.SecretName(), secret.Name)
+	assert.True(t, strings.HasPrefix(secret.Name, WorkerCredentialsSecretPrefix))
+	assert.True(t, strings.HasSuffix(secret.Name, "-request"))
 	assert.Equal(t, corev1.SecretTypeOpaque, secret.Type)
 	assert.Equal(t, map[string]string{"NVCF_WORKER_TOKEN": "wt-123", "NKEY_SEED": "seed-123"}, secret.StringData)
 
@@ -123,8 +125,30 @@ func TestWorkerEnvWithoutCredentials(t *testing.T) {
 }
 
 func TestWorkerCredentialsSecretNameIsValid(t *testing.T) {
-	name := WorkerCredentialsSecretName(strings.Repeat("a", 300))
+	creds := map[string]string{"NVCF_WORKER_TOKEN": "wt-123"}
+	name := WorkerCredentialsSecretName(strings.Repeat("a", 300), creds)
 	assert.Empty(t, validation.IsDNS1123Subdomain(name))
+	assert.Equal(t, WorkerCredentialsSecretName("", creds), name[:len(WorkerCredentialsSecretName("", creds))],
+		"truncation keeps the credentials digest")
+	assert.Empty(t, validation.IsDNS1123Subdomain(WorkerCredentialsSecretName("", creds)))
+}
+
+// TestWorkerCredentialsSecretNameNotDerivable checks that the Secret name
+// cannot be derived from the request name alone: a workload's own pods know
+// the request name but not its credentials.
+func TestWorkerCredentialsSecretNameNotDerivable(t *testing.T) {
+	a := WorkerCredentialsSecretName("sr-abc", map[string]string{"NVCF_WORKER_TOKEN": "token-a", NKeySeedEnv: "seed"})
+	assert.Equal(t, a, WorkerCredentialsSecretName("sr-abc", map[string]string{NKeySeedEnv: "seed", "NVCF_WORKER_TOKEN": "token-a"}),
+		"the same credentials give the same name")
+	assert.NotEqual(t, a, WorkerCredentialsSecretName("sr-abc", map[string]string{"NVCF_WORKER_TOKEN": "token-b", NKeySeedEnv: "seed"}),
+		"other credential values give another name")
+	assert.NotEqual(t, a, WorkerCredentialsSecretName("sr-abc", map[string]string{"NVCF_WORKER_TOKEN": "token-a"}),
+		"other credential keys give another name")
+	for _, guess := range []string{WorkerCredentialsSecretPrefix + "sr-abc", "sr-abc", WorkerCredentialsSecretPrefix + "sr-abc-sr-abc"} {
+		assert.NotEqual(t, guess, a)
+	}
+	assert.Len(t, strings.TrimSuffix(strings.TrimPrefix(a, WorkerCredentialsSecretPrefix), "-sr-abc"), 32,
+		"128 bits of digest")
 }
 
 func TestWorkerEnvKeepsNKeySeedForUtilsOnly(t *testing.T) {
@@ -158,7 +182,7 @@ func TestWorkerEnvEnvVarFrom(t *testing.T) {
 	assert.Empty(t, e.Value)
 	require.NotNil(t, e.ValueFrom)
 	assert.Equal(t, TracingAccessTokenEnv, e.ValueFrom.SecretKeyRef.Key)
-	assert.Equal(t, WorkerCredentialsSecretName("request"), e.ValueFrom.SecretKeyRef.Name)
+	assert.Equal(t, w.SecretName(), e.ValueFrom.SecretKeyRef.Name)
 
 	e, err = w.EnvVarFrom("OTEL_TRACING_ACCESS_TOKEN", TracingAccessTokenEnv, "")
 	require.NoError(t, err)

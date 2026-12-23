@@ -797,11 +797,12 @@ func Test_translateFunctionLaunchSpecification(t *testing.T) {
 		require.NoError(t, err)
 		secret := &corev1.Secret{}
 		require.NoError(t, json.Unmarshal(secretBytes, secret))
-		if secret.Name == common.WorkerCredentialsSecretName(reqContainer.Name) {
+		if strings.HasPrefix(secret.Name, common.WorkerCredentialsSecretPrefix) {
 			credsSecret = secret
 		}
 	}
 	require.NotNil(t, credsSecret, "worker credentials Secret artifact")
+	assert.Equal(t, common.WorkerCredentialsSecretName(reqContainer.Name, credsSecret.StringData), credsSecret.Name)
 	assert.Equal(t, "tok", credsSecret.StringData["NVCF_WORKER_TOKEN"])
 
 	require.Equal(t, function.LaunchArtifactTypePod, gotArtifactsContainer[3].Type)
@@ -969,11 +970,10 @@ func Test_translateFunctionLaunchSpecification(t *testing.T) {
 	failReq.Name = "sr-secret-fail"
 	failReq.ResourceVersion = ""
 	failReq.Spec.CreationMsgInfo.LaunchArtifacts = nil
-	failSecretName := common.WorkerCredentialsSecretName(failReq.Name)
 	fakeK8s := kc.clients.K8s.(*fakek8sclient.Clientset)
 	fakeK8s.PrependReactor("create", "secrets", func(action ktesting.Action) (bool, runtime.Object, error) {
 		secret := action.(ktesting.CreateAction).GetObject().(*corev1.Secret)
-		if secret.Name == failSecretName {
+		if strings.HasPrefix(secret.Name, common.WorkerCredentialsSecretPrefix) && strings.HasSuffix(secret.Name, "-"+failReq.Name) {
 			return true, nil, errors.NewForbidden(corev1.Resource("secrets"), secret.Name, fmt.Errorf("denied"))
 		}
 		return false, nil, nil
@@ -984,7 +984,7 @@ func Test_translateFunctionLaunchSpecification(t *testing.T) {
 	failReq, err = kc.clients.BART.NvcaV2beta1().ICMSRequests(failReq.Namespace).Get(ctx, failReq.Name, metav1.GetOptions{})
 	require.NoError(t, err)
 	err = kc.ApplyCreationMessage(ctx, failReq)
-	require.ErrorContains(t, err, failSecretName)
+	require.ErrorContains(t, err, common.WorkerCredentialsSecretPrefix)
 	pods, err := kc.clients.K8s.CoreV1().Pods(metav1.NamespaceAll).List(ctx, metav1.ListOptions{})
 	require.NoError(t, err)
 	for _, pod := range pods.Items {

@@ -18,6 +18,8 @@ limitations under the License.
 package common
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"sort"
 	"strings"
@@ -315,10 +317,37 @@ func IsWorkerSecretEnv(name string) bool {
 	return false
 }
 
-// WorkerCredentialsSecretName returns the name of the Secret that holds the
-// worker credentials of the workload whose objects are named from nameBase.
-func WorkerCredentialsSecretName(nameBase string) string {
-	return fmtImagePullSecretName("nvcf-worker-creds-" + nameBase)
+// WorkerCredentialsSecretPrefix starts the name of every worker credentials
+// Secret.
+const WorkerCredentialsSecretPrefix = "nvcf-worker-creds-"
+
+// WorkerCredentialsSecretName returns the name of the Secret that holds
+// credentials for the workload whose objects are named from nameBase.
+//
+// The name includes a digest of the credentials. A Helm chart runs in the same
+// namespace as its workload's Secret, and the kubelet resolves a secretKeyRef
+// without an RBAC check, so a chart that could derive the name from its release
+// name could read the credentials. The digest makes the name unknown to anyone
+// who does not already hold the credentials. It comes before nameBase so that
+// truncating a long name keeps it.
+func WorkerCredentialsSecretName(nameBase string, credentials map[string]string) string {
+	keys := make([]string, 0, len(credentials))
+	for k := range credentials {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	h := sha256.New()
+	for _, k := range keys {
+		h.Write([]byte(k))
+		h.Write([]byte{0})
+		h.Write([]byte(credentials[k]))
+		h.Write([]byte{0})
+	}
+	name := WorkerCredentialsSecretPrefix + hex.EncodeToString(h.Sum(nil))[:32]
+	if nameBase != "" {
+		name += "-" + nameBase
+	}
+	return fmtImagePullSecretName(name)
 }
 
 // WorkerEnv builds worker container environments that keep credentials out of
@@ -335,16 +364,19 @@ type WorkerEnv struct {
 // NewWorkerEnv collects the credentials in allEnvSet. Registry credentials are
 // left out, and so are empty values, which leak nothing.
 func NewWorkerEnv(nameBase string, allEnvSet map[string]string) WorkerEnv {
-	w := WorkerEnv{
-		secretName: WorkerCredentialsSecretName(nameBase),
-		secret:     map[string]string{},
-	}
+	w := WorkerEnv{secret: map[string]string{}}
 	for k, v := range allEnvSet {
 		if v != "" && IsWorkerSecretEnv(k) {
 			w.secret[k] = v
 		}
 	}
+	w.secretName = WorkerCredentialsSecretName(nameBase, w.secret)
 	return w
+}
+
+// SecretName returns the name of the Secret that EnvVars references.
+func (w WorkerEnv) SecretName() string {
+	return w.secretName
 }
 
 // Secret returns the Secret that EnvVars references, or nil when there are no

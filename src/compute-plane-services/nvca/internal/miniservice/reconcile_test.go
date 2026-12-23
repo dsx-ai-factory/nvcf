@@ -934,7 +934,8 @@ rules:
 		},
 	}, gotSecrets.Items[0])
 	workerCreds := gotSecrets.Items[1]
-	assert.Equal(t, common.WorkerCredentialsSecretName("sr-foo"), workerCreds.Name)
+	assert.True(t, strings.HasPrefix(workerCreds.Name, common.WorkerCredentialsSecretPrefix), workerCreds.Name)
+	assert.True(t, strings.HasSuffix(workerCreds.Name, "-sr-foo"), workerCreds.Name)
 	assert.Equal(t, corev1.SecretTypeOpaque, workerCreds.Type)
 	assert.Equal(t, translatedLabels, workerCreds.Labels)
 	assert.Equal(t, translatedInfraAnnotations, workerCreds.Annotations)
@@ -2908,7 +2909,8 @@ rules:
 		},
 	}, gotSecrets.Items[0])
 	workerCreds := gotSecrets.Items[1]
-	assert.Equal(t, common.WorkerCredentialsSecretName("sr-bar"), workerCreds.Name)
+	assert.True(t, strings.HasPrefix(workerCreds.Name, common.WorkerCredentialsSecretPrefix), workerCreds.Name)
+	assert.True(t, strings.HasSuffix(workerCreds.Name, "-sr-bar"), workerCreds.Name)
 	assert.Equal(t, corev1.SecretTypeOpaque, workerCreds.Type)
 	assert.Equal(t, translatedLabels, workerCreds.Labels)
 	assert.Equal(t, translatedInfraAnnotations, workerCreds.Annotations)

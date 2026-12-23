@@ -26,6 +26,11 @@ import (
 	"k8s.io/apimachinery/pkg/util/intstr"
 )
 
+// testWorkerCredsSecretPlaceholder stands for the worker credentials Secret
+// name in expected env vars. The name depends on the case's credentials, so the
+// test runner fills it in.
+const testWorkerCredsSecretPlaceholder = "worker-creds-secret"
+
 func TestMakeOTelEnvSet(t *testing.T) {
 	type spec struct {
 		name    string
@@ -305,7 +310,7 @@ func TestNewOTelContainer(t *testing.T) {
 				{
 					Name: "OTEL_TRACING_ACCESS_TOKEN",
 					ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
-						LocalObjectReference: corev1.LocalObjectReference{Name: WorkerCredentialsSecretName("test")},
+						LocalObjectReference: corev1.LocalObjectReference{Name: testWorkerCredsSecretPlaceholder},
 						Key:                  TracingAccessTokenEnv,
 					}},
 				},
@@ -418,7 +423,7 @@ func TestNewOTelContainer(t *testing.T) {
 				{
 					Name: "OTEL_TRACING_ACCESS_TOKEN",
 					ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
-						LocalObjectReference: corev1.LocalObjectReference{Name: WorkerCredentialsSecretName("test")},
+						LocalObjectReference: corev1.LocalObjectReference{Name: testWorkerCredsSecretPlaceholder},
 						Key:                  TracingAccessTokenEnv,
 					}},
 				},
@@ -514,7 +519,7 @@ func TestNewOTelContainer(t *testing.T) {
 				{
 					Name: "OTEL_TRACING_ACCESS_TOKEN",
 					ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
-						LocalObjectReference: corev1.LocalObjectReference{Name: WorkerCredentialsSecretName("test")},
+						LocalObjectReference: corev1.LocalObjectReference{Name: testWorkerCredsSecretPlaceholder},
 						Key:                  TracingAccessTokenEnv,
 					}},
 				},
@@ -565,6 +570,16 @@ func TestNewOTelContainer(t *testing.T) {
 			assert.Equal(t, tc.allEnvSet[OTelContainerEnv], container.Image)
 			assert.Equal(t, corev1.PullIfNotPresent, container.ImagePullPolicy)
 			assert.Equal(t, tc.expectedArgs, container.Args)
+
+			secretName := NewWorkerEnv("test", tc.allEnvSet).SecretName()
+			for i := range tc.expectedEnvs {
+				if vf := tc.expectedEnvs[i].ValueFrom; vf != nil && vf.SecretKeyRef != nil &&
+					vf.SecretKeyRef.Name == testWorkerCredsSecretPlaceholder {
+					ref := *vf.SecretKeyRef
+					ref.Name = secretName
+					tc.expectedEnvs[i].ValueFrom = &corev1.EnvVarSource{SecretKeyRef: &ref}
+				}
+			}
 
 			// Sort expectedEnvs to ensure order doesn't affect the comparison
 			tc.expectedEnvs = SortEnvs(tc.expectedEnvs)

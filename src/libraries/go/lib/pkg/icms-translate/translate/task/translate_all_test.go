@@ -489,7 +489,7 @@ func TestTranslateKeepsWorkerCredentialsOutOfTaskPodSpecs(t *testing.T) {
 				objs, err := Translate(msg, newTaskTranslateConfig())
 				require.NoError(t, err)
 
-				secretName := common.WorkerCredentialsSecretName("request")
+				secretName := common.NewWorkerEnv("request", env).SecretName()
 				var secret *corev1.Secret
 				for _, obj := range objs {
 					if s, ok := obj.(*corev1.Secret); ok && s.Name == secretName {

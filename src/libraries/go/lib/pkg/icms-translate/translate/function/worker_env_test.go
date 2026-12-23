@@ -231,7 +231,8 @@ func TestTranslateWithoutCredentialsCreatesNoSecret(t *testing.T) {
 			require.NoError(t, err)
 			for _, obj := range objs {
 				if s, ok := obj.(*corev1.Secret); ok {
-					assert.NotEqual(t, common.WorkerCredentialsSecretName("request"), s.Name)
+					assert.False(t, strings.HasPrefix(s.Name, common.WorkerCredentialsSecretPrefix),
+						"no worker credentials Secret: %s", s.Name)
 				}
 			}
 			for _, spec := range podSpecs(objs) {
@@ -371,15 +372,17 @@ func findContainerInSpecs(t *testing.T, specs []corev1.PodSpec, name string, ini
 
 func findWorkerCredentialsSecret(t *testing.T, objs []metav1.Object) *corev1.Secret {
 	t.Helper()
-	name := common.WorkerCredentialsSecretName("request")
 	var found *corev1.Secret
 	for _, obj := range objs {
-		if s, ok := obj.(*corev1.Secret); ok && s.Name == name {
-			require.Nil(t, found, "worker credentials Secret %s is translated twice", name)
+		if s, ok := obj.(*corev1.Secret); ok && strings.HasPrefix(s.Name, common.WorkerCredentialsSecretPrefix) {
+			require.Nil(t, found, "worker credentials Secret is translated twice: %s", s.Name)
 			found = s
 		}
 	}
-	require.NotNil(t, found, "worker credentials Secret %s not translated", name)
+	require.NotNil(t, found, "worker credentials Secret not translated")
+	assert.True(t, strings.HasSuffix(found.Name, "-request"), found.Name)
+	assert.Equal(t, common.WorkerCredentialsSecretName("request", found.StringData), found.Name,
+		"the name is derived from the credentials it holds")
 	assert.Equal(t, corev1.SecretTypeOpaque, found.Type)
 	return found
 }

@@ -727,7 +727,8 @@ func TestNewLLMCredentialManagerContainer(t *testing.T) {
 			tcfg: TranslateConfig{},
 			validate: func(t *testing.T, c corev1.Container) {
 				envMap := envSliceToMap(c.Env)
-				assertEnvRefsWorkerSecret(t, c.Env, "NVCF_WORKER_TOKEN", common.WorkerCredentialsSecretName(""))
+				assertEnvRefsWorkerSecret(t, c.Env, "NVCF_WORKER_TOKEN",
+					common.WorkerCredentialsSecretName("", map[string]string{"NVCF_WORKER_TOKEN": "my-token"}))
 				assert.NotContains(t, envMap, "NVCF_WORKER_TOKEN")
 				assert.Equal(t, "grpc.test.com", envMap["NVCF_FQDN_GRPC"])
 				assert.Equal(t, "f-001", envMap["FUNCTION_ID"])

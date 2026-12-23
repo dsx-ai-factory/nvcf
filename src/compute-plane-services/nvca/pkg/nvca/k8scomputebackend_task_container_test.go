@@ -23,6 +23,7 @@ import (
 	"encoding/base64"
 	"math"
 	"sort"
+	"strings"
 	"testing"
 	"time"
 
@@ -346,7 +347,8 @@ func Test_applyContainerTaskCreationMessage(t *testing.T) {
 	}
 	if assert.Len(t, secretList.Items, 3) {
 		// The list is sorted by name.
-		assert.Equal(t, common.WorkerCredentialsSecretName(req.Name), secretList.Items[0].Name)
+		assert.True(t, strings.HasPrefix(secretList.Items[0].Name, common.WorkerCredentialsSecretPrefix), secretList.Items[0].Name)
+		assert.True(t, strings.HasSuffix(secretList.Items[0].Name, "-"+req.Name), secretList.Items[0].Name)
 		assert.Equal(t, corev1.SecretTypeOpaque, secretList.Items[0].Type)
 		assert.Equal(t, "worker-"+req.Name+"-regcred-0", secretList.Items[1].Name)
 		assert.Equal(t, "workload-"+req.Name+"-regcred-0", secretList.Items[2].Name)
