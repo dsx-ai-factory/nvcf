@@ -1447,6 +1447,11 @@ func (r *Reconciler) reconcileInitModelCacheNVMesh(ctx context.Context,
 						"or model cache not cleaned up on previous run")
 					continue
 				}
+				if writerCreds != nil && obj == client.Object(writerCreds) && k8sutil.IsTransientK8sError(err) {
+					log.V(1).Info("Transient error creating model cache writer credentials Secret, will retry",
+						"error", err.Error())
+					return reconcile.Result{RequeueAfter: writerCredentialsRetryInterval}, nil
+				}
 				log.Error(err, "Failed to create cache init object")
 				return reconcile.Result{}, err
 			}

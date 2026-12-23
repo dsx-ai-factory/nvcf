@@ -549,3 +549,28 @@ func TestDoInitWriterCredentialsTransientRetryNotStretched(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, writerCredentialsRetryInterval, res.RequeueAfter)
 }
+
+// TestReconcileInitWriterCredentialsCreateTransient checks that a transient
+// error creating the writer's credentials retries soon without a reconcile
+// error, and that the writer Job is not created.
+func TestReconcileInitWriterCredentialsCreateTransient(t *testing.T) {
+	ctx := t.Context()
+	c := fake.NewClientBuilder().WithScheme(mgrScheme).WithInterceptorFuncs(interceptor.Funcs{
+		Create: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if obj.GetName() == "writer-job-handle-worker-creds" {
+				return apierrors.NewTooManyRequests("slow down", 1)
+			}
+			return cl.Create(ctx, obj, opts...)
+		},
+	}).Build()
+	r := newWriterCredsTestReconciler(c)
+	st, rwPVC, job, pull, creds := writerCredsTestSetup()
+	stCopy := st.DeepCopy()
+
+	res, err := r.reconcileInitModelCacheNVMesh(ctx, st, stCopy, rwPVC, job, pull, creds, HelmCacheBackendSharedFS)
+	require.NoError(t, err)
+	assert.Equal(t, writerCredentialsRetryInterval, res.RequeueAfter, "a transient error retries soon")
+	assert.Equal(t, nvcav1new.StorageUnknown, stCopy.Status.Phase, "the phase must not advance")
+	err = c.Get(ctx, client.ObjectKey{Namespace: ModelCacheInitNamespace, Name: job.Name}, &batchv1.Job{})
+	assert.True(t, apierrors.IsNotFound(err), "the writer Job must not be created, got %v", err)
+}
