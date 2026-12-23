@@ -98,6 +98,14 @@ var (
 
 type ReconcilerOption func(*Reconciler)
 
+// WithAPIReader sets the reader for checks that must not use the informer
+// cache, which can lag behind objects that were just created.
+func WithAPIReader(reader client.Reader) ReconcilerOption {
+	return func(r *Reconciler) {
+		r.apiReader = reader
+	}
+}
+
 func WithICMSRequestNamespace(icmsRequestNamespace string) ReconcilerOption {
 	return func(r *Reconciler) {
 		if icmsRequestNamespace != "" {
@@ -216,7 +224,10 @@ func NewReconciler(
 type Reconciler struct {
 	cfg nvcaconfig.Config
 
-	Client               client.Client
+	Client client.Client
+	// apiReader reads from the API server, bypassing the informer cache. Use
+	// uncachedReader, which falls back to Client when it is not set.
+	apiReader            client.Reader
 	ICMSRequestNamespace string
 	Decoder              runtime.Decoder
 	clusterName          string
@@ -975,4 +986,13 @@ func getClusterWideResourceLabels(st *nvcav1new.StorageRequest) map[string]strin
 		StorageRequestOwnerKey:     st.Name,
 		StorageRequestNamespaceKey: st.Namespace,
 	}
+}
+
+// uncachedReader returns the reader that bypasses the informer cache, or Client
+// when none was set.
+func (r *Reconciler) uncachedReader() client.Reader {
+	if r.apiReader != nil {
+		return r.apiReader
+	}
+	return r.Client
 }

@@ -1370,14 +1370,19 @@ func (r *Reconciler) reconcileInitModelCacheNVMesh(ctx context.Context,
 		// A writer Job that already exists keeps the credentials it was created
 		// with. Its pods pair them with the function identity in the Job's own
 		// env, so a lease taken over from another request must not swap in this
-		// request's credentials.
+		// request's credentials. The informer cache can miss a Job that was
+		// just created, so ask the API server.
 		if writerCreds != nil {
 			existing := &batchv1.Job{}
-			err := r.Client.Get(ctx, client.ObjectKey{Namespace: ModelCacheInitNamespace, Name: initJob.Name}, existing)
+			err := r.uncachedReader().Get(ctx, client.ObjectKey{Namespace: ModelCacheInitNamespace, Name: initJob.Name}, existing)
 			switch {
 			case err == nil:
 				writerCreds = nil
-			case !apierrors.IsNotFound(err):
+			case apierrors.IsNotFound(err):
+			case k8sutil.IsTransientK8sError(err):
+				log.V(1).Info("Transient error looking up the model cache writer Job, will retry", "error", err.Error())
+				return reconcile.Result{Requeue: true}, nil
+			default:
 				return reconcile.Result{}, err
 			}
 		}
@@ -1421,6 +1426,11 @@ func (r *Reconciler) reconcileInitModelCacheNVMesh(ctx context.Context,
 					// No writer Job exists, so these credentials were left by a run
 					// that was not cleaned up and may be stale.
 					if err := r.replaceObject(ctx, obj); err != nil {
+						if k8sutil.IsTransientK8sError(err) {
+							log.V(1).Info("Transient error replacing model cache writer credentials Secret, will retry",
+								"error", err.Error())
+							return reconcile.Result{Requeue: true}, nil
+						}
 						log.Error(err, "Failed to replace model cache writer credentials Secret")
 						return reconcile.Result{}, err
 					}
@@ -1459,6 +1469,11 @@ func (r *Reconciler) reconcileInitModelCacheNVMesh(ctx context.Context,
 			// steps below are idempotent, and the phases after this one do not
 			// run init cleanup.
 			if err := r.deleteWriterCredentials(ctx, initJob.Name); err != nil {
+				if k8sutil.IsTransientK8sError(err) {
+					log.V(1).Info("Transient error deleting model cache writer credentials, will retry",
+						"error", err.Error())
+					return reconcile.Result{Requeue: true}, nil
+				}
 				return reconcile.Result{}, err
 			}
 		case initCacheJobFailed:
