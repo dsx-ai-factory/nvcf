@@ -666,7 +666,7 @@ func (a *Agent) scanTenantLog(ctx context.Context, pod *corev1.Pod, container st
 		}
 		if err == bufio.ErrBufferFull { // a long line: the rest of it is skipped
 			s.LongLines++
-			for err == bufio.ErrBufferFull && read <= budget {
+			for errors.Is(err, bufio.ErrBufferFull) && read <= budget {
 				var rest []byte
 				rest, err = br.ReadSlice('\n')
 				read += len(rest)

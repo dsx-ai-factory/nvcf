@@ -547,3 +547,37 @@ func TestStartupTimingVariants(t *testing.T) {
 		t.Fatalf("compile %s, engine %s", s.compile, s.engine)
 	}
 }
+
+func TestReadyStartupOverload(t *testing.T) {
+	c, rec := lifecycleAgent(t, "startup")
+	p := admittedPod(0, 1, time.Minute)
+	p.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: gpuContainer(p), ContainerID: "containerd://engine"}}
+	c.a.kubeClient = plantedLogs{Interface: c.a.kubeClient, onRead: func() { t.Error("unexpected log read") }}
+	c.a.tenantScans.init()
+	for range cap(c.a.tenantScans.slots) {
+		if err := c.a.tenantScans.acquire(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		defer c.a.tenantScans.release()
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	for i := 0; i < 9; i++ {
+		p.UID = types.UID(strconv.Itoa(i))
+		c.observePodReady(ctx, p)
+	}
+	if e := event(rec); !strings.Contains(e, "NvsnapStarted") || c.a.startupPending.Load() != 8 {
+		t.Fatalf("overflow event %q, pending=%d", e, c.a.startupPending.Load())
+	}
+	cancel()
+	for range 8 {
+		select {
+		case e := <-rec.Events:
+			if !strings.Contains(e, "NvsnapStarted") {
+				t.Fatal(e)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("cancelled scan lost a Ready event")
+		}
+	}
+}

@@ -398,7 +398,8 @@ func (c *criuAutoRestorer) observePodReady(ctx context.Context, pod *corev1.Pod)
 // unavailable. Only that event waits for the log, never the pod informer.
 func (a *Agent) startedWithPhases(ctx context.Context, pod *corev1.Pod, method string, msg ...report.Safe) {
 	var initTime time.Duration
-	for _, status := range pod.Status.InitContainerStatuses {
+	for i := range pod.Status.InitContainerStatuses {
+		status := &pod.Status.InitContainerStatuses[i]
 		if done := status.State.Terminated; done != nil && !done.StartedAt.IsZero() && done.FinishedAt.After(done.StartedAt.Time) {
 			initTime += done.FinishedAt.Sub(done.StartedAt.Time)
 		}
