@@ -139,10 +139,9 @@ func extractCaptureHashes(objs []objectstore.ObjectInfo) []string {
 
 // replicateOne fetches a capture's manifest, applies the GPU/driver compat
 // gate, and (if compatible) pulls it through the normal replication path.
-// The pull is idempotent — it returns fast when the
-// L2 rox PVC is already present — so this is safe to call every tick. All
-// outcomes are logged; errors are swallowed (returned to no one) so the
-// caller continues to the next hash.
+// Skip the transfer when the L2 rox PVC is ready or, with L2 disabled,
+// this node already has the published capture. Log failures and continue
+// to the next hash.
 func (a *Agent) replicateOne(ctx context.Context, hash string) {
 	log := a.log.WithField("subsys", "replication-poller").WithField("hash", hash)
 

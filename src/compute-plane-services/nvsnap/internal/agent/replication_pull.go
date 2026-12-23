@@ -29,6 +29,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -184,6 +185,41 @@ func (a *Agent) replicaDestination(ctx context.Context, m checkpointstore.Manife
 	return match, nil
 }
 
+// A registry entry survives local eviction. Conversely, a local tree can
+// still be awaiting publication, or belong to an earlier capture of the
+// same workload. Only a published copy on this node satisfies a poll.
+func (a *Agent) hasLocalReplica(ctx context.Context, dest checkpointstore.FilesystemScope, source, imported checkpointstore.Manifest) (bool, error) {
+	if a.localCaptures == nil || a.config.NodeName == "" || source.CapturedAt.IsZero() {
+		return false, nil
+	}
+	dir := filepath.Join(a.localCaptures.Root(), source.Hash)
+	local, err := readPeerTree(dir)
+	if err != nil {
+		return false, nil
+	}
+	if _, markerErr := os.Lstat(filepath.Join(dir, checkpointstore.PendingPublicationFile)); !os.IsNotExist(markerErr) {
+		return false, markerErr
+	}
+	// A native capture uploaded to our own bucket has no import stamp.
+	native := dest.Allows(source.SourcePodMeta) && checkpointstore.SameFilesystemCapture(local, source)
+	if !native && !checkpointstore.SameFilesystemCapture(local, imported) {
+		return false, nil
+	}
+	// This is only a decision to skip one poll. No bytes are served or
+	// published, so retirement can proceed during the API read.
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	active, err := a.readPeerCapture(ctx, source.Hash)
+	if apierrors.IsNotFound(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	holders := checkpointstore.CaptureHolders(active.cm, active.manifest)
+	return slices.Contains(holders, a.config.NodeName) && checkpointstore.SameFilesystemCapture(active.manifest, local), nil
+}
+
 func (a *Agent) pullReplica(ctx context.Context, hash, namespace string, automatic bool) error {
 	if a.objectStoreHome == nil {
 		return errors.New("ReplicateFromObjectStore: replication not enabled")
@@ -241,14 +277,32 @@ func (a *Agent) pullReplica(ctx context.Context, hash, namespace string, automat
 			return fmt.Errorf("L2 rox stat: %w", serr)
 		}
 	}
-	log.Info("ReplicateFromObjectStore: capture found, pulling")
-	start := time.Now()
-
-	// Concurrent pulls must never clean up one another's staging directories.
 	cacheRoot := a.config.RootfsCapture.CacheDir
 	if cacheRoot == "" {
 		return errors.New("ReplicateFromObjectStore: RootfsCapture.CacheDir empty")
 	}
+	// Keep the original commit intact for peer-to-home publication.
+	manifest.SourcePodMeta = maps.Clone(manifest.SourcePodMeta)
+	for _, k := range replicaScopeKeys {
+		manifest.SourcePodMeta["replica_origin_"+k] = manifest.SourcePodMeta[k]
+	}
+	dest.Stamp(manifest.SourcePodMeta)
+	// Register only this node for L1 fallback and retirement. L2 mounts
+	// do not use L1 node affinity.
+	manifest.CapturedOnNodes = []string{a.config.NodeName}
+	if automatic && a.l2Backend == nil && a.config.L2.StorageClass == "" {
+		present, checkErr := a.hasLocalReplica(ctx, dest, commit.Manifest, manifest)
+		if checkErr != nil {
+			return fmt.Errorf("check local replica: %w", checkErr)
+		}
+		if present {
+			return nil
+		}
+	}
+	log.Info("ReplicateFromObjectStore: capture found, pulling")
+	start := time.Now()
+
+	// Concurrent pulls must never clean up one another's staging directories.
 	parent := filepath.Join(cacheRoot, ".pull")
 	if mkErr := os.MkdirAll(parent, 0o755); mkErr != nil {
 		return fmt.Errorf("mkdir staging: %w", mkErr)
@@ -287,14 +341,6 @@ func (a *Agent) pullReplica(ctx context.Context, hash, namespace string, automat
 	if current != dest || a.config.NodeName == "" {
 		return errors.New("replica destination changed or importing node unknown")
 	}
-	manifest.SourcePodMeta = maps.Clone(manifest.SourcePodMeta)
-	for _, k := range replicaScopeKeys {
-		manifest.SourcePodMeta["replica_origin_"+k] = manifest.SourcePodMeta[k]
-	}
-	dest.Stamp(manifest.SourcePodMeta)
-	// Register only this node for L1 fallback and retirement. L2 mounts
-	// do not use L1 node affinity.
-	manifest.CapturedOnNodes = []string{a.config.NodeName}
 	sources := []checkpointstore.CaptureSource{{
 		Kind:       checkpointstore.SourceKindRootfs,
 		SrcPath:    treeDir,
