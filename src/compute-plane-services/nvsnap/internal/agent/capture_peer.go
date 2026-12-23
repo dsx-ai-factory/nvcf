@@ -299,16 +299,25 @@ func (a *Agent) retireOfflineCopy(ctx context.Context, hash string, capturedAt t
 	if statErr != nil && !os.IsNotExist(statErr) {
 		return statErr
 	}
-	current, err := a.readPeerCapture(ctx, hash)
-	if err != nil && !apierrors.IsNotFound(err) && !errors.Is(err, errReplicaReservation) {
-		return err
-	}
-	if err == nil && current.manifest.CapturedAt.Equal(capturedAt) {
-		// The replica may now be registered on other nodes only.
-		holders := checkpointstore.CaptureHolders(current.cm, current.manifest)
-		if len(holders) == 0 || slices.Contains(holders, a.config.NodeName) {
-			return errCaptureBusy
+	unregistered := func() error {
+		current, err := a.readPeerCapture(ctx, hash)
+		if apierrors.IsNotFound(err) || errors.Is(err, errReplicaReservation) {
+			return nil
 		}
+		if err != nil {
+			return err
+		}
+		if current.manifest.CapturedAt.Equal(capturedAt) {
+			// The replica may now be registered on other nodes only.
+			holders := checkpointstore.CaptureHolders(current.cm, current.manifest)
+			if len(holders) == 0 || slices.Contains(holders, a.config.NodeName) {
+				return errCaptureBusy
+			}
+		}
+		return nil
+	}
+	if err := unregistered(); err != nil {
+		return err
 	}
 	if os.IsNotExist(statErr) {
 		return nil
@@ -317,7 +326,9 @@ func (a *Agent) retireOfflineCopy(ctx context.Context, hash string, capturedAt t
 		return nil
 	}
 	return a.withUnusedCapture(ctx, hash, func() error {
-		return a.localCaptures.RetireGeneration(ctx, hash, capturedAt)
+		// Our list of deferred retirements may have outlived the ticket.
+		// A publisher can register this same timestamp during the pod list.
+		return a.localCaptures.RetireGenerationIf(ctx, hash, capturedAt, unregistered)
 	})
 }
 

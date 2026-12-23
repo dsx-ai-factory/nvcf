@@ -518,6 +518,24 @@ func TestReplicationPollLocalCopy(t *testing.T) {
 			t.Errorf("publication still pending: %v", err)
 		}
 	})
+	t.Run("manual publication completed during lookup", func(t *testing.T) {
+		a, _ := setup(t, false)
+		marker := filepath.Join(a.localCaptures.Root(), hash, checkpointstore.PendingPublicationFile)
+		mustWrite(t, marker, "")
+		completed := false
+		a.kubeClient.(*fake.Clientset).PrependReactor("get", "configmaps", func(action ktesting.Action) (bool, runtime.Object, error) {
+			if !completed && action.(ktesting.GetAction).GetName() == checkpointstore.CMNameFor(hash) {
+				if err := os.Remove(marker); err != nil {
+					t.Fatal(err)
+				}
+				completed = true
+			}
+			return false, nil, nil
+		})
+		if err := a.ReplicateFromObjectStore(t.Context(), hash); err != nil || !completed {
+			t.Fatalf("concurrent publication failed, completed=%t: %v", completed, err)
+		}
+	})
 	t.Run("missing L2", func(t *testing.T) {
 		a, poll := setup(t, false)
 		l2, err := checkpointstore.NewLocal(t.TempDir())
@@ -667,6 +685,52 @@ func TestReplicationPollLocalCopy(t *testing.T) {
 			}
 		}
 	})
+	t.Run("publication during deferred cleanup", func(t *testing.T) {
+		ctx := t.Context()
+		a, _ := setup(t, false)
+		g, err := a.readPeerCapture(ctx, hash)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cms := a.kubeClient.CoreV1().ConfigMaps(g.cm.Namespace)
+		ticket := checkpointstore.DeferredRetirement(g.cm.Namespace, a.config.NodeName, hash, g.manifest.CapturedAt)
+		if _, err = cms.Create(ctx, ticket, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		other := g.manifest
+		other.CapturedOnNodes = []string{"other"}
+		data, err := json.Marshal(other)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cm := g.cm.DeepCopy()
+		cm.Data[checkpointstore.CMDataKey] = string(data)
+		if _, err = cms.Update(ctx, cm, metav1.UpdateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		// Another reaper clears the ticket, then a publisher registers
+		// our node while this reaper is still checking for consumers.
+		kc := a.kubeClient.(*fake.Clientset)
+		published := false
+		kc.PrependReactor("list", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
+			resource := corev1.SchemeGroupVersion.WithResource("configmaps")
+			if delErr := kc.Tracker().Delete(resource, ticket.Namespace, ticket.Name); delErr != nil {
+				t.Fatal(delErr)
+			}
+			if updateErr := kc.Tracker().Update(resource, g.cm, g.cm.Namespace); updateErr != nil {
+				t.Fatal(updateErr)
+			}
+			published = true
+			return false, nil, nil
+		})
+		a.reapDeferredRetirements(ctx)
+		if !published {
+			t.Fatal("cleanup did not reach the publication race")
+		}
+		if err = g.checkTree(filepath.Join(a.localCaptures.Root(), hash)); err != nil {
+			t.Fatalf("retired a newly registered copy: %v", err)
+		}
+	})
 	t.Run("abandoned reservation", func(t *testing.T) {
 		ctx := t.Context()
 		a, poll := setup(t, false)
@@ -717,7 +781,7 @@ func TestReplicationPollLocalCopy(t *testing.T) {
 		poll(1)
 		poll(0)
 	})
-	for _, state := range []string{"first import", "registered", "busy", "interrupted retirement", "interrupted reservation", "deferred retirement"} {
+	for _, state := range []string{"first import", "registered", "busy", "interrupted retirement", "interrupted reservation", "deferred retirement", "manual", "manual L2", "manual conflict"} {
 		t.Run("newer than pending "+state, func(t *testing.T) {
 			ctx := t.Context()
 			a, poll := setup(t, false)
@@ -735,6 +799,15 @@ func TestReplicationPollLocalCopy(t *testing.T) {
 			c.Manifest.CapturedAt = c.Manifest.CapturedAt.Add(time.Second)
 			seedReplica(t, home, c.Manifest, file)
 			cms := a.kubeClient.CoreV1().ConfigMaps(a.config.RootfsCapture.CMNamespace)
+			if state == "manual conflict" {
+				if pullErr := a.ReplicateFromObjectStore(ctx, hash); pullErr == nil {
+					t.Fatal("manual pull replaced a live registration")
+				}
+				if _, statErr := os.Lstat(marker); statErr != nil {
+					t.Fatalf("discarded conflicting pending copy: %v", statErr)
+				}
+				return
+			}
 			if state == "registered" {
 				next := g.manifest
 				next.CapturedAt = c.Manifest.CapturedAt
@@ -796,7 +869,30 @@ func TestReplicationPollLocalCopy(t *testing.T) {
 					t.Fatal(deleteErr)
 				}
 			}
-			poll(1)
+			if state == "manual L2" {
+				l2, setupErr := checkpointstore.NewLocal(t.TempDir())
+				if setupErr != nil {
+					t.Fatal(setupErr)
+				}
+				a.l2Backend = &stubL2{Backend: l2}
+				a.captureBackend, setupErr = buildAgentBackend(a.config.RootfsCapture, a.kubeClient, a)
+				if setupErr != nil {
+					t.Fatal(setupErr)
+				}
+			}
+			if state == "manual" || state == "manual L2" {
+				if pullErr := a.ReplicateFromObjectStore(ctx, hash); pullErr != nil {
+					t.Fatal(pullErr)
+				}
+				if l2, ok := a.l2Backend.(*stubL2); ok {
+					if stored, readErr := l2.Stat(ctx, hash); readErr != nil || !stored.CapturedAt.Equal(c.Manifest.CapturedAt) {
+						t.Fatalf("missing manual L2 generation: %v, %v", stored.CapturedAt, readErr)
+					}
+					l2.present = true
+				}
+			} else {
+				poll(1)
+			}
 			poll(0)
 			active, err := a.readPeerCapture(ctx, hash)
 			if err != nil || !active.manifest.CapturedAt.Equal(c.Manifest.CapturedAt) ||

@@ -501,6 +501,29 @@ func pendingReplica(t *testing.T) (b *ConfigMapBackend, local *Local, k *fake.Cl
 	return b, local, k, old, next
 }
 
+func TestRetirementChecksUnderPublicationLock(t *testing.T) {
+	_, local, _, old, _ := pendingReplica(t)
+	busy := errors.New("registered again")
+	mu := local.publicationLock(old.Hash)
+	err := local.RetireGenerationIf(t.Context(), old.Hash, old.CapturedAt, func() error {
+		if mu.TryLock() {
+			mu.Unlock()
+			t.Error("publication can race the final registration check")
+		}
+		return busy
+	})
+	if !errors.Is(err, busy) {
+		t.Fatalf("retirement ignored registration check: %v", err)
+	}
+	if data := mustRead(t, filepath.Join(local.Root(), old.Hash, "tree", "data")); data != "old" {
+		t.Fatalf("registered tree changed: %q", data)
+	}
+	if !mu.TryLock() {
+		t.Fatal("failed retirement leaked publication lock")
+	}
+	mu.Unlock()
+}
+
 func TestNewReplicaAfterInterruptedPublication(t *testing.T) {
 	for _, mode := range []string{"first import", "registered", "interrupted retirement", "removed volume"} {
 		t.Run(mode, func(t *testing.T) {

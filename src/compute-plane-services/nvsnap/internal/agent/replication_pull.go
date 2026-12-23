@@ -310,12 +310,28 @@ func (a *Agent) pullReplica(ctx context.Context, hash, namespace string, automat
 		first = chain.Members[0]
 	}
 	registry, _ := first.(*checkpointstore.ConfigMapBackend)
-	if automatic && registry != nil {
+	// Keep ordinary manual transfers independent of the poller's skip
+	// policy. A pinned import needs the same recovery and publication
+	// checks regardless of who initiated the retry.
+	useRegistry := automatic && registry != nil
+	if !automatic && registry != nil && a.localCaptures != nil && checkpointstore.IsHash(hash) {
+		_, markerErr := os.Lstat(filepath.Join(a.localCaptures.Root(), hash, checkpointstore.PendingPublicationFile))
+		if markerErr != nil && !os.IsNotExist(markerErr) {
+			return fmt.Errorf("check pending replica: %w", markerErr)
+		}
+		useRegistry = markerErr == nil
+	}
+	if useRegistry {
 		g, skip, checkErr := a.pollRegistration(ctx, dest, commit.Manifest, manifest)
 		if checkErr != nil {
 			return fmt.Errorf("check local replica: %w", checkErr)
 		}
 		if skip {
+			// A matching registration means another writer finished
+			// the pending publication during the lookup.
+			if !automatic && g.cm == nil {
+				return errors.New("pending replica conflicts with current registration")
+			}
 			return nil
 		}
 		registration = g
@@ -367,7 +383,7 @@ func (a *Agent) pullReplica(ctx context.Context, hash, namespace string, automat
 		SrcPath:    treeDir,
 		DstSubpath: "",
 	}}
-	if automatic && registry != nil {
+	if useRegistry {
 		err = a.publishPolledReplica(ctx, registry, registration, manifest, commit.Manifest, dest, sources)
 	} else {
 		_, err = a.captureBackend.Put(ctx, hash, sources, manifest)
