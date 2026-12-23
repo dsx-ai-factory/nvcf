@@ -1488,10 +1488,15 @@ static int ctl_rep_ms(int pid, const char *cmd, char *out, size_t outlen, int qu
      * talk only to pid itself (so this tool must run in its pid namespace). */
     struct ucred cr;
     socklen_t cl = sizeof(cr);
-    if (getsockopt(s, SOL_SOCKET, SO_PEERCRED, &cr, &cl) != 0 || cr.pid != pid) {
+    if (getsockopt(s, SOL_SOCKET, SO_PEERCRED, &cr, &cl) != 0 || cl != sizeof(cr)) {
+        close(s);
+        printf("pid=%d %s: err cannot verify control socket owner (SO_PEERCRED)\n", pid, cmd);
+        return -1;
+    }
+    if (cr.pid != pid) {
         close(s);
         printf("pid=%d %s: err control socket @" GPUSHARE_SOCK_FMT " is not pid %d's (peer pid %d)\n",
-               pid, cmd, pid, pid, cl == sizeof(cr) ? cr.pid : -1);
+               pid, cmd, pid, pid, cr.pid);
         return -1;
     }
     TOOL_HOOK("peer", pid);

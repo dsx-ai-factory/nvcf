@@ -2136,9 +2136,16 @@ and passes the call on to the caller's UCX copy. No engine code is involved.
   came between) leaves the allocation to the driver, shared or not
   (`xd_why_not`), until a `cuMemCreate` hands out its handle again: when
   unsure, memory stays in place, never a wrong copy.
-- `hostNetwork`: such pods share abstract socket names. If two run a process
-  with the same pid, the second cannot bind its control socket and its
-  checkpoint is refused.
+- Two containers in one pod, or pods on `hostNetwork`, can share a
+  network namespace while using distinct PID namespaces. If both use
+  gpushare under the same local PID, the second cannot bind its control
+  socket (`docker/agent/gpushare/gpushare.c`, `start_ctl`). This layout
+  is unsupported. An abstract name in `/proc/net/unix` only identifies
+  a candidate. Before sending a command, `ctl_rep_ms` in
+  `docker/agent/gpushare/nvsnap-gpu-suspend.c` checks the peer's PID
+  and refuses the operation on a mismatch or an incomplete credential
+  read. A collision cannot safely be treated as an idle process without
+  a control socket. The second process may need to be quiesced too.
 - glibc 2.17 or later in the workload image: the shim and the tool run in the
   workload's container (built on Rocky Linux 8 against the oldest symbol
   versions; the build check enforces the floor). Images without glibc (musl,
