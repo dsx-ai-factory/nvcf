@@ -1395,6 +1395,26 @@ static void *send_t(void *a)
     __atomic_store_n(&sent, 1, __ATOMIC_SEQ_CST);
     return NULL;
 }
+/* A thread proven to have reached the lock the probe holds. The
+ * timeout only fails the test, never establishes that the call waited. */
+static int start_waiter(pthread_t *t, void *(*fn)(void *), pthread_mutex_t *m)
+{
+    __atomic_store_n(&lock_contended, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&lock_watch, m, __ATOMIC_SEQ_CST);
+    if (pthread_create(t, NULL, fn, NULL)) abort();
+    for (int i = 0; i < 5000 && !__atomic_load_n(&lock_contended, __ATOMIC_SEQ_CST); i++) usleep(1000);
+    __atomic_store_n(&lock_watch, NULL, __ATOMIC_SEQ_CST);
+    return __atomic_load_n(&lock_contended, __ATOMIC_SEQ_CST);
+}
+
+static void send_to_closed_gate(pthread_t *t)
+{
+    pthread_mutex_lock(&gmu);
+    int blocked = start_waiter(t, send_t, &gmu);
+    printf("sender_blocked=%d\n", blocked && !__atomic_load_n(&sent, __ATOMIC_SEQ_CST));
+    pthread_mutex_unlock(&gmu);
+}
+
 /* dupwridrace: two threads post a receive with the same wr_id to qa. */
 static struct ibv_sge race_sa, race_sb;
 static struct ibv_recv_wr race_a, race_b;
@@ -1636,11 +1656,11 @@ int main(int argc, char **argv)
         /* A protection domain created while its registration waits. */
         up(0);
         pthread_mutex_lock(&omu);
-        pthread_create(&t, NULL, alloc_pd, NULL);
-        usleep(200000);
+        int before = fake_live_pds();
+        int blocked = start_waiter(&t, alloc_pd, &omu);
+        printf("registration_blocked=%d\n", blocked && fake_live_pds() == before + 1);
         printf("inflight_while_registering=%d\n", __atomic_load_n(&inflight, __ATOMIC_SEQ_CST));
         pthread_create(&t2, NULL, suspend_t, NULL);
-        usleep(100000);
         pthread_mutex_unlock(&omu);
         pthread_join(t, NULL);
         pthread_join(t2, NULL);
@@ -3397,8 +3417,7 @@ int main(int argc, char **argv)
          * out on a queue pair "release" destroys. */
         up(1);
         if (nvsnap_ibv_fence(rep, sizeof(rep))) return printf("fence: %s\n", rep), 1;
-        pthread_create(&t, NULL, send_t, NULL);
-        usleep(200000);
+        send_to_closed_gate(&t);
         int early = __atomic_load_n(&sent, __ATOMIC_SEQ_CST);
         if (cycle()) return 1;
         pthread_join(t, NULL);
@@ -3473,8 +3492,7 @@ int main(int argc, char **argv)
         int d = doom ? doom() : -1;
         __atomic_store_n(&open_go, 1, __ATOMIC_SEQ_CST);
         pthread_join(t, NULL);
-        pthread_create(&t2, NULL, send_t, NULL);
-        usleep(200000);  /* held: the send stays blocked */
+        send_to_closed_gate(&t2);
         printf("fence=%d paused=%d doom=%d doomed=%d held=%d sent=%d\n", f, paused, d, nvsnap_ibv_doomed(),
                !!__atomic_load_n(&suspended, __ATOMIC_SEQ_CST), __atomic_load_n(&sent, __ATOMIC_SEQ_CST));
         return 0;  /* a held send stays blocked */
@@ -3518,11 +3536,10 @@ int main(int argc, char **argv)
         int after_refusal = !!__atomic_load_n(&suspended, __ATOMIC_SEQ_CST);
         nvsnap_ibv_open();
         int after_open = !!__atomic_load_n(&suspended, __ATOMIC_SEQ_CST);
-        pthread_create(&t, NULL, send_t, NULL);
-        /* Open: the send goes out, so wait for it (no time decides it).
-         * Held: it must stay blocked; give it 200 ms to show otherwise. */
-        if (!after_open) pthread_join(t, NULL);
-        else usleep(200000);
+        if (!after_open) {
+            pthread_create(&t, NULL, send_t, NULL);
+            pthread_join(t, NULL);
+        } else send_to_closed_gate(&t);
         int (*doomed_q)(void) = (int (*)(void))dlsym(RTLD_DEFAULT, "nvsnap_ibv_doomed");
         printf("fence=%d suspend=%d held_after_refusal=%d held_after_open=%d sent=%d doomed=%d\n", f, s,
                after_refusal, after_open, __atomic_load_n(&sent, __ATOMIC_SEQ_CST), doomed_q ? doomed_q() : -1);
@@ -4680,6 +4697,7 @@ class Ibv(unittest.TestCase):
 
     def test_creation_counts_until_registered(self):
         out = self.probe("pdgate")
+        self.assertEqual(out.get("registration_blocked"), "1", out)
         self.assertEqual(out["inflight_while_registering"], "1", "a created object left the gate before its shadow")
         self.assertEqual((out["suspend"], out["live_pds"]), ("0", "0"), out)
 
@@ -5170,6 +5188,7 @@ class Ibv(unittest.TestCase):
 
     def test_sends_after_the_fence_wait_for_the_restore(self):
         out = self.probe("fenceheld")
+        self.assertEqual(out.get("sender_blocked"), "1", out)
         self.assertEqual(out["sent_before_release"], "0", "a send went out after the fence, before release")
         self.assertEqual((out["sent_after_restore"], out["completed"]), ("1", "1"), out)
         self.assertEqual(out["sent_after_open"], "1", out)
@@ -5194,6 +5213,7 @@ class Ibv(unittest.TestCase):
 
     def test_release_refused_after_the_fence_keeps_nccl_held(self):
         out = self.probe("refusefenced")
+        self.assertEqual(out.get("sender_blocked"), "1", out)
         self.assertEqual(out["fence"], "0", out)
         self.assertNotEqual(out["suspend"], "0", out)
         self.assertEqual((out["held_after_refusal"], out["held_after_open"], out["sent"]), ("1", "1", "0"),
@@ -5202,6 +5222,7 @@ class Ibv(unittest.TestCase):
 
     def test_doom_while_an_open_is_deciding_still_wins(self):
         out = self.probe("openrace")
+        self.assertEqual(out.get("sender_blocked"), "1", out)
         self.assertEqual((out["fence"], out["paused"], out["doom"]), ("0", "1", "1"), out)
         self.assertEqual((out["doomed"], out["held"], out["sent"]), ("1", "1", "0"),
                          "an open decided before the doom let NCCL's calls go after it: %s" % out)
