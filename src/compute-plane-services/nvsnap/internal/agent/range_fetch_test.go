@@ -250,8 +250,9 @@ func TestDownloadToFile_Large_MultiSourceChunks(t *testing.T) {
 }
 
 func TestDownloadToFile_Large_ThreeSources(t *testing.T) {
-	// A large payload is split among all three identical sources.
-	payload := randomBytes(t, 80*1024*1024)
+	// With one worker the file splits into halves. The trailing byte
+	// gives the third source a range even in the serial case.
+	payload := randomBytes(t, 80*1024*1024+1)
 	src1 := newRangeAwareServer(t, payload)
 	src2 := newRangeAwareServer(t, payload)
 	src3 := newRangeAwareServer(t, payload)

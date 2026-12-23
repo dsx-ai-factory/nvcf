@@ -484,18 +484,29 @@ func (p *rangePeer) catalogPeer(t *testing.T, node string, data []byte) map[stri
 	return map[string]string{"node_name": node, "agent_url": p.serve(t, data)}
 }
 
-// The primary dies after one good range and a partial response, while
-// another of its ranges is stuck. Its remaining work must move to the
-// other peers. The 404 case instead loses an alternate on every range.
+// A source dies during a range. With enough workers the source also
+// holds a sibling request that must be canceled. With one worker the
+// partial response must be retried serially. The 404 case loses an
+// alternate on every range.
 func TestEnsureLocal_PeerRangeRecovery(t *testing.T) {
 	data := randomBytes(t, int(rangeFetchThreshold)+37)
 	for _, death := range []bool{false, true} {
 		t.Run(fmt.Sprintf("death=%v", death), func(t *testing.T) {
 			bad, good, fast := new(rangePeer), new(rangePeer), new(rangePeer)
-			blocked := make(chan struct{})
+			overlap := death && peerFetchConcurrency >= 8
+			blocked, canceled := make(chan struct{}), make(chan struct{})
+			var failed sync.Map
+			var retried atomic.Bool
+			good.fault = func(_ http.ResponseWriter, r *http.Request, _ int64) bool {
+				if _, ok := failed.Load(r.Header.Get("Range")); ok {
+					retried.Store(true)
+				}
+				return false
+			}
+			fast.fault = good.fault
 			a, root := receiverAgent(t, "")
 			bad.fault = func(w http.ResponseWriter, r *http.Request, n int64) bool {
-				if death {
+				if overlap {
 					switch n {
 					case 1:
 						return false
@@ -505,9 +516,14 @@ func TestEnsureLocal_PeerRangeRecovery(t *testing.T) {
 						case <-r.Context().Done():
 							return true
 						}
-					case 3:
-						close(blocked)
+					default:
+						if n == 3 {
+							close(blocked)
+						}
 						<-r.Context().Done()
+						if n == 3 {
+							close(canceled)
+						}
 						return true
 					}
 				}
@@ -522,6 +538,7 @@ func TestEnsureLocal_PeerRangeRecovery(t *testing.T) {
 					case <-time.After(time.Millisecond):
 					}
 				}
+				failed.Store(r.Header.Get("Range"), true)
 				if !death {
 					http.NotFound(w, r)
 					return true
@@ -529,12 +546,15 @@ func TestEnsureLocal_PeerRangeRecovery(t *testing.T) {
 				var start, end int64
 				_, _ = fmt.Sscanf(r.Header.Get("Range"), "bytes=%d-%d", &start, &end)
 				w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(data)))
+				w.Header().Set("Content-Length", fmt.Sprint(end-start+1))
 				w.WriteHeader(http.StatusPartialContent)
 				_, _ = w.Write([]byte("partial"))
 				return true
 			}
 			peers := []map[string]string{bad.catalogPeer(t, "bad", data), good.catalogPeer(t, "good", data), fast.catalogPeer(t, "fast", data)}
-			if !death {
+			if !overlap {
+				// A serial fetch requests the inventory first, then the
+				// first large range from the next peer.
 				peers[0], peers[1] = peers[1], peers[0]
 			}
 			catalog, adds := fakeCatalog(t, peers)
@@ -551,8 +571,15 @@ func TestEnsureLocal_PeerRangeRecovery(t *testing.T) {
 					t.Errorf("manifests=%d ranges=%d, want one manifest and ranges from every peer", p.manifest.Load(), p.ranges.Load())
 				}
 			}
-			if death && bad.ranges.Load() < 3 {
-				t.Error("did not exercise the blocked sibling range")
+			if !retried.Load() {
+				t.Error("no healthy peer retried the failed range")
+			}
+			if overlap {
+				select {
+				case <-canceled:
+				case <-ctx.Done():
+					t.Error("did not cancel the blocked sibling range")
+				}
 			}
 			if n := bad.inventories.Load() + good.inventories.Load() + fast.inventories.Load(); n != 1 || atomic.LoadInt32(adds) != 1 {
 				t.Errorf("inventory fetched %d times, registrations=%d, want one of each", n, atomic.LoadInt32(adds))
