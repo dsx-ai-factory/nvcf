@@ -2957,6 +2957,23 @@ int main(int argc, char **argv)
         printf("refused=%d grew=%ld\n", refused, (long)after - (long)before);
         return 0;
     }
+    if (!strcmp(c, "keptpeer")) {
+        /* This rank kept its connected QPs. A peer can still have
+         * re-created one of its own and changed its destination. */
+        up(1);
+        if (getenv("PRIOR_RESTORE") && cycle()) return 1;
+        if (nvsnap_ibv_fence(rep, sizeof(rep))) return 1;
+        int k = reconnect_edited(argv[2], qb->qp_num, 0);
+        int again = reconnect();
+        if (again) return 1;
+        nvsnap_ibv_open();
+        send_t(NULL);
+        struct ibv_wc wc[8];
+        int ok = 0, n = cq->context->ops.poll_cq(cq, 8, wc);
+        for (int i = 0; i < n; i++) ok += wc[i].wr_id == 11 && wc[i].status == IBV_WC_SUCCESS;
+        printf("connect=%d retry=%d sent=%d\n", k, again, ok);
+        return 0;
+    }
     if (!strcmp(c, "remapnorelease")) {
         /* A remap with nothing re-created (a rollback after a refused
          * fence: NCCL's calls run) leaves NCCL's mapping alone, whatever
@@ -5139,6 +5156,14 @@ class Ibv(unittest.TestCase):
         # NCCL then makes itself, with the numbers from before, is translated.
         self.assertEqual(out["alt_connect"], "0", self.probe_stdout)
         self.assertEqual((out["nccl_connect"], out["alt_completed"]), ("0", "1"), out)
+
+    def test_remap_checks_kept_queue_pairs_before_and_after_a_restore(self):
+        for prior in ({}, {"PRIOR_RESTORE": "1"}):
+            for edit in ("bump", "gidbump", "lidbump", "omit", "unreadable"):
+                with self.subTest(edit=edit, prior=prior):
+                    out = self.probe("keptpeer", edit, **prior)
+                    self.assertNotEqual(out["connect"], "0", out)
+                    self.assertEqual((out["retry"], out["sent"]), ("0", "1"), out)
 
     def test_retry_checks_queue_pairs_already_at_rts(self):
         out = self.probe("partialkeys")

@@ -262,10 +262,9 @@ struct vqp {
     int path_moved;  /* an alternate path, or a port set after INIT: its port is not tracked (never cleared) */
     int slot;
     int fresh;  /* re-created by a restore: 1 needs RTR and RTS, 2 RTS */
-    /* The peer "connect" moved it to RTR with in this restore, kept at RTS
-     * too, until nvsnap_ibv_open lets NCCL's calls run: every connect
-     * until then must find the same one in its exchange, and keep its keys. */
-    struct { int set; uint32_t qpn; uint16_t lid; union ibv_gid gid; } rtr;
+    /* The peer the provider installed at RTR. known lasts until this real
+     * QP is replaced. set refers only to the current reconnect attempt. */
+    struct { int set, known; uint32_t qpn; uint16_t lid; union ibv_gid gid; } rtr;
 };
 
 /* Append x: 0, or -1 if out of memory (arr and n unchanged). */
@@ -1694,6 +1693,10 @@ EXPORT int ibv_modify_qp(struct ibv_qp *qp, struct ibv_qp_attr *a, int mask)
     if (!r && k >= 1) {  /* NCCL connected it itself (it was not connected at the capture): not for "connect" */
         omu_lock();
         q->fresh = 0, q->rtr.set = 0;
+        if (k == 1 && (mask & IBV_QP_AV) && (mask & IBV_QP_DEST_QPN)) {
+            q->rtr.known = 1;
+            q->rtr.qpn = t.dest_qp_num, q->rtr.lid = t.ah_attr.dlid, q->rtr.gid = t.ah_attr.grh.dgid;
+        }
         omu_unlock_log();
     }
     if (!r && k == 1) {
@@ -3099,7 +3102,7 @@ EXPORT int nvsnap_ibv_restore(char *reply, size_t n)
             a.send_cq = ((struct vcq *)q->init.send_cq)->real;
             a.recv_cq = ((struct vcq *)q->init.recv_cq)->real;
             a.qp_context = &q->v;  /* as at ibv_create_qp */
-            q->fresh = 1, q->rtr.set = 0;
+            q->fresh = 1, q->rtr.set = q->rtr.known = 0;
             if (!(q->real = R.create_qp(q->pd->real, &a))) {
                 snprintf(reply, n, "err create_qp: %s", strerror(errno));
                 bad = 1;
@@ -3520,7 +3523,7 @@ static int peer_attr(struct vqp *q, struct ibv_qp_attr *a, int *ri, const char *
         if (g) a->ah_attr.grh.sgid_index = g->cur_index;
     }
     a->ah_attr.dlid = rports[i].cur_lid;
-    if (q->rtr.set) {  /* connected in this restore: the same peer, field by field */
+    if (q->rtr.known) {  /* already connected: the same peer, field by field */
         char was[33], now[33];
         const char *f = NULL;
         if (q->rtr.qpn != a->dest_qp_num)
@@ -3642,13 +3645,11 @@ EXPORT int nvsnap_ibv_connect(const char *path, char *reply, size_t n)
     int av = avoid_read(path, &n_av, &nn_av);
     int want = 0;
     int held = __atomic_load_n(&suspended, __ATOMIC_SEQ_CST) && !__atomic_load_n(&inflight, __ATOMIC_SEQ_CST);
-    int reading = 0;  /* live queue pairs that translate through the current peer table */
-    for (int i = 0; i < n_qps; i++) want += wants_peer(qps[i]), reading += qps[i]->remote >= 0;
-    /* Nothing re-created: with NCCL's calls held and no queue pair reading
-     * the peer table, it is still taken from this exchange (connections
-     * NCCL makes after the restore translate through it); otherwise the
-     * mapping is left alone. */
-    if (av == -ENOMEM || !held || (!want && reading)) {
+    for (int i = 0; i < n_qps; i++) want += wants_peer(qps[i]);
+    /* A rollback before the fence can find NCCL already running. Leave
+     * its tables alone then. With the calls held, even a retained QP must
+     * still reach its installed peer before we can publish new keys. */
+    if (av == -ENOMEM || !held) {
         int failed = av == -ENOMEM || (!av && avoid_take(0, n_av, nn_av));
         omu_unlock_log();
         if (failed) snprintf(reply, n, "err out of memory reserving verbs numbers");
@@ -3729,7 +3730,7 @@ EXPORT int nvsnap_ibv_connect(const char *path, char *reply, size_t n)
     if (fp) fclose(fp);
     struct ibv_qp_attr a;
     for (int i = 0; i < n_qps && !bad; i++)
-        if (wants_peer(qps[i]) && peer_attr(qps[i], &a, &ri, path, ferr, reply, n)) bad = 1;
+        if ((wants_peer(qps[i]) || qps[i]->rtr.known) && peer_attr(qps[i], &a, &ri, path, ferr, reply, n)) bad = 1;
     /* Every other port too: connections NCCL makes after the restore
      * translate through any of them (ibv_modify_qp, w_post_send). */
     for (int i = 0; i < n_rports && !bad; i++) {
@@ -3755,8 +3756,11 @@ EXPORT int nvsnap_ibv_connect(const char *path, char *reply, size_t n)
     struct rport *gone = bad ? rports : keep;  /* the table that loses: this one if refused */
     int n_gone = bad ? n_rports : n_keep;
     if (bad) rports = keep, n_rports = n_keep;
-    for (int i = 0; i < n_qps && !bad; i++)  /* every index into the new table, before any can fail */
-        qps[i]->remote = wants_peer(qps[i]) && !peer_attr(qps[i], &a, &ri, path, ferr, reply, n) ? ri : -1;
+    for (int i = 0; i < n_qps && !bad; i++) {  /* every index into the new table, before any can fail */
+        struct vqp *q = qps[i];
+        q->remote = (wants_peer(q) || q->rtr.known) && !peer_attr(q, &a, &ri, path, ferr, reply, n) ? ri : -1;
+        if (q->remote >= 0) __atomic_store_n(&translated, 1, __ATOMIC_SEQ_CST);
+    }
     rports_free(gone, n_gone);
     for (int i = 0; i < n_qps && !bad; i++) {
         struct vqp *q = qps[i];
@@ -3769,7 +3773,7 @@ EXPORT int nvsnap_ibv_connect(const char *path, char *reply, size_t n)
             if (q->has_ece && R.set_ece) R.set_ece(q->real, &q->ece);
             if (!(e = R.modify_qp(q->real, &a, q->mask[1]))) {
                 q->fresh = 2;
-                q->rtr.set = 1, q->rtr.qpn = a.dest_qp_num, q->rtr.lid = a.ah_attr.dlid, q->rtr.gid = a.ah_attr.grh.dgid;
+                q->rtr.set = q->rtr.known = 1, q->rtr.qpn = a.dest_qp_num, q->rtr.lid = a.ah_attr.dlid, q->rtr.gid = a.ah_attr.grh.dgid;
             }
         }
         if (!e && q->fresh == 2 && q->mask[2]) e = R.modify_qp(q->real, &q->attr[2], q->mask[2]);
@@ -3785,7 +3789,6 @@ EXPORT int nvsnap_ibv_connect(const char *path, char *reply, size_t n)
     }
     omu_unlock_log();
     if (bad) return -1;
-    if (nq) __atomic_store_n(&translated, 1, __ATOMIC_SEQ_CST);
     snprintf(reply, n, "ok reconnected %d queue pair(s)", nq);
     return 0;
 }

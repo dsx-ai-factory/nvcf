@@ -829,9 +829,14 @@ library (`docker/agent/gpushare/nvsnap_ibv.c`), and:
     still translated. A peer addressed by LID alone (no GRH) is looked up
     among the port's rows with that LID, under the GID whose rows hold
     its queue pair.
-  - A `remap` with no queue pair to reconnect, while NCCL's calls are
-    held and no queue pair reads the peer table, still takes the peer
-    table from its exchange. Before it does, every port in it must pass
+  - While NCCL's calls are held, `nvsnap_ibv_connect` checks retained
+    queue pairs against the exchange too. Each keeps its real peer
+    number, LID and global destination GID until its provider object is
+    replaced. If another rank re-created its queue pairs with different
+    addresses or numbers, the retained connection cannot reach them,
+    so the remap refuses. A rollback before a fence, while NCCL already
+    runs, keeps the old table. A `remap` with no queue pair to reconnect
+    while NCCL's calls are held still takes the table from its exchange. Before it does, every port in it must pass
     the key checks a reconnect applies (a count row, one from every
     process that sent queue pair rows, as many key rows as the counts);
     otherwise the `remap` refuses. One whose exchange cannot be opened
