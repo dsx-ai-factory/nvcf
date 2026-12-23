@@ -277,14 +277,19 @@ bedrock-peer 0.1.0 (fd09ff3), nvstor-peer's name before its rename, one serve po
 ### Step 1: the HTTP peer tier
 
 `fetchFromPeers` in `internal/agent/cascade_fetch.go` checks the manifests of the catalog peers
-that passed node and address verification. All probes share a five-minute limit within the caller
-deadline. Once a usable manifest arrives, the agent stops waiting for others after 20 s from
-the start of probing or half the initial caller budget, whichever comes first. A cold mount
-can take longer if no usable manifest has arrived. When probes fill every worker, the agent
-divides the shorter budget across waves to reach queued peers. If no peer delivers the
-checkpoint, even after listing it, interrupted probes can retry once within the shared limit.
-When several peers retry, the agent divides the remaining time among all retry waves and
-reserves one equal share for the copy.
+that passed node and address verification. Each probe pass has up to five minutes within
+the caller deadline. On the first pass, once a usable manifest arrives, the agent stops
+waiting for others after 20 s from the start of probing or half the initial budget,
+whichever comes first. When probes fill every worker, the agent divides that shorter
+budget across waves to reach queued peers.
+
+If no peer delivers the checkpoint, the agent retries interrupted probes once. A failed
+file download counts against the caller deadline. The retry window starts when that transfer
+ends. A peer that already used the full five-minute probe timeout gets no retry.
+The retry pass divides its budget across waves and reserves an equal share for files.
+Without a usable inventory the last wave can use that reserve to finish a slow listing.
+With fewer workers than peers, an earlier probe can still be interrupted to give another
+peer a turn. A short caller deadline can expire before all sources have answered.
 
 For an immutable checkpoint, only peers listing the same
 checkpoint ID, paths and sizes can share work. A listing that omits paths from a more complete

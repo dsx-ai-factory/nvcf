@@ -411,11 +411,9 @@ func (a *Agent) fetchFromPeers(ctx context.Context, checkpointID, localDir strin
 		}
 	}
 	sortPeersByLoad(candidates, a.peerLoad)
-	probes, stop := context.WithTimeout(ctx, peerFetchTimeoutPerFile)
-	defer stop()
 	queue := newManifestQueue(candidates)
 	for pass := 0; pass < 2 && len(queue.pending) > 0; pass++ {
-		groups := a.probePeers(probes, checkpointID, queue, pass == 1)
+		groups := a.probePeers(ctx, checkpointID, queue, pass == 1)
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -643,20 +641,26 @@ func newManifestQueue(peers []peerInfo) *manifestQueue {
 // workers are busy, yield slots to untried peers and retain interrupted
 // probes for one retry.
 func (a *Agent) probePeers(ctx context.Context, id string, q *manifestQueue, retry bool) []peerGroup {
-	fast, end := peerAttemptContext(ctx, true)
+	// Start a fresh window for each pass. The first file transfer can
+	// take longer than the entire manifest budget before it fails.
+	wave, finish := context.WithTimeout(ctx, peerFetchTimeoutPerFile)
+	waves := 1 + (len(q.pending)-1)/peerFetchConcurrency
+	var fast context.Context
+	var end context.CancelFunc
+	var previous []*peerManifest
+	if retry {
+		// Reserve one share for files once we have a usable inventory.
+		// A known subset cannot serve as that inventory. Snapshot the
+		// earlier results before workers start filling more slots.
+		previous = slices.Clone(q.listings)
+		limit, _ := wave.Deadline()
+		fast, end = context.WithDeadline(wave, limit.Add(-time.Until(limit)/time.Duration(waves+1)))
+	} else {
+		fast, end = peerAttemptContext(wave, true)
+	}
 	defer end()
 	deadline, _ := fast.Deadline()
-	wave, finish := context.WithCancel(ctx)
 	stopAtLimit := sync.OnceFunc(func() { context.AfterFunc(fast, finish) })
-	waves := 1 + (len(q.pending)-1)/peerFetchConcurrency
-	if retry {
-		// No third pass: give every retry a slot before choosing a
-		// listing. With several candidates reserve one share for files.
-		deadline, _ = ctx.Deadline()
-		if len(q.pending) > 1 {
-			waves++
-		}
-	}
 	perProbe := time.Until(deadline) / time.Duration(waves)
 	var started atomic.Int64
 	total := int64(len(q.pending))
@@ -669,14 +673,19 @@ func (a *Agent) probePeers(ctx context.Context, id string, q *manifestQueue, ret
 		started.Add(1)
 		if waves > 1 {
 			timer := time.AfterFunc(perProbe, func() {
-				if retry || started.Load() < total {
+				// Only reclaim slots for a peer still in the queue.
+				// With no usable answer yet, let the last wave use
+				// the remaining time, even past the file reserve.
+				if started.Load() < total {
 					cancel()
 				}
 			})
 			defer timer.Stop()
 		}
 		m, err := getPeerManifest(probe, q.peers[i].AgentURL, id)
-		if err != nil && probe.Err() != nil {
+		// Only an early cancellation merits a retry. A peer that spent
+		// the full file timeout without answering had its chance.
+		if err != nil && probe.Err() != nil && !errors.Is(wave.Err(), context.DeadlineExceeded) {
 			// If a slot was reclaimed, leave time to revisit
 			// that peer even if the last wave stalls.
 			if !retry {
@@ -693,7 +702,7 @@ func (a *Agent) probePeers(ctx context.Context, id string, q *manifestQueue, ret
 			return nil
 		}
 		q.listings[i] = m
-		if !retry {
+		if m.Generation != "" || ctx.Value(fetchCheckKey{}) != nil || !slices.ContainsFunc(previous, m.missingFilesOf) {
 			stopAtLimit()
 		}
 		return nil

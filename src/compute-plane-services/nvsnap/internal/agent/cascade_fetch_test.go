@@ -1144,3 +1144,90 @@ func TestPeerManifestRetryAfterEviction(t *testing.T) {
 		})
 	}
 }
+
+// A cold mount can need more than one equal share of the remaining
+// probe budget. A transfer can also outlive the first probe window.
+func TestPeerManifestRetryWindow(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		hosts   []string
+		workers int
+		budget  time.Duration
+	}{
+		{"serial cold peers", []string{"cold", "cold2"}, 1, time.Minute},
+		{"cold beside stalled", []string{"evicted", "cold", "stalled"}, 3, time.Minute},
+		{"expired first window", []string{"slowfile", "cold"}, 2, 10 * time.Minute},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				workers, client := peerFetchConcurrency, peerHTTPClient
+				defer func() { peerFetchConcurrency, peerHTTPClient = workers, client }()
+				peerFetchConcurrency = tc.workers
+				start := time.Now()
+				ctx, cancel := context.WithTimeout(t.Context(), tc.budget)
+				defer cancel()
+				sources := &catalogSources{}
+				calls := make(map[string]*atomic.Int32)
+				for _, host := range tc.hosts {
+					calls[host] = new(atomic.Int32)
+					sources.Peers = append(sources.Peers, peerInfo{AgentURL: "http://" + host})
+				}
+				var active, timedOut atomic.Int32
+				peerHTTPClient = &http.Client{Transport: peerRoundTrip(func(r *http.Request) (*http.Response, error) {
+					body, status := "abc", http.StatusOK
+					switch {
+					case strings.HasSuffix(r.URL.Path, "/manifest"):
+						calls[r.Host].Add(1)
+						n := active.Add(1)
+						defer active.Add(-1)
+						if int(n) > tc.workers {
+							t.Errorf("%d concurrent probes for %d workers", n, tc.workers)
+						}
+						body = `{"checkpoint_id":"ckpt-range","file_count":1,"files":[{"path":"inventory.img","size":3}]}`
+						switch r.Host {
+						case "cold", "cold2":
+							select {
+							case <-time.After(25 * time.Second):
+							case <-r.Context().Done():
+								return nil, r.Context().Err()
+							}
+						case "stalled":
+							<-r.Context().Done()
+							return nil, r.Context().Err()
+						}
+					case r.Host == "stalled":
+						t.Error("file requested without a manifest")
+						status = http.StatusNotFound
+					case r.Host == "evicted":
+						status = http.StatusNotFound
+					case r.Host == "slowfile":
+						<-r.Context().Done()
+						timedOut.Add(1)
+						return nil, r.Context().Err()
+					}
+					return &http.Response{StatusCode: status, ContentLength: int64(len(body)), Body: io.NopCloser(strings.NewReader(body))}, nil
+				})}
+				dst := t.TempDir()
+				a := &Agent{log: quietLog()}
+				err := a.fetchFromPeers(ctx, rangeID, dst, sources, false)
+				for host, count := range calls {
+					if n := count.Load(); n < 1 || n > 2 {
+						t.Errorf("%s had %d manifest probes", host, n)
+					}
+				}
+				if (calls["slowfile"] != nil || calls["evicted"] != nil) && calls["cold"].Load() != 2 {
+					t.Error("interrupted cold probe was not retried")
+				}
+				if calls["slowfile"] != nil && (timedOut.Load() != 1 || time.Since(start) <= peerFetchTimeoutPerFile) {
+					t.Errorf("expected a file timeout beyond the first manifest window, elapsed %s", time.Since(start))
+				}
+				if err != nil || ctx.Err() != nil || active.Load() != 0 {
+					t.Fatalf("elapsed=%s active=%d err=%v caller=%v", time.Since(start), active.Load(), err, ctx.Err())
+				}
+				if got, err := os.ReadFile(filepath.Join(dst, "inventory.img")); err != nil || string(got) != "abc" {
+					t.Fatalf("inventory.img = %q, %v", got, err)
+				}
+			})
+		})
+	}
+}
