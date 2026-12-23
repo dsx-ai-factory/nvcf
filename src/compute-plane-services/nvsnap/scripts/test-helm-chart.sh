@@ -40,6 +40,40 @@ RENDER=$(helm template "$RELEASE" "$CHART" --namespace "$NS" "${BASE[@]}") \
   || fail "helm template failed"
 pass "helm template renders"
 
+# A zonal volume must remain in Helm inventory when the operator
+# temporarily moves the server to an empty catalog in another zone.
+for mode in persistent temporary disabled; do
+  dbvalues=()
+  case "$mode" in
+    temporary) dbvalues+=(--set server.persistence.useEmptyDir=true) ;;
+    disabled) dbvalues+=(--set server.persistence.enabled=false) ;;
+  esac
+  helm template "$RELEASE" "$CHART" --namespace "$NS" "${BASE[@]}" "${dbvalues[@]}" | python3 -c '
+import sys, yaml
+mode=sys.argv[1]
+docs=[d for d in yaml.safe_load_all(sys.stdin) if d]
+db="nvsnap-server-db"
+deploy=next(d for d in docs if d["kind"]=="Deployment" and d["metadata"]["name"]=="nvsnap-server")
+spec=deploy["spec"]["template"]["spec"]
+server=next(c for c in spec["containers"] if c["name"]=="server")
+claims=[d for d in docs if d["kind"]=="PersistentVolumeClaim" and d["metadata"]["name"]==db]
+if len(claims)!=int(mode!="disabled"): sys.exit("unexpected server PVC count")
+if deploy["spec"]["strategy"]["type"]!="Recreate": sys.exit("SQLite needs a single server")
+mount=next(m for m in server["volumeMounts"] if m["mountPath"]=="/data")
+vol=next(v for v in spec["volumes"] if v["name"]==mount["name"])
+if mode=="persistent":
+    if vol["persistentVolumeClaim"]["claimName"]!=db: sys.exit("lost persistent database")
+elif "emptyDir" not in vol or any("persistentVolumeClaim" in v for v in spec["volumes"]):
+    sys.exit("temporary catalog is still tied to a zone")
+' "$mode" || fail "server catalog storage $mode"
+done
+if helm template "$RELEASE" "$CHART" --namespace "$NS" "${BASE[@]}" \
+    --set-string server.persistence.useEmptyDir=false >/dev/null 2>&1; then
+  fail "a string value can implicitly enable the temporary catalog"
+fi
+pass "server can run without mounting its zonal PVC and retains the claim for rollback"
+
+
 # Restart recovery needs the collector identity even with rails disabled.
 helm template "$RELEASE" "$CHART" --namespace "$NS" "${BASE[@]}" \
   --set agent.modelVolume.enabled=true --set agent.nodeModelCache.enabled=false | python3 -c '

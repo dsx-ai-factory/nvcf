@@ -26,6 +26,7 @@ is described in [ARCHITECTURE.md](../ARCHITECTURE.md#1-what-nvsnap-is-and-what-a
 - [Upgrade](#upgrade)
 - [Uninstall](#uninstall)
 - [Troubleshooting](#troubleshooting)
+  - [Server Pending after a node drain](#server-pending-after-a-node-drain)
   - [Agent pods stuck in `ImagePullBackOff`](#agent-pods-stuck-in-imagepullbackoff)
   - [Agent DaemonSet shows 0/0, or pods stuck in `Pending`](#agent-daemonset-shows-00-or-pods-stuck-in-pending)
   - [Reaching nvsnap-server](#reaching-nvsnap-server)
@@ -422,6 +423,22 @@ the agent, not the chart, and are not removed.
 
 ## Troubleshooting
 
+### Server Pending after a node drain
+
+A zonal SQLite volume can keep `nvsnap-server` Pending when its zone has
+no suitable node. Check the scheduler events for a volume node affinity
+conflict. To keep the server available in another zone with a temporary
+catalog, upgrade with the existing values and set
+`server.persistence.useEmptyDir=true`. Keep `server.persistence.enabled=true`
+so Helm retains the original PVC. Disabling persistence removes the claim.
+
+The temporary catalog starts empty. The reconciler imports available
+capture manifests, but the server cannot reconstruct all past events.
+Each replacement pod gets a fresh catalog. Once a suitable node is available
+in the original zone, set `useEmptyDir=false` to remount the original PVC.
+Temporary history is discarded. This option provides no automatic failover
+or cross-zone replication.
+
 ### Agent pods stuck in `ImagePullBackOff`
 
 The pull secret is missing from the namespace or holds the wrong key:
@@ -499,7 +516,7 @@ mismatch).
 |---|---|
 | Agent | DaemonSet `nvsnap-system/nvsnap-agent` |
 | Server | Deployment `nvsnap-system/nvsnap-server`, Service port 8080 |
-| Catalog | PVC `nvsnap-server-db` (SQLite) |
+| Catalog | SQLite on PVC `nvsnap-server-db` by default, or on a pod-local `emptyDir` |
 | Webhook | MutatingWebhookConfiguration `nvsnap-rootfs-restore` |
 | Checkpoints on each node | `<agent.dataRoot>/checkpoints` |
 | Captured caches, overlays, staging, model volume binds and the node model cache on each node | under `agent.dataRoot`; see [Node data paths](#node-data-paths) |

@@ -812,20 +812,22 @@ func (c *criuAutoRestorer) captureGroup(ctx context.Context, leader *corev1.Pod,
 		// what its namespace shares (identity_etcd.go).
 		companions, companionContainers, err = a.discoverCompanions(ctx, ranks, log)
 	}
-	if errors.Is(err, errAgentNotYet) {
-		// As agentsSettled below: an agent rollout ends. Bounded: an agent
-		// that does not come (a node it cannot run on for a reason the
-		// placement does not show) must not hold the instance.
+	// A single deadline covers both finding an agent and waiting for
+	// it to become ready. Successful discovery alone must not restart
+	// the clock on every event while a rollout is stuck.
+	waitForAgents := func(cause error) bool {
 		first, _ := c.agentWaitSince.LoadOrStore(leader.UID, time.Now())
 		if time.Since(first.(time.Time)) < agentArrivalWait {
-			log.WithError(err).Info("CRIU group capture: waiting for the node agents to settle")
+			log.WithError(cause).Info("CRIU group capture: waiting for the node agents to settle")
 			return true
 		}
-		c.observeRefusal(ctx, "", leader, len(ranks), report.Join(report.Msg("no nvsnap agent came after"), report.Dur(agentArrivalWait),
-			report.Msg(":"), report.SafeOf(err, codeCaptureNoAgent)), log)
+		c.observeRefusal(ctx, "", leader, len(ranks), report.Join(report.Msg("no nvsnap agent coverage for this capture after"), report.Dur(agentArrivalWait),
+			report.Msg(":"), report.SafeOf(cause, codeCaptureNoAgent)), log)
 		return false
 	}
-	c.agentWaitSince.Delete(leader.UID)
+	if errors.Is(err, errAgentNotYet) {
+		return waitForAgents(err)
+	}
 	var noAgent *companionWithoutAgentError
 	if errors.As(err, &noAgent) {
 		// Decided before anything waits on that node's agent, which does
@@ -991,12 +993,9 @@ func (c *criuAutoRestorer) captureGroup(ctx context.Context, leader *corev1.Pod,
 		return false
 	}
 	if serr := a.agentsSettled(ctx, members); serr != nil {
-		// A rollout of the agents restarts them one by one; a member
-		// whose agent restarts fails the capture, and the instance,
-		// stopped for it, restarts cold.
-		log.WithError(serr).Info("CRIU group capture: waiting for the node agents to settle")
-		return true
+		return waitForAgents(serr)
 	}
+	c.agentWaitSince.Delete(leader.UID)
 	// The namespace the preflight runs in, by its UID read now: a refusal
 	// is written for that namespace only (recordRefusal), not for one
 	// recreated under its name while the preflight runs.
