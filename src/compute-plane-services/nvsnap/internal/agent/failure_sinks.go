@@ -162,15 +162,21 @@ type safeError struct{ s report.Safe }
 func (e safeError) Error() string { return e.s.String() }
 
 // metricReason is the bounded metric label of err (metrics.Reason of its
-// Safe text), with the catalogue's Codes that name a workload's own doing
-// ahead of the rest.
+// Safe text). Check resume failures before workload exclusions. The
+// group's bounded text can omit a member whose Code the chain retains.
 func metricReason(err error, fallback report.Code) string {
 	r := metrics.Reason(report.SafeOf(err, fallback).String())
-	switch r {
-	case "bundle_unavailable", "gpu_xid", "workload_exited", "no_gpu_process":
-		return r
-	}
 	switch {
+	case r == "bundle_unavailable" || r == "gpu_xid":
+		return r
+	case r == "resume_stalled" || report.HasCode(err, codeResumeStalled):
+		return "resume_stalled"
+	case report.HasCode(err, codeGroupMembers) && report.HasCode(err, codeSourceLeftSuspended):
+		// A tool killed with an exiting workload has a distinct
+		// replacement Code. Only a separate suspended peer counts here.
+		return "gpushare"
+	case r == "workload_exited" || r == "no_gpu_process":
+		return r
 	case report.HasCode(err, codeBundleUnavailable):
 		return "bundle_unavailable"
 	case errorHasToolCode(err, codeMXVersion):

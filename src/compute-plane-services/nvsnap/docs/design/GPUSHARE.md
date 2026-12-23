@@ -514,7 +514,10 @@ load before any remaps, so the markers normally come close together.
   would stall the workload for good. An early launch hangs it only if a
   node has not bound its memory yet. The member's capture fails as
   `resume_stalled`, and the group's error names the members that did not
-  report. No pod is deleted for this. The kernel-log check (`kmsg.go`) reads
+  report. A stalled resume or a member left suspended counts toward the
+  capture alert even if a different member exited or had no GPU process
+  (`metricReason` in `internal/agent/failure_sinks.go`). No pod is deleted
+  for an early gate opening alone. The kernel-log check (`kmsg.go`) reads
   until after the open, so an Xid from an early launch is reported too.
 - The tool prints the same text when a process's library has no `resume
   hold lease` (it got plain `resume`, and opened at its resume), when the
