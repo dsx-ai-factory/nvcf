@@ -132,7 +132,7 @@ func (p *rangePool) pick() (*rangeSource, bool) {
 // Stats are read after all workers have stopped. Rates are contributions
 // to the end-to-end rate, excluding incomplete or rejected ranges.
 func (p *rangePool) stats(elapsed time.Duration) []map[string]any {
-	var stats []map[string]any
+	stats := make([]map[string]any, 0, len(p.sources))
 	for i := range p.sources {
 		s := &p.sources[i]
 		stats = append(stats, map[string]any{"node": s.NodeName, "bytes": s.bytes,
@@ -155,8 +155,8 @@ func (p *rangePool) downloadToFile(ctx context.Context, suffix string, size int6
 		return err
 	}
 	defer func() { _ = f.Close(); _ = os.Remove(f.Name()) }()
-	if err := f.Truncate(size); err != nil {
-		return err
+	if truncateErr := f.Truncate(size); truncateErr != nil {
+		return truncateErr
 	}
 
 	// Keep the single-source fast path (one GET). For multiple sources

@@ -651,8 +651,12 @@ func (g peerGroup) fetchPeerFiles(ctx context.Context, pool *rangePool, dir stri
 		return err
 	}
 	if m.Generation != "" {
-		if generation, err := cachedirGeneration(dir); err != nil || generation != m.Generation {
-			return fmt.Errorf("fetched cachedir capture %s is not of generation %s: %q, %v", m.CheckpointID, m.Generation, generation, err)
+		generation, gerr := cachedirGeneration(dir)
+		if gerr != nil {
+			return fmt.Errorf("read fetched cachedir generation: %w", gerr)
+		}
+		if generation != m.Generation {
+			return fmt.Errorf("fetched cachedir capture %s is of generation %q, want %q", m.CheckpointID, generation, m.Generation)
 		}
 	}
 	return nil

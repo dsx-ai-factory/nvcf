@@ -96,7 +96,7 @@ func (ras *rangeAwareServer) Hits() int64 { return atomic.LoadInt64(&ras.request
 func downloadToFile(ctx context.Context, client *http.Client, urls []string, size int64, dst string) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	var peers []peerInfo
+	peers := make([]peerInfo, 0, len(urls))
 	for _, u := range urls {
 		peers = append(peers, peerInfo{AgentURL: u})
 	}
@@ -320,7 +320,7 @@ func TestRangeFetchRejectsWrongRange(t *testing.T) {
 			if _, err = f.WriteString("prev____next"); err != nil {
 				t.Fatal(err)
 			}
-			if err := fetchOneRange(t.Context(), srv.Client(), srv.URL, 4, 4, rangeFetchThreshold, f); err == nil {
+			if err = fetchOneRange(t.Context(), srv.Client(), srv.URL, 4, 4, rangeFetchThreshold, f); err == nil {
 				t.Error("accepted invalid range")
 			}
 			got, err := os.ReadFile(f.Name())

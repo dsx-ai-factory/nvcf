@@ -641,7 +641,7 @@ func TestPeerReadRefusesActiveFetch(t *testing.T) {
 	check := func(available bool) {
 		t.Helper()
 		for _, endpoint := range []string{"manifest", "file?path=inventory.img"} {
-			r := httptest.NewRequest(http.MethodGet, "/v1/checkpoints/"+id+"/"+endpoint, http.NoBody)
+			r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/v1/checkpoints/"+id+"/"+endpoint, http.NoBody)
 			w := httptest.NewRecorder()
 			router.ServeHTTP(w, r)
 			if (w.Code == http.StatusOK) != available {
@@ -721,7 +721,7 @@ func (w pacedResponse) Write(b []byte) (int, error) {
 func BenchmarkPeerHTTPFetch(b *testing.B) {
 	data := make([]byte, 128<<20)
 	for i := range data {
-		data[i] = byte(i ^ (i >> 19))
+		data[i] = byte((i ^ (i >> 19)) & 0xff)
 	}
 	want := shaHex(data)
 	for _, limit := range []bool{true, false} {
@@ -762,30 +762,45 @@ func BenchmarkPeerHTTPFetch(b *testing.B) {
 	}
 }
 
+// Observe the actual request deadlines at the transport boundary.
+// Inject a timeout there without racing a wall-clock timer on busy CI.
+type deadlineTransport struct {
+	http.RoundTripper
+	peer         string
+	manifest     bool
+	outer        time.Time
+	failed, late atomic.Bool
+}
+
+func (d *deadlineTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if strings.HasPrefix(r.URL.String(), d.peer+"/") && strings.HasSuffix(r.URL.Path, "/manifest") == d.manifest {
+		d.failed.Store(true)
+		if end, ok := r.Context().Deadline(); !ok || !end.Before(d.outer) {
+			d.late.Store(true)
+		}
+		return nil, context.DeadlineExceeded
+	}
+	return d.RoundTripper.RoundTrip(r)
+}
+
 // A short caller deadline must still leave time for a healthy peer.
-// Delaying a listing or a request until the whole deadline would lose
-// both copies.
 func TestEnsureLocal_PeerDeadlineLeavesRoomForRetry(t *testing.T) {
 	for _, blocked := range []string{"manifest", "files"} {
 		t.Run(blocked, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
-			defer cancel()
-			var stalls atomic.Int64
-			bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if blocked == "files" && strings.HasSuffix(r.URL.Path, "/manifest") {
-					_, _ = io.WriteString(w, `{"checkpoint_id":"ckpt-range","file_count":2,"total_size":7,"files":[{"path":"inventory.img","size":3},{"path":"pages.img","size":4}]}`)
-					return
-				}
-				stalls.Add(1)
-				<-r.Context().Done()
-			}))
-			defer bad.Close()
-			good := new(rangePeer)
-			catalog, adds := fakeCatalog(t, []map[string]string{{"node_name": "bad", "agent_url": bad.URL}, good.catalogPeer(t, "good", []byte("good"))})
+			bad, good := new(rangePeer), new(rangePeer)
+			stalled := bad.catalogPeer(t, "bad", []byte("good"))
+			catalog, adds := fakeCatalog(t, []map[string]string{stalled, good.catalogPeer(t, "good", []byte("good"))})
 			a, dir := receiverAgent(t, catalog)
+			deadline := time.Now().Add(15 * time.Second)
+			ctx, cancel := context.WithDeadline(t.Context(), deadline)
+			defer cancel()
+			client := peerHTTPClient
+			transport := &deadlineTransport{RoundTripper: client.Transport, peer: stalled["agent_url"], manifest: blocked == "manifest", outer: deadline}
+			peerHTTPClient = &http.Client{Transport: transport, CheckRedirect: client.CheckRedirect}
+			defer func() { peerHTTPClient = client }()
 			err := a.EnsureLocal(ctx, rangeID)
-			if err != nil || stalls.Load() == 0 || atomic.LoadInt32(adds) != 1 || !localCheckpointComplete(dir, rangeID) {
-				t.Fatalf("did not recover from stalled %s: %v", blocked, err)
+			if err != nil || !transport.failed.Load() || transport.late.Load() || atomic.LoadInt32(adds) != 1 || !localCheckpointComplete(dir, rangeID) {
+				t.Fatalf("did not reserve retry time for %s: %v", blocked, err)
 			}
 		})
 	}
