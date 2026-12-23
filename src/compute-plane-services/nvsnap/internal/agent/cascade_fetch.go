@@ -582,6 +582,25 @@ func (m *peerManifest) validate(ctx context.Context, id string) error {
 	return nil
 }
 
+// missingFilesOf reports a strict subset of another listing's paths.
+// Both are sorted. A stale node can still have inventory.img after a
+// partial eviction, and must not be tried even as a last resort.
+func (m *peerManifest) missingFilesOf(other *peerManifest) bool {
+	if other == nil || len(m.Files) >= len(other.Files) {
+		return false
+	}
+	i := 0
+	for _, f := range other.Files {
+		if f.Path == m.Files[i].Path {
+			i++
+			if i == len(m.Files) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 type peerGroup struct {
 	manifest *peerManifest
 	peers    []peerInfo
@@ -591,9 +610,19 @@ type peerGroup struct {
 // Caller-verified and cachedir copies remain single-source, including on
 // retry: never mix generations, even when their sizes agree.
 func (a *Agent) probePeers(ctx context.Context, id string, peers []peerInfo) ([]peerGroup, error) {
+	if len(peers) == 0 {
+		return nil, nil
+	}
+	// Give all waves one shared budget. A wave of stalled peers must
+	// leave room both for later candidates and the transfer itself.
+	probes, stop := peerAttemptContext(ctx, true)
+	defer stop()
+	deadline, _ := probes.Deadline()
+	waves := 1 + (len(peers)-1)/peerFetchConcurrency
+	perProbe := time.Until(deadline) / time.Duration(waves)
 	listings := make([]*peerManifest, len(peers))
-	err := runPeerTasks(ctx, len(peers), func(ctx context.Context, i int) error {
-		probe, cancel := peerAttemptContext(ctx, true)
+	err := runPeerTasks(probes, len(peers), func(ctx context.Context, i int) error {
+		probe, cancel := context.WithTimeout(ctx, perProbe)
 		defer cancel()
 		m, err := getPeerManifest(probe, peers[i].AgentURL, id)
 		if err == nil {
@@ -606,8 +635,9 @@ func (a *Agent) probePeers(ctx context.Context, id string, peers []peerInfo) ([]
 		listings[i] = m
 		return nil
 	})
-	if err != nil {
-		return nil, err
+	// Keep all successful probes even if the probe budget ran out.
+	if err != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
 	}
 	var groups []peerGroup
 	for i, m := range listings {
@@ -615,6 +645,9 @@ func (a *Agent) probePeers(ctx context.Context, id string, peers []peerInfo) ([]
 			continue
 		}
 		if m.Generation == "" && ctx.Value(fetchCheckKey{}) == nil {
+			if slices.ContainsFunc(listings, m.missingFilesOf) {
+				continue
+			}
 			if j := slices.IndexFunc(groups, func(g peerGroup) bool { return slices.Equal(m.Files, g.manifest.Files) }); j >= 0 {
 				groups[j].peers = append(groups[j].peers, peers[i])
 				continue

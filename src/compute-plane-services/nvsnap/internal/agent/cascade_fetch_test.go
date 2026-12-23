@@ -769,13 +769,14 @@ type deadlineTransport struct {
 	peer         string
 	manifest     bool
 	outer        time.Time
+	maxProbe     time.Duration
 	failed, late atomic.Bool
 }
 
 func (d *deadlineTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	if strings.HasPrefix(r.URL.String(), d.peer+"/") && strings.HasSuffix(r.URL.Path, "/manifest") == d.manifest {
 		d.failed.Store(true)
-		if end, ok := r.Context().Deadline(); !ok || !end.Before(d.outer) {
+		if end, ok := r.Context().Deadline(); !ok || !end.Before(d.outer) || (d.maxProbe > 0 && time.Until(end) > d.maxProbe) {
 			d.late.Store(true)
 		}
 		return nil, context.DeadlineExceeded
@@ -803,5 +804,61 @@ func TestEnsureLocal_PeerDeadlineLeavesRoomForRetry(t *testing.T) {
 				t.Fatalf("did not reserve retry time for %s: %v", blocked, err)
 			}
 		})
+	}
+}
+
+// Eviction can leave a node serving a consistent listing of fewer files.
+// An inventory alone must not become a successful, registered checkpoint.
+func TestEnsureLocal_PeerPartialInventory(t *testing.T) {
+	for _, failComplete := range []bool{false, true} {
+		t.Run(fmt.Sprintf("fail_complete=%v", failComplete), func(t *testing.T) {
+			var reads atomic.Int64
+			stale := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if strings.HasSuffix(r.URL.Path, "/manifest") {
+					_, _ = io.WriteString(w, `{"checkpoint_id":"ckpt-range","file_count":1,"total_size":3,"files":[{"path":"inventory.img","size":3}]}`)
+					return
+				}
+				reads.Add(1)
+				_, _ = io.WriteString(w, "inv")
+			}))
+			defer stale.Close()
+			full := new(rangePeer)
+			if failComplete {
+				full.fault = func(w http.ResponseWriter, r *http.Request, _ int64) bool { http.NotFound(w, r); return true }
+			}
+			catalog, adds := fakeCatalog(t, []map[string]string{{"node_name": "stale", "agent_url": stale.URL}, full.catalogPeer(t, "full", []byte("good"))})
+			a, dir := receiverAgent(t, catalog)
+			err := a.EnsureLocal(t.Context(), rangeID)
+			if (err != nil) != failComplete || reads.Load() != 0 || (atomic.LoadInt32(adds) == 1) == failComplete || localCheckpointComplete(dir, rangeID) == failComplete {
+				t.Fatalf("accepted incomplete inventory: reads=%d registrations=%d err=%v", reads.Load(), atomic.LoadInt32(adds), err)
+			}
+			if !failComplete {
+				if data, readErr := os.ReadFile(filepath.Join(dir, rangeID, "pages.img")); readErr != nil || string(data) != "good" {
+					t.Errorf("pages %q, %v", data, readErr)
+				}
+			}
+		})
+	}
+}
+
+// Three waves of unavailable peers must share one probe budget. Verify
+// each issued request reserves room for all three waves and the copy.
+func TestEnsureLocal_PeerProbeWaves(t *testing.T) {
+	peers := make([]map[string]string, 1, 2*peerFetchConcurrency+2)
+	peers[0] = new(rangePeer).catalogPeer(t, "good", []byte("good"))
+	for i := range 2*peerFetchConcurrency + 1 {
+		peers = append(peers, map[string]string{"node_name": "stale", "agent_url": fmt.Sprintf("http://stale.test/%d", i)})
+	}
+	catalog, adds := fakeCatalog(t, peers)
+	a, root := receiverAgent(t, catalog)
+	client := peerHTTPClient
+	deadline := time.Now().Add(15 * time.Second)
+	ctx, cancel := context.WithDeadline(t.Context(), deadline)
+	defer cancel()
+	transport := &deadlineTransport{RoundTripper: client.Transport, peer: "http://stale.test", manifest: true, outer: deadline, maxProbe: 2500 * time.Millisecond}
+	peerHTTPClient = &http.Client{Transport: transport, CheckRedirect: client.CheckRedirect}
+	defer func() { peerHTTPClient = client }()
+	if err := a.EnsureLocal(ctx, rangeID); err != nil || transport.late.Load() || !transport.failed.Load() || !localCheckpointComplete(root, rangeID) || atomic.LoadInt32(adds) != 1 {
+		t.Fatalf("probe waves could exhaust the caller deadline: %v", err)
 	}
 }
