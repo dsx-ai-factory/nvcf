@@ -5,6 +5,8 @@ package agent
 
 import (
 	"context"
+	"errors"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -13,15 +15,282 @@ import (
 	"github.com/sirupsen/logrus"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
+	typedcorev1 "k8s.io/client-go/kubernetes/typed/core/v1"
 	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/modelvolume"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
+
+// Pause a delete outside the fake client's lock so that admission can
+// see an old sibling while the API server processes its delete.
+type retryDeleteClient struct {
+	kubernetes.Interface
+	before func(string)
+}
+
+func (c retryDeleteClient) CoreV1() typedcorev1.CoreV1Interface {
+	return retryDeleteCore{c.Interface.CoreV1(), c.before}
+}
+
+type retryDeleteCore struct {
+	typedcorev1.CoreV1Interface
+	before func(string)
+}
+
+func (c retryDeleteCore) Pods(ns string) typedcorev1.PodInterface {
+	return retryDeletePods{c.CoreV1Interface.Pods(ns), c.before}
+}
+
+type retryDeletePods struct {
+	typedcorev1.PodInterface
+	before func(string)
+}
+
+func (p retryDeletePods) Delete(ctx context.Context, name string, opts metav1.DeleteOptions) error {
+	p.before(name)
+	return p.PodInterface.Delete(ctx, name, opts)
+}
+
+func TestFailRestored_ReplacementBeforeSiblingDelete(t *testing.T) {
+	for _, mode := range []string{"verified", "GPU fault", "blocked", "unlisted", "own claim", "foreign claim"} {
+		t.Run(mode, func(t *testing.T) {
+			c, kc, _ := rev4171Restored(t)
+			ctx := t.Context()
+			if _, err := kc.AppsV1().StatefulSets("fn").Create(ctx, parallelSTS(), metav1.CreateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			pods := kc.CoreV1().Pods("fn")
+			if err := pods.Delete(ctx, "other-0", metav1.DeleteOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			// A different namespace retries the same capture. Its listing
+			// keeps its own deadline and does not refresh an older one.
+			previous := time.Now().Add(-30 * time.Second).UTC().Format(time.RFC3339)
+			setRecord(t, kc, map[string]string{
+				"retryLeaving.other": previous,
+				"retryLeaving.stale": time.Now().Add(-2 * leavingWindow()).UTC().Format(time.RFC3339),
+			})
+			leader := namedPods(t, kc, "fn", "kimi-0")[0]
+			ref, ok, err := c.restoredBy(ctx, leader)
+			if err != nil || !ok {
+				t.Fatalf("not watched: %v", err)
+			}
+			cause := errors.New("engine exited")
+			switch mode {
+			case "GPU fault":
+				cause = &gpuFaultError{Faults: []gpuFault{{}}, cause: cause}
+			case "blocked":
+				setRecord(t, kc, map[string]string{groupRestoreFailuresKey: strconv.Itoa(criuGroupMaxRestoreFailures - 1)})
+			case "own claim", "foreign claim":
+				// Releasing the committed attempt's claim can fail. Only
+				// a claim of this same attempt may be ignored at admission.
+				token := attemptToken(groupData(t, kc)[groupAttemptKey(leader)])
+				if mode == "foreign claim" {
+					token = "fn/other@later"
+				}
+				leader.Annotations[restoreClaimAnnotation] = claimRestoring + " " + token
+				if _, err := pods.Update(ctx, leader, metav1.UpdateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			case "unlisted":
+				other := stsRank("kimi-2", "2", "3", "sts-a", true)
+				if _, err := pods.Create(ctx, &other, metav1.CreateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// Hold the first rank's delete. Its sibling must be deleted
+			// and admitted again before the first delete is accepted.
+			waiting, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			c.a.kubeClient = retryDeleteClient{kc, func(name string) {
+				if name == "kimi-0" {
+					close(waiting)
+					<-release
+				}
+			}}
+			go func() {
+				defer close(done)
+				c.failRestored(ctx, leader, ref, cause)
+			}()
+			defer func() { close(release); <-done }()
+			select {
+			case <-waiting:
+			case <-done:
+				t.Fatal("never deleted the dead rank")
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for the first delete")
+			}
+			d := groupData(t, kc)
+			if mode == "blocked" {
+				if _, usable := c.a.lookupCRIUGroup(ctx, "k1"); usable || !c.Blocked(ctx, "c0") || d["retryLeaving.kimi-0"] != "" {
+					t.Error("exhausted capture was not blocked")
+				}
+				return
+			}
+			if d["retryLeaving.other"] != previous || d["retryLeaving.stale"] != "" {
+				t.Error("old listings were overwritten, extended or not pruned")
+			}
+			rank := stsRank("kimi-1", "1", "2", "sts-a", false)
+			rank.UID = "replacement"
+			deadline := time.Now().Add(time.Second)
+			for {
+				if _, err := pods.Get(ctx, rank.Name, metav1.GetOptions{}); apierrors.IsNotFound(err) {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Error("sibling delete waited for the dead rank's delete")
+					break
+				}
+				time.Sleep(time.Millisecond)
+			}
+			// Another agent admits the replacements from the shared record.
+			admitter := &Agent{kubeClient: kc, log: logrus.New()}
+			want := mode != "unlisted" && mode != "foreign claim"
+			if got, why := admitReplacement(t, admitter, &rank); got != want {
+				t.Errorf("rank admitted = %v, want %v (%s)", got, want, why)
+			}
+			g, ok := admitter.lookupCRIUGroup(ctx, "k1")
+			if !ok {
+				t.Fatal("lost the capture")
+			}
+			if got, why := admitter.criuCompanionAdmits(ctx, companionPlaceholder("frontend", "k1", "2"), g); got != want {
+				t.Errorf("companion admitted = %v, want %v (%s)", got, want, why)
+			}
+			if leavingNow, _ := leaving(g, leader, time.Now().Add(leavingWindow()+time.Second)); leavingNow {
+				t.Error("a failed delete would exempt the pod forever")
+			}
+			leader.Annotations[restoreClaimAnnotation] = claimRestoring + " fn/other@takeover"
+			if leavingNow, _ := leaving(g, leader, time.Now()); leavingNow {
+				t.Error("a new claim must supersede the listing")
+			}
+		})
+	}
+}
+
+// A companion in the rank's instance can hold up admission too. Its
+// recent slot reservation must not force its own replacement cold.
+func TestFailRestored_RetryCompanion(t *testing.T) {
+	c, kc, leader := groupFixture(t)
+	vouchCRIU(t, c, "fn", true, "cc", "dd")
+	ctx := t.Context()
+	comp := companionPlaceholder("frontend", "k1", "2")
+	comp.UID, comp.OwnerReferences = "frontend", leader.OwnerReferences
+	comp.Annotations[webhook.CRIURestoredAnnotation] = "ok"
+	comp.Annotations[webhook.CRIURestoreAnnotation] = "cc"
+	comp.Annotations[companionClaimAnnotation] = string(leader.UID)
+	if _, err := kc.CoreV1().Pods("fn").Create(ctx, comp, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	other := comp.DeepCopy()
+	other.UID, other.Name = "frontend2", "frontend2"
+	// This companion's own controller does not drive the restore.
+	// Its lingering claim still names the GPU leader's attempt.
+	token := newAttemptHead(leader)
+	other.OwnerReferences[0].Kind, other.OwnerReferences[0].UID = "ReplicaSet", "separate"
+	other.Annotations[restoreClaimAnnotation] = claimRestoring + " " + token
+	other.Annotations[webhook.CRIUGroupOrdinalAnnotation] = "3"
+	other.Annotations[webhook.CRIURestoreAnnotation] = "dd"
+	if _, err := kc.CoreV1().Pods("fn").Create(ctx, other, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	recent := time.Now().UTC().Format(time.RFC3339Nano)
+	setRecord(t, kc, map[string]string{
+		"size": "4", "checkpoint.2": "cc", "companion.2": "true", "checkpoint.3": "dd", "companion.3": "true",
+		groupAttemptKey(leader): token + ";kimi-0,kimi-1,frontend,frontend2",
+		claimKey("fn", 2):       recent, claimKey("fn", 3): recent, claimKey("other", 2): recent,
+	})
+	// The second slot is claimed again after the old members are read.
+	newer := time.Now().Add(time.Second).UTC().Format(time.RFC3339Nano)
+	var once sync.Once
+	kc.PrependReactor("list", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+		once.Do(func() {
+			resource := corev1.SchemeGroupVersion.WithResource("configmaps")
+			obj, err := kc.Tracker().Get(resource, "nvsnap-system", criuGroupConfigMapName("k1"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			cm := obj.(*corev1.ConfigMap)
+			cm.Data[claimKey("fn", 3)] = newer
+			if err := kc.Tracker().Update(resource, cm, cm.Namespace); err != nil {
+				t.Fatal(err)
+			}
+		})
+		return false, nil, nil
+	})
+	c.failRestored(ctx, leader, restoredRef{group: "k1", instance: "kimi-0/engine,kimi-1/engine,frontend/main,frontend2/main"}, errors.New("exit"))
+	g, ok := c.a.lookupCRIUGroup(ctx, "k1")
+	if leavingNow, _ := leaving(g, comp, time.Now()); !ok || !leavingNow {
+		t.Error("same-instance companion was not listed")
+	}
+	if leavingNow, _ := leaving(g, other, time.Now()); !leavingNow {
+		t.Error("separate-controller companion lost its listing under its own restore claim")
+	}
+	if slot, err := c.a.claimCompanionSlot(ctx, comp, g, []int{2, 3}); err != nil || slot != 2 {
+		t.Errorf("companion slot = %d, want 2: %v", slot, err)
+	}
+	if d := groupData(t, kc); d[claimKey("fn", 3)] != newer || d[claimKey("other", 2)] != recent {
+		t.Error("released another companion's claim")
+	}
+}
+
+// A follower ends the instance while the driver's restoring claim is
+// still live. A rank spared from deletion cannot be listed as leaving.
+func TestFailRestored_SparesLiveClaimFromRetry(t *testing.T) {
+	c, kc, _ := rev4171Restored(t)
+	ctx := t.Context()
+	ranks := namedPods(t, kc, "fn", "kimi-0", "kimi-1")
+	ref, ok, err := c.restoredBy(ctx, ranks[1])
+	if err != nil || !ok {
+		t.Fatalf("no watch: %v", err)
+	}
+	token := attemptToken(groupData(t, kc)[groupAttemptKey(ranks[0])])
+	ranks[0].Annotations[restoreClaimAnnotation] = claimRestoring + " " + token
+	if _, err := kc.CoreV1().Pods("fn").Update(ctx, ranks[0], metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	setRecord(t, kc, map[string]string{leaseKey(token): leaseValue()})
+	c.failRestored(ctx, ranks[1], ref, errors.New("engine gone"))
+	namedPods(t, kc, "fn", "kimi-0")
+	if groupData(t, kc)["retryLeaving.kimi-0"] != "" {
+		t.Error("listed a rank spared under its live claim")
+	}
+}
+
+// A controller with generated pod names can have a full set of fresh
+// placeholders while a delete of the previous restore still hangs.
+func TestRestoreGroup_RetryWaitsForTheOldRank(t *testing.T) {
+	savedWait, savedRestore := groupPlaceholderWait, restoreInstance
+	t.Cleanup(func() { groupPlaceholderWait, restoreInstance = savedWait, savedRestore })
+	groupPlaceholderWait = 0
+	for _, same := range []bool{true, false} {
+		c, kc, leader, _ := kubeGroupRestoreFixture(t)
+		old := namedPods(t, kc, "fn", "kimi-1")[0]
+		old.Name, old.UID, old.ResourceVersion = "previous-1", "previous", ""
+		old.Annotations[webhook.CRIURestoredAnnotation] = "true"
+		if !same {
+			old.OwnerReferences[0].UID = "other"
+		}
+		if _, err := kc.CoreV1().Pods("fn").Create(t.Context(), old, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		setRecord(t, kc, map[string]string{"retryLeaving.previous": time.Now().UTC().Format(time.RFC3339Nano)})
+		called := false
+		restoreInstance = func(*Agent, context.Context, GroupRestoreRequest, *logrus.Entry) (*GroupRestoreResult, error) {
+			called = true
+			return &GroupRestoreResult{}, nil
+		}
+		c.restoreGroup(t.Context(), leader, "k1", 2)
+		if called == same {
+			t.Errorf("same instance = %v, restore ran = %v", same, called)
+		}
+	}
+}
 
 // capturedInstance is an instance of two ranks just captured: its record
 // verifying, its pods dumped and not yet deleted.

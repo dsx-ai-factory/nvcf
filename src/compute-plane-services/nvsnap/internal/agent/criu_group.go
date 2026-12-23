@@ -144,6 +144,9 @@ const (
 	// first delete (deleteInstance).
 	groupLeavingKey   = "leaving"
 	groupLeavingAtKey = "leavingAt"
+	// retryLeavingPrefix + UID names a restored pod whose instance
+	// is being deleted for another restore. Each UID expires separately.
+	retryLeavingPrefix = "retryLeaving."
 
 	lwsGroupKeyLabel = "leaderworkerset.sigs.k8s.io/group-key"
 
@@ -244,6 +247,12 @@ func parseCRIUGroup(key string, data map[string]string) (webhook.CRIUGroup, bool
 		Checkpoints: make([]string, size), Nodes: make([]string, size), Companion: make([]bool, size), Containers: make([]string, size), Bundles: make([]string, size), ColdEntrypoints: make([]string, size),
 		ProcessConfigs: make([]string, size)}
 	for k, v := range data {
+		if uid, ok := strings.CutPrefix(k, retryLeavingPrefix); ok {
+			if g.RetryLeaving == nil {
+				g.RetryLeaving = map[string]string{}
+			}
+			g.RetryLeaving[uid] = v
+		}
 		if instance, ok := strings.CutPrefix(k, orphanHoldPrefix); ok {
 			if until, err := time.Parse(time.RFC3339Nano, v); err == nil && time.Now().Before(until) {
 				if g.ColdUntil == nil {
@@ -284,7 +293,32 @@ func leavingWindow() time.Duration { return deleteRetryBounds().total + time.Min
 // stamped, by the clock of the agent that wrote it, and still count.
 const leavingSkew = time.Minute
 
-// leaving reports whether g lists p as a captured pod being deleted for
+func leavingAt(g webhook.CRIUGroup, p *corev1.Pod) time.Time {
+	if p.UID == "" {
+		return time.Time{}
+	}
+	if slices.Contains(g.Leaving, string(p.UID)) {
+		return g.LeavingAt
+	}
+	listing, ok := g.RetryLeaving[string(p.UID)]
+	if !ok || p.Annotations[webhook.CRIURestoredAnnotation] == "" {
+		return time.Time{}
+	}
+	// A claim released since the listing is fine. A different claim
+	// can belong to a live attempt, which admission must respect.
+	stamp, claims, _ := strings.Cut(listing, " ")
+	by, claim, _ := strings.Cut(claims, " ")
+	if cur := p.Annotations[companionClaimAnnotation]; cur != "" && cur != by {
+		return time.Time{}
+	}
+	if cur := p.Annotations[restoreClaimAnnotation]; cur != "" && cur != claim {
+		return time.Time{}
+	}
+	at, _ := time.Parse(time.RFC3339Nano, stamp)
+	return at
+}
+
+// leaving reports whether g lists p as a pod being deleted for
 // its replacement to restore, listed within leavingWindow of now. A pod
 // not listed may run: admission refuses beside it. ignored says why a
 // listed pod does not count as leaving after all, which also refuses:
@@ -296,17 +330,18 @@ const leavingSkew = time.Minute
 //     pod still Ready from before the listing is not: its status may lag
 //     its dump (no capture hold gate keeps it unready).
 func leaving(g webhook.CRIUGroup, p *corev1.Pod, now time.Time) (ok bool, ignored string) {
-	if p.UID == "" || g.LeavingAt.IsZero() || !slices.Contains(g.Leaving, string(p.UID)) {
+	at := leavingAt(g, p)
+	if at.IsZero() {
 		return false, ""
 	}
-	switch age := now.Sub(g.LeavingAt); {
+	switch age := now.Sub(at); {
 	case age <= -leavingSkew:
 		return false, "stamped ahead of this agent's clock"
 	case age >= leavingWindow():
 		return false, "stale"
 	}
 	for _, c := range p.Status.Conditions {
-		if c.Type == corev1.PodReady && c.Status == corev1.ConditionTrue && c.LastTransitionTime.After(g.LeavingAt) {
+		if c.Type == corev1.PodReady && c.Status == corev1.ConditionTrue && c.LastTransitionTime.After(at) {
 			return false, "the pod became Ready after the listing"
 		}
 	}
@@ -314,7 +349,7 @@ func leaving(g webhook.CRIUGroup, p *corev1.Pod, now time.Time) (ok bool, ignore
 		// The current run, and the last one: a container in restart
 		// backoff (Waiting) has no current start, only its last run's.
 		for _, st := range []corev1.ContainerState{cs.State, cs.LastTerminationState} {
-			if started := containerStart(st); started.After(g.LeavingAt) {
+			if started := containerStart(st); started.After(at) {
 				return false, "a container restarted after the listing"
 			}
 		}
@@ -339,9 +374,10 @@ func containerStart(st corev1.ContainerState) time.Time {
 func (a *Agent) leavingPod(g webhook.CRIUGroup, p *corev1.Pod, now time.Time) bool {
 	ok, ignored := leaving(g, p, now)
 	if ignored != "" {
-		k := g.Key + "/" + g.LeavingAt.UTC().Format(time.RFC3339) + "/" + string(p.UID) + "/" + ignored
+		at := leavingAt(g, p).UTC().Format(time.RFC3339)
+		k := g.Key + "/" + at + "/" + string(p.UID) + "/" + ignored
 		if _, seen := a.leavingIgnored.LoadOrStore(k, struct{}{}); !seen {
-			a.log.WithFields(logrus.Fields{"criuGroup": g.Key, "pod": p.Namespace + "/" + p.Name, "leavingAt": g.LeavingAt.UTC().Format(time.RFC3339),
+			a.log.WithFields(logrus.Fields{"criuGroup": g.Key, "pod": p.Namespace + "/" + p.Name, "leavingAt": at,
 				"now": now.UTC().Format(time.RFC3339), "why": ignored}).
 				Warn("CRIU group restore: leaving listing ignored; the pod counts as running, so its instance's replacement starts cold")
 		}
@@ -2762,6 +2798,17 @@ func (c *criuAutoRestorer) restoreGroup(ctx context.Context, leader *corev1.Pod,
 				_, _, running := criuRestoreTarget(p)
 				return p.Annotations[webhook.CRIUGroupAnnotation] == key && running
 			})
+			// The leaving window admits placeholders only. A controller
+			// using generated names may have filled every slot before
+			// the previous instance's last delete was accepted.
+			if waitErr == nil {
+				for _, p := range groupPlaceholders(pods.Items, leader, key, true) {
+					if p.Annotations[webhook.CRIURestoredAnnotation] != "" {
+						waitErr = fmt.Errorf("previous restore still has pod %s", p.Name)
+						break
+					}
+				}
+			}
 			if waitErr == nil {
 				break
 			}
@@ -3701,6 +3748,47 @@ func recordAttemptRanks(d map[string]string, leader *corev1.Pod, ranks []*corev1
 	return true
 }
 
+// listRetryMembers runs in the failure's fenced record update. An older
+// watch without an instance UID list, a foreign claim or an unverified
+// checkpoint cannot waive admission's running-sibling check.
+func listRetryMembers(d, before map[string]string, attempt string, members []*corev1.Pod, owned map[types.UID]bool, ids map[string]bool) {
+	now := time.Now().UTC()
+	for k, v := range d {
+		if strings.HasPrefix(k, retryLeavingPrefix) {
+			stamp, _, _ := strings.Cut(v, " ")
+			if at, err := time.Parse(time.RFC3339Nano, stamp); err != nil || now.Sub(at) >= leavingWindow() {
+				delete(d, k)
+			}
+		}
+	}
+	for _, p := range members {
+		if !owned[p.UID] || p.Annotations[webhook.CRIURestoredAnnotation] == "" || !ids[p.Annotations[webhook.CRIURestoreAnnotation]] {
+			continue
+		}
+		slot, size, ok := podRank(p, webhook.CRIUGroupOrdinalAnnotation, webhook.CRIUGroupSizeAnnotation)
+		if !ok || !matchesGroupSlot(d, p, slot, size) {
+			continue
+		}
+		by, claim := p.Annotations[companionClaimAnnotation], p.Annotations[restoreClaimAnnotation]
+		if by != "" && !owned[types.UID(by)] {
+			continue
+		}
+		// A failed release can leave the committed attempt's own claim.
+		if claim != "" {
+			phase, token := podClaim(p)
+			if phase != claimRestoring || token == "" || token != attemptToken(attempt) || !owned[claimDriver(token)] {
+				continue
+			}
+		}
+		if k := retryLeavingPrefix + string(p.UID); d[k] == "" {
+			d[k] = strings.TrimRight(now.Format(time.RFC3339Nano)+" "+by+" "+claim, " ")
+		}
+		if k := claimKey(p.Namespace, slot); isCompanion(p) && d[k] == before[k] {
+			delete(d, k)
+		}
+	}
+}
+
 // endGroup is failGroup, also deleting the instance's restored pods when
 // includeRestored (their engine died; leader is then the dead rank).
 // owned, when not nil, is every pod the ending restore may delete
@@ -3714,6 +3802,14 @@ func recordAttemptRanks(d map[string]string, leader *corev1.Pod, ranks []*corev1
 func (c *criuAutoRestorer) endGroup(ctx context.Context, leader *corev1.Pod, key string, restoreFailed, includeRestored bool, owned map[types.UID]bool, cause error, log *logrus.Entry) {
 	ctx = context.WithoutCancel(ctx)
 	log = log.WithField("restoreRan", restoreFailed)
+	// Only release a companion's slot claim if it predates observing
+	// that UID still in the slot. A later claim is a replacement's.
+	var before map[string]string
+	if restoreFailed && includeRestored && owned != nil {
+		read, cancel := context.WithTimeout(ctx, groupRecordWriteTimeout)
+		before, _ = c.a.groupRecordData(read, key)
+		cancel()
+	}
 	// Listed again within a bound: a superseded leader is never driven
 	// again, so its end may be the only one.
 	var pods *corev1.PodList
@@ -3768,6 +3864,25 @@ func (c *criuAutoRestorer) endGroup(ctx context.Context, leader *corev1.Pod, key
 	// whether one did cannot be told (the record or the pod's tenant
 	// scope could not be read or written).
 	stale, unknown := false, rerr != nil
+	// A claim of another live driver, or one of unknown liveness,
+	// spares the pod. List only pods that will actually be deleted.
+	toDelete := func(check context.Context, candidates []*corev1.Pod) []*corev1.Pod {
+		return slices.DeleteFunc(candidates, func(p *corev1.Pod) bool {
+			_, t := podClaim(p)
+			if t == "" || claimDriver(t) == leader.UID {
+				return false
+			}
+			live, err := c.claimLive(check, p, t)
+			return live || err != nil
+		})
+	}
+	var deleting []*corev1.Pod
+	if includeRestored && restoreFailed {
+		// One budget for the whole list before recording the failure.
+		check, cancel := context.WithTimeout(ctx, groupRecordWriteTimeout)
+		deleting = toDelete(check, slices.Clone(members))
+		cancel()
+	}
 	if mayRecord {
 		k := groupAttemptKey(leader)
 		evidence := c.a.podsFailureEvidence(ctx, append([]*corev1.Pod{leader}, members...), log)
@@ -3779,15 +3894,20 @@ func (c *criuAutoRestorer) endGroup(ctx context.Context, leader *corev1.Pod, key
 			}
 			switch {
 			case restoreFailed && fault != nil:
-				return recordGPUFault(d, leaderID, fault)
+				if !recordGPUFault(d, leaderID, fault) {
+					return false
+				}
 			case !restoreFailed:
 				return recordFailure(d, leaderID, false, cause)
 			case !recordFailure(d, leaderID, true, cause):
 				return false // a record of another capture: blocked
 			default:
 				blocked = d["state"] == criuGroupStateRestoreFailed
-				return true
 			}
+			if includeRestored && !blocked {
+				listRetryMembers(d, before, d[k], deleting, owned, ids)
+			}
+			return true
 		}))
 		if err != nil && !apierrors.IsNotFound(err) {
 			rerr, unknown = err, true
@@ -3863,16 +3983,10 @@ func (c *criuAutoRestorer) endGroup(ctx context.Context, leader *corev1.Pod, key
 		log.Warn("CRIU group restore: the leader is gone; deleting none of the instance's pods")
 		return
 	}
-	// A pod another live attempt claimed is that attempt's; one whose
-	// liveness cannot be told is spared (restore_claim.go).
-	c.deleteMembers(ctx, slices.DeleteFunc(members, func(p *corev1.Pod) bool {
-		_, t := podClaim(p)
-		if t == "" || claimDriver(t) == leader.UID {
-			return false
-		}
-		live, err := c.claimLive(ctx, p, t)
-		return live || err != nil
-	}), leader, log)
+	if !includeRestored || !restoreFailed {
+		deleting = toDelete(ctx, members)
+	}
+	c.deleteMembers(ctx, deleting, leader, includeRestored && restoreFailed && !blocked, log)
 }
 
 // endClaims ends an attempt that is superseded, or whose currency cannot
@@ -3974,9 +4088,10 @@ func (c *criuAutoRestorer) deleteEngines(ctx context.Context, pods []*corev1.Pod
 }
 
 // deleteMembers deletes an ending attempt's members, each by its UID, a
-// companion only unless another leader claimed it.
-func (c *criuAutoRestorer) deleteMembers(ctx context.Context, members []*corev1.Pod, leader *corev1.Pod, log *logrus.Entry) {
-	for _, p := range members {
+// companion only unless another leader claimed it. On a retry issue
+// every delete within the same leaving window, as deleteInstance does.
+func (c *criuAutoRestorer) deleteMembers(ctx context.Context, members []*corev1.Pod, leader *corev1.Pod, parallel bool, log *logrus.Entry) {
+	remove := func(p *corev1.Pod) {
 		var del error
 		if isCompanion(p) {
 			// Another leader may claim it between the list above and the
@@ -3989,6 +4104,15 @@ func (c *criuAutoRestorer) deleteMembers(ctx context.Context, members []*corev1.
 			log.WithError(del).WithField("placeholder", p.Name).Error("CRIU group restore: could not delete the placeholder")
 		}
 	}
+	var wg sync.WaitGroup
+	for _, p := range members {
+		if parallel {
+			wg.Go(func() { remove(p) })
+		} else {
+			remove(p)
+		}
+	}
+	wg.Wait()
 }
 
 // failedRestoreBlocks records on group record key that a restore of

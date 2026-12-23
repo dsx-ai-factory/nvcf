@@ -96,6 +96,9 @@ type CRIUGroup struct {
 	// sibling is leaving, not running. Empty for none.
 	Leaving   []string
 	LeavingAt time.Time
+	// RetryLeaving holds each departing restored UID's timestamp and
+	// claims. Several instances can retry the same capture at once.
+	RetryLeaving map[string]string
 }
 
 // Ranks is the number of GPU ranks of the group.
