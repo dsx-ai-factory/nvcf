@@ -621,7 +621,10 @@ agent:
       provider: ""        # gcs | s3
       homeBucket: ""      # this cluster's bucket (bare name, no gs://)
       peerBuckets: []     # other clusters' buckets, probed on pull miss
-      pollInterval: 30s   # auto-pull poller cadence; 0 disables the poller
+      # How often to pull compatible captures from the home bucket.
+      # Set to 0 to disable polling. The legacy agent.replication.pollInterval
+      # takes precedence when set.
+      pollInterval: 30s
       serviceAccount: ""  # GCP Workload-Identity SA email (gcs provider)
 
   # The capture and restore history (docs/operate/METRICS.md): the agents'

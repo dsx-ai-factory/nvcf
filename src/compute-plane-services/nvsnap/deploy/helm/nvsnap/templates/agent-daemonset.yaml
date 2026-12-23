@@ -453,9 +453,11 @@ spec:
             - name: NVSNAP_REPLICATION_PEER_BUCKETS
               value: {{ join "," . | quote }}
             {{- end }}
-            {{- with .Values.agent.replication.pollInterval }}
+            {{- /* The legacy flat override wins even when set to numeric zero. */}}
+            {{- $pollInterval := dig "pollInterval" .Values.agent.replication.objectStore.pollInterval .Values.agent.replication }}
+            {{- if ne $pollInterval nil }}
             - name: NVSNAP_REPLICATION_POLL_INTERVAL
-              value: {{ . | quote }}
+              value: {{ $pollInterval | quote }}
             {{- end }}
             {{- end }}
             # Host path of the checkpoint directory, where the cuda-checkpoint

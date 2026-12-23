@@ -60,6 +60,31 @@ if not any("configmaps" in r["resources"] and {"create", "update"} <= set(r["ver
 ' || fail "L2 namespace, retirement or replica discovery configuration"
 pass "agent and server share the L2 namespace and replication can discover destinations"
 
+# The poller runs only with replication enabled. Both value paths must
+# preserve numeric zero, including an old override of the chart default.
+check_poll_interval() {
+  local want=$1
+  shift
+  helm template "$RELEASE" "$CHART" --namespace "$NS" "${BASE[@]}" \
+    --show-only templates/agent-daemonset.yaml "$@" | python3 -c '
+import sys, yaml
+ds = next(d for d in yaml.safe_load_all(sys.stdin) if d and d["kind"] == "DaemonSet")
+agent = next(c for c in ds["spec"]["template"]["spec"]["containers"] if c["name"] == "agent")
+got = [e["value"] for e in agent["env"] if e["name"] == "NVSNAP_REPLICATION_POLL_INTERVAL"]
+want = [sys.argv[1]] if sys.argv[1] else []
+if got != want:
+    sys.exit("NVSNAP_REPLICATION_POLL_INTERVAL got %r, want %r" % (got, want))
+' "$want" || fail "replication poll interval with $*"
+}
+REPLICATION=(--set agent.replication.objectStore.provider=gcs --set agent.replication.objectStore.homeBucket=test)
+check_poll_interval "" --set agent.replication.objectStore.pollInterval=5s
+check_poll_interval 30s "${REPLICATION[@]}"
+check_poll_interval 45s "${REPLICATION[@]}" --set agent.replication.objectStore.pollInterval=45s
+check_poll_interval 0 "${REPLICATION[@]}" --set agent.replication.objectStore.pollInterval=0
+check_poll_interval 1m "${REPLICATION[@]}" --set agent.replication.pollInterval=1m
+check_poll_interval 0 "${REPLICATION[@]}" --set agent.replication.pollInterval=0
+pass "replication poll interval honors the chart default and current and legacy overrides"
+
 # Every rendered object has an apiVersion and a kind: a template comment
 # whose whitespace trim swallowed a newline once glued agent-daemonset.yaml's
 # apiVersion onto the license comment, and helm then refused every install.
