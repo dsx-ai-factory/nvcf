@@ -18,7 +18,7 @@ import (
 
 // runMainEnv makes the test binary run main() with the arguments after "--"
 // (TestMain_AcceptsRemovedFlags).
-const runMainEnv = "NVSNAP_AGENT_TEST_RUN_MAIN"
+const runMainEnv = "GO_WANT_NVSNAP_AGENT_MAIN"
 
 func TestMain(m *testing.M) {
 	if os.Getenv(runMainEnv) == "1" {

@@ -41,3 +41,17 @@ The chart's `agent-daemonset.yaml` template sets most flags from
 default or take it from an environment variable the chart sets (for example
 `--node-name` from `NODE_NAME`). Run `nvsnap-agent -h` for the list. Environment variables and routes are
 listed in [docs/REFERENCE.md](../../docs/REFERENCE.md).
+
+The daemon rejects unknown `NVSNAP_*` variables at startup. Check
+`agent.extraEnv` when upgrading. Kubernetes service links are recognized
+by their matching service host and port variables. Older manifests can
+still set `NVSNAP_BLOB_STORE_URL`. The agent warns and ignores it.
+Subcommands keep their own environment rules.
+
+Look for `nvsnap-agent configuration` in the startup log for the active
+capture, restore and authentication settings. It reports booleans and
+counts. Paths, credentials and workload settings stay out of that log.
+
+When adding a daemon setting, run `python3 scripts/docs/reference.py`
+from the nvsnap directory. It updates the reference and the list of
+environment variables the daemon accepts from the same Go readers.

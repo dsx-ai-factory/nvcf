@@ -359,6 +359,9 @@ func main() {
 		"Run even if nvsnap data is on the container runtime's image filesystem; env NVSNAP_ALLOW_DATA_ON_IMAGE_FS=true. For dev setups only: filling that filesystem puts the node in DiskPressure, which evicts the agent.")
 
 	flag.Parse()
+	if err := checkAgentEnvironment(os.Environ(), logrus.StandardLogger()); err != nil {
+		logrus.WithError(err).Fatal("invalid agent environment")
+	}
 	config.NamespaceCapture.IndexLabelKeys = nscapture.SplitList(*nsIndexLabels)
 	for _, s := range strings.Split(*railsPullSecrets, ",") {
 		if s = strings.TrimSpace(s); s != "" {
@@ -409,8 +412,7 @@ func main() {
 	log := redact.NewLogger()
 	log.SetFormatter(&logrus.TextFormatter{FullTimestamp: true})
 	warnRemovedFlags(flag.CommandLine, log)
-	// v0.0.88 instrumentation: confirm at boot whether prewarm is enabled.
-	log.WithField("prewarm", config.Prewarm).Info("nvsnap-agent config: page-cache prewarm")
+	logAgentConfig(log, &config)
 
 	// Pod holds are recorded where a data root move cannot hide them, and
 	// recovered from earlier checkpoint directories too (env only, so an

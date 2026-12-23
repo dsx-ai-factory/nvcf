@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import importlib.util
 import pathlib
+import re
 import subprocess
 import tempfile
 import unittest
@@ -121,6 +122,15 @@ class ReferenceTest(unittest.TestCase):
         self.assertEqual((r.group(1), r.group(2)), ("/debug/pprof/heap", 'pprof.Handler("heap")'))
         r = ref.ROUTE.search('\trouter.HandleFunc("/v1/x/{id}", a.xHandler).Methods("GET", "POST")')
         self.assertEqual((r.group(2), r.group(3)), ("a.xHandler", '"GET", "POST"'))
+
+    def test_shipped_agent_environments_are_recognized(self):
+        names = set(re.findall(r'"(NVSNAP_[A-Z0-9_]+)"', ref.agent_env_source()))
+        manifests = [ref.CHART_DAEMONSET, *(ref.NVSNAP / "deploy/k8s").glob("agent-daemonset*.yaml")]
+        for manifest in manifests:
+            configured = set(re.findall(r"-\s*name:\s*(NVSNAP_[A-Z0-9_]+)", manifest.read_text(encoding="utf-8")))
+            # The first is init-container wiring. The second is a legacy setting
+            # the daemon recognizes and warns about on image-only upgrades.
+            self.assertFalse(configured - names - {"NVSNAP_BUNDLE_TOOLS_DST", "NVSNAP_BLOB_STORE_URL"}, manifest)
 
     def test_generated_page_is_current(self):
         self.assertEqual(ref.render(), ref.OUT.read_text(encoding="utf-8"),
