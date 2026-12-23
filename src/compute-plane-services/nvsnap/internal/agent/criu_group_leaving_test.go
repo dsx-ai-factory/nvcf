@@ -458,10 +458,25 @@ func TestFailRestored_RankTakenDuringDelete(t *testing.T) {
 				if d.GetName() != p.Name {
 					return false, nil, nil
 				}
+				// The fake tracker does not enforce preconditions. Check
+				// every attempt, including the one that loses its reply.
+				pre := d.GetDeleteOptions().Preconditions
+				if pre == nil || pre.UID == nil || *pre.UID != p.UID || pre.ResourceVersion == nil || *pre.ResourceVersion == "" {
+					t.Error("rank delete requires the observed UID and resource version")
+					return true, nil, apierrors.NewConflict(corev1.Resource("pods"), p.Name, errors.New("missing preconditions"))
+				}
+				current, getErr := kc.Tracker().Get(a.GetResource(), p.Namespace, p.Name)
+				if getErr != nil {
+					return true, nil, getErr
+				}
 				if _, err := kc.Tracker().Get(a.GetResource(), p.Namespace, ranks[0].Name); !apierrors.IsNotFound(err) {
 					return true, nil, errors.New("delay until the restored rank leaves")
 				}
 				deletes++
+				live := current.(*corev1.Pod)
+				if *pre.UID != live.UID || *pre.ResourceVersion != live.ResourceVersion {
+					return true, nil, apierrors.NewConflict(corev1.Resource("pods"), p.Name, errors.New("pod changed"))
+				}
 				if deletes == 1 {
 					cur := p.DeepCopy()
 					cur.ResourceVersion = "12"
@@ -480,13 +495,6 @@ func TestFailRestored_RankTakenDuringDelete(t *testing.T) {
 						t.Errorf("change follower: %v", err)
 					}
 					return true, nil, errors.New("temporary delete failure")
-				}
-				// The fake tracker does not enforce either precondition.
-				pre := d.GetDeleteOptions().Preconditions
-				if pre == nil || pre.UID == nil || *pre.UID != p.UID {
-					t.Error("delete missing UID precondition")
-				} else if mode == "replaced" || (pre.ResourceVersion != nil && *pre.ResourceVersion != "12") {
-					return true, nil, apierrors.NewConflict(corev1.Resource("pods"), p.Name, errors.New("pod changed"))
 				}
 				return false, nil, nil
 			})
