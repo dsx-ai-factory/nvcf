@@ -162,24 +162,37 @@ func TestDownloadToFile_Large_RangeChunked(t *testing.T) {
 	}
 }
 
-// TestDownloadToFile_Threshold_* tests are skipped — rangeFetchThreshold
-// is now set to MaxInt64 (chunked path disabled). The boundary behavior
-// these tests covered is no longer meaningful. Kept as t.Skip stubs so
-// future readers see the intent if we ever revive chunking.
-func TestDownloadToFile_Threshold_BoundaryBelow(t *testing.T) {
-	t.Skip("chunked path disabled (rangeFetchThreshold = MaxInt64)")
-}
-
-func TestDownloadToFile_Threshold_BoundaryAt(t *testing.T) {
-	t.Skip("chunked path disabled (rangeFetchThreshold = MaxInt64)")
-}
-
-func TestDownloadToFile_AboveThreshold_ContentIntact(t *testing.T) {
-	// Chunked path currently disabled (rangeFetchThreshold = MaxInt64).
-	// If we ever re-enable it, this test should be revived to catch the
-	// dup()-shared-OFD bug we hit on 2026-05-18 where parallel chunks
-	// raced on a single file position and left holes in the dest file.
-	t.Skip("chunked path disabled — see range_fetch.go threshold comment")
+// One byte below the threshold is a single GET. At the threshold
+// two matching sources should share the file. A non-aligned tail
+// catches off-by-one ranges and writes through a shared file position.
+func TestDownloadToFile_Threshold(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		size  int64
+		split bool
+	}{{"below", rangeFetchThreshold - 1, false}, {"at", rangeFetchThreshold, true}, {"tail", rangeFetchThreshold + 317, true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			payload := randomBytes(t, int(tc.size))
+			a, b := newRangeAwareServer(t, payload), newRangeAwareServer(t, payload)
+			dst := filepath.Join(t.TempDir(), "pages.img")
+			if err := downloadToFile(t.Context(), http.DefaultClient, []string{a.URL(), b.URL()}, tc.size, dst); err != nil {
+				t.Fatal(err)
+			}
+			got, err := os.ReadFile(dst)
+			if err != nil || !equalBytes(got, payload) {
+				t.Fatalf("range output differs, read error %v", err)
+			}
+			hits := a.Hits() + b.Hits()
+			a.mu.Lock()
+			b.mu.Lock()
+			n := int64(len(a.ranges) + len(b.ranges))
+			b.mu.Unlock()
+			a.mu.Unlock()
+			if tc.split && (a.Hits() == 0 || b.Hits() == 0 || n != hits) || !tc.split && (hits != 1 || n != 0) {
+				t.Fatalf("split=%t, hits=%d/%d, ranges=%d", tc.split, a.Hits(), b.Hits(), n)
+			}
+		})
+	}
 }
 
 func TestDownloadToFile_LargeSizeMismatch(t *testing.T) {
