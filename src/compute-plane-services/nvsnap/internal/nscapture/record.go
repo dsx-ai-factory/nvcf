@@ -536,11 +536,29 @@ func (r Record) For(ns string) (Record, bool, string) {
 // process-config stamp. Older captures recorded only the reference.
 const EnvSourceField = "/envSources="
 
+// Only the first slash separates the container and field. An ordinary
+// variable named envSources produces "engine/env/envSources=...".
+func envSourceItem(field string) (name, value string, ok bool) {
+	name, item, _ := strings.Cut(field, "/")
+	value, ok = strings.CutPrefix(item, EnvSourceField[1:])
+	return
+}
+
+// HasEnvSources distinguishes current process stamps from legacy records.
+func HasEnvSources(pc string) bool {
+	for field := range strings.FieldsSeq(pc) {
+		if _, _, ok := envSourceItem(field); ok {
+			return true
+		}
+	}
+	return false
+}
+
 // EnvSourceDrift checks the captured container even across namespaces.
 // A pre-upgrade record has no source digest. A pre-upgrade placeholder
 // cannot stand in for a member captured with a source digest.
 func EnvSourceDrift(recorded, current, container string) bool {
-	if !strings.Contains(recorded, EnvSourceField) {
+	if !HasEnvSources(recorded) {
 		return false
 	}
 	// Pod-only checkpoint requests name no container and record all of
@@ -548,7 +566,7 @@ func EnvSourceDrift(recorded, current, container string) bool {
 	digests := func(pc string) map[string]string {
 		out := make(map[string]string)
 		for _, field := range strings.Fields(pc) {
-			name, v, ok := strings.Cut(field, EnvSourceField)
+			name, v, ok := envSourceItem(field)
 			if !ok || container != "" && name != container {
 				continue
 			}
@@ -571,17 +589,52 @@ func EnvSourceDrift(recorded, current, container string) bool {
 	return false
 }
 
-func identityChanged(key, recorded, current string) bool {
-	if key == "nvsnap.io/process-config" && !strings.Contains(recorded, EnvSourceField) && strings.Contains(current, EnvSourceField) {
-		// A deployment may be verifying an old capture during an upgrade.
-		// Still compare every field that build could have recorded.
-		fields := slices.DeleteFunc(strings.Fields(current), func(field string) bool {
-			_, item, ok := strings.Cut(field, "/")
-			return ok && strings.HasPrefix("/"+item, EnvSourceField)
-		})
-		current = strings.Join(fields, " ")
+// CompactProcessBase is the v1 encoding of one container's process fields
+// without its separate environment-source digest. Admission and verification
+// must use the same encoding when a new field pushes a stamp over its limit.
+func CompactProcessBase(name string, items []string) string {
+	prefix := name + "/*="
+	if len(items) == 1 && strings.HasPrefix(items[0], prefix) {
+		return items[0]
 	}
-	return recorded != current
+	fields := slices.Clone(items)
+	sort.Strings(fields)
+	sum := sha256.Sum256([]byte(strings.Join(fields, " ")))
+	return prefix + hex.EncodeToString(sum[:6])
+}
+
+func identityChanged(key, recorded, current string) bool {
+	if key != "nvsnap.io/process-config" || HasEnvSources(recorded) || !HasEnvSources(current) {
+		return recorded != current
+	}
+	// Verify every field the old build could record. If one side crossed
+	// the size limit, compare the same per-container base digests on both.
+	compact := strings.Contains(recorded, "/*=") || strings.Contains(current, "/*=")
+	base := func(pc string) string {
+		fields := strings.Fields(pc)
+		if len(fields) == 0 {
+			return ""
+		}
+		items := map[string][]string{}
+		out := []string{fields[0]}
+		for _, field := range fields[1:] {
+			name, _, source := envSourceItem(field)
+			if source {
+				continue
+			}
+			if compact {
+				items[name] = append(items[name], field)
+			} else {
+				out = append(out, field)
+			}
+		}
+		for name, fields := range items {
+			out = append(out, CompactProcessBase(name, fields))
+		}
+		sort.Strings(out[1:])
+		return strings.Join(out, " ")
+	}
+	return base(recorded) != base(current)
 }
 
 // IdentityDrift says why placeholders (by slot, Placeholders) do not carry

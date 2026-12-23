@@ -246,7 +246,7 @@ func resolvedEnv(c *corev1.Container, read func(sourceKey) envSource) string {
 // UID. Compare only references, as the spec now includes our own patches.
 func (m *Mutator) EnvironmentMatches(ctx context.Context, pod *corev1.Pod, container string) bool {
 	recorded := pod.Annotations[ProcessConfigAnnotation]
-	if !strings.Contains(recorded, envSourceField) {
+	if !nscapture.HasEnvSources(recorded) {
 		return true
 	}
 	if m.Kube == nil || EnvSourcesUnresolved(recorded) {
@@ -377,12 +377,7 @@ func compactContainer(name string, items []string) []string {
 	if stamp != "" {
 		return append(compactContainer(name, base), name+envSourceField+stamp)
 	}
-	if isCompact(name, items) {
-		return items
-	}
-	s := append([]string(nil), items...)
-	sort.Strings(s)
-	return []string{name + "/" + processConfigWhole + "=" + digest(strings.Join(s, " "))}
+	return []string{nscapture.CompactProcessBase(name, items)}
 }
 
 func splitEnvSources(name string, items []string) (base []string, stamp string) {

@@ -19,6 +19,8 @@ import (
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/rest"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/nscapture"
 )
 
 // Start with the stamp on a real cold admission. Each later admission
@@ -331,6 +333,45 @@ func TestProcessConfig_NamespaceWordInTheCommand(t *testing.T) {
 	a, b := configuredWorker("dynamo", "x"), configuredWorker("dynamo-prod", "x")
 	if c := ProcessConfigChanges(ProcessConfig(a), ProcessConfig(b)); c != nil {
 		t.Errorf("changes %v, want none", c)
+	}
+}
+
+func TestLegacyProcessConfigVerification(t *testing.T) {
+	for _, mode := range []string{"threshold", "literal-envSources"} {
+		t.Run(mode, func(t *testing.T) {
+			p := configuredWorker("sr-a", "x")
+			c := &p.Spec.Containers[1]
+			if mode == "threshold" {
+				// Leave less room than the two new source fields require.
+				for i := 0; i < 2000; i++ {
+					c.Env = append(c.Env, corev1.EnvVar{Name: fmt.Sprintf("SETTING_%04d", i), Value: "ok"})
+					if i%3 == 0 && len(ProcessConfig(p)) >= processConfigAnnotationMax-115 {
+						break
+					}
+				}
+			} else {
+				c.Env = append(c.Env, corev1.EnvVar{Name: "envSources", Value: "literal"})
+			}
+			old := ProcessConfig(p)
+			m := &Mutator{Kube: fake.NewSimpleClientset()}
+			p.Annotations = map[string]string{ProcessConfigAnnotation: m.resolvedProcessConfig(t.Context(), p)}
+			if mode == "threshold" && (strings.Contains(old, "main/*=") || !strings.Contains(p.Annotations[ProcessConfigAnnotation], "main/*=")) {
+				t.Fatal("test did not cross the annotation limit")
+			}
+			r := nscapture.Record{State: nscapture.StateVerifying, SourceNamespace: p.Namespace,
+				Identity: []map[string]string{{ProcessConfigAnnotation: old}}}
+			drift := func() string {
+				return nscapture.IdentityDrift(r, p.Namespace, []string{ProcessConfigAnnotation}, []*corev1.Pod{p})
+			}
+			if drift() != "" {
+				t.Fatal("unchanged legacy stamp refused")
+			}
+			c.Image = "changed"
+			p.Annotations[ProcessConfigAnnotation] = m.resolvedProcessConfig(t.Context(), p)
+			if drift() == "" {
+				t.Fatal("an image change must still invalidate the capture")
+			}
+		})
 	}
 }
 
