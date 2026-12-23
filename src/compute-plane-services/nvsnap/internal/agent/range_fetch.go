@@ -129,6 +129,17 @@ func (p *rangePool) pick() (*rangeSource, bool) {
 	return s, live > 1
 }
 
+// A peer selected with an alternate can be the last one left by the
+// time its short deadline expires. Check and retire under the same lock.
+func (p *rangePool) hasAlternateLocked(source *rangeSource) bool {
+	for i := range p.sources {
+		if s := &p.sources[i]; s != source && s.ctx.Err() == nil {
+			return true
+		}
+	}
+	return false
+}
+
 // Stats are read after all workers have stopped. Rates are contributions
 // to the end-to-end rate, excluding incomplete or rejected ranges.
 func (p *rangePool) stats(elapsed time.Duration) []map[string]any {
@@ -207,12 +218,14 @@ func (p *rangePool) fetchRange(ctx context.Context, f *os.File, suffix string, s
 		stop := context.AfterFunc(s.ctx, cancel)
 		err := fetchOneRange(attempt, p.client, s.AgentURL+suffix, start, n, total, f)
 		stop()
+		shortTimeout := alternate && attempt.Err() == context.DeadlineExceeded &&
+			ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded)
 		cancel()
 		p.mu.Lock()
 		s.active--
 		if err == nil {
 			s.bytes += n
-		} else {
+		} else if !shortTimeout || p.hasAlternateLocked(s) {
 			s.cancel()
 		}
 		p.mu.Unlock()

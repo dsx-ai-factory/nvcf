@@ -34,6 +34,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gorilla/mux"
@@ -855,6 +856,67 @@ func TestEnsureLocal_PeerDeadlineLeavesRoomForRetry(t *testing.T) {
 			if err != nil || !transport.failed.Load() || transport.late.Load() || atomic.LoadInt32(adds) != 1 || !localCheckpointComplete(dir, rangeID) {
 				t.Fatalf("did not reserve retry time for %s: %v", blocked, err)
 			}
+		})
+	}
+}
+
+type peerRoundTrip func(*http.Request) (*http.Response, error)
+
+func (rt peerRoundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return rt(r) }
+
+// Both file requests start with an alternate and expire together. Only
+// one source should retire. The other gets the remaining file budget for
+// both retries, even if the peer is still stalled when that budget ends.
+func TestPeerFetchConcurrentTimeouts(t *testing.T) {
+	for _, stalled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("still_stalled=%t", stalled), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				workers, client := peerFetchConcurrency, peerHTTPClient
+				defer func() { peerFetchConcurrency, peerHTTPClient = workers, client }()
+				peerFetchConcurrency = 2
+				deadline := time.Now().Add(time.Minute)
+				ctx, cancel := context.WithDeadline(t.Context(), deadline)
+				defer cancel()
+				var mu sync.Mutex
+				short, full := map[string]int{}, map[string]int{}
+				peerHTTPClient = &http.Client{Transport: peerRoundTrip(func(r *http.Request) (*http.Response, error) {
+					body := `{"checkpoint_id":"ckpt-range","file_count":2,"files":[{"path":"inventory.img","size":3},{"path":"pages.img","size":3}]}`
+					if !strings.HasSuffix(r.URL.Path, "/manifest") {
+						end, _ := r.Context().Deadline()
+						mu.Lock()
+						if end.Equal(deadline) {
+							full[r.Host]++
+						} else {
+							short[r.Host]++
+						}
+						mu.Unlock()
+						if !end.Equal(deadline) || stalled {
+							<-r.Context().Done()
+							return nil, r.Context().Err()
+						}
+						body = "abc"
+					}
+					return &http.Response{StatusCode: http.StatusOK, ContentLength: int64(len(body)), Body: io.NopCloser(strings.NewReader(body))}, nil
+				})}
+				sources := &catalogSources{Peers: []peerInfo{{AgentURL: "http://a"}, {AgentURL: "http://b"}}}
+				dst := t.TempDir()
+				a := &Agent{log: quietLog()}
+				err := a.fetchFromPeers(ctx, rangeID, dst, sources, false)
+				if (err != nil) != stalled || short["a"] != 1 || short["b"] != 1 || len(full) != 1 || full["a"]+full["b"] != 2 {
+					t.Fatalf("short attempts %v, full attempts %v, err %v", short, full, err)
+				}
+				if stalled {
+					if ctx.Err() != context.DeadlineExceeded {
+						t.Fatal("gave up before the caller deadline")
+					}
+					return
+				}
+				for _, name := range []string{"inventory.img", "pages.img"} {
+					if got, err := os.ReadFile(filepath.Join(dst, name)); err != nil || string(got) != "abc" {
+						t.Fatalf("%s = %q, %v", name, got, err)
+					}
+				}
+			})
 		})
 	}
 }

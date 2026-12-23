@@ -288,8 +288,10 @@ A caller that verifies the copy as a whole also tries one peer at a time.
 
 `internal/agent/range_fetch.go` shares the existing stream limit across files and ranges. With
 several matching peers, workers take the next range of a large file as they finish. Each response
-must cover exactly its assigned bytes before that range counts as complete. A failed request drops
-its peer for this fetch and its unfinished work returns to healthy peers within the file deadline.
+must cover exactly its assigned bytes before that range counts as complete. While another peer
+is available, `fetchRange` shortens the request deadline to allow a retry. If that deadline expires
+and all other peers have dropped out, the last peer gets the remaining file budget to retry the
+range. Other failures drop the peer and return its unfinished work to healthy peers.
 Finished files survive a peer failure. Switching to a different inventory or failing the caller's
 whole-copy check still requires a clean directory. The completion log reports the accepted bytes
 from each source and its contribution to the overall transfer rate. A source refuses to list or open files across a concurrent local
