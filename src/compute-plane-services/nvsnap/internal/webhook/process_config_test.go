@@ -341,7 +341,8 @@ func TestLegacyProcessConfigVerification(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			p := configuredWorker("sr-a", "x")
 			c := &p.Spec.Containers[1]
-			if mode == "threshold" {
+			switch mode {
+			case "threshold":
 				// Leave less room than the two new source fields require.
 				for i := 0; i < 2000; i++ {
 					c.Env = append(c.Env, corev1.EnvVar{Name: fmt.Sprintf("SETTING_%04d", i), Value: "ok"})
@@ -349,9 +350,9 @@ func TestLegacyProcessConfigVerification(t *testing.T) {
 						break
 					}
 				}
-			} else if mode == "spaces" {
+			case "spaces":
 				c.Env = append(c.Env, corev1.EnvVar{Name: "A X", Value: "one"}, corev1.EnvVar{Name: "B X", Value: "two"})
-			} else {
+			case "literal-envSources":
 				c.Env = append(c.Env, corev1.EnvVar{Name: "envSources", Value: "literal"})
 			}
 			old := ProcessConfig(p)
