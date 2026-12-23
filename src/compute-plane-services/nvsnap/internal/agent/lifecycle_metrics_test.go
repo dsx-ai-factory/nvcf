@@ -558,7 +558,7 @@ func TestReadyStartupOverload(t *testing.T) {
 		if err := c.a.tenantScans.acquire(t.Context()); err != nil {
 			t.Fatal(err)
 		}
-		defer c.a.tenantScans.release()
+		t.Cleanup(c.a.tenantScans.release)
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
