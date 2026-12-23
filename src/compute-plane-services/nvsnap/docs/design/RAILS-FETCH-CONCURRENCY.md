@@ -25,7 +25,8 @@ Scope: those files and the agent chart's `rails.*` values.
   - [Step 0: nvstor-peer behaviour](#step-0-nvstor-peer-behaviour)
   - [Step 1: the HTTP peer tier](#step-1-the-http-peer-tier)
 - [5. Tests](#5-tests)
-- [6. Not addressed here](#6-not-addressed-here)
+- [6. Models and cachedir captures](#6-models-and-cachedir-captures)
+- [7. Not addressed here](#7-not-addressed-here)
 <!-- /toc -->
 
 ## 1. The problem
@@ -332,7 +333,37 @@ source candidates by node, phase, network, NICs and tenant scope, the bounded gi
 process, the fall-back to the rails pods when no source pod serves, and validation; the chart check covers the
 rails-tools container and the refused values.
 
-## 6. Not addressed here
+## 6. Models and cachedir captures
+
+Enabling `agent.rails.enabled` accelerates eligible checkpoint transfers.
+It leaves the [shared model and compile-cache volumes](helm-shared-model-volume.md)
+in place when configured. Two other paths use the agent HTTP API.
+
+| Data | Current behavior |
+|---|---|
+| [Node-local model cache](node-model-cache.md) | The agent checks the local key and fetches a missing tree from registered peers. A verified copy becomes another source. If no copy is available when the init stops waiting, the pod runs its own download. |
+| Cachedir fallback after a CRIU refusal | A later pod of the refused configuration can supply the first cachedir capture. The next admission pins its rank's complete generation. A miss on the new node uses HTTP into a private staging directory. The agent checks the rank record again before publishing. |
+
+`TestModelCacheCoalescesPeerFetchAndRelays` and `TestModelCachePeerMissAllowsDownload`
+exercise shared fills, a new source serving two nodes and recovery after a
+failed peer read. `TestRefusalFallbackFetchOnRailsCluster` follows a preflight
+refusal through capture, HTTP fetch and the seed helper on another node.
+These tests use local HTTP servers and fake Kubernetes clients.
+
+**Requirements for a future rails transfer.** Today's job writes directly
+to `/data/<checkpoint-id>`. A late job there could overwrite a newer capture.
+Before enabling either path over rails, the transfer must meet these requirements.
+
+1. Authorize the tenant, artifact and generation at the source. Pin one
+   immutable source generation for the entire transfer, including retries.
+2. Reserve space and write to a private directory per attempt. Keep the
+   directory away from readers and reapers while a cancelled writer may still
+   reach it. Preserve HTTP fallback when no NIC is free.
+3. Verify the manifest, contents and completeness before publishing. Recheck
+   ownership and generation under the install lock. Register the new source
+   only after publication. A failed attempt leaves any earlier copy intact.
+
+## 7. Not addressed here
 
 - Sandbox failures right after a rails pod ends (the CNI cannot find a NIC the previous pod released) are in
   the cluster's networking. Fewer rails pods make them rarer, not gone.

@@ -429,4 +429,5 @@ budget`).
 - **Cross-node deduplication of the first download** is single flight, a separate design and switch
   ([model-cache-single-flight.md](model-cache-single-flight.md)).
 - **RDMA transfer.** The fetch uses the agent HTTP API, one stream per file.
+  See [rails transfer requirements](RAILS-FETCH-CONCURRENCY.md#6-models-and-cachedir-captures).
 - **Checksums on checkpoint fetches.** Those still check size only; this cache checks sha256 on every copy.

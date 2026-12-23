@@ -9,6 +9,8 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -264,6 +266,152 @@ func TestModelCacheFetchesFromAPeerForAWaitingPod(t *testing.T) {
 	dst := t.TempDir()
 	if err := modelcache.Seed(gen, m, dst); err != nil {
 		t.Fatalf("seeding from the fetched copy: %v", err)
+	}
+}
+
+// Several pending pods on the same node share a fill. After its source
+// leaves, that node can itself feed independent fills on other nodes.
+func TestModelCacheCoalescesPeerFetchAndRelays(t *testing.T) {
+	ctx := t.Context()
+	kube := fake.NewSimpleClientset()
+	urls := map[string]string{}
+	a, b := newMCNode(t, kube, "a", urls), newMCNode(t, kube, "b", urls)
+	c, d := newMCNode(t, kube, "c", urls), newMCNode(t, kube, "d", urls)
+	src := initDone(cachePod(t, "source", "a", "source"), 0)
+	key := keyOf(src)
+	addPod(t, kube, src)
+	a.downloaded(t, src, map[string]string{"model/w.bin": "weights"})
+	a.c.tick(ctx)
+	waitModelCacheIdle(t, a.c)
+	if sourcesOf(t, kube, key)["a"] == "" {
+		t.Fatal("download was not registered")
+	}
+
+	// Hold the manifest response until the other pod has asked the
+	// controller for this key. No generation is usable during the fill.
+	block := func(node *mcNode) (*atomic.Int32, func()) {
+		var requests atomic.Int32
+		resume := make(chan struct{})
+		unblock := sync.OnceFunc(func() { close(resume) })
+		t.Cleanup(unblock)
+		node.router.Use(func(next http.Handler) http.Handler {
+			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/v1/model-cache/"+key {
+					requests.Add(1)
+					select {
+					case <-resume:
+					case <-r.Context().Done():
+						return
+					}
+				}
+				next.ServeHTTP(w, r)
+			})
+		})
+		return &requests, unblock
+	}
+	first, resume := block(a)
+	addPod(t, kube, cachePod(t, "b1", "b", "b1"))
+	b.c.tick(ctx)
+	mcEventually(t, "the first reader reached a", func() bool { return first.Load() > 0 })
+	addPod(t, kube, cachePod(t, "b2", "b", "b2"))
+	b.c.tick(ctx)
+	if b.has(key) || sourcesOf(t, kube, key)["b"] != "" {
+		t.Fatal("the partial fill became a source")
+	}
+	if _, err := os.Stat(filepath.Join(b.c.store.KeyDir(key), modelcache.IncomingFile)); err != nil {
+		t.Fatalf("init cannot see the live fetch: %v", err)
+	}
+	resume()
+	waitModelCacheIdle(t, b.c)
+	if first.Load() != 1 || sourcesOf(t, kube, key)["b"] == "" {
+		t.Fatalf("want one shared fill on b, got %d manifest requests, sources %v", first.Load(), sourcesOf(t, kube, key))
+	}
+	if err := a.c.deregister(ctx, key); err != nil {
+		t.Fatal(err)
+	}
+
+	relay, publish := block(b)
+	addPod(t, kube, cachePod(t, "c1", "c", "c1"))
+	addPod(t, kube, cachePod(t, "d1", "d", "d1"))
+	c.c.tick(ctx)
+	d.c.tick(ctx)
+	mcEventually(t, "both new nodes reached b", func() bool { return relay.Load() >= 2 })
+	publish()
+	for _, node := range []*mcNode{c, d} {
+		waitModelCacheIdle(t, node.c)
+		gen, m, ok := node.c.store.Latest(key)
+		if !ok || sourcesOf(t, kube, key)[node.c.node] != filepath.Base(gen) {
+			t.Fatalf("missing source for %s after relay", node.c.node)
+		}
+		dst := t.TempDir()
+		if err := modelcache.Seed(gen, m, dst); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := os.ReadFile(filepath.Join(dst, "model", "w.bin")); err != nil || string(got) != "weights" {
+			t.Fatalf("seed on %s = %q, %v", node.c.node, got, err)
+		}
+	}
+}
+
+// A holder that still lists a model but fails during the copy must
+// release the init's wait and let its own download become the new source.
+func TestModelCachePeerMissAllowsDownload(t *testing.T) {
+	ctx := t.Context()
+	kube := fake.NewSimpleClientset()
+	urls := map[string]string{}
+	a, b := newMCNode(t, kube, "a", urls), newMCNode(t, kube, "b", urls)
+	src := initDone(cachePod(t, "source", "a", "source"), 0)
+	cold := cachePod(t, "reader", "b", "reader")
+	key := keyOf(cold)
+	addPod(t, kube, src)
+	a.downloaded(t, src, map[string]string{"model/w.bin": "peer"})
+	a.c.tick(ctx)
+	waitModelCacheIdle(t, a.c)
+	var failed atomic.Bool
+	a.router.Use(func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Query().Get("path") == "model/w.bin" {
+				failed.Store(true)
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	})
+	// The same download, moved to another tenant with its original
+	// key label, must never ask the original tenant's peer for bytes.
+	other := cachePod(t, "other-reader", "b", "other-reader")
+	other.Namespace = "other-tenant"
+	addPod(t, kube, other)
+	b.c.tick(ctx)
+	waitModelCacheIdle(t, b.c)
+	if failed.Load() || b.has(key) {
+		t.Fatal("tenant change still permitted a fetch from the original peer")
+	}
+	addPod(t, kube, cold)
+	b.c.tick(ctx)
+	waitModelCacheIdle(t, b.c)
+	if !failed.Load() || b.has(key) || sourcesOf(t, kube, key)["b"] != "" {
+		t.Fatalf("peer failure observed=%v, local=%v, sources=%v", failed.Load(), b.has(key), sourcesOf(t, kube, key))
+	}
+	if _, err := os.Stat(filepath.Join(b.c.store.KeyDir(key), modelcache.IncomingFile)); !os.IsNotExist(err) {
+		t.Fatalf("the failed fill did not release the init: %v", err)
+	}
+	// The helper sees neither a generation nor a heartbeat. Its
+	// successful download must be harvested even during peer backoff.
+	initDone(cold, 0)
+	b.downloaded(t, cold, map[string]string{"model/w.bin": "origin"})
+	if _, err := kube.CoreV1().Pods(cold.Namespace).UpdateStatus(ctx, cold, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	b.c.tick(ctx)
+	waitModelCacheIdle(t, b.c)
+	gen, _, ok := b.c.store.Latest(key)
+	if !ok || sourcesOf(t, kube, key)["b"] != filepath.Base(gen) {
+		t.Fatalf("the download did not become a source: %v", sourcesOf(t, kube, key))
+	}
+	if got, err := os.ReadFile(filepath.Join(gen, modelcache.TreeDir, "model", "w.bin")); err != nil || string(got) != "origin" {
+		t.Fatalf("after the peer miss got %q, %v", got, err)
 	}
 }
 
