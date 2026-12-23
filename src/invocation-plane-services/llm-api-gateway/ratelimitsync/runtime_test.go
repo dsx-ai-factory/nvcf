@@ -752,3 +752,189 @@ func testContainsAny(s string, subs ...string) bool {
 	}
 	return false
 }
+
+func TestPublisherRuntimeStartErrorIsReturned(t *testing.T) {
+	t.Parallel()
+
+	var starts, stops int
+	runtime := &PublisherRuntime{
+		start: func() error {
+			starts++
+			return context.Canceled
+		},
+		stop: func() {
+			stops++
+		},
+	}
+
+	if err := runtime.Start(); err != context.Canceled {
+		t.Fatalf("Start() error = %v, want context.Canceled", err)
+	}
+	if starts != 1 {
+		t.Fatalf("start calls = %d, want 1", starts)
+	}
+
+	runtime.Stop()
+	runtime.Stop()
+	if stops != 2 {
+		t.Fatalf("stop calls = %d, want 2", stops)
+	}
+}
+
+func TestWorkerRunnerForHandlesMixedCaseTransports(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		transport string
+		want      workerRunner
+	}{
+		{transport: "NaTs", want: runNATSWorker},
+		{transport: "PubSub", want: runPubSubWorker},
+		{transport: "pUbSuB", want: runPubSubWorker},
+	}
+	for _, tc := range tests {
+		tc := tc
+		t.Run(tc.transport, func(t *testing.T) {
+			t.Parallel()
+
+			got, err := workerRunnerFor(tc.transport)
+			if err != nil {
+				t.Fatalf("workerRunnerFor(%q) error = %v, want nil", tc.transport, err)
+			}
+			if ptrOf(got) != ptrOf(tc.want) {
+				t.Fatalf("workerRunnerFor(%q) returned the wrong runner", tc.transport)
+			}
+		})
+	}
+}
+
+func TestConnectNATSRejectsMalformedAddressAcrossCredentialHints(t *testing.T) {
+	t.Parallel()
+
+	hints := []string{
+		"user", "password", "token", "jwt", "creds", "nkey",
+		"ca", "cert", "key",
+	}
+	for _, hint := range hints {
+		hint := hint
+		t.Run(hint, func(t *testing.T) {
+			t.Parallel()
+
+			cfg := config.Default()
+			cfg.RateLimitSync.ClusterName = "cluster-a"
+			if n := testSetNATSSettings(cfg, "nats://["); n == 0 {
+				t.Fatal("could not locate NATS settings in config")
+			}
+			testSetNATSByHint(cfg, hint, "value")
+
+			if _, _, err := connectNATS(cfg); err == nil {
+				t.Fatalf("connectNATS() error = nil for hint %q, want error", hint)
+			}
+		})
+	}
+}
+
+func TestValidatedPubSubPublisherConfigAcceptsNonEmptySubscription(t *testing.T) {
+	t.Parallel()
+
+	cfg := config.Default()
+	cfg.RateLimitSync.ClusterName = "cluster-a"
+	cfg.RateLimitSync.PubSub.ProjectID = "project-a"
+	cfg.RateLimitSync.PubSub.Topic = "topic-a"
+	cfg.RateLimitSync.PubSub.Subscription = "subscription-a"
+
+	if _, err := validatedPubSubPublisherConfig(cfg); err != nil {
+		t.Fatalf("validatedPubSubPublisherConfig() error = %v, want nil", err)
+	}
+}
+
+func TestNewPublisherRuntimeRejectsWhitespaceTransport(t *testing.T) {
+	t.Parallel()
+
+	cfg := config.Default()
+	cfg.RateLimitSync.Transport = " nats "
+
+	runtime, err := NewPublisherRuntime(cfg)
+	if err == nil {
+		t.Fatal("NewPublisherRuntime() error = nil, want error")
+	}
+	if runtime != nil {
+		t.Fatalf("NewPublisherRuntime() runtime = %#v, want nil", runtime)
+	}
+	if !strings.Contains(err.Error(), " nats ") {
+		t.Fatalf("error %q must echo the offending transport value", err.Error())
+	}
+}
+
+func TestRunWorkerUnknownTransportFailsBeforeOlricCheck(t *testing.T) {
+	t.Parallel()
+
+	cfg := config.Default()
+	cfg.RateLimitSync.Transport = "kafka"
+	cfg.Olric.Enabled = false
+
+	err := RunWorker(context.Background(), cfg)
+	if err == nil {
+		t.Fatal("RunWorker() error = nil, want error")
+	}
+	if !strings.Contains(err.Error(), "RATE_LIMIT_SYNC_TRANSPORT") {
+		t.Fatalf("error %q must mention RATE_LIMIT_SYNC_TRANSPORT", err.Error())
+	}
+}
+
+func TestNewStopRunsExactlyOnceWhenInvoked(t *testing.T) {
+	t.Parallel()
+
+	var calls int
+	stop := newStop(func() {
+		calls++
+	})
+	if calls != 0 {
+		t.Fatalf("calls after newStop = %d, want 0", calls)
+	}
+
+	stop()
+	if calls != 1 {
+		t.Fatalf("calls after first stop = %d, want 1", calls)
+	}
+	stop()
+	if calls != 1 {
+		t.Fatalf("calls after second stop = %d, want 1", calls)
+	}
+}
+
+func TestNewPublisherRuntimePropagatesNATSConnectErrorWithTokenHint(t *testing.T) {
+	t.Parallel()
+
+	cfg := config.Default()
+	cfg.RateLimitSync.Transport = "nats"
+	cfg.RateLimitSync.ClusterName = "cluster-a"
+	if n := testSetNATSSettings(cfg, "nats://["); n == 0 {
+		t.Fatal("could not locate NATS settings in config")
+	}
+	testSetNATSByHint(cfg, "token", "secret-token")
+
+	runtime, err := NewPublisherRuntime(cfg)
+	if err == nil {
+		t.Fatal("NewPublisherRuntime() error = nil, want error")
+	}
+	if runtime != nil {
+		t.Fatalf("NewPublisherRuntime() runtime = %#v, want nil", runtime)
+	}
+}
+
+func TestRunWorkerWithNATSAndDisabledOlricRequiresOlric(t *testing.T) {
+	t.Parallel()
+
+	cfg := config.Default()
+	cfg.RateLimitSync.Transport = "nats"
+	cfg.Olric.Enabled = false
+
+	err := RunWorker(context.Background(), cfg)
+	if err == nil {
+		t.Fatal("RunWorker() error = nil, want error")
+	}
+	if !strings.Contains(err.Error(), "OLRIC_ENABLED") {
+		t.Fatalf("error %q must mention OLRIC_ENABLED", err.Error())
+	}
+}

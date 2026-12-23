@@ -1561,3 +1561,298 @@ func TestNewMistralToolCallIDUsesAllowedCharsetAndLength(t *testing.T) {
 		}
 	}
 }
+
+func TestJSONParseConfigGenerateIDCanBeToolCallAndToolEnvelope(t *testing.T) {
+	c := newJSONParseConfig()
+	require.Equal(t, "<tool-use>", c.ToolUseBeginMarker())
+	require.Equal(t, "</tool-use>", c.ToolUseEndMarker())
+
+	id := c.GenerateToolCallID()
+	require.NotEmpty(t, id)
+
+	for _, tc := range []struct {
+		name     string
+		value    string
+		expected bool
+	}{
+		{name: "shorter prefix", value: "<tool", expected: true},
+		{name: "shorter non-prefix", value: "<tool-x", expected: false},
+		{name: "marker prefix", value: `<tool-use>{"tool_call":{}}`, expected: true},
+		{name: "non-prefix", value: "plain text", expected: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.expected, c.CanBeToolCall(tc.value))
+		})
+	}
+
+	env, ok := c.ToolEnvelope(Params{})
+	require.True(t, ok)
+	require.Equal(t, c.ToolUseBeginMarker(), env.BeginMarker)
+	require.Equal(t, c.ToolUseEndMarker(), env.EndMarker)
+	require.NotEmpty(t, env.Schema)
+
+	c.schemaConfig = func(Params) *SchemaConfig { return nil }
+	_, ok = c.ToolEnvelope(Params{})
+	require.False(t, ok)
+
+	c.schemaConfig = func(Params) *SchemaConfig { return &SchemaConfig{} }
+	_, ok = c.ToolEnvelope(Params{})
+	require.False(t, ok)
+}
+
+func TestParseJSONToolCalls_MarkerAndBraceEdgeCases(t *testing.T) {
+	cases := []struct {
+		name    string
+		message string
+	}{
+		{name: "no begin marker", message: "plain response"},
+		{name: "no opening brace", message: `<tool-use>not json</tool-use>`},
+		{name: "no closing brace", message: `<tool-use>{"tool_call":</tool-use>`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, calls, err := parseJSONToolCalls(
+				Params{},
+				"<tool-use>",
+				"</tool-use>",
+				_singleCallParseConfig,
+				tc.message,
+			)
+			require.NoError(t, err)
+			require.Equal(t, tc.message, got)
+			require.Nil(t, calls)
+		})
+	}
+}
+
+func TestParseJSONToolCalls_ErrorPaths(t *testing.T) {
+	t.Run("invalid json", func(t *testing.T) {
+		message := `<tool-use>{not-json}</tool-use>`
+		got, calls, err := parseJSONToolCalls(
+			Params{},
+			"<tool-use>",
+			"</tool-use>",
+			_singleCallParseConfig,
+			message,
+		)
+		require.Empty(t, got)
+		require.Nil(t, calls)
+		require.ErrorIs(t, err, ErrToolParseFailed)
+		require.ErrorContains(t, err, "failed to unmarshal tool calls")
+	})
+
+	t.Run("schema validation failure", func(t *testing.T) {
+		cfg := NewSchemaConfig(
+			`{"type":"object","required":["tool_call"]}`,
+			func() CallExtractor { return &SingleCall{} },
+		)
+		message := `<tool-use>{}</tool-use>`
+		got, calls, err := parseJSONToolCalls(
+			Params{},
+			"<tool-use>",
+			"</tool-use>",
+			cfg,
+			message,
+		)
+		require.Empty(t, got)
+		require.Nil(t, calls)
+		require.ErrorIs(t, err, ErrToolParseFailed)
+		require.ErrorContains(t, err, "schema validation failed")
+	})
+
+	t.Run("mapstructure decode failure", func(t *testing.T) {
+		cfg := NewSchemaConfig(
+			`{"type":"object"}`,
+			func() CallExtractor { return &SingleCall{} },
+		)
+		message := `<tool-use>{"tool_call":"not-an-object"}</tool-use>`
+		got, calls, err := parseJSONToolCalls(
+			Params{},
+			"<tool-use>",
+			"</tool-use>",
+			cfg,
+			message,
+		)
+		require.Empty(t, got)
+		require.Nil(t, calls)
+		require.ErrorIs(t, err, ErrToolParseFailed)
+		require.ErrorContains(t, err, "failed to decode map structure")
+	})
+}
+
+func TestNativeParseConfigGetForcedUseInstruction_RequiredNoneAndDefault(t *testing.T) {
+	cfg := &NativeParseConfig{ToolNoun: "tool"}
+
+	for _, tc := range []struct {
+		name            string
+		choice          models.ChatCompletionToolChoiceField
+		wantInstruction string
+		wantEnabled     bool
+	}{
+		{
+			name: "required tool selection",
+			choice: models.ChatCompletionToolChoiceField{
+				String: ptr.To(models.ChatToolSelectionRequired),
+			},
+			wantInstruction: "You must use at least one tool to answer the user query.",
+			wantEnabled:     true,
+		},
+		{
+			name: "none tool selection",
+			choice: models.ChatCompletionToolChoiceField{
+				String: ptr.To(models.ChatToolSelectionNone),
+			},
+			wantInstruction: "For this specific request, you are NOT allowed to make any tool calls. Simply answer the user query directly, without using any tools.",
+			wantEnabled:     false,
+		},
+		{
+			name:            "no tool selection instruction",
+			choice:          models.ChatCompletionToolChoiceField{},
+			wantInstruction: "",
+			wantEnabled:     true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			instruction, enabled := cfg.GetForcedUseInstruction(tc.choice)
+			require.Equal(t, tc.wantInstruction, instruction)
+			require.Equal(t, tc.wantEnabled, enabled)
+		})
+	}
+}
+
+func TestGLMParseConfigParseTools_EmptyAndInvalidFunctionNameErrors(t *testing.T) {
+	config := NewGLMParseConfig()
+
+	tests := []struct {
+		name    string
+		message string
+	}{
+		{
+			name:    "empty tool call block",
+			message: "intro <tool_call></tool_call>",
+		},
+		{
+			name:    "whitespace only tool call block",
+			message: "<tool_call>  \n\t </tool_call>",
+		},
+		{
+			name:    "arg markers on function name line",
+			message: "<tool_call>lookup<arg_key>id</arg_key><arg_value>42</arg_value></tool_call>",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			text, calls, err := config.ParseTools(Params{ParallelToolCalls: true}, tc.message)
+			require.Error(t, err)
+			require.ErrorIs(t, err, ErrToolParseFailed)
+			require.ErrorContains(t, err, "empty or invalid function name")
+			require.Empty(t, text)
+			require.Nil(t, calls)
+		})
+	}
+}
+
+func TestGLMParseConfigParseTools_BreaksAtInvalidLaterBlock(t *testing.T) {
+	config := NewGLMParseConfig()
+
+	message := "  leading text  \n" +
+		"<tool_call>first_tool\n<arg_key>alpha</arg_key>\n<arg_value>one</arg_value>\n</tool_call>\n" +
+		"<tool_call>   </tool_call>\n" +
+		"<tool_call>third_tool\n<arg_key>gamma</arg_key>\n<arg_value>three</arg_value>\n</tool_call>"
+
+	text, calls, err := config.ParseTools(Params{ParallelToolCalls: true}, message)
+	require.NoError(t, err)
+	require.Equal(t, "leading text", text)
+	require.Len(t, calls, 1)
+
+	raw, marshalErr := json.Marshal(calls)
+	require.NoError(t, marshalErr)
+	payload := string(raw)
+	require.Contains(t, payload, "first_tool")
+	require.Contains(t, payload, "alpha")
+	require.NotContains(t, payload, "third_tool")
+}
+
+func TestGLMParseConfigParseTools_ArgumentValueJSONAndStringFallback(t *testing.T) {
+	config := NewGLMParseConfig()
+
+	message := "<tool_call>\nquery_database\n" +
+		"<arg_key>limit</arg_key>\n<arg_value>25</arg_value>\n" +
+		"<arg_key>options</arg_key>\n<arg_value>{\"nested\": true, \"names\": [\"a\", \"b\"]}</arg_value>\n" +
+		"<arg_key> raw </arg_key>\n<arg_value>\n  plain text value \n</arg_value>\n" +
+		"<arg_key>empty</arg_key>\n<arg_value></arg_value>\n" +
+		"<arg_key>ignored</arg_key>\n" +
+		"</tool_call>"
+
+	text, calls, err := config.ParseTools(Params{}, message)
+	require.NoError(t, err)
+	require.Empty(t, text)
+	require.Len(t, calls, 1)
+
+	raw, marshalErr := json.Marshal(calls)
+	require.NoError(t, marshalErr)
+	payload := string(raw)
+
+	require.Contains(t, payload, "query_database")
+	require.Contains(t, payload, `"limit":25`)
+	require.Contains(t, payload, `"nested":true`)
+	require.Contains(t, payload, `"names":["a","b"]`)
+	require.Contains(t, payload, `"raw":"plain text value"`)
+	require.Contains(t, payload, `"empty":""`)
+	require.NotContains(t, payload, "ignored")
+}
+
+func TestGLMParseConfigParseTools_NonParallelKeepsOnlyFirstCall(t *testing.T) {
+	config := NewGLMParseConfig()
+
+	message := "preface\n" +
+		"<tool_call>tool_one\n<arg_key>k1</arg_key>\n<arg_value>v1</arg_value>\n</tool_call>\n" +
+		"<tool_call>tool_two\n<arg_key>k2</arg_key>\n<arg_value>v2</arg_value>\n</tool_call>"
+
+	text, calls, err := config.ParseTools(Params{}, message)
+	require.NoError(t, err)
+	require.Equal(t, "preface", text)
+	require.Len(t, calls, 1)
+
+	raw, marshalErr := json.Marshal(calls)
+	require.NoError(t, marshalErr)
+	payload := string(raw)
+	require.Contains(t, payload, "tool_one")
+	require.NotContains(t, payload, "tool_two")
+}
+
+func TestMinimaxM2ParseTools_MalformedToolCallBlockWithGroupLessPattern(t *testing.T) {
+	orig := _minimaxToolCallPattern
+	defer func() { _minimaxToolCallPattern = orig }()
+
+	compiled := orig.Copy()
+	require.NoError(t, json.Unmarshal([]byte(`"<minimax:tool_call>"`), compiled))
+	_minimaxToolCallPattern = compiled
+
+	cfg := &MinimaxM2ParseConfig{}
+	preceding, calls, err := cfg.ParseTools(Params{}, "<minimax:tool_call>")
+	require.Error(t, err)
+	require.ErrorIs(t, err, ErrToolParseFailed)
+	require.ErrorContains(t, err, "malformed tool call block")
+	require.Empty(t, preceding)
+	require.Nil(t, calls)
+}
+
+func TestMinimaxM2ParseTools_MalformedInvokeBlockWithGroupLessPattern(t *testing.T) {
+	orig := _minimaxInvokePattern
+	defer func() { _minimaxInvokePattern = orig }()
+
+	compiled := orig.Copy()
+	require.NoError(t, json.Unmarshal([]byte(`"<invoke"`), compiled))
+	_minimaxInvokePattern = compiled
+
+	cfg := &MinimaxM2ParseConfig{}
+	message := `<minimax:tool_call><invoke name="f">x</invoke></minimax:tool_call>`
+	preceding, calls, err := cfg.ParseTools(Params{}, message)
+	require.Error(t, err)
+	require.ErrorIs(t, err, ErrToolParseFailed)
+	require.ErrorContains(t, err, "malformed invoke block")
+	require.Empty(t, preceding)
+	require.Nil(t, calls)
+}

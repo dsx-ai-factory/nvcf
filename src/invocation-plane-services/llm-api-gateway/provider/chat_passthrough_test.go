@@ -855,3 +855,283 @@ func TestBytesBodyCloseReturnsNilAndPreservesBytes(t *testing.T) {
 	require.NoError(t, body.Close())
 	require.NoError(t, body.Close(), "Close must be safe to call repeatedly")
 }
+
+func newStargateProviderWithStaticSSE(t *testing.T, body string) *StargateProvider {
+	t.Helper()
+
+	provider, err := NewStargateProvider(config.StargateConfig{URL: "http://stargate.example"})
+	require.NoError(t, err)
+	provider.client = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{headerContentType: []string{contentTypeSSE}},
+			Body:       io.NopCloser(strings.NewReader(body)),
+		}, nil
+	})}
+	return provider
+}
+
+type errorAfterReader struct {
+	data string
+	err  error
+}
+
+func (r *errorAfterReader) Read(p []byte) (int, error) {
+	if r.data != "" {
+		n := copy(p, r.data)
+		r.data = r.data[n:]
+		return n, nil
+	}
+	return 0, r.err
+}
+
+func TestRoutingTokenEstimateHandlesNilAndNegativeInputs(t *testing.T) {
+	t.Parallel()
+
+	require.Equal(t, 0, routingTokenEstimate(nil))
+	require.Equal(t, 0, routingTokenEstimate(&NormalizedRequest{InputTokens: -3}))
+	require.Equal(t, 12, routingTokenEstimate(&NormalizedRequest{InputTokens: 12}))
+}
+
+func TestSetJSONFieldReportsMarshalErrors(t *testing.T) {
+	t.Parallel()
+
+	payload := map[string]json.RawMessage{}
+	err := setJSONField(payload, "unsupported", make(chan int))
+	require.ErrorContains(t, err, "marshal unsupported")
+
+	require.NoError(t, setJSONField(payload, "ok", map[string]int{"a": 1}))
+	require.JSONEq(t, `{"a":1}`, string(payload["ok"]))
+}
+
+func TestOutboundStreamOptionsHandlesMalformedAndNonObjectInputs(t *testing.T) {
+	t.Parallel()
+
+	outbound := &models.ChatCompletionStreamOptions{IncludeUsage: ptr.To(true)}
+
+	_, err := outboundStreamOptions(json.RawMessage(`{"broken":`), outbound, true)
+	require.ErrorContains(t, err, "decode stream_options")
+
+	encoded, err := outboundStreamOptions(json.RawMessage(`["not","an","object"]`), outbound, true)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"include_usage":true}`, string(encoded))
+
+	encoded, err = outboundStreamOptions(
+		json.RawMessage(`{"INCLUDE_USAGE":false,"keep":1}`),
+		outbound,
+		true,
+	)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"include_usage":true,"keep":1}`, string(encoded))
+
+	raw, err := outboundStreamOptions(json.RawMessage(`{"broken":`), outbound, false)
+	require.NoError(t, err)
+	require.Equal(t, `{"broken":`, string(raw))
+}
+
+func TestAggregateChatCompletionStreamHandlesEmptyChunklessAndFailedStreams(t *testing.T) {
+	t.Parallel()
+
+	empty := make(chan StreamEvent)
+	close(empty)
+	response, err := aggregateChatCompletionStream(empty)
+	require.Nil(t, response)
+	require.ErrorContains(t, err, "without chat completion chunks")
+
+	chunkless := make(chan StreamEvent, 1)
+	chunkless <- StreamEvent{}
+	close(chunkless)
+	response, err = aggregateChatCompletionStream(chunkless)
+	require.Nil(t, response)
+	require.ErrorContains(t, err, "without chat completion chunks")
+
+	failed := make(chan StreamEvent, 1)
+	failed <- StreamEvent{Err: io.EOF}
+	close(failed)
+	response, err = aggregateChatCompletionStream(failed)
+	require.Nil(t, response)
+	require.Equal(t, io.EOF, err)
+}
+
+func TestMergeUnmodeledChunkMembersHandlesMissingMalformedAndChoicesEdgeCases(t *testing.T) {
+	t.Parallel()
+
+	response := &models.ChatCompletionResponse{}
+	var usageRaw json.RawMessage
+	choices := map[uint32]*chatCompletionChoiceAccumulator{}
+
+	require.NotPanics(t, func() {
+		mergeUnmodeledChunkMembers(nil, response, choices, &usageRaw)
+	})
+	require.NotPanics(t, func() {
+		mergeUnmodeledChunkMembers(json.RawMessage(`not-json`), response, choices, &usageRaw)
+	})
+	require.NotPanics(t, func() {
+		mergeUnmodeledChunkMembers(json.RawMessage(`{"choices":"not-an-array"}`), response, choices, &usageRaw)
+	})
+	require.NotPanics(t, func() {
+		mergeUnmodeledChunkMembers(
+			json.RawMessage(`{"choices":[{"index":7,"delta":{"vendor":true}}]}`),
+			response,
+			choices,
+			&usageRaw,
+		)
+	})
+
+	mergeUnmodeledChunkMembers(
+		json.RawMessage(`{"usage":{"prompt_tokens":1,"vendor":true}}`),
+		response,
+		choices,
+		&usageRaw,
+	)
+	require.JSONEq(t, `{"prompt_tokens":1,"vendor":true}`, string(usageRaw))
+
+	encoded, err := json.Marshal(response)
+	require.NoError(t, err)
+	require.NotEmpty(t, encoded)
+}
+
+func TestStargateProviderCompleteAggregatesToolCallsChoicesAndUnmodeledMembers(t *testing.T) {
+	t.Parallel()
+
+	sse := `data: {"id":"chatcmpl-complex","object":"chat.completion.chunk","created":123,"model":"upstream-model","system_fingerprint":"fp_1","service_tier":"default","nvext":{"worker_id":"w-9"},"choices":[{"index":1,"delta":{"role":"assistant","content":"second"},"finish_reason":null},{"index":0,"delta":{"role":"assistant","reasoning_content":"thinking","tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"lookup","arguments":"alpha"}}]},"logprobs":{"content":[{"token":"think","logprob":-0.5,"bytes":[116],"top_logprobs":[],"vendor_logprob":true}]},"finish_reason":null,"vendor_choice":"kept"}]}
+
+data: {"id":"chatcmpl-complex","object":"chat.completion.chunk","created":123,"model":"upstream-model","service_tier":"later","choices":[{"index":0,"delta":{"content":"answer","refusal":"no","tool_calls":[{"index":1,"id":"call_2","type":"function","function":{"name":"other","arguments":"gamma"}},{"index":0,"function":{"arguments":"beta"}}]},"logprobs":{"content":[{"token":"answer","logprob":-0.1,"bytes":null,"top_logprobs":[{"token":"a","logprob":-2,"bytes":null}]}],"refusal":null},"finish_reason":"tool_calls","stop_reason":"tool_calls"}]}
+
+data: {"id":"chatcmpl-complex","object":"chat.completion.chunk","created":123,"model":"upstream-model","choices":[{"index":1,"delta":{"content":" done"},"finish_reason":"stop"}]}
+
+data: {"id":"chatcmpl-complex","object":"chat.completion.chunk","created":123,"model":"upstream-model","choices":[],"usage":{"prompt_tokens":11,"completion_tokens":7,"total_tokens":18,"prompt_tokens_details":{"cached_tokens":2}}}
+
+data: [DONE]
+
+`
+	provider := newStargateProviderWithStaticSSE(t, sse)
+	request := normalizedChatRequestFromBody(t, `{"model":"fn-alpha/m","messages":[{"role":"user","content":"hi"}]}`)
+
+	response, err := provider.Complete(
+		context.Background(),
+		&requestctx.RequestContext{RequestID: "req-complex"},
+		request,
+	)
+	require.NoError(t, err)
+
+	require.Len(t, response.Choices, 2)
+	require.Equal(t, "answer", ptr.Deref(response.Choices[0].Message.Content))
+	require.Equal(t, "thinking", ptr.Deref(response.Choices[0].Message.ReasoningContent))
+	require.NotNil(t, response.Choices[0].Logprobs)
+	require.Len(t, response.Choices[0].Logprobs.Content, 2)
+	require.Equal(t, "second done", ptr.Deref(response.Choices[1].Message.Content))
+	require.Equal(t, "default", response.ServiceTier)
+	require.Equal(t, "fp_1", ptr.Deref(response.SystemFingerprint))
+	require.Equal(t, uint32(7), response.Usage.CompletionTokens)
+
+	encoded, err := json.Marshal(response)
+	require.NoError(t, err)
+	output := string(encoded)
+	for _, want := range []string{
+		`"name":"lookup"`,
+		`"name":"other"`,
+		`"id":"call_1"`,
+		`"id":"call_2"`,
+		`"arguments":"alphabeta"`,
+		`"stop_reason":"tool_calls"`,
+		`"refusal":"no"`,
+		`"vendor_choice":"kept"`,
+		`"vendor_logprob":true`,
+		`"prompt_tokens_details":{"cached_tokens":2}`,
+	} {
+		require.Contains(t, output, want)
+	}
+}
+
+func TestStargateProviderCompleteRejectsStreamWithoutChoices(t *testing.T) {
+	t.Parallel()
+
+	sse := `data: {"id":"c-empty","object":"chat.completion.chunk","created":1,"model":"m","choices":[]}
+
+data: [DONE]
+
+`
+	provider := newStargateProviderWithStaticSSE(t, sse)
+	request := normalizedChatRequestFromBody(t, `{"model":"m","messages":[{"role":"user","content":"hi"}]}`)
+
+	response, err := provider.Complete(
+		context.Background(),
+		&requestctx.RequestContext{RequestID: "req-empty"},
+		request,
+	)
+	require.Nil(t, response)
+	require.ErrorContains(t, err, "without chat completion choices")
+}
+
+func TestStargateProviderStreamIgnoresNonDataSSELines(t *testing.T) {
+	t.Parallel()
+
+	sse := `: keepalive
+event: chat.completion.chunk
+id: 42
+retry: 1000
+data: {"id":"c-comments","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}
+
+data: [DONE]
+
+`
+	provider := newStargateProviderWithStaticSSE(t, sse)
+	request := normalizedChatRequestFromBody(t, `{"model":"m","messages":[{"role":"user","content":"hi"}]}`)
+
+	events, err := provider.Stream(
+		context.Background(),
+		&requestctx.RequestContext{RequestID: "req-comments"},
+		request,
+	)
+	require.NoError(t, err)
+
+	var ids []string
+	for event := range events {
+		require.NoError(t, event.Err)
+		require.NotNil(t, event.Chunk)
+		ids = append(ids, event.Chunk.ID)
+	}
+	require.Equal(t, []string{"c-comments"}, ids)
+}
+
+func TestStargateProviderStreamReportsBodyReadErrorAfterPartialChunk(t *testing.T) {
+	t.Parallel()
+
+	provider, err := NewStargateProvider(config.StargateConfig{URL: "http://stargate.example"})
+	require.NoError(t, err)
+	provider.client = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{headerContentType: []string{contentTypeSSE}},
+			Body: io.NopCloser(&errorAfterReader{
+				data: `data: {"id":"c-partial","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{"content":"partial"}}]}
+
+`,
+				err: io.ErrClosedPipe,
+			}),
+		}, nil
+	})}
+	request := normalizedChatRequestFromBody(t, `{"model":"m","messages":[{"role":"user","content":"hi"}]}`)
+
+	events, err := provider.Stream(
+		context.Background(),
+		&requestctx.RequestContext{RequestID: "req-partial"},
+		request,
+	)
+	require.NoError(t, err)
+
+	chunks := 0
+	var streamErr error
+	for event := range events {
+		if event.Err != nil {
+			streamErr = event.Err
+			continue
+		}
+		if event.Chunk != nil {
+			chunks++
+		}
+	}
+	require.Equal(t, 1, chunks)
+	require.ErrorIs(t, streamErr, io.ErrClosedPipe)
+}

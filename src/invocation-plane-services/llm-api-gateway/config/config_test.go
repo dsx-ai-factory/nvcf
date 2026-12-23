@@ -731,3 +731,65 @@ func TestLoadFromEnvAggregatesMultipleEnvironmentErrors(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadFromEnvReadsOlricEnvironmentMemberlistAndPartitionSettings(t *testing.T) {
+	t.Setenv("OLRIC_ENV", "production")
+	t.Setenv("OLRIC_MEMBERLIST_BIND_ADDR", "10.0.0.5")
+	t.Setenv("OLRIC_MEMBERLIST_BIND_PORT", "7946")
+	t.Setenv("OLRIC_K8S_LABEL_SELECTOR", "app=llm-api-gateway")
+	t.Setenv("OLRIC_PARTITION_COUNT", "271")
+
+	cfg, err := LoadFromEnv()
+	if err != nil {
+		t.Fatalf("LoadFromEnv() error = %v", err)
+	}
+
+	if cfg.Olric.Environment != "production" {
+		t.Fatalf("olric environment = %q, want production", cfg.Olric.Environment)
+	}
+	if cfg.Olric.MemberlistBindAddr != "10.0.0.5" {
+		t.Fatalf("memberlist bind addr = %q, want 10.0.0.5", cfg.Olric.MemberlistBindAddr)
+	}
+	if cfg.Olric.MemberlistBindPort != 7946 {
+		t.Fatalf("memberlist bind port = %d, want 7946", cfg.Olric.MemberlistBindPort)
+	}
+	if cfg.Olric.K8sLabelSelector != "app=llm-api-gateway" {
+		t.Fatalf("k8s label selector = %q, want app=llm-api-gateway", cfg.Olric.K8sLabelSelector)
+	}
+	if cfg.Olric.PartitionCount != 271 {
+		t.Fatalf("partition count = %d, want 271", cfg.Olric.PartitionCount)
+	}
+}
+
+func TestLoadFromEnvReadsRateLimitSyncPubSubSettings(t *testing.T) {
+	t.Setenv("RATE_LIMIT_SYNC_PUBSUB_CREATE", "true")
+	t.Setenv("RATE_LIMIT_SYNC_PUBSUB_PROJECT_ID", "project-a")
+	t.Setenv("RATE_LIMIT_SYNC_PUBSUB_TOPIC", "rate-limit-topic")
+	t.Setenv("RATE_LIMIT_SYNC_PUBSUB_SUBSCRIPTION", "rate-limit-subscription")
+	t.Setenv("RATE_LIMIT_SYNC_PUBSUB_ENDPOINT", "pubsub.example.test:443")
+	t.Setenv("RATE_LIMIT_SYNC_PUBSUB_EMULATOR_HOST", "127.0.0.1:8681")
+
+	cfg, err := LoadFromEnv()
+	if err != nil {
+		t.Fatalf("LoadFromEnv() error = %v", err)
+	}
+
+	if !cfg.RateLimitSync.PubSub.Create {
+		t.Fatal("pubsub create = false, want true")
+	}
+	if cfg.RateLimitSync.PubSub.ProjectID != "project-a" {
+		t.Fatalf("pubsub project id = %q, want project-a", cfg.RateLimitSync.PubSub.ProjectID)
+	}
+	if cfg.RateLimitSync.PubSub.Topic != "rate-limit-topic" {
+		t.Fatalf("pubsub topic = %q, want rate-limit-topic", cfg.RateLimitSync.PubSub.Topic)
+	}
+	if cfg.RateLimitSync.PubSub.Subscription != "rate-limit-subscription" {
+		t.Fatalf("pubsub subscription = %q, want rate-limit-subscription", cfg.RateLimitSync.PubSub.Subscription)
+	}
+	if cfg.RateLimitSync.PubSub.Endpoint != "pubsub.example.test:443" {
+		t.Fatalf("pubsub endpoint = %q, want pubsub.example.test:443", cfg.RateLimitSync.PubSub.Endpoint)
+	}
+	if cfg.RateLimitSync.PubSub.EmulatorHost != "127.0.0.1:8681" {
+		t.Fatalf("pubsub emulator host = %q, want 127.0.0.1:8681", cfg.RateLimitSync.PubSub.EmulatorHost)
+	}
+}

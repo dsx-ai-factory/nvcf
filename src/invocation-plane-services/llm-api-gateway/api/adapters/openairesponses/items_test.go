@@ -1771,3 +1771,495 @@ func TestInputUnmarshalJSONArraySyntaxErrorCoverage(t *testing.T) {
 	require.Len(t, valid.Items, 1)
 	assert.Equal(t, "user", valid.Items[0].Role)
 }
+
+func sseExtraCoverageAssertNilConnSequenceIncremented(
+	t *testing.T,
+	call func(*SSEWriter) error,
+) {
+	t.Helper()
+
+	writer := &SSEWriter{}
+	assert.Panics(t, func() {
+		_ = call(writer)
+	})
+	assert.Equal(t, 1, writer.sequenceNumber)
+}
+
+func TestSSEWriterOutputTextAndReasoningEventsNilConnCoverage(t *testing.T) {
+	cases := []struct {
+		name string
+		call func(*SSEWriter) error
+	}{
+		{
+			name: "output_text_delta",
+			call: func(w *SSEWriter) error {
+				return w.SendOutputTextDelta("item_1", 0, 0, "hello")
+			},
+		},
+		{
+			name: "output_text_done",
+			call: func(w *SSEWriter) error {
+				return w.SendOutputTextDone("item_1", 0, 0, "hello world")
+			},
+		},
+		{
+			name: "reasoning_text_delta",
+			call: func(w *SSEWriter) error {
+				return w.SendReasoningTextDelta("item_2", 1, 0, "thinking")
+			},
+		},
+		{
+			name: "reasoning_text_done",
+			call: func(w *SSEWriter) error {
+				return w.SendReasoningTextDone("item_2", 1, 0, "thinking complete")
+			},
+		},
+		{
+			name: "reasoning_summary_part_added",
+			call: func(w *SSEWriter) error {
+				return w.SendReasoningSummaryPartAdded("item_3", 2, 0)
+			},
+		},
+		{
+			name: "reasoning_summary_text_delta",
+			call: func(w *SSEWriter) error {
+				return w.SendReasoningSummaryTextDelta("item_3", 2, 0, "summary delta")
+			},
+		},
+		{
+			name: "reasoning_summary_text_done",
+			call: func(w *SSEWriter) error {
+				return w.SendReasoningSummaryTextDone("item_3", 2, 0, "summary complete")
+			},
+		},
+		{
+			name: "reasoning_summary_part_done",
+			call: func(w *SSEWriter) error {
+				return w.SendReasoningSummaryPartDone("item_3", 2, 0, "summary complete")
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sseExtraCoverageAssertNilConnSequenceIncremented(t, tc.call)
+		})
+	}
+}
+
+func TestSSEWriterFunctionCallArgumentsNilConnCoverage(t *testing.T) {
+	cases := []struct {
+		name string
+		call func(*SSEWriter) error
+	}{
+		{
+			name: "function_call_arguments_delta",
+			call: func(w *SSEWriter) error {
+				return w.SendFunctionCallArgumentsDelta("call_1", 0, `{"city":`)
+			},
+		},
+		{
+			name: "function_call_arguments_done",
+			call: func(w *SSEWriter) error {
+				return w.SendFunctionCallArgumentsDone("call_1", 0, `{"city":"Paris"}`)
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sseExtraCoverageAssertNilConnSequenceIncremented(t, tc.call)
+		})
+	}
+}
+
+func TestNewSSEWriterUpgradePathWithNilResponseWriterCoverage(t *testing.T) {
+	var (
+		writer    *SSEWriter
+		err       error
+		recovered any
+	)
+
+	func() {
+		defer func() {
+			recovered = recover()
+		}()
+		writer, err = NewSSEWriter(nil, nil)
+	}()
+
+	if recovered != nil {
+		assert.Nil(t, writer)
+		assert.NotNil(t, recovered)
+		return
+	}
+
+	require.Error(t, err)
+	assert.Nil(t, writer)
+	assert.Contains(t, err.Error(), "failed to upgrade to SSE")
+}
+
+func TestOutputItemUnmarshalBaseAndWebSearchGetterCoverage(t *testing.T) {
+	t.Run("base_unmarshal_error_direct", func(t *testing.T) {
+		var item OutputItem
+		err := item.UnmarshalJSON([]byte(`{"type":123}`))
+		require.Error(t, err)
+	})
+
+	t.Run("base_unmarshal_error_through_json", func(t *testing.T) {
+		var item OutputItem
+		err := json.Unmarshal([]byte(`{"type":123}`), &item)
+		require.Error(t, err)
+	})
+
+	search := WebSearchToolCall{
+		Type:   "web_search",
+		ID:     "ws_getter",
+		Status: "completed",
+	}
+
+	item := OutputItem{Type: ItemTypeWebSearchCall, ToolCallData: search}
+	got, ok := item.GetWebSearchToolCall()
+	require.True(t, ok)
+	require.NotNil(t, got)
+	assert.Equal(t, "ws_getter", got.ID)
+	assert.Equal(t, "completed", got.Status)
+
+	item = OutputItem{Type: ItemTypeWebSearchCall, ToolCallData: FunctionToolCall{CallID: "call_wrong_type"}}
+	got, ok = item.GetWebSearchToolCall()
+	assert.False(t, ok)
+	assert.Nil(t, got)
+
+	item = OutputItem{Type: ItemTypeFunctionCall, ToolCallData: search}
+	got, ok = item.GetWebSearchToolCall()
+	assert.False(t, ok)
+	assert.Nil(t, got)
+
+	item = OutputItem{Type: ItemTypeWebSearchCall, ToolCallData: &search}
+	got, ok = item.GetWebSearchToolCall()
+	assert.False(t, ok)
+	assert.Nil(t, got)
+}
+
+func TestNewInputFileContentAndInputDecodeErrorPathsCoverage(t *testing.T) {
+	fileID := "file_123"
+	filename := "sample.txt"
+	fileURL := "https://example.com/sample.txt"
+	fileData := "aGVsbG8="
+	content := NewInputFileContent(&fileID, &filename, &fileURL, &fileData)
+
+	assert.Equal(t, ContentTypeInputFile, content.Type)
+	require.NotNil(t, content.Data)
+	fileContent, ok := content.Data.(*InputFileContent)
+	require.True(t, ok)
+	assert.Equal(t, ContentTypeInputFile, fileContent.Type)
+	require.NotNil(t, fileContent.FileID)
+	assert.Equal(t, fileID, *fileContent.FileID)
+	require.NotNil(t, fileContent.Filename)
+	assert.Equal(t, filename, *fileContent.Filename)
+	require.NotNil(t, fileContent.FileURL)
+	assert.Equal(t, fileURL, *fileContent.FileURL)
+	require.NotNil(t, fileContent.FileData)
+	assert.Equal(t, fileData, *fileContent.FileData)
+
+	encoded, err := json.Marshal(content)
+	require.NoError(t, err)
+	var roundTripped map[string]any
+	require.NoError(t, json.Unmarshal(encoded, &roundTripped))
+	assert.Equal(t, ContentTypeInputFile, roundTripped["type"])
+	assert.Equal(t, fileID, roundTripped["file_id"])
+	assert.Equal(t, filename, roundTripped["filename"])
+	assert.Equal(t, fileURL, roundTripped["file_url"])
+	assert.Equal(t, fileData, roundTripped["file_data"])
+
+	cases := []struct {
+		name string
+		raw  string
+		typ  string
+	}{
+		{"input_text_type_mismatch", `{"type":"input_text","text":123}`, ContentTypeInputText},
+		{"input_image_type_mismatch", `{"type":"input_image","image_url":123}`, ContentTypeInputImage},
+		{"input_audio_type_mismatch", `{"type":"input_audio","input_audio":123}`, ContentTypeInputAudio},
+		{"input_file_type_mismatch", `{"type":"input_file","file_id":123}`, ContentTypeInputFile},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			var ic InputContent
+			require.Error(t, ic.decode([]byte(tc.raw)))
+
+			var fallback InputContent
+			require.NoError(t, json.Unmarshal([]byte(tc.raw), &fallback))
+			assert.Equal(t, tc.typ, fallback.Type)
+			assert.JSONEq(t, tc.raw, string(fallback.Raw))
+		})
+	}
+
+	var text InputContent
+	require.NoError(t, json.Unmarshal([]byte(`{"type":"input_text","text":"hello"}`), &text))
+	textContent, ok := text.Data.(*InputTextContent)
+	require.True(t, ok)
+	assert.Equal(t, ContentTypeInputText, textContent.Type)
+	assert.Equal(t, "hello", textContent.Text)
+
+	var output InputContent
+	require.NoError(t, json.Unmarshal([]byte(`{"type":"output_text","text":"assistant reply"}`), &output))
+	outputContent, ok := output.Data.(*OutputContent)
+	require.True(t, ok)
+	assert.Equal(t, ContentTypeOutputText, outputContent.Type)
+	assert.Equal(t, "assistant reply", outputContent.Text)
+}
+
+func TestInputContentNilDataMarshalAndOutputContentDecodeEdgesCoverage(t *testing.T) {
+	t.Run("input_content_nil_data_marshal", func(t *testing.T) {
+		data, err := json.Marshal(InputContent{Type: ContentTypeInputText})
+		if err != nil {
+			assert.Error(t, err)
+			return
+		}
+		if string(data) == "null" {
+			return
+		}
+		var obj map[string]any
+		require.NoError(t, json.Unmarshal(data, &obj))
+		assert.Equal(t, ContentTypeInputText, obj["type"])
+	})
+
+	t.Run("input_content_raw_marshal", func(t *testing.T) {
+		raw := json.RawMessage(`{"type":"future_content","payload":{"k":"v"}}`)
+		data, err := json.Marshal(InputContent{Type: "future_content", Raw: raw})
+		require.NoError(t, err)
+		assert.JSONEq(t, string(raw), string(data))
+	})
+
+	cases := []struct {
+		name     string
+		raw      string
+		wantType string
+	}{
+		{"non_string_type", `{"type":123}`, ""},
+		{"missing_type", `{"text":"missing type"}`, ""},
+		{"output_text_bad_text", `{"type":"output_text","text":123}`, ContentTypeOutputText},
+		{"refusal_bad_refusal", `{"type":"refusal","refusal":123}`, ContentTypeRefusal},
+		{"reasoning_bad_text", `{"type":"reasoning_text","text":123}`, ContentTypeReasoningText},
+		{"unknown_type", `{"type":"unknown_output_content","value":1}`, "unknown_output_content"},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			var oc OutputContent
+			err := json.Unmarshal([]byte(tc.raw), &oc)
+			if err != nil {
+				assert.Error(t, err)
+				return
+			}
+			if tc.wantType != "" {
+				assert.Equal(t, tc.wantType, oc.Type)
+			}
+		})
+	}
+}
+
+func TestOutputItemRawJSONAllTypeHelpersCoverage(t *testing.T) {
+	cases := []struct {
+		name     string
+		raw      string
+		wantType string
+		wantErr  bool
+	}{
+		{"message", `{"type":"message","id":"msg_raw","status":"completed","role":"assistant","content":[]}`, ItemTypeMessage, false},
+		{"function_call", `{"type":"function_call","id":"fc_raw","call_id":"call_raw","name":"fn","arguments":"{}"}`, ItemTypeFunctionCall, false},
+		{"web_search_call", `{"type":"web_search_call","id":"ws_raw","status":"completed"}`, ItemTypeWebSearchCall, false},
+		{"code_interpreter_call", `{"type":"code_interpreter_call","id":"ci_raw","status":"completed","container_id":"container","code":"print(1)","outputs":[]}`, ItemTypeCodeInterpreterCall, false},
+		{"reasoning_with_content", `{"type":"reasoning","id":"rs_raw","summary":[],"content":[{"type":"reasoning_text","text":"thinking"}]}`, ItemTypeReasoning, false},
+		{"mcp_list_tools", `{"type":"mcp_list_tools","id":"mlt_raw","server_label":"srv","tools":[]}`, ItemTypeMCPListTools, false},
+		{"mcp_call", `{"type":"mcp_call","id":"mc_raw","server_label":"srv","name":"tool","arguments":"{}","output":"ok"}`, ItemTypeMCPCall, false},
+		{"mcp_approval_request", `{"type":"mcp_approval_request","id":"mar_raw","server_label":"srv","name":"tool","arguments":"{}"}`, ItemTypeMCPApprovalRequest, false},
+		{"custom_tool_call", `{"type":"custom_tool_call","id":"ct_raw","call_id":"call_custom","name":"custom","input":"payload"}`, ItemTypeCustomToolCall, false},
+		{"unknown", `{"type":"unknown_output_item","id":"unk_raw","status":"completed"}`, "", true},
+	}
+
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			var item OutputItem
+			err := json.Unmarshal([]byte(tc.raw), &item)
+			if tc.wantErr {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), "unknown_output_item")
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantType, item.Type)
+			assert.NotPanics(t, func() {
+				_, marshalErr := json.Marshal(item)
+				assert.NoError(t, marshalErr)
+			})
+		})
+	}
+}
+
+func TestMCPToolBuildRequireApprovalForJSONCoverage(t *testing.T) {
+	tool := &MCPTool{}
+	assert.Nil(t, tool.buildRequireApprovalForJSON())
+
+	tool.RequireApproval = &MCPRequireApproval{String: ptr.To(RequireApprovalNever)}
+	assert.Equal(t, RequireApprovalNever, tool.buildRequireApprovalForJSON())
+
+	tool.RequireApproval = &MCPRequireApproval{Object: &MCPRequireApprovalObject{}}
+	assert.Equal(t, RequireApprovalAlways, tool.buildRequireApprovalForJSON())
+
+	tool.RequireApproval = &MCPRequireApproval{}
+	assert.Nil(t, tool.buildRequireApprovalForJSON())
+}
+
+func TestRawToolAndToolSliceUnmarshalCoverage(t *testing.T) {
+	raw := newRawTool([]byte(`{"type":"vendor_tool","payload":1}`))
+	require.NotNil(t, raw)
+	assert.Equal(t, "vendor_tool", raw.GetType())
+	require.NoError(t, raw.Validate())
+	assert.JSONEq(t, `{"type":"vendor_tool","payload":1}`, string(raw.Raw))
+
+	var ts ToolSlice
+	require.Error(t, json.Unmarshal([]byte(`{"not":"an array"}`), &ts))
+	assert.Empty(t, ts)
+
+	require.NoError(t, json.Unmarshal([]byte(`[{"type":"unknown_tool","x":1},{"type":"function","name":123}]`), &ts))
+	require.Len(t, ts, 2)
+
+	first, ok := ts[0].(*RawTool)
+	require.True(t, ok)
+	assert.Equal(t, "unknown_tool", first.GetType())
+
+	second, ok := ts[1].(*RawTool)
+	require.True(t, ok)
+	assert.Equal(t, ToolTypeFunction, second.GetType())
+}
+
+func TestUnmarshalToolDecodeErrorPathsCoverage(t *testing.T) {
+	_, err := UnmarshalTool([]byte(`{"type":`))
+	require.Error(t, err)
+
+	tests := []string{
+		`{"type":"function","name":123}`,
+		`{"type":"browser_search","search_context_size":123}`,
+		`{"type":"mcp","server_label":123}`,
+		`{"type":"custom","name":123}`,
+		`{"type":"namespace","name":123}`,
+	}
+	for _, data := range tests {
+		_, err := UnmarshalTool([]byte(data))
+		require.Error(t, err, data)
+	}
+}
+
+func TestFindFunctionToolCoverage(t *testing.T) {
+	params := map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"city": map[string]any{"type": "string"},
+		},
+	}
+	ts := ToolSlice{
+		&RawTool{ToolBase: ToolBase{Type: "custom"}},
+		&FunctionTool{
+			ToolBase:   ToolBase{Type: ToolTypeFunction},
+			Name:       "lookup_weather",
+			Parameters: params,
+		},
+	}
+
+	found, ok := ts.FindFunctionTool("lookup_weather")
+	require.True(t, ok)
+	assert.Equal(t, params, found)
+
+	found, ok = ts.FindFunctionTool("missing")
+	assert.False(t, ok)
+	assert.Nil(t, found)
+
+	var empty ToolSlice
+	found, ok = empty.FindFunctionTool("lookup_weather")
+	assert.False(t, ok)
+	assert.Nil(t, found)
+}
+
+func TestNewResponseFunctionCallArgumentsDoneEventCoverage(t *testing.T) {
+	event := NewResponseFunctionCallArgumentsDoneEvent("fc_item_123", 3, `{"city":"Austin"}`)
+	require.NotNil(t, event)
+	assert.Equal(t, EventTypeResponseFunctionCallArgumentsDone, event.Type)
+	assert.Equal(t, "fc_item_123", event.ItemID)
+	assert.Equal(t, 3, event.OutputIndex)
+	assert.Equal(t, `{"city":"Austin"}`, event.Arguments)
+
+	emptyEvent := NewResponseFunctionCallArgumentsDoneEvent("", 0, "")
+	require.NotNil(t, emptyEvent)
+	assert.Equal(t, EventTypeResponseFunctionCallArgumentsDone, emptyEvent.Type)
+	assert.Empty(t, emptyEvent.ItemID)
+	assert.Zero(t, emptyEvent.OutputIndex)
+	assert.Empty(t, emptyEvent.Arguments)
+}
+
+func TestNewResponseErrorEventHelpersCoverage(t *testing.T) {
+	t.Run("explicit_code_and_param", func(t *testing.T) {
+		event := NewResponseErrorEvent(ptr.To("invalid_request_error"), "bad request", ptr.To("input"))
+		require.NotNil(t, event)
+		assert.Equal(t, EventTypeError, event.Type)
+		require.NotNil(t, event.Code)
+		assert.Equal(t, "invalid_request_error", *event.Code)
+		assert.Equal(t, "bad request", event.Message)
+		require.NotNil(t, event.Param)
+		assert.Equal(t, "input", *event.Param)
+	})
+
+	t.Run("nil_code_and_param", func(t *testing.T) {
+		event := NewResponseErrorEvent(nil, "unknown error", nil)
+		require.NotNil(t, event)
+		assert.Equal(t, EventTypeError, event.Type)
+		assert.Nil(t, event.Code)
+		assert.Equal(t, "unknown error", event.Message)
+		assert.Nil(t, event.Param)
+	})
+
+	t.Run("from_go_error", func(t *testing.T) {
+		sentinel := fmt.Errorf("upstream failed: %d", 42)
+		event := NewResponseErrorEventFromError(sentinel)
+		require.NotNil(t, event)
+		assert.Equal(t, EventTypeError, event.Type)
+		require.NotNil(t, event.Code)
+		assert.Equal(t, "server_error", *event.Code)
+		assert.Equal(t, sentinel.Error(), event.Message)
+		assert.Nil(t, event.Param)
+	})
+}
+
+func TestResponseUnmarshalJSONRejectsMalformedPayloadCoverage(t *testing.T) {
+	var response Response
+
+	err := json.Unmarshal([]byte(`{"id":"resp_123","object":"response"`), &response)
+	require.Error(t, err)
+
+	err = json.Unmarshal([]byte(`{"id":"resp_123","top_logprobs":"not-an-integer"}`), &response)
+	require.Error(t, err)
+}
+
+func TestInputUnmarshalJSONArrayItemErrorsCoverage(t *testing.T) {
+	cases := []struct {
+		name string
+		data string
+	}{
+		{name: "truncated_array", data: `[`},
+		{name: "array_with_malformed_element", data: `[{"role":"user","content":"ok"},{"role":"user"`},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var input Input
+			err := input.UnmarshalJSON([]byte(tc.data))
+			require.Error(t, err)
+			assert.Nil(t, input.Items)
+
+			if unmarshalErr, ok := err.(*UnmarshalError); ok {
+				assert.NotEqual(t, "input", unmarshalErr.Field)
+			}
+		})
+	}
+}

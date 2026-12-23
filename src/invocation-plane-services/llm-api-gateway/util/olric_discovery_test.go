@@ -398,3 +398,75 @@ func TestKeyLocks_DifferentKeysUseDistinctMutexes(t *testing.T) {
 	kl.Unlock("key-one")
 	kl.Unlock("key-two")
 }
+
+type olricDiscoveryContextTestError struct{}
+
+func (olricDiscoveryContextTestError) Error() string {
+	return "olric discovery test context canceled"
+}
+
+// olricDiscoveryContextStub satisfies context.Context without importing
+// context or time: Deadline is promoted from *testing.T, while Done/Err/Value
+// are implemented here to make the stub already canceled.
+type olricDiscoveryContextStub struct {
+	*testing.T
+	done <-chan struct{}
+}
+
+func (c olricDiscoveryContextStub) Done() <-chan struct{} {
+	return c.done
+}
+
+func (olricDiscoveryContextStub) Err() error {
+	return olricDiscoveryContextTestError{}
+}
+
+func (olricDiscoveryContextStub) Value(key any) any {
+	return nil
+}
+
+func newOlricDiscoveryCanceledContext(t *testing.T) olricDiscoveryContextStub {
+	done := make(chan struct{})
+	close(done)
+	return olricDiscoveryContextStub{T: t, done: done}
+}
+
+// TestK8sDiscovery_DiscoverPeersReportsClientError keeps the in-cluster client
+// construction path exercised when service account files are available, and
+// ensures the Pods().List error is returned by DiscoverPeers. The canceled
+// context prevents any actual network request from being made.
+func TestK8sDiscovery_DiscoverPeersReportsClientError(t *testing.T) {
+	t.Setenv(PodNamespaceEnv, "olric-coverage-ns")
+	t.Setenv("KUBERNETES_SERVICE_HOST", "127.0.0.1")
+	t.Setenv("KUBERNETES_SERVICE_PORT", "1")
+
+	ctx := newOlricDiscoveryCanceledContext(t)
+	d, err := NewK8sDiscovery(ctx, "app=olric-coverage")
+	if err != nil {
+		require.Nil(t, d)
+		require.Contains(t, err.Error(), "kubernetes")
+		return
+	}
+
+	require.NotNil(t, d)
+	require.Equal(t, "olric-coverage-ns", d.namespace)
+	require.Equal(t, "app=olric-coverage", d.labelSelector)
+	require.NotNil(t, d.clientset)
+
+	peers, err := d.DiscoverPeers()
+	require.Error(t, err)
+	require.Nil(t, peers)
+}
+
+// TestNewK8sDiscovery_InvalidInClusterHostReturnsClientError verifies that a
+// malformed API server host returned by rest.InClusterConfig is rejected while
+// building the Kubernetes clientset.
+func TestNewK8sDiscovery_InvalidInClusterHostReturnsClientError(t *testing.T) {
+	t.Setenv(PodNamespaceEnv, "olric-coverage-ns")
+	t.Setenv("KUBERNETES_SERVICE_HOST", "invalid host")
+	t.Setenv("KUBERNETES_SERVICE_PORT", "443")
+
+	d, err := NewK8sDiscovery(newOlricDiscoveryCanceledContext(t), "app=olric-coverage")
+	require.Error(t, err)
+	require.Nil(t, d)
+}

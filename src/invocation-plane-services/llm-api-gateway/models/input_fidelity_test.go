@@ -549,3 +549,213 @@ func TestTextToSpeechRequestInputTokensCountsRunes(t *testing.T) {
 		})
 	}
 }
+
+func TestOpenAIChatMessageContentHasNoMultimodalContentPaths(t *testing.T) {
+	tests := []struct {
+		name    string
+		content ChatMessageContent
+		want    bool
+	}{
+		{name: "empty", content: ChatMessageContent{}, want: true},
+		{name: "single_text", content: ChatMessageContent{ContentPartText("hello")}, want: true},
+		{name: "multiple_text", content: ChatMessageContent{ContentPartText("hello"), ContentPartText(" world")}, want: true},
+		{name: "text_and_image", content: ChatMessageContent{ContentPartText("hello"), ContentPartImageURL{URL: "https://example.test/image.png"}}, want: false},
+		{name: "image_only", content: ChatMessageContent{ContentPartImageURL{URL: "https://example.test/image.png"}}, want: false},
+		{name: "text_and_raw", content: ChatMessageContent{ContentPartText("hello"), ContentPartRaw(`{"type":"custom"}`)}, want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			content := tt.content
+			if got := content.HasNoMultimodalContent(); got != tt.want {
+				t.Fatalf("HasNoMultimodalContent() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestOpenAIChatMessageContentTrySingleTextPaths(t *testing.T) {
+	tests := []struct {
+		name    string
+		content ChatMessageContent
+		want    string
+		wantErr bool
+	}{
+		{name: "empty", content: ChatMessageContent{}, wantErr: true},
+		{name: "single_text", content: ChatMessageContent{ContentPartText("hello")}, want: "hello"},
+		{name: "multiple_text", content: ChatMessageContent{ContentPartText("hello"), ContentPartText(" world")}, want: "hello world"},
+		{name: "single_non_text", content: ChatMessageContent{ContentPartImageURL{URL: "https://example.test/image.png"}}, wantErr: true},
+		{name: "mixed", content: ChatMessageContent{ContentPartText("hello"), ContentPartImageURL{URL: "https://example.test/image.png"}}, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			content := tt.content
+			got, err := content.TrySingleText()
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("TrySingleText() = %q, want error", got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("TrySingleText() returned error: %v", err)
+			}
+			if got != tt.want {
+				t.Fatalf("TrySingleText() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestOpenAIChatCompletionChunkDeltaMarksNilContent(t *testing.T) {
+	t.Run("send_nil_content", func(t *testing.T) {
+		role := "assistant"
+		delta := &ChatCompletionChunkDelta{Role: &role, SendNilContent: true}
+		got, err := json.Marshal(delta)
+		if err != nil {
+			t.Fatalf("Marshal returned error: %v", err)
+		}
+		var members map[string]json.RawMessage
+		if err := json.Unmarshal(got, &members); err != nil {
+			t.Fatalf("unmarshal marshaled delta: %v", err)
+		}
+		content, ok := members["content"]
+		if !ok {
+			t.Fatalf("marshaled delta missing content member: %s", got)
+		}
+		if string(content) != "null" {
+			t.Fatalf("content = %s, want null", content)
+		}
+		if string(members["role"]) != `"assistant"` {
+			t.Fatalf("role = %s, want assistant", members["role"])
+		}
+	})
+	t.Run("omit_content_when_not_requested", func(t *testing.T) {
+		delta := &ChatCompletionChunkDelta{}
+		got, err := json.Marshal(delta)
+		if err != nil {
+			t.Fatalf("Marshal returned error: %v", err)
+		}
+		var members map[string]json.RawMessage
+		if err := json.Unmarshal(got, &members); err != nil {
+			t.Fatalf("unmarshal marshaled delta: %v", err)
+		}
+		if content, ok := members["content"]; ok {
+			t.Fatalf("content = %s, want member omitted", content)
+		}
+	})
+}
+
+func TestOpenAIChatCompletionChunkDeltaUnmarshalContentShapes(t *testing.T) {
+	t.Run("explicit_null", func(t *testing.T) {
+		var delta ChatCompletionChunkDelta
+		if err := json.Unmarshal([]byte(`{"role":"assistant","content":null}`), &delta); err != nil {
+			t.Fatalf("Unmarshal returned error: %v", err)
+		}
+		if delta.Role == nil || *delta.Role != "assistant" {
+			t.Fatalf("Role = %v, want assistant", delta.Role)
+		}
+		if delta.Content != nil {
+			t.Fatalf("Content = %v, want nil", *delta.Content)
+		}
+	})
+	t.Run("absent_content", func(t *testing.T) {
+		var delta ChatCompletionChunkDelta
+		if err := json.Unmarshal([]byte(`{"role":"assistant"}`), &delta); err != nil {
+			t.Fatalf("Unmarshal returned error: %v", err)
+		}
+		if delta.Content != nil {
+			t.Fatalf("Content = %v, want nil", *delta.Content)
+		}
+		got, err := json.Marshal(&delta)
+		if err != nil {
+			t.Fatalf("Marshal returned error: %v", err)
+		}
+		var members map[string]json.RawMessage
+		if err := json.Unmarshal(got, &members); err != nil {
+			t.Fatalf("unmarshal marshaled delta: %v", err)
+		}
+		if content, ok := members["content"]; ok {
+			t.Fatalf("content = %s, want member omitted", content)
+		}
+	})
+	t.Run("string_content", func(t *testing.T) {
+		var delta ChatCompletionChunkDelta
+		if err := json.Unmarshal([]byte(`{"content":"hello"}`), &delta); err != nil {
+			t.Fatalf("Unmarshal returned error: %v", err)
+		}
+		if delta.SendNilContent {
+			t.Fatal("SendNilContent = true, want false")
+		}
+		if delta.Content == nil || *delta.Content != "hello" {
+			t.Fatalf("Content = %v, want hello", delta.Content)
+		}
+	})
+	t.Run("invalid_json", func(t *testing.T) {
+		for _, body := range []string{"[]", `"not-an-object"`, `{"content":`} {
+			var delta ChatCompletionChunkDelta
+			if err := json.Unmarshal([]byte(body), &delta); err == nil {
+				t.Fatalf("Unmarshal(%s) succeeded, want error", body)
+			}
+		}
+	})
+}
+
+func TestOpenAIChatCompletionMessageUnmarshalsDeclaredFields(t *testing.T) {
+	body := `{"role":"assistant","content":"hello","reasoning_content":"r","tool_calls":[{"id":"call_1","type":"function","function":{"name":"f","arguments":"{}"}}]}`
+	var message ChatCompletionMessage
+	if err := json.Unmarshal([]byte(body), &message); err != nil {
+		t.Fatalf("Unmarshal returned error: %v", err)
+	}
+	if message.Role != "assistant" {
+		t.Fatalf("Role = %q, want assistant", message.Role)
+	}
+	if message.Content == nil || *message.Content != "hello" {
+		t.Fatalf("Content = %v, want hello", message.Content)
+	}
+	if message.ReasoningContent == nil || *message.ReasoningContent != "r" {
+		t.Fatalf("ReasoningContent = %v, want r", message.ReasoningContent)
+	}
+	if message.ToolCalls == nil || len(*message.ToolCalls) != 1 {
+		t.Fatalf("ToolCalls = %#v, want one tool call", message.ToolCalls)
+	}
+	if got := (*message.ToolCalls)[0].ID; got != "call_1" {
+		t.Fatalf("ToolCalls[0].ID = %q, want call_1", got)
+	}
+}
+
+func TestOpenAIChatCompletionMessageMarshalManualExtensions(t *testing.T) {
+	content := "hello"
+	message := ChatCompletionMessage{
+		Role:    "assistant",
+		Content: &content,
+		Extensions: map[string]json.RawMessage{
+			"vendor_extension": json.RawMessage(`{"nested":true}`),
+		},
+	}
+	got, err := message.MarshalJSON()
+	if err != nil {
+		t.Fatalf("MarshalJSON returned error: %v", err)
+	}
+	var members map[string]json.RawMessage
+	if err := json.Unmarshal(got, &members); err != nil {
+		t.Fatalf("unmarshal marshaled message: %v", err)
+	}
+	if string(members["role"]) != `"assistant"` {
+		t.Fatalf("marshaled role = %s, want assistant", members["role"])
+	}
+	if string(members["content"]) != `"hello"` {
+		t.Fatalf("marshaled content = %s, want hello", members["content"])
+	}
+	if _, ok := members["vendor_extension"]; !ok {
+		t.Fatalf("marshaled message missing vendor_extension: %s", got)
+	}
+}
+
+func TestOpenAIChatCompletionMessageUnmarshalErrors(t *testing.T) {
+	for _, body := range []string{"[]", `"not-an-object"`, `{"role":`, `{"role":123}`} {
+		var message ChatCompletionMessage
+		if err := json.Unmarshal([]byte(body), &message); err == nil {
+			t.Fatalf("Unmarshal(%s) succeeded, want error", body)
+		}
+	}
+}

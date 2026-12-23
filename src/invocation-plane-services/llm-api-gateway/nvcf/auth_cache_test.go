@@ -489,3 +489,16 @@ func TestInvocationAuthResponse_CloneCopiesAndPreservesNilFields(t *testing.T) {
 		t.Fatalf("clone() did not preserve nil fields: %+v", nilFields)
 	}
 }
+
+func TestModelSpecsFromProto_NilInputReturnsNil(t *testing.T) {
+	got := modelSpecsFromProto(nil)
+	if got != nil {
+		t.Fatalf("modelSpecsFromProto(nil) = %#v, want nil", got)
+	}
+}
+
+func TestPriorityFromProto_NilResponseReturnsNil(t *testing.T) {
+	if got := priorityFromProto(nil); got != nil {
+		t.Fatalf("priorityFromProto(nil) = %v, want nil", got)
+	}
+}
