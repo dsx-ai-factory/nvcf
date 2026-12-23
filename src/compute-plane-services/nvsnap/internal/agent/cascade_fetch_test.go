@@ -797,11 +797,20 @@ type deadlineTransport struct {
 	manifest     bool
 	outer        time.Time
 	maxProbe     time.Duration
+	minDeadline  time.Time
+	tooEarly     atomic.Bool
 	failed, late atomic.Bool
 }
 
 func (d *deadlineTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	if strings.HasPrefix(r.URL.String(), d.peer+"/") && strings.HasSuffix(r.URL.Path, "/manifest") == d.manifest {
+		if !d.minDeadline.IsZero() {
+			if end, ok := r.Context().Deadline(); !ok || end.Before(d.minDeadline) {
+				d.tooEarly.Store(true)
+				return nil, context.DeadlineExceeded
+			}
+			return d.RoundTripper.RoundTrip(r)
+		}
 		d.failed.Store(true)
 		if end, ok := r.Context().Deadline(); !ok || !end.Before(d.outer) || (d.maxProbe > 0 && time.Until(end) > d.maxProbe) {
 			d.late.Store(true)
@@ -809,6 +818,22 @@ func (d *deadlineTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 		return nil, context.DeadlineExceeded
 	}
 	return d.RoundTripper.RoundTrip(r)
+}
+
+func TestEnsureLocal_OnlyPeerKeepsManifestBudget(t *testing.T) {
+	only := new(rangePeer).catalogPeer(t, "only", []byte("pages"))
+	catalog, adds := fakeCatalog(t, []map[string]string{only})
+	a, dir := receiverAgent(t, catalog)
+	deadline := time.Now().Add(time.Minute)
+	ctx, cancel := context.WithDeadline(t.Context(), deadline)
+	defer cancel()
+	client := peerHTTPClient
+	transport := &deadlineTransport{RoundTripper: client.Transport, peer: only["agent_url"], manifest: true, minDeadline: deadline}
+	peerHTTPClient = &http.Client{Transport: transport, CheckRedirect: client.CheckRedirect}
+	defer func() { peerHTTPClient = client }()
+	if err := a.EnsureLocal(ctx, rangeID); err != nil || transport.tooEarly.Load() || atomic.LoadInt32(adds) != 1 || !localCheckpointComplete(dir, rangeID) {
+		t.Fatalf("sole manifest got a speculative probe timeout: %v", err)
+	}
 }
 
 // A short caller deadline must still leave time for a healthy peer.

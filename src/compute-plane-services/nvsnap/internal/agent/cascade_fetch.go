@@ -615,7 +615,15 @@ func (a *Agent) probePeers(ctx context.Context, id string, peers []peerInfo) ([]
 	}
 	// Give all waves one shared budget. A wave of stalled peers must
 	// leave room both for later candidates and the transfer itself.
-	probes, stop := peerAttemptContext(ctx, true)
+	var probes context.Context
+	var stop context.CancelFunc
+	if len(peers) == 1 {
+		// A cold mount may take longer than a speculative probe. There
+		// is no other peer here to spend the reserved time on.
+		probes, stop = context.WithTimeout(ctx, peerFetchTimeoutPerFile)
+	} else {
+		probes, stop = peerAttemptContext(ctx, true)
+	}
 	defer stop()
 	deadline, _ := probes.Deadline()
 	waves := 1 + (len(peers)-1)/peerFetchConcurrency
