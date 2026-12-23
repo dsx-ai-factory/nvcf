@@ -14,9 +14,8 @@
 # limitations under the License.
 # NvSnap Helm chart values.
 #
-# Top-level toggles let you turn whole components off (server-only,
-# agent-only, etc.). The same `imageRegistry` default applies to every
-# image unless overridden per-component.
+# Top-level toggles turn components off. nvsnap.imageRegistry applies
+# only to nvsnap images. Each dependency uses its upstream image keys.
 
 # ─── Subchart dependencies ─────────────────────────────────────────────
 #
@@ -25,8 +24,39 @@
 # Operator should set `enabled: false` for the respective subchart.
 # ─── Global ────────────────────────────────────────────────────────────
 
+# These five images inherit the pinned cert-manager appVersion. Keep
+# fully qualified repository overrides working when registry is empty.
 cert-manager:
   enabled: true
+  image:
+    registry: ""
+    repository: quay.io/jetstack/cert-manager-controller
+    tag: ""
+    digest: ""
+  webhook:
+    image:
+      registry: ""
+      repository: quay.io/jetstack/cert-manager-webhook
+      tag: ""
+      digest: ""
+  cainjector:
+    image:
+      registry: ""
+      repository: quay.io/jetstack/cert-manager-cainjector
+      tag: ""
+      digest: ""
+  startupapicheck:
+    image:
+      registry: ""
+      repository: quay.io/jetstack/cert-manager-startupapicheck
+      tag: ""
+      digest: ""
+  acmesolver:
+    image:
+      registry: ""
+      repository: quay.io/jetstack/cert-manager-acmesolver
+      tag: ""
+      digest: ""
   # CRDs ship with the chart so we don't need a separate CRD install
   # step. `keep: true` retains them on chart uninstall.
   crds:
@@ -35,15 +65,96 @@ cert-manager:
 
 gpu-operator:
   enabled: true
+  # The operator and validator inherit the operator chart's appVersion.
+  # An empty NFD tag uses the nested chart's own appVersion.
+  operator:
+    repository: nvcr.io/nvidia
+    image: gpu-operator
+    version: ""
+    initContainer: &cudaHelper
+      repository: nvcr.io/nvidia
+      image: cuda
+      version: "12.6.2-base-ubi9"
+  node-feature-discovery:
+    image:
+      repository: registry.k8s.io/nfd/node-feature-discovery
+      tag: ""
+  validator: &gpuValidator
+    repository: nvcr.io/nvidia/cloud-native
+    image: gpu-operator-validator
+    version: ""
+  # ClusterPolicy carries each operand's own repository, image and
+  # version. The operator resolves platform-specific driver variants.
   # NVIDIA driver version. Pin per-cluster as customer hardware /
   # CUDA stack demands. CRIU capture needs the CUDA checkpoint driver API
   # (cuCheckpointProcess*); multi-GPU capture under gpushare needs 610 or
   # later (docs/design/GPUSHARE.md, Requirements and limits).
   driver:
     enabled: true
+    repository: nvcr.io/nvidia
+    image: driver
     version: "580.95.05"
+    manager: &driverManager
+      repository: nvcr.io/nvidia/cloud-native
+      image: k8s-driver-manager
+      version: "v0.7.0"
   toolkit:
     enabled: true
+    repository: nvcr.io/nvidia/k8s
+    image: container-toolkit
+    version: "v1.17.0-ubuntu20.04"
+  devicePlugin: &devicePlugin
+    repository: nvcr.io/nvidia
+    image: k8s-device-plugin
+    version: "v0.17.0-ubi9"
+  gfd: *devicePlugin
+  dcgmExporter:
+    repository: nvcr.io/nvidia/k8s
+    image: dcgm-exporter
+    version: "3.3.8-3.6.0-ubuntu22.04"
+  migManager:
+    repository: nvcr.io/nvidia/cloud-native
+    image: k8s-mig-manager
+    version: "v0.10.0-ubuntu20.04"
+  # Conditional operands keep the pinned chart's enablement defaults.
+  dcgm:
+    repository: nvcr.io/nvidia/cloud-native
+    image: dcgm
+    version: "3.3.8-1-ubuntu22.04"
+  nodeStatusExporter: *gpuValidator
+  gds:
+    repository: nvcr.io/nvidia/cloud-native
+    image: nvidia-fs
+    version: "2.20.5"
+  gdrcopy:
+    repository: nvcr.io/nvidia/cloud-native
+    image: gdrdrv
+    version: "v2.4.1-2"
+  vgpuManager:
+    # The licensed vGPU image requires an operator-supplied source.
+    repository: ""
+    image: vgpu-manager
+    version: ""
+    driverManager: *driverManager
+  vgpuDeviceManager:
+    repository: nvcr.io/nvidia/cloud-native
+    image: vgpu-device-manager
+    version: "v0.2.8"
+  vfioManager:
+    <<: *cudaHelper
+    driverManager: *driverManager
+  kataManager:
+    repository: nvcr.io/nvidia/cloud-native
+    image: k8s-kata-manager
+    version: "v0.2.2"
+  sandboxDevicePlugin:
+    repository: nvcr.io/nvidia
+    image: kubevirt-gpu-device-plugin
+    version: "v1.2.10"
+  ccManager:
+    repository: nvcr.io/nvidia/cloud-native
+    image: k8s-cc-manager
+    version: "v0.1.1"
 
 # ─── Post-install smoke test ───────────────────────────────────────────
 #
@@ -68,8 +179,10 @@ postInstallSmoke:
     # stable tags (Bitnami deprecated bare bitnami/kubectl:<minor>).
     # Fully qualified: CRI-O enforces short-name resolution and rejects
     # a bare alpine/k8s as ambiguous.
+    registry: ""
     repository: docker.io/alpine/k8s
     tag: "1.31.13"
+    digest: ""
     pullPolicy: IfNotPresent
 
 # ─── NvSnap-wide settings ────────────────────────────────────────────────
@@ -993,6 +1106,11 @@ jaeger:
   # All-in-one mode: single Pod for collector + query + UI.
   allInOne:
     enabled: true
+    image:
+      registry: ""
+      repository: jaegertracing/all-in-one
+      tag: ""
+      digest: ""
     extraEnv:
       # Bind the OTLP gRPC receiver so the NvSnap agent can ship spans.
       - name: COLLECTOR_OTLP_ENABLED
@@ -1047,7 +1165,17 @@ prometheus:
   kube-state-metrics:
     enabled: false
 
+  configmapReload:
+    prometheus:
+      image:
+        repository: quay.io/prometheus-operator/prometheus-config-reloader
+        tag: "v0.81.0"
+        digest: ""
   server:
+    image:
+      repository: quay.io/prometheus/prometheus
+      tag: ""
+      digest: ""
     # In-memory retention sized for showcase scrapes — bump if you're
     # running a multi-hour benchmark.
     retention: 6h
@@ -1128,6 +1256,28 @@ prometheus:
 #   - directly: kubectl port-forward svc/nvsnap-grafana 3000:80
 grafana:
   enabled: false
+  image:
+    registry: docker.io
+    repository: grafana/grafana
+    tag: ""
+    sha: ""
+  testFramework:
+    image:
+      registry: docker.io
+      repository: bats/bats
+      tag: "v1.4.1"
+  # Optional init containers for persistent storage and remote dashboards.
+  initChownData:
+    image:
+      registry: docker.io
+      repository: library/busybox
+      tag: "1.31.1"
+      sha: ""
+  downloadDashboardsImage:
+    registry: docker.io
+    repository: curlimages/curl
+    tag: "8.9.1"
+    sha: ""
 
   # Tell Grafana it's mounted under /observability/grafana on the
   # nvsnap-server proxy. Without these, Grafana generates absolute
@@ -1161,6 +1311,11 @@ grafana:
   # dashboard ConfigMap (templates/grafana-dashboard.yaml) is
   # rendered alongside this chart with that label.
   sidecar:
+    image:
+      registry: quay.io
+      repository: kiwigrid/k8s-sidecar
+      tag: "1.30.0"
+      sha: ""
     dashboards:
       enabled: true
       label: grafana_dashboard

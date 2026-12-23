@@ -53,7 +53,9 @@ Install and clusters:
 
 CI and docs:
 
-- `test-helm-chart.sh`: chart smoke tests (the `nvsnap chart` workflow).
+- `test-helm-chart.sh` runs chart smoke tests in the `nvsnap chart` workflow.
+  It calls `test-helm-images.py` to check the bundled image settings, hooks
+  and overrides against the charts from `helm dependency build`.
 - `check-gpushare-build.sh`: compiles gpushare with warnings as errors (the
   `nvsnap gpushare` workflow) and runs `check-gpushare-entry.sh` and
   `check-gpushare-tailcall.sh` on the library.

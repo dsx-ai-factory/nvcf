@@ -35,6 +35,29 @@ documented in [values.yaml](values.yaml); what the components do is in
 `_helpers.tpl` holds shared template helpers and `NOTES.txt` the install
 notes.
 
+## Bundled image overrides
+
+The standalone chart keeps the upstream image settings in
+[values.yaml](values.yaml). Pass overrides with `-f images.yaml`. If two files
+set the same key, the last file wins. `nvsnap.imageRegistry` applies only to
+NvSnap images. Set `cert-manager.enabled` or `gpu-operator.enabled` to
+`false` for an existing installation of that component.
+
+| Component | Keys under the component in `values.yaml` |
+|---|---|
+| `cert-manager` | `image`, `webhook.image`, `cainjector.image`, `startupapicheck.image` and `acmesolver.image` accept a qualified `repository` or a `registry` and host-free `repository` together. Empty tags inherit this chart dependency's appVersion. |
+| `gpu-operator` | Set `repository` (including the registry), `image` and `version` per component. Include `operator` for the hooks and `driver.manager` for the manager image. `node-feature-discovery.image` uses a qualified `repository` and `tag`. |
+| `jaeger` | `allInOne.image` supports `registry`, `repository`, `tag` and `digest`. |
+| `prometheus` | `server.image` and `configmapReload.prometheus.image` use a qualified `repository` with `tag` or `digest`. |
+| `grafana` | `image`, `sidecar.image`, `initChownData.image`, `downloadDashboardsImage` and `testFramework.image` accept `registry`, `repository` and `tag`. All except the test image also accept `sha` as the plain SHA-256 hex value. |
+| `postInstallSmoke` | Keep using `image.repository` and `image.tag`, or set `image.registry` to replace the repository host. An `image.digest` such as `sha256:...` takes precedence over the tag. |
+
+The GPU Operator creates workloads from the rendered `ClusterPolicy`. Mirror
+the driver variants for each node OS and supply the licensed image before
+enabling vGPU Manager. The chart tests verify image references and policy
+fields. Check availability and driver compatibility on the target nodes
+before changing versions.
+
 ## Init-container restores in namespaces that deny egress
 
 With `webhook.restorePrepStrategy: init-container`, the webhook adds a
@@ -67,8 +90,9 @@ traffic from the restore pod to the agent.
 
 ```bash
 helm dependency build deploy/helm/nvsnap
-helm lint deploy/helm/nvsnap
-helm template nvsnap deploy/helm/nvsnap --namespace nvsnap-system
+helm lint deploy/helm/nvsnap --set agent.dataRoot=/var/lib/kubelet/nvsnap
+helm template nvsnap deploy/helm/nvsnap --namespace nvsnap-system \
+  --set agent.dataRoot=/var/lib/kubelet/nvsnap
 scripts/test-helm-chart.sh
 ```
 

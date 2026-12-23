@@ -8,7 +8,8 @@
 # nvsnap.io/gpucheckpoints, causing /api/v1/checkpoints to 500 on the
 # deployed server.
 #
-# Self-contained — needs only `helm` on PATH; no cluster connection.
+# Uses Helm, its downloaded chart dependencies and Python 3 with PyYAML.
+# All renders run locally without a cluster connection.
 # Exit 0 = all checks pass. Any failure exits non-zero.
 
 set -euo pipefail
@@ -29,11 +30,8 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 BASE=(--set agent.dataRoot=/var/lib/kubelet/nvsnap)
 pass() { echo "PASS: $*"; }
 
-# NOTE: helm lint currently fails on this chart due to missing
-# dependency declarations in Chart.yaml (jaeger, cert-manager,
-# gpu-operator are referenced as subcharts but not declared as deps).
-# Pre-existing on main; tracked separately. Skip lint until that's
-# fixed so this regression test isn't held hostage by an unrelated bug.
+python3 "$SCRIPT_DIR/test-helm-images.py" || fail "dependency image inventory and overrides"
+pass "bundled image settings, hooks, profiles and registry overrides"
 
 # 1. helm template renders without error
 RENDER=$(helm template "$RELEASE" "$CHART" --namespace "$NS" "${BASE[@]}") \
