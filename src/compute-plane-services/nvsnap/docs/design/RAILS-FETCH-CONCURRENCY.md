@@ -275,8 +275,26 @@ bedrock-peer 0.1.0 (fd09ff3), nvstor-peer's name before its rename, one serve po
 
 ### Step 1: the HTTP peer tier
 
-An agent read real checkpoints' files from another node's agent through `/manifest` and `/file`,
-authenticated, 8 files at a time as `fetchFromPeer` does, to `/dev/null`:
+`fetchFromPeers` in `internal/agent/cascade_fetch.go` checks the manifests of the catalog peers
+that passed node and address verification. For an immutable checkpoint, only peers listing the same
+checkpoint ID, paths and sizes can share work. This relies on the existing immutable-ID contract
+and trusted peer agents. The manifest lacks per-range hashes and cannot detect a corrupt copy of
+the same length. A cachedir capture stays with the peer that listed its requested generation.
+A caller that verifies the copy as a whole also tries one peer at a time.
+
+`internal/agent/range_fetch.go` shares the existing stream limit across files and ranges. With
+several matching peers, workers take the next range of a large file as they finish. Each response
+must cover exactly its assigned bytes before that range counts as complete. A failed request drops
+its peer for this fetch and its unfinished work returns to healthy peers within the file deadline.
+Finished files survive a peer failure. Switching to a different inventory or failing the caller's
+whole-copy check still requires a clean directory. The completion log reports the accepted bytes
+from each source and its contribution to the overall transfer rate. A source refuses to list or open files across a concurrent local
+fetch. The on-disk marker also blocks serving a copy interrupted by an agent restart, and an
+in-process counter catches a fetch that starts and finishes during a read
+(`peerReadGuard` in `internal/agent/local_fetch.go`).
+
+The original single-source measurement used real checkpoints from another node through `/manifest`
+and `/file`, authenticated, 8 files at a time, to `/dev/null`.
 
 | Data | Files | Time | Rate |
 |---|---|---|---|

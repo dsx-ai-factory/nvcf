@@ -1359,6 +1359,7 @@ func (a *Agent) listCheckpointFilesHandler(w http.ResponseWriter, r *http.Reques
 func (a *Agent) checkpointManifestHandler(w http.ResponseWriter, r *http.Request) {
 	id := mux.Vars(r)["id"]
 	checkpointDir := filepath.Join(a.config.CheckpointDir, id)
+	stable := peerReadGuard(a.config.CheckpointDir, id)
 	if _, err := os.Stat(checkpointDir); os.IsNotExist(err) {
 		fail(w, http.StatusNotFound, codeNotFound, report.Msg("checkpoint not found"))
 		return
@@ -1428,6 +1429,10 @@ func (a *Agent) checkpointManifestHandler(w http.ResponseWriter, r *http.Request
 	})
 	if err != nil {
 		failErr(w, http.StatusInternalServerError, err, codeInternal)
+		return
+	}
+	if !stable() {
+		fail(w, http.StatusConflict, codeConflict, report.Msg("checkpoint fetch in progress or changed during read"))
 		return
 	}
 	if cachedir {
@@ -1555,6 +1560,7 @@ func (a *Agent) readCheckpointFileHandler(w http.ResponseWriter, r *http.Request
 	}
 
 	checkpointDir := filepath.Join(a.config.CheckpointDir, id)
+	stable := peerReadGuard(a.config.CheckpointDir, id)
 
 	// Validate checkpoint exists
 	if _, err := os.Stat(checkpointDir); os.IsNotExist(err) {
@@ -1622,6 +1628,10 @@ func (a *Agent) readCheckpointFileHandler(w http.ResponseWriter, r *http.Request
 		return
 	}
 	defer func() { _ = f.Close() }()
+	if !stable() {
+		fail(w, http.StatusConflict, codeConflict, report.Msg("checkpoint fetch in progress or changed during read"))
+		return
+	}
 	if generation != "" {
 		afterCachedirFileOpened(id)
 		if g, gerr := cachedirGeneration(checkpointDir); gerr != nil || g != generation {

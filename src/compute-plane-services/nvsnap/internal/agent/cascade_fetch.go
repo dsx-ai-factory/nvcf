@@ -23,14 +23,17 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
+	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
@@ -66,7 +69,7 @@ func fetchSource(tier string) string {
 //	   Then, when configured: the rails (nvstor-peer over the nodes'
 //	   RDMA NICs, rails_fetch.go), a shared filesystem, the L2 volume.
 //	2. Peer agent HTTP — any node in the catalog's peer list serves
-//	   it; we try most-recently-seen first. Each successful fetch
+//	   it; matching manifests share the work. Each successful fetch
 //	   registers THIS agent as a new peer for future fanouts.
 //	3. (Stage 5d.2) Blob store — last-resort fallback; not wired in
 //	   this stage. EnsureLocal returns an error after all peers fail.
@@ -75,9 +78,8 @@ func fetchSource(tier string) string {
 // 8 workers saturate ~10 Gbps in-VPC for the typical CRIU dump file
 // mix (handful of large pages-*.img + many small core-*.img).
 
-// peerFetchConcurrency is the number of files fetched in parallel from
-// one peer. Each in-flight file holds 1 TCP stream (chunks=1, splice
-// path off by default) to the peer.
+// peerFetchConcurrency caps concurrent requests for the whole checkpoint.
+// Per-file range workers share this cap across all peers.
 //
 // Default 8: vllm-small bench history (30 GiB cross-node):
 //
@@ -127,7 +129,7 @@ func peerFetchTimeout(size int64) time.Duration {
 // across all concurrent fetches. MaxConnsPerHost stays at 0 (no limit)
 // so bursts during cascade aren't queued behind the cap.
 //
-// All cascade-fetch call sites go through this client; downloadToFile
+// All cascade-fetch call sites go through this client; newRangePool
 // receives it as an explicit argument so tests can substitute.
 var peerHTTPClient = &http.Client{
 	// authTransport wraps the tuned transport rather than replacing it: every
@@ -308,7 +310,7 @@ func (a *Agent) ensureLocalIn(ctx context.Context, root, checkpointID string, in
 		}
 		if !inPlace {
 			// A cachedir capture is fetched of one generation, which only
-			// the peers can pin (fetchFromPeer); the shared tiers never
+			// the peers can pin (fetchPeerFiles); the shared tiers never
 			// hold one.
 			spanFailed(span, report.Join(report.Msg("the peers failed"), report.SafeOf(err, codeInternal)))
 			return err
@@ -396,49 +398,29 @@ func (a *Agent) fetchFromPeers(ctx context.Context, checkpointID, localDir strin
 		"peer_count":    len(sources.Peers),
 	}).Info("EnsureLocal: cascade starting")
 
-	// Tier 2: try peers in LEAST-LOADED order. Skip self.
-	//
-	// Phase 1 fan-out fix: when 15 receivers hit the catalog at the
-	// same time and only the capture node has the data, naive in-order
-	// iteration sends all 15 receivers to peer[0] (the capture node)
-	// concurrently — a 15-to-1 bottleneck. Sorting by the agent's
-	// process-local in-progress-stream count spreads load across peers
-	// as soon as more than one peer has the data: the first receiver
-	// pulls from the capture node, completes, registers as a peer; the
-	// second receiver sees the capture node has 0 in-flight (already
-	// done) AND a new peer at 0; etc. Tree forms naturally.
-	//
-	// Counter is process-local (this agent's view of its own in-flight
-	// fetches). For cross-agent coordination at very large fan-out we'd
-	// need a distributed counter, but for 16 nodes the local view is
-	// sufficient and avoids the catalog round-trip overhead.
-	selfURL := a.selfAgentURL()
-	candidates := make([]peerInfo, 0, len(sources.Peers))
+	// The catalog can still list nodes that evicted this checkpoint.
+	// Check each verified address once and use the least loaded first.
+	seen := map[string]bool{a.selfAgentURL(): true}
+	var candidates []peerInfo
 	for _, peer := range sources.Peers {
-		if peer.AgentURL == selfURL {
-			continue
+		if !seen[peer.AgentURL] && peer.AgentURL != "" {
+			seen[peer.AgentURL] = true
+			candidates = append(candidates, peer)
 		}
-		candidates = append(candidates, peer)
 	}
 	sortPeersByLoad(candidates, a.peerLoad)
-	for i, peer := range candidates {
-		// Phase 3 of the 16-node distribution plan: when more than one
-		// peer has the checkpoint, large-file chunks distribute across
-		// all of them. `alts` is every other candidate; primary handles
-		// manifest + small files + its share of chunks.
-		alts := make([]string, 0, len(candidates)-1)
-		for j, p := range candidates {
-			if i == j {
-				continue
-			}
-			alts = append(alts, p.AgentURL)
-		}
+	groups, err := a.probePeers(ctx, checkpointID, candidates)
+	if err != nil {
+		return err
+	}
+	for _, group := range groups {
+		peer := group.peers[0]
 		log := a.log.WithFields(map[string]interface{}{
 			"checkpoint_id": checkpointID,
 			"peer_node":     peer.NodeName,
 			"peer_url":      peer.AgentURL,
 			"peer_load":     a.peerLoad.get(peer.AgentURL),
-			"alt_count":     len(alts),
+			"alt_count":     len(group.peers) - 1,
 		})
 		log.Info("EnsureLocal: trying peer")
 		peerCtx, peerSpan := tracing.Tracer().Start(ctx, "cascade.peer_fetch")
@@ -446,22 +428,36 @@ func (a *Agent) fetchFromPeers(ctx context.Context, checkpointID, localDir strin
 			attribute.String("nvsnap.cascade.tier", "L2-peer"),
 			attribute.String("nvsnap.peer.node", peer.NodeName),
 			attribute.String("nvsnap.peer.url", peer.AgentURL),
-			attribute.Int("nvsnap.peer.alt_count", len(alts)),
+			attribute.Int("nvsnap.peer.alt_count", len(group.peers)-1),
 		)
 		start := time.Now()
-		a.peerLoad.inc(peer.AgentURL)
-		peerErr := checkedFetch(ctx, localDir, a.fetchFromPeer(peerCtx, peer.AgentURL, alts, checkpointID, localDir))
-		a.peerLoad.dec(peer.AgentURL)
+		for _, p := range group.peers {
+			a.peerLoad.inc(p.AgentURL)
+		}
+		transfer, cancel := context.WithCancel(peerCtx)
+		pool := newRangePool(transfer, peerHTTPClient, group.peers)
+		peerErr := checkedFetch(ctx, localDir, group.fetchPeerFiles(transfer, pool, localDir))
+		elapsed := time.Since(start)
+		stats := pool.stats(elapsed)
+		cancel()
+		for _, p := range group.peers {
+			a.peerLoad.dec(p.AgentURL)
+		}
 		if peerErr != nil {
 			spanFailed(peerSpan, report.Join(report.Msg("peer fetch failed"), report.SafeOf(peerErr, codeInternal)))
 			peerSpan.End()
-			log.WithError(peerErr).Warn("peer fetch failed; trying next")
-			// Clear the partial download, keeping the directories.
-			_ = clearFiles(localDir)
+			log.WithError(peerErr).Warn("peer fetch failed")
+			// Retry a different complete copy only from an empty tree.
+			if err := clearFiles(localDir); err != nil {
+				return fmt.Errorf("clear partial checkpoint: %w", err)
+			}
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			continue
 		}
 		peerSpan.End()
-		log.WithField("elapsed", time.Since(start).String()).Info("EnsureLocal: peer fetch complete")
+		log.WithField("elapsed", elapsed.String()).WithField("sources", stats).Info("EnsureLocal: peer fetch complete")
 		// Register self as a new peer so future fanouts can use us.
 		if !register {
 			return nil
@@ -540,80 +536,123 @@ type peerManifest struct {
 	} `json:"files"`
 }
 
-// fetchFromPeer downloads a complete checkpoint from one peer agent.
-// Failure modes:
-//
-//   - Peer returns non-200 on /manifest: peer doesn't have it (perhaps
-//     evicted between catalog query and our request). Caller tries next.
-//   - Any per-file download fails: caller tries next peer, partial
-//     dest dir is removed first to avoid corrupting future attempts.
-//   - Size mismatch on a downloaded file: bytes truncated mid-stream;
-//     count as a peer failure.
-func (a *Agent) fetchFromPeer(ctx context.Context, peerURL string, alternateURLs []string, checkpointID, destDir string) error {
-	m, err := getPeerManifest(ctx, peerURL, checkpointID)
+// validate rejects a stale or ambiguous listing before any file request.
+// Normalize by path so traversal order and older peers' local records
+// cannot influence which sources can share ranges.
+func (m *peerManifest) validate(ctx context.Context, id string) error {
+	if m.CheckpointID != id || m.FileCount != len(m.Files) || len(m.Files) == 0 {
+		return errors.New("wrong checkpoint ID or file count")
+	}
+	required := "inventory.img"
+	if strings.HasPrefix(id, webhook.FallbackCapturePrefix) {
+		required = cachedirManifestFile
+		if m.Generation == "" || m.Generation != wantedCachedirGeneration(ctx) {
+			return errors.New("wrong cachedir generation")
+		}
+	} else if m.Generation != "" {
+		return errors.New("unexpected checkpoint generation")
+	}
+	seen := make(map[string]bool, len(m.Files))
+	var total int64
+	for _, f := range m.Files {
+		if !fs.ValidPath(f.Path) || f.Path == "." || strings.ContainsRune(f.Path, 0) || seen[f.Path] ||
+			f.Size < 0 || (f.Path == required && f.Size == 0) || f.Size > math.MaxInt64-total {
+			return errors.New("invalid or duplicate manifest entry")
+		}
+		seen[f.Path] = true
+		total += f.Size
+	}
+	// Older listings can omit total_size.
+	if !seen[required] || (m.TotalSize != 0 && total != m.TotalSize) {
+		return errors.New("missing inventory or incorrect total size")
+	}
+	files := m.Files[:0]
+	for _, f := range m.Files {
+		for dir := filepath.Dir(f.Path); dir != "."; dir = filepath.Dir(dir) {
+			if seen[dir] {
+				return errors.New("manifest lists a file as a directory")
+			}
+		}
+		if !nodeLocalCheckpointFile(f.Path) {
+			files = append(files, f)
+		}
+	}
+	m.Files = files
+	sort.Slice(m.Files, func(i, j int) bool { return m.Files[i].Path < m.Files[j].Path })
+	return nil
+}
+
+type peerGroup struct {
+	manifest *peerManifest
+	peers    []peerInfo
+}
+
+// probePeers groups identical inventories of immutable CRIU checkpoints.
+// Caller-verified and cachedir copies remain single-source, including on
+// retry: never mix generations, even when their sizes agree.
+func (a *Agent) probePeers(ctx context.Context, id string, peers []peerInfo) ([]peerGroup, error) {
+	listings := make([]*peerManifest, len(peers))
+	err := runPeerTasks(ctx, len(peers), func(ctx context.Context, i int) error {
+		probe, cancel := peerAttemptContext(ctx, true)
+		defer cancel()
+		m, err := getPeerManifest(probe, peers[i].AgentURL, id)
+		if err == nil {
+			err = m.validate(ctx, id)
+		}
+		if err != nil {
+			a.log.WithError(err).WithField("peer_node", peers[i].NodeName).Warn("peer manifest unavailable")
+			return nil
+		}
+		listings[i] = m
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	var groups []peerGroup
+	for i, m := range listings {
+		if m == nil {
+			continue
+		}
+		if m.Generation == "" && ctx.Value(fetchCheckKey{}) == nil {
+			if j := slices.IndexFunc(groups, func(g peerGroup) bool { return slices.Equal(m.Files, g.manifest.Files) }); j >= 0 {
+				groups[j].peers = append(groups[j].peers, peers[i])
+				continue
+			}
+		}
+		groups = append(groups, peerGroup{manifest: m, peers: []peerInfo{peers[i]}})
+	}
+	// Prefer the inventory corroborated by the most peers. If a source
+	// disagrees with it, never use that source for any of its files.
+	sort.SliceStable(groups, func(i, j int) bool { return len(groups[i].peers) > len(groups[j].peers) })
+	return groups, nil
+}
+
+func (g peerGroup) fetchPeerFiles(ctx context.Context, pool *rangePool, dir string) error {
+	m := g.manifest
+	err := runPeerTasks(ctx, len(m.Files), func(ctx context.Context, i int) error {
+		f := m.Files[i]
+		dst, err := joinWithinRoot(dir, f.Path)
+		if err != nil {
+			return fmt.Errorf("manifest entry %q: %w", f.Path, err)
+		}
+		suffix := "/v1/checkpoints/" + url.PathEscape(m.CheckpointID) + "/file?path=" + url.QueryEscape(f.Path)
+		if m.Generation != "" {
+			suffix += "&" + cachedirGenerationParam + "=" + url.QueryEscape(m.Generation)
+		}
+		fileCtx, cancel := context.WithTimeout(ctx, peerFetchTimeout(f.Size))
+		defer cancel()
+		if err := pool.downloadToFile(fileCtx, suffix, f.Size, dst); err != nil {
+			return fmt.Errorf("file %q: %w", f.Path, err)
+		}
+		return nil
+	})
 	if err != nil {
 		return err
 	}
-	// A cachedir capture is fetched of one generation, the one its rank
-	// record names (wantedCachedirGeneration): the manifest response
-	// names it, every file is asked of it, and the manifest fetched must
-	// be the one it names.
-	cachedir := strings.HasPrefix(checkpointID, webhook.FallbackCapturePrefix)
-	if cachedir && m.Generation == "" {
-		return fmt.Errorf("peer %s lists cachedir capture %s without its generation", peerURL, checkpointID)
-	}
-	if want := wantedCachedirGeneration(ctx); cachedir && m.Generation != want {
-		return fmt.Errorf("peer %s holds generation %s of cachedir capture %s; the record names %q", peerURL, m.Generation, checkpointID, want)
-	}
-
-	if err := os.MkdirAll(destDir, 0o755); err != nil {
-		return err
-	}
-
-	type fetchTask struct {
-		path string
-		size int64
-	}
-	tasks := make(chan fetchTask, len(m.Files))
-	for _, f := range m.Files {
-		// An older peer still lists its own node's records.
-		if nodeLocalCheckpointFile(f.Path) {
-			continue
-		}
-		tasks <- fetchTask{path: f.Path, size: f.Size}
-	}
-	close(tasks)
-
-	// Worker pool of peerFetchConcurrency. First worker error cancels
-	// the rest via the firstErr channel.
-	errCh := make(chan error, peerFetchConcurrency)
-	var wg sync.WaitGroup
-	for i := 0; i < peerFetchConcurrency; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for t := range tasks {
-				if err := a.fetchOneFile(ctx, peerURL, alternateURLs, checkpointID, m.Generation, t.path, t.size, destDir); err != nil {
-					errCh <- fmt.Errorf("file %q: %w", t.path, err)
-					return
-				}
-			}
-		}()
-	}
-	wg.Wait()
-	close(errCh)
-	var firstErr error
-	for e := range errCh {
-		if firstErr == nil {
-			firstErr = e
-		}
-	}
-	if firstErr != nil {
-		return firstErr
-	}
-	if cachedir {
-		if g, err := cachedirGeneration(destDir); err != nil || g != m.Generation {
-			return fmt.Errorf("the manifest fetched of cachedir capture %s is not of generation %s: %q, %v", checkpointID, m.Generation, g, err)
+	if m.Generation != "" {
+		if generation, err := cachedirGeneration(dir); err != nil || generation != m.Generation {
+			return fmt.Errorf("fetched cachedir capture %s is not of generation %s: %q, %v", m.CheckpointID, m.Generation, generation, err)
 		}
 	}
 	return nil
@@ -643,47 +682,6 @@ func getPeerManifest(ctx context.Context, peerURL, checkpointID string) (*peerMa
 		return nil, fmt.Errorf("decode manifest: %w", err)
 	}
 	return &m, nil
-}
-
-func (a *Agent) fetchOneFile(ctx context.Context, peerURL string, alternateURLs []string, checkpointID, generation, relPath string, expectedSize int64, destDir string) error {
-	// Build the source-URL list: primary first, then any alternates.
-	// downloadToFile uses urls[0] for small files; large files chunk
-	// round-robin across all of them (Phase 3). If an alt peer doesn't
-	// actually have this file the chunk 404s and the file fails — the
-	// caller then wipes destDir and retries from the next primary, same
-	// as the Phase 2 path.
-	// A cachedir capture's file is asked of the fetch's generation,
-	// from every source.
-	query := "path=" + url.QueryEscape(relPath)
-	if generation != "" {
-		query += "&" + cachedirGenerationParam + "=" + url.QueryEscape(generation)
-	}
-	urls := make([]string, 0, 1+len(alternateURLs))
-	urls = append(urls, fmt.Sprintf("%s/v1/checkpoints/%s/file?%s",
-		peerURL, url.PathEscape(checkpointID), query))
-	if generation != "" {
-		// Another peer may hold another generation: the file is
-		// fetched from the peer that listed it only. (With
-		// rangeFetchChunks 1 every chunk goes to urls[0] today; this
-		// keeps it so if the chunking changes.)
-		alternateURLs = nil
-	}
-	for _, alt := range alternateURLs {
-		if alt == "" || alt == peerURL {
-			continue
-		}
-		urls = append(urls, fmt.Sprintf("%s/v1/checkpoints/%s/file?%s",
-			alt, url.PathEscape(checkpointID), query))
-	}
-	fileCtx, cancel := context.WithTimeout(ctx, peerFetchTimeout(expectedSize))
-	defer cancel()
-	// relPath is an entry in the manifest the peer served, so it decides
-	// where we write. Confine it to destDir.
-	dst, err := joinWithinRoot(destDir, relPath)
-	if err != nil {
-		return fmt.Errorf("manifest entry %q: %w", relPath, err)
-	}
-	return downloadToFile(fileCtx, peerHTTPClient, urls, expectedSize, dst)
 }
 
 // registerAsPeer tells the catalog this agent now has a local copy.

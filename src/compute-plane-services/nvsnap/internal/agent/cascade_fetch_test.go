@@ -18,10 +18,12 @@ limitations under the License.
 package agent
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"io/fs"
 	"net/http"
@@ -29,8 +31,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/gorilla/mux"
 	"github.com/sirupsen/logrus"
@@ -440,5 +444,349 @@ func TestNodeLocalCheckpointFile(t *testing.T) {
 		if got := nodeLocalCheckpointFile(rel); got != want {
 			t.Errorf("nodeLocalCheckpointFile(%q) = %v, want %v", rel, got, want)
 		}
+	}
+}
+
+const rangeID = "ckpt-range"
+
+// Each peer lists the same inventory. A fault can intercept individual
+// range requests without changing how the manifest and small file are served.
+type rangePeer struct {
+	manifest, inventories, ranges atomic.Int64
+	fault                         func(http.ResponseWriter, *http.Request, int64) bool
+}
+
+func (p *rangePeer) serve(tb testing.TB, data []byte) string {
+	tb.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/manifest"):
+			p.manifest.Add(1)
+			_, _ = fmt.Fprintf(w, `{"checkpoint_id":%q,"file_count":2,"total_size":%d,"files":[{"path":"inventory.img","size":3},{"path":"pages.img","size":%d}]}`, rangeID, len(data)+3, len(data))
+		case r.URL.Query().Get("path") == "inventory.img":
+			p.inventories.Add(1)
+			_, _ = io.WriteString(w, "inv")
+		case r.URL.Query().Get("path") == "pages.img":
+			n := p.ranges.Add(1)
+			if p.fault != nil && p.fault(w, r, n) {
+				return
+			}
+			http.ServeContent(w, r, "pages.img", time.Time{}, bytes.NewReader(data))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	tb.Cleanup(srv.Close)
+	return srv.URL
+}
+
+func (p *rangePeer) catalogPeer(t *testing.T, node string, data []byte) map[string]string {
+	return map[string]string{"node_name": node, "agent_url": p.serve(t, data)}
+}
+
+// The primary dies after one good range and a partial response, while
+// another of its ranges is stuck. Its remaining work must move to the
+// other peers. The 404 case instead loses an alternate on every range.
+func TestEnsureLocal_PeerRangeRecovery(t *testing.T) {
+	data := randomBytes(t, int(rangeFetchThreshold)+37)
+	for _, death := range []bool{false, true} {
+		t.Run(fmt.Sprintf("death=%v", death), func(t *testing.T) {
+			bad, good, fast := new(rangePeer), new(rangePeer), new(rangePeer)
+			blocked := make(chan struct{})
+			a, root := receiverAgent(t, "")
+			bad.fault = func(w http.ResponseWriter, r *http.Request, n int64) bool {
+				if death {
+					switch n {
+					case 1:
+						return false
+					case 2:
+						select {
+						case <-blocked:
+						case <-r.Context().Done():
+							return true
+						}
+					case 3:
+						close(blocked)
+						<-r.Context().Done()
+						return true
+					}
+				}
+				// The small file must have landed before the failure.
+				for {
+					if _, err := os.Stat(filepath.Join(root, rangeID, "inventory.img")); err == nil {
+						break
+					}
+					select {
+					case <-r.Context().Done():
+						return true
+					case <-time.After(time.Millisecond):
+					}
+				}
+				if !death {
+					http.NotFound(w, r)
+					return true
+				}
+				var start, end int64
+				_, _ = fmt.Sscanf(r.Header.Get("Range"), "bytes=%d-%d", &start, &end)
+				w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(data)))
+				w.WriteHeader(http.StatusPartialContent)
+				_, _ = w.Write([]byte("partial"))
+				return true
+			}
+			peers := []map[string]string{bad.catalogPeer(t, "bad", data), good.catalogPeer(t, "good", data), fast.catalogPeer(t, "fast", data)}
+			if !death {
+				peers[0], peers[1] = peers[1], peers[0]
+			}
+			catalog, adds := fakeCatalog(t, peers)
+			a.config.CatalogURL = catalog
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			var logs bytes.Buffer
+			a.log.SetOutput(&logs)
+			if err := a.EnsureLocal(ctx, rangeID); err != nil {
+				t.Fatal(err)
+			}
+			for _, p := range []*rangePeer{bad, good, fast} {
+				if p.manifest.Load() != 1 || p.ranges.Load() == 0 {
+					t.Errorf("manifests=%d ranges=%d, want one manifest and ranges from every peer", p.manifest.Load(), p.ranges.Load())
+				}
+			}
+			if death && bad.ranges.Load() < 3 {
+				t.Error("did not exercise the blocked sibling range")
+			}
+			if n := bad.inventories.Load() + good.inventories.Load() + fast.inventories.Load(); n != 1 || atomic.LoadInt32(adds) != 1 {
+				t.Errorf("inventory fetched %d times, registrations=%d, want one of each", n, atomic.LoadInt32(adds))
+			}
+			if got, err := os.ReadFile(filepath.Join(root, rangeID, "pages.img")); err != nil || !bytes.Equal(got, data) {
+				t.Fatalf("wrong payload after recovery: %v", err)
+			}
+			if !strings.Contains(logs.String(), "bytes_per_second") {
+				t.Error("missing per-source rate")
+			}
+		})
+	}
+}
+
+func TestEnsureLocal_InvalidPeerManifests(t *testing.T) {
+	const inv = `{"path":"inventory.img","size":3}`
+	for _, tc := range []struct {
+		name, id, files string
+		count, size     int
+	}{
+		{"wrong id", "another", inv, 1, 3},
+		{"empty", rangeID, "", 0, 0},
+		{"missing entry", rangeID, inv, 2, 3},
+		{"wrong size", rangeID, inv, 1, 4},
+		{"duplicate", rangeID, inv + "," + inv, 2, 6},
+		{"unsafe alias", rangeID, inv + `,{"path":"../inventory.img","size":3}`, 2, 6},
+		{"absent inventory", rangeID, `{"path":"pages.img","size":3}`, 1, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var reads atomic.Int64
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if strings.HasSuffix(r.URL.Path, "/manifest") {
+					_, _ = fmt.Fprintf(w, `{"checkpoint_id":%q,"file_count":%d,"total_size":%d,"files":[%s]}`, tc.id, tc.count, tc.size, tc.files)
+					return
+				}
+				reads.Add(1)
+				_, _ = io.WriteString(w, "bad")
+			}))
+			defer srv.Close()
+			catalog, adds := fakeCatalog(t, []map[string]string{{"node_name": "bad", "agent_url": srv.URL}})
+			a, root := receiverAgent(t, catalog)
+			if err := a.EnsureLocal(t.Context(), rangeID); err == nil || reads.Load() != 0 || atomic.LoadInt32(adds) != 0 || localCheckpointComplete(root, rangeID) {
+				t.Fatalf("accepted invalid inventory: %v, reads=%d", err, reads.Load())
+			}
+		})
+	}
+}
+
+func TestEnsureLocal_PeerRangeFailure(t *testing.T) {
+	data := make([]byte, rangeFetchThreshold)
+	for _, cancelRequest := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cancel=%v", cancelRequest), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			fault := func(w http.ResponseWriter, r *http.Request, _ int64) bool {
+				if cancelRequest {
+					cancel()
+					<-r.Context().Done()
+				} else {
+					http.NotFound(w, r)
+				}
+				return true
+			}
+			first, second := &rangePeer{fault: fault}, &rangePeer{fault: fault}
+			catalog, adds := fakeCatalog(t, []map[string]string{first.catalogPeer(t, "first", data), second.catalogPeer(t, "second", data)})
+			a, root := receiverAgent(t, catalog)
+			if err := a.EnsureLocal(ctx, rangeID); err == nil || atomic.LoadInt32(adds) != 0 || localCheckpointComplete(root, rangeID) {
+				t.Fatalf("published unsuccessful fetch: %v", err)
+			}
+			if files, err := os.ReadDir(filepath.Join(root, rangeID)); err != nil || len(files) > 0 {
+				t.Fatalf("partial files left behind: %v %v", files, err)
+			}
+		})
+	}
+}
+
+// A receiver can still be listed as a source after an eviction. The
+// inventory file may have landed before any of its siblings.
+func TestPeerReadRefusesActiveFetch(t *testing.T) {
+	dir := t.TempDir()
+	id, _, _ := makeCheckpointDir(t, dir)
+	a := newTestAgent(t, dir)
+	router := mux.NewRouter()
+	router.HandleFunc("/v1/checkpoints/{id}/manifest", a.checkpointManifestHandler)
+	router.HandleFunc("/v1/checkpoints/{id}/file", a.readCheckpointFileHandler)
+	check := func(available bool) {
+		t.Helper()
+		for _, endpoint := range []string{"manifest", "file?path=inventory.img"} {
+			r := httptest.NewRequest(http.MethodGet, "/v1/checkpoints/"+id+"/"+endpoint, http.NoBody)
+			w := httptest.NewRecorder()
+			router.ServeHTTP(w, r)
+			if (w.Code == http.StatusOK) != available {
+				t.Errorf("endpoint %s status %d want available=%v", endpoint, w.Code, available)
+			}
+		}
+	}
+	check(true)
+	before := peerReadGuard(dir, id)
+	if err := beginLocalFetch(dir, id); err != nil {
+		t.Fatal(err)
+	}
+	mustWrite(t, filepath.Join(dir, id, "inventory.img"), "partial")
+	check(false)
+	during := peerReadGuard(dir, id)
+	if err := endLocalFetch(dir, id, true); err != nil {
+		t.Fatal(err)
+	}
+	check(true)
+	if before() || during() {
+		t.Fatal("fetch that finished during a read left a stale guard valid")
+	}
+}
+
+func TestEnsureLocal_PeerManifestMismatch(t *testing.T) {
+	wrong, left, right := new(rangePeer), new(rangePeer), new(rangePeer)
+	want := []byte("good")
+	bad := wrong.catalogPeer(t, "wrong", []byte("other"))
+	catalog, _ := fakeCatalog(t, []map[string]string{bad, bad, left.catalogPeer(t, "left", want), right.catalogPeer(t, "right", want)})
+	a, dir := receiverAgent(t, catalog)
+	if err := a.EnsureLocal(t.Context(), rangeID); err != nil {
+		t.Fatal(err)
+	}
+	if wrong.manifest.Load() != 1 || wrong.inventories.Load() != 0 || wrong.ranges.Load() != 0 {
+		t.Error("duplicated or incompatible peer was used")
+	}
+	if got, err := os.ReadFile(filepath.Join(dir, rangeID, "pages.img")); err != nil || !bytes.Equal(got, want) {
+		t.Errorf("pages %q, %v", got, err)
+	}
+}
+
+// A per-server bandwidth budget shared across all its HTTP connections.
+// Pace in MiB increments so sub-millisecond timers don't set the rate.
+type peerBandwidth struct {
+	mu      sync.Mutex
+	pending int
+	next    time.Time
+}
+
+type pacedResponse struct {
+	http.ResponseWriter
+	link *peerBandwidth
+}
+
+func (w pacedResponse) Write(b []byte) (int, error) {
+	l := w.link
+	l.mu.Lock()
+	l.pending += len(b)
+	if l.pending >= 1<<20 {
+		if now := time.Now(); l.next.Before(now) {
+			l.next = now
+		}
+		l.next = l.next.Add(time.Second * time.Duration(l.pending) / (256 << 20))
+		l.pending = 0
+	}
+	when := l.next
+	l.mu.Unlock()
+	if wait := time.Until(when); wait > 0 {
+		time.Sleep(wait)
+	}
+	return w.ResponseWriter.Write(b)
+}
+
+// BenchmarkPeerHTTPFetch includes probing, transfer and fsync to disk.
+// The cap models independent source bottlenecks on loopback. The control
+// measures the same loop without a cap. Neither measures a GPU cluster.
+func BenchmarkPeerHTTPFetch(b *testing.B) {
+	data := make([]byte, 128<<20)
+	for i := range data {
+		data[i] = byte(i ^ (i >> 19))
+	}
+	want := shaHex(data)
+	for _, limit := range []bool{true, false} {
+		for _, count := range []int{1, 3} {
+			b.Run(fmt.Sprintf("limited=%v/peers=%d", limit, count), func(b *testing.B) {
+				dir := b.TempDir()
+				a := &Agent{log: quietLog()}
+				sources := &catalogSources{CheckpointID: rangeID}
+				for i := range count {
+					p := new(rangePeer)
+					if limit {
+						link := new(peerBandwidth)
+						p.fault = func(w http.ResponseWriter, r *http.Request, _ int64) bool {
+							http.ServeContent(pacedResponse{w, link}, r, "pages.img", time.Time{}, bytes.NewReader(data))
+							return true
+						}
+					}
+					sources.Peers = append(sources.Peers, peerInfo{NodeName: fmt.Sprintf("source-%d", i), AgentURL: p.serve(b, data)})
+				}
+				b.SetBytes(int64(len(data)))
+				b.ResetTimer()
+				for range b.N {
+					if err := a.fetchFromPeers(b.Context(), rangeID, dir, sources, false); err != nil {
+						b.Fatal(err)
+					}
+					b.StopTimer()
+					got, err := os.ReadFile(filepath.Join(dir, "pages.img"))
+					if err != nil || shaHex(got) != want {
+						b.Fatalf("checkpoint verification failed: %v", err)
+					}
+					if err := clearFiles(dir); err != nil {
+						b.Fatal(err)
+					}
+					b.StartTimer()
+				}
+			})
+		}
+	}
+}
+
+// A short caller deadline must still leave time for a healthy peer.
+// Delaying a listing or a request until the whole deadline would lose
+// both copies.
+func TestEnsureLocal_PeerDeadlineLeavesRoomForRetry(t *testing.T) {
+	for _, blocked := range []string{"manifest", "files"} {
+		t.Run(blocked, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+			defer cancel()
+			var stalls atomic.Int64
+			bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if blocked == "files" && strings.HasSuffix(r.URL.Path, "/manifest") {
+					_, _ = io.WriteString(w, `{"checkpoint_id":"ckpt-range","file_count":2,"total_size":7,"files":[{"path":"inventory.img","size":3},{"path":"pages.img","size":4}]}`)
+					return
+				}
+				stalls.Add(1)
+				<-r.Context().Done()
+			}))
+			defer bad.Close()
+			good := new(rangePeer)
+			catalog, adds := fakeCatalog(t, []map[string]string{{"node_name": "bad", "agent_url": bad.URL}, good.catalogPeer(t, "good", []byte("good"))})
+			a, dir := receiverAgent(t, catalog)
+			err := a.EnsureLocal(ctx, rangeID)
+			if err != nil || stalls.Load() == 0 || atomic.LoadInt32(adds) != 1 || !localCheckpointComplete(dir, rangeID) {
+				t.Fatalf("did not recover from stalled %s: %v", blocked, err)
+			}
+		})
 	}
 }

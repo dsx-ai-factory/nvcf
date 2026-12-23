@@ -362,7 +362,7 @@ func (a *Agent) recordedCachedirGeneration(ctx context.Context, id string) (stri
 }
 
 // cachedirGenKey carries, in a fetch's context, the generation of the
-// cachedir capture it may bring (fetchFromPeer).
+// cachedir capture it may bring (fetchPeerFiles).
 type cachedirGenKey struct{}
 
 // wantedCachedirGeneration is the generation ctx's fetch may bring; "" for

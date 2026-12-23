@@ -26,6 +26,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -38,6 +39,7 @@ type rangeAwareServer struct {
 	srv      *httptest.Server
 	payload  []byte
 	requests int64
+	mu       sync.Mutex
 	ranges   []string // captured Range header per request, in order
 }
 
@@ -48,7 +50,9 @@ func newRangeAwareServer(t *testing.T, payload []byte) *rangeAwareServer {
 	mux.HandleFunc("/data", func(w http.ResponseWriter, r *http.Request) {
 		atomic.AddInt64(&ras.requests, 1)
 		if rh := r.Header.Get("Range"); rh != "" {
+			ras.mu.Lock()
 			ras.ranges = append(ras.ranges, rh)
+			ras.mu.Unlock()
 		}
 		http.ServeContent(w, r, "data", time.Time{}, &readSeekerAt{data: payload})
 	})
@@ -89,6 +93,16 @@ func (r *readSeekerAt) Seek(offset int64, whence int) (int64, error) {
 func (ras *rangeAwareServer) URL() string { return ras.srv.URL + "/data" }
 func (ras *rangeAwareServer) Hits() int64 { return atomic.LoadInt64(&ras.requests) }
 
+func downloadToFile(ctx context.Context, client *http.Client, urls []string, size int64, dst string) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var peers []peerInfo
+	for _, u := range urls {
+		peers = append(peers, peerInfo{AgentURL: u})
+	}
+	return newRangePool(ctx, client, peers).downloadToFile(ctx, "", size, dst)
+}
+
 func TestDownloadToFile_Small_SingleStream(t *testing.T) {
 	// 1 MiB payload — well below threshold.
 	payload := randomBytes(t, 1*1024*1024)
@@ -111,6 +125,8 @@ func TestDownloadToFile_Small_SingleStream(t *testing.T) {
 	if ras.Hits() != 1 {
 		t.Errorf("small file should be 1 request, got %d", ras.Hits())
 	}
+	ras.mu.Lock()
+	defer ras.mu.Unlock()
 	if len(ras.ranges) != 0 {
 		t.Errorf("small file should not send Range header, got %v", ras.ranges)
 	}
@@ -135,13 +151,14 @@ func TestDownloadToFile_Large_RangeChunked(t *testing.T) {
 	if !equalBytes(got, payload) {
 		t.Errorf("payload mismatch for large file (got %d bytes, want %d)", len(got), len(payload))
 	}
-	// chunks=1 + threshold=64MiB: file above threshold routes through
-	// downloadRangeChunked with one chunk = one Range GET.
-	if got := ras.Hits(); got != int64(rangeFetchChunks) {
-		t.Errorf("expected %d request, got %d", rangeFetchChunks, got)
+	// With one source keep the single range request.
+	if got := ras.Hits(); got != 1 {
+		t.Errorf("expected one request, got %d", got)
 	}
-	if len(ras.ranges) != rangeFetchChunks {
-		t.Errorf("expected %d Range headers, got %d: %v", rangeFetchChunks, len(ras.ranges), ras.ranges)
+	ras.mu.Lock()
+	defer ras.mu.Unlock()
+	if len(ras.ranges) != 1 {
+		t.Errorf("expected one Range header, got %d: %v", len(ras.ranges), ras.ranges)
 	}
 }
 
@@ -197,10 +214,7 @@ func TestDownloadToFile_Zero(t *testing.T) {
 }
 
 func TestDownloadToFile_Large_MultiSourceChunks(t *testing.T) {
-	// 128 MiB is below rangeFetchThreshold (1 GiB) so this goes
-	// through the single-stream path. Tests that downloadToFile
-	// works correctly when given multiple URLs even though only
-	// urls[0] is used for small files.
+	// Two peers share a large file.
 	payload := randomBytes(t, 128*1024*1024)
 	src1 := newRangeAwareServer(t, payload)
 	src2 := newRangeAwareServer(t, payload)
@@ -217,15 +231,13 @@ func TestDownloadToFile_Large_MultiSourceChunks(t *testing.T) {
 	if !equalBytes(got, payload) {
 		t.Errorf("payload mismatch (got %d bytes, want %d)", len(got), len(payload))
 	}
-	// Small-file path: single GET, urls[0] gets the hit.
-	if src1.Hits() != 1 || src2.Hits() != 0 {
-		t.Errorf("expected src1 hit only, got src1=%d src2=%d", src1.Hits(), src2.Hits())
+	if src1.Hits() == 0 || src2.Hits() == 0 {
+		t.Errorf("want both sources, got src1=%d src2=%d", src1.Hits(), src2.Hits())
 	}
 }
 
 func TestDownloadToFile_Large_ThreeSources(t *testing.T) {
-	// Same as above — small payload (< rangeFetchThreshold), goes
-	// through single-stream path using urls[0].
+	// A large payload is split among all three identical sources.
 	payload := randomBytes(t, 80*1024*1024)
 	src1 := newRangeAwareServer(t, payload)
 	src2 := newRangeAwareServer(t, payload)
@@ -243,8 +255,8 @@ func TestDownloadToFile_Large_ThreeSources(t *testing.T) {
 	if !equalBytes(got, payload) {
 		t.Errorf("payload mismatch")
 	}
-	if src1.Hits() != 1 || src2.Hits() != 0 || src3.Hits() != 0 {
-		t.Errorf("expected only src1 hit, got src1=%d src2=%d src3=%d",
+	if src1.Hits() == 0 || src2.Hits() == 0 || src3.Hits() == 0 {
+		t.Errorf("expected every source hit, got src1=%d src2=%d src3=%d",
 			src1.Hits(), src2.Hits(), src3.Hits())
 	}
 }
@@ -276,3 +288,45 @@ func equalBytes(a, b []byte) bool {
 var _ = fmt.Sprintf
 var _ = io.EOF
 var _ = time.Time{}
+
+// A maliciously long chunk must not be able to write even the first
+// byte of its neighbour before the short-lived attempt fails.
+func TestRangeFetchRejectsWrongRange(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		status             int
+		contentRange, body string
+	}{
+		{"ignored", 200, "", "0123"},
+		{"no range", 206, "", "0123"},
+		{"wrong start", 206, "bytes 0-3/67108864", "0123"},
+		{"wrong file size", 206, "bytes 4-7/67108865", "0123"},
+		{"too long", 206, "bytes 4-7/67108864", "012345"},
+		{"too short", 206, "bytes 4-7/67108864", "01"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Range", tc.contentRange)
+				w.WriteHeader(tc.status)
+				w.(http.Flusher).Flush() // chunked body, no Content-Length
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer srv.Close()
+			f, err := os.CreateTemp(t.TempDir(), "range")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = f.Close() }()
+			if _, err = f.WriteString("prev____next"); err != nil {
+				t.Fatal(err)
+			}
+			if err := fetchOneRange(t.Context(), srv.Client(), srv.URL, 4, 4, rangeFetchThreshold, f); err == nil {
+				t.Error("accepted invalid range")
+			}
+			got, err := os.ReadFile(f.Name())
+			if err != nil || len(got) != 12 || string(got[:4]) != "prev" || string(got[8:]) != "next" {
+				t.Errorf("overwrote another range: %q, %v", got, err)
+			}
+		})
+	}
+}

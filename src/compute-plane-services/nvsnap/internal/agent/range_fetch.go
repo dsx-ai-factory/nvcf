@@ -19,280 +19,268 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"path/filepath"
-	"strconv"
 	"sync"
-	"syscall"
+	"sync/atomic"
+	"time"
 )
 
-// Phase 2 of the 16-node distribution plan (TRANSPORT-ARCHITECTURE.md):
-// range-chunked download for large files. Single-stream HTTP caps at
-// ~1.4 Gbit/s (Spike 3); splitting one large file into N parallel
-// Range GETs lifts per-receiver throughput toward the storage / NIC
-// ceiling without changing the protocol — both peer + blobstore
-// servers already support Range via http.ServeContent.
+const (
+	rangeFetchThreshold int64 = 64 << 20
+	// Bound a request when another peer can take its place. Even the
+	// largest split range takes under 2 s at peerFetchFloorRate.
+	peerAttemptTimeout = 20 * time.Second
+)
 
-// rangeFetchThreshold: files at or above this size route through the
-// chunked path. With rangeFetchChunks=1, the chunked path is really
-// "single Range GET with userspace 4 MiB WriteAt loop" — empirically
-// the fastest receive path in pure Go (~1.20 GB/s for vllm-small
-// cross-node). The non-chunked path uses io.Copy's default 32 KiB
-// buffer which is significantly slower (~0.93 GB/s) due to syscall
-// overhead. We keep the threshold low so large files use the
-// efficient WriteAt path; small files (< 64 MiB) use io.Copy which
-// is fine because their wall-clock contribution is small.
-const rangeFetchThreshold int64 = 64 * 1024 * 1024
-
-// rangeFetchChunks: how many parallel range chunks per large file.
-// Currently 1 — the multi-chunk userspace path was slower than
-// chunks=1 in the v0.24.8 bench (8 workers × 8 chunks = 64 streams,
-// too many). The splice-based multi-chunk path showed promise in
-// microbench (1.7 GB/s) but regressed in production cascade due to
-// http.Client contention on small files (GH #112).
-const rangeFetchChunks = 1
-
-// downloadToFile fetches `expectedSize` bytes and writes them atomically
-// to `dstPath`. For files >= rangeFetchThreshold, uses N parallel Range
-// GETs concurrently writing to disjoint byte ranges of the destination
-// via pwrite. For smaller files, single GET.
-//
-// `urls` is a non-empty list of source URLs all serving the same
-// content. For small files, the first URL is used. For chunked
-// downloads, chunks are distributed round-robin across the URLs (Phase 3
-// of the 16-node distribution plan: when multiple peers have a large
-// file, one receiver pulls chunks from all of them concurrently
-// instead of all chunks from a single primary peer).
-//
-// The destination directory is created if missing. Temp file +
-// fsync + rename for crash-safety.
-func downloadToFile(
-	ctx context.Context,
-	httpClient *http.Client,
-	urls []string,
-	expectedSize int64,
-	dstPath string,
-) error {
-	if expectedSize < 0 {
-		return fmt.Errorf("downloadToFile: negative expected size %d", expectedSize)
+// When a caller has a short deadline, leave time to use another
+// source. The last remaining peer keeps the full file deadline.
+func peerAttemptContext(ctx context.Context, alternate bool) (context.Context, context.CancelFunc) {
+	if !alternate {
+		return context.WithCancel(ctx)
 	}
-	if len(urls) == 0 {
-		return fmt.Errorf("downloadToFile: no source URLs")
+	d := peerAttemptTimeout
+	if deadline, ok := ctx.Deadline(); ok {
+		d = min(d, time.Until(deadline)/2)
 	}
-	if err := os.MkdirAll(filepath.Dir(dstPath), 0o755); err != nil {
-		return err
-	}
-	tmp := dstPath + ".part"
-
-	// Small file: single GET from first URL, stream to disk.
-	if expectedSize < rangeFetchThreshold {
-		return downloadSingleStream(ctx, httpClient, urls[0], expectedSize, tmp, dstPath)
-	}
-	// Large file: parallel range chunks distributed across URLs.
-	return downloadRangeChunked(ctx, httpClient, urls, expectedSize, tmp, dstPath)
+	return context.WithTimeout(ctx, d)
 }
 
-func downloadSingleStream(
-	ctx context.Context,
-	httpClient *http.Client,
-	url string,
-	expectedSize int64,
-	tmp, dstPath string,
-) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, http.NoBody)
-	if err != nil {
-		return err
-	}
-	resp, err := httpClient.Do(req)
-	if err != nil {
-		return fmt.Errorf("GET: %w", err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 256))
-		return fmt.Errorf("status %d: %s", resp.StatusCode, body)
-	}
-	return writeBodyAtomic(resp.Body, expectedSize, tmp, dstPath)
-}
-
-func writeBodyAtomic(body io.Reader, expectedSize int64, tmp, dstPath string) error {
-	// O_NOFOLLOW: joinWithinRoot resolved the deepest existing ancestor, but
-	// that check and this open are separate syscalls. Refusing to follow a
-	// final-component symlink closes the window an attacker is most likely to
-	// win. A swapped *parent* directory is still theoretically possible; it
-	// requires the ability to create symlinks inside the checkpoint dir, and
-	// nothing in the fetch path creates one -- every entry lands as a regular
-	// file through this call -- so reaching that state already means root on
-	// the node.
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC|syscall.O_NOFOLLOW, 0o644)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		_ = f.Close()
-		_ = os.Remove(tmp)
-	}()
-	n, err := io.Copy(f, body)
-	if err != nil {
-		return fmt.Errorf("io.Copy: %w", err)
-	}
-	if n != expectedSize {
-		return fmt.Errorf("size mismatch: got %d, expected %d", n, expectedSize)
-	}
-	if err := f.Sync(); err != nil {
-		return fmt.Errorf("fsync: %w", err)
-	}
-	if err := f.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, dstPath); err != nil {
-		return fmt.Errorf("rename: %w", err)
-	}
-	return nil
-}
-
-// downloadRangeChunked splits the file into rangeFetchChunks pieces
-// and fetches each in parallel via HTTP Range. Chunks are distributed
-// round-robin across the provided URLs — when multiple peers have the
-// file, one receiver pulls chunks from all of them concurrently.
-//
-// All chunks write to the same temp file via pwrite at disjoint
-// offsets — Go's (*os.File).WriteAt is concurrency-safe per the
-// documented contract.
-func downloadRangeChunked(
-	ctx context.Context,
-	httpClient *http.Client,
-	urls []string,
-	expectedSize int64,
-	tmp, dstPath string,
-) error {
-	// O_NOFOLLOW as above: never write through a final-component symlink.
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC|syscall.O_NOFOLLOW, 0o644)
-	if err != nil {
-		return err
-	}
-	// Pre-allocate so chunk writes don't extend the file repeatedly.
-	if err := f.Truncate(expectedSize); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmp)
-		return fmt.Errorf("truncate: %w", err)
-	}
-	defer func() {
-		_ = f.Close()
-		_ = os.Remove(tmp)
-	}()
-
-	chunkSize := (expectedSize + int64(rangeFetchChunks) - 1) / int64(rangeFetchChunks)
-	var (
-		wg       sync.WaitGroup
-		errOnce  sync.Once
-		firstErr error
-	)
-	for i := 0; i < rangeFetchChunks; i++ {
-		start := int64(i) * chunkSize
-		if start >= expectedSize {
-			break
-		}
-		end := start + chunkSize - 1
-		if end >= expectedSize {
-			end = expectedSize - 1
-		}
-		// Round-robin chunk → URL assignment. With 1 URL, all chunks
-		// go to the same source (Phase 2 behavior). With 2+ URLs,
-		// chunks distribute (Phase 3 behavior).
-		chunkURL := urls[i%len(urls)]
-		wg.Add(1)
-		go func(url string, start, end int64) {
-			defer wg.Done()
-			// Userspace WriteAt path — empirically the fastest stable
-			// option in pure Go (4 MiB read+pwrite loop). Splice path
-			// (fetchOneRangeViaSplice) is kept in tree but unused
-			// pending the Rust receiver work (GH #112).
-			if err := fetchOneRange(ctx, httpClient, url, start, end, f); err != nil {
-				errOnce.Do(func() { firstErr = err })
+// runPeerTasks is a shared queue. A worker takes the next item when it
+// finishes, rather than assigning each peer a fixed fraction of the bytes.
+// On failure join all writers before their caller removes any files.
+func runPeerTasks(ctx context.Context, count int, do func(context.Context, int) error) error {
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	for range min(count, peerFetchConcurrency) {
+		wg.Go(func() {
+			for ctx.Err() == nil {
+				i := int(next.Add(1) - 1)
+				if i >= count {
+					return
+				}
+				if err := do(ctx, i); err != nil {
+					cancel(err)
+					return
+				}
 			}
-		}(chunkURL, start, end)
+		})
 	}
 	wg.Wait()
-	if firstErr != nil {
-		return firstErr
+	return context.Cause(ctx)
+}
+
+// A pool lasts for one verified manifest. A source failure retires it
+// across all files and cancels outstanding requests to that source.
+type rangeSource struct {
+	peerInfo
+	ctx    context.Context
+	cancel context.CancelFunc
+	active int
+	bytes  int64
+}
+
+type rangePool struct {
+	client  *http.Client
+	slots   chan struct{} // one limit across files AND ranges, not 8 x 8
+	mu      sync.Mutex
+	sources []rangeSource
+	next    int
+}
+
+func newRangePool(ctx context.Context, client *http.Client, peers []peerInfo) *rangePool {
+	p := &rangePool{client: client, slots: make(chan struct{}, peerFetchConcurrency)}
+	for _, peer := range peers {
+		sourceCtx, cancel := context.WithCancel(ctx)
+		p.sources = append(p.sources, rangeSource{peerInfo: peer, ctx: sourceCtx, cancel: cancel})
+	}
+	return p
+}
+
+// pick fills idle sources first and rotates ties. A slow source with
+// work still in flight need not finish before a faster one gets more.
+func (p *rangePool) pick() (*rangeSource, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	best, live := -1, 0
+	for i := range p.sources {
+		idx := (p.next + i) % len(p.sources)
+		s := &p.sources[idx]
+		if s.ctx.Err() != nil {
+			continue
+		}
+		live++
+		if best < 0 || s.active < p.sources[best].active {
+			best = idx
+		}
+	}
+	if best < 0 {
+		return nil, false
+	}
+	p.next = (best + 1) % len(p.sources)
+	s := &p.sources[best]
+	s.active++
+	return s, live > 1
+}
+
+// Stats are read after all workers have stopped. Rates are contributions
+// to the end-to-end rate, excluding incomplete or rejected ranges.
+func (p *rangePool) stats(elapsed time.Duration) []map[string]any {
+	var stats []map[string]any
+	for i := range p.sources {
+		s := &p.sources[i]
+		stats = append(stats, map[string]any{"node": s.NodeName, "bytes": s.bytes,
+			"bytes_per_second": int64(float64(s.bytes) / max(elapsed.Seconds(), 1e-9)), "dropped": s.ctx.Err() != nil})
+	}
+	return stats
+}
+
+func (p *rangePool) downloadToFile(ctx context.Context, suffix string, size int64, dst string) error {
+	if size < 0 {
+		return fmt.Errorf("negative file size %d", size)
+	}
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return err
+	}
+	// Exclusive creation also keeps a manifest entry named x.part from
+	// colliding with an in-progress download of x.
+	f, err := os.CreateTemp(filepath.Dir(dst), ".fetch-*")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = f.Close(); _ = os.Remove(f.Name()) }()
+	if err := f.Truncate(size); err != nil {
+		return err
+	}
+
+	// Keep the single-source fast path (one GET). For multiple sources
+	// leave enough items for faster peers to take more work.
+	chunk := max(size, 1)
+	if size >= rangeFetchThreshold && len(p.sources) > 1 {
+		chunk = max(4<<20, min(64<<20, size/int64(peerFetchConcurrency)/2))
+	}
+	count := 1 + int((max(size, 1)-1)/chunk)
+	err = runPeerTasks(ctx, count, func(ctx context.Context, i int) error {
+		start := int64(i) * chunk
+		return p.fetchRange(ctx, f, suffix, start, min(chunk, size-start), size)
+	})
+	if err != nil {
+		return err
+	}
+	if err := f.Chmod(0o644); err != nil {
+		return err
 	}
 	if err := f.Sync(); err != nil {
-		return fmt.Errorf("fsync: %w", err)
+		return err
 	}
 	if err := f.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(tmp, dstPath); err != nil {
-		return fmt.Errorf("rename: %w", err)
-	}
-	return nil
+	return os.Rename(f.Name(), dst)
 }
 
-// fetchOneRange GETs bytes [start, end] (inclusive, HTTP-Range
-// semantics) from url and pwrites them into f at offset `start`.
-func fetchOneRange(
-	ctx context.Context,
-	httpClient *http.Client,
-	url string,
-	start, end int64,
-	f *os.File,
-) error {
+// A failed request retries the same interval from its first byte. A
+// sibling writing a different interval never needs to be restarted.
+func (p *rangePool) fetchRange(ctx context.Context, f *os.File, suffix string, start, n, total int64) error {
+	select {
+	case p.slots <- struct{}{}:
+		defer func() { <-p.slots }()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	var lastErr error
+	for ctx.Err() == nil {
+		s, alternate := p.pick()
+		if s == nil {
+			if lastErr == nil {
+				return errors.New("no live peers")
+			}
+			return lastErr
+		}
+		attempt, cancel := peerAttemptContext(ctx, alternate)
+		stop := context.AfterFunc(s.ctx, cancel)
+		err := fetchOneRange(attempt, p.client, s.AgentURL+suffix, start, n, total, f)
+		stop()
+		cancel()
+		p.mu.Lock()
+		s.active--
+		if err == nil {
+			s.bytes += n
+		} else {
+			s.cancel()
+		}
+		p.mu.Unlock()
+		if err == nil {
+			return nil
+		}
+		var local *os.PathError
+		if errors.As(err, &local) {
+			return err
+		}
+		lastErr = fmt.Errorf("peer %s: %w", s.NodeName, err)
+	}
+	return ctx.Err()
+}
+
+// Reuse the I/O buffers across the thousands of ranges in a large checkpoint.
+var rangeBuffers = sync.Pool{New: func() any { return new([4 << 20]byte) }}
+
+// fetchOneRange writes exactly [start,start+n). A 200 response is valid
+// only when we requested the whole file. Check offsets and total length,
+// then limit the body BEFORE writing to avoid overwriting a sibling range.
+func fetchOneRange(ctx context.Context, client *http.Client, url string, start, n, total int64, f *os.File) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, http.NoBody)
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
-	resp, err := httpClient.Do(req)
+	end := start + n - 1
+	if total >= rangeFetchThreshold {
+		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
+	}
+	resp, err := client.Do(req)
 	if err != nil {
-		return fmt.Errorf("range GET %d-%d: %w", start, end, err)
+		return err
 	}
 	defer func() { _ = resp.Body.Close() }()
-	// 206 Partial Content is the expected reply. Some servers (and
-	// some Range requests for the entire file) may return 200 OK +
-	// the whole body; tolerate both.
-	if resp.StatusCode != http.StatusPartialContent && resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 256))
-		return fmt.Errorf("range GET %d-%d status %d: %s", start, end, resp.StatusCode, body)
+	switch {
+	case resp.StatusCode == http.StatusOK && n == total:
+	case resp.StatusCode == http.StatusPartialContent && total >= rangeFetchThreshold:
+		if resp.Header.Get("Content-Range") != fmt.Sprintf("bytes %d-%d/%d", start, end, total) {
+			return fmt.Errorf("wrong Content-Range for bytes %d-%d of %d", start, end, total)
+		}
+	default:
+		return fmt.Errorf("unexpected status %d for bytes %d-%d of %d", resp.StatusCode, start, end, total)
 	}
-	if cl := resp.Header.Get("Content-Length"); cl != "" {
-		clInt, _ := strconv.ParseInt(cl, 10, 64)
-		expected := end - start + 1
-		if clInt > 0 && clInt != expected {
-			return fmt.Errorf("range %d-%d: content-length %d != %d", start, end, clInt, expected)
-		}
+	if resp.ContentLength >= 0 && resp.ContentLength != n {
+		return fmt.Errorf("body length %d, want %d", resp.ContentLength, n)
 	}
-	// Stream the body in fixed-size buffers via WriteAt at increasing
-	// offsets. WriteAt is safe for concurrent writers as long as their
-	// ranges don't overlap — and ranges are by construction disjoint.
-	//
-	// Buffer size matters: pprof on receiver showed 57% of CPU time in
-	// pwrite syscalls. Each pwrite is one syscall + kernel work; bigger
-	// buffer = fewer syscalls. 256 KiB → 4 MiB drops syscall count 16×
-	// for a 30 GiB file (from ~120K pwrites to ~7.5K). Trade-off: per-
-	// chunk memory cost = workers × 4 MiB, which is tiny on an A3 node.
-	buf := make([]byte, 4*1024*1024)
-	offset := start
-	for {
-		n, rerr := resp.Body.Read(buf)
-		if n > 0 {
-			if _, werr := f.WriteAt(buf[:n], offset); werr != nil {
-				return fmt.Errorf("WriteAt offset=%d: %w", offset, werr)
-			}
-			offset += int64(n)
-		}
-		if rerr == io.EOF {
-			break
-		}
-		if rerr != nil {
-			return fmt.Errorf("range %d-%d read: %w", start, end, rerr)
-		}
+	// A 4 MiB buffer keeps large writes efficient on the single-source
+	// path. Avoid allocating it for each of a checkpoint's small files.
+	var buf []byte
+	if total >= rangeFetchThreshold {
+		block := rangeBuffers.Get().(*[4 << 20]byte)
+		defer rangeBuffers.Put(block)
+		buf = block[:]
 	}
-	if offset != end+1 {
-		return fmt.Errorf("range %d-%d short read: wrote up to offset %d", start, end, offset)
+	got, err := io.CopyBuffer(io.NewOffsetWriter(f, start), io.LimitReader(resp.Body, n), buf)
+	if err != nil {
+		return err
+	}
+	if got != n {
+		return io.ErrUnexpectedEOF
+	}
+	var extra [1]byte
+	if _, err := io.ReadFull(resp.Body, extra[:]); err != io.EOF {
+		if err == nil {
+			return fmt.Errorf("body exceeds %d bytes", n)
+		}
+		return err
 	}
 	return nil
 }
