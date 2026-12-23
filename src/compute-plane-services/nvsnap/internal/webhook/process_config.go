@@ -352,7 +352,7 @@ func joinProcessConfig(byContainer map[string][]string) string {
 // splitProcessConfig returns a configuration's version and its items by
 // container.
 func splitProcessConfig(pc string) (version string, byContainer map[string][]string) {
-	f := strings.Fields(pc)
+	f := nscapture.ProcessStampFields(pc)
 	if len(f) == 0 {
 		return "", nil
 	}

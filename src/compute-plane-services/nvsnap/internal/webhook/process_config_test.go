@@ -337,7 +337,7 @@ func TestProcessConfig_NamespaceWordInTheCommand(t *testing.T) {
 }
 
 func TestLegacyProcessConfigVerification(t *testing.T) {
-	for _, mode := range []string{"threshold", "literal-envSources"} {
+	for _, mode := range []string{"threshold", "literal-envSources", "spaces"} {
 		t.Run(mode, func(t *testing.T) {
 			p := configuredWorker("sr-a", "x")
 			c := &p.Spec.Containers[1]
@@ -349,6 +349,8 @@ func TestLegacyProcessConfigVerification(t *testing.T) {
 						break
 					}
 				}
+			} else if mode == "spaces" {
+				c.Env = append(c.Env, corev1.EnvVar{Name: "A X", Value: "one"}, corev1.EnvVar{Name: "B X", Value: "two"})
 			} else {
 				c.Env = append(c.Env, corev1.EnvVar{Name: "envSources", Value: "literal"})
 			}
@@ -366,10 +368,17 @@ func TestLegacyProcessConfigVerification(t *testing.T) {
 			if drift() != "" {
 				t.Fatal("unchanged legacy stamp refused")
 			}
-			c.Image = "changed"
+			if mode == "spaces" {
+				c.Env[len(c.Env)-2].Value, c.Env[len(c.Env)-1].Value = "two", "one"
+			} else {
+				c.Image = "changed"
+			}
 			p.Annotations[ProcessConfigAnnotation] = m.resolvedProcessConfig(t.Context(), p)
 			if drift() == "" {
-				t.Fatal("an image change must still invalidate the capture")
+				t.Fatal("a changed field must still invalidate the capture")
+			}
+			if len(ProcessConfigChanges(old, p.Annotations[ProcessConfigAnnotation])) == 0 {
+				t.Fatal("admission also missed the change")
 			}
 		})
 	}

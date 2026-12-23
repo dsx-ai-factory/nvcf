@@ -536,6 +536,27 @@ func (r Record) For(ns string) (Record, bool, string) {
 // process-config stamp. Older captures recorded only the reference.
 const EnvSourceField = "/envSources="
 
+// ProcessStampFields returns the version followed by complete name=digest
+// items. An environment name can contain spaces, but never '='. Only
+// the space after a digest separates items.
+func ProcessStampFields(pc string) []string {
+	if pc == "" {
+		return nil
+	}
+	version, rest, _ := strings.Cut(pc, " ")
+	fields := []string{version}
+	for rest != "" {
+		key, suffix, ok := strings.Cut(rest, "=")
+		if !ok {
+			return append(fields, rest)
+		}
+		digest, next, _ := strings.Cut(suffix, " ")
+		fields = append(fields, rest[:len(key)+1+len(digest)])
+		rest = next
+	}
+	return fields
+}
+
 // Only the first slash separates the container and field. An ordinary
 // variable named envSources produces "engine/env/envSources=...".
 func envSourceItem(field string) (name, value string, ok bool) {
@@ -546,7 +567,10 @@ func envSourceItem(field string) (name, value string, ok bool) {
 
 // HasEnvSources distinguishes current process stamps from legacy records.
 func HasEnvSources(pc string) bool {
-	for field := range strings.FieldsSeq(pc) {
+	if !strings.Contains(pc, EnvSourceField) {
+		return false
+	}
+	for _, field := range ProcessStampFields(pc) {
 		if _, _, ok := envSourceItem(field); ok {
 			return true
 		}
@@ -565,7 +589,7 @@ func EnvSourceDrift(recorded, current, container string) bool {
 	// them. Index once to keep the comparison linear in the stamp size.
 	digests := func(pc string) map[string]string {
 		out := make(map[string]string)
-		for _, field := range strings.Fields(pc) {
+		for _, field := range ProcessStampFields(pc) {
 			name, v, ok := envSourceItem(field)
 			if !ok || container != "" && name != container {
 				continue
@@ -611,7 +635,7 @@ func identityChanged(key, recorded, current string) bool {
 	// the size limit, compare the same per-container base digests on both.
 	compact := strings.Contains(recorded, "/*=") || strings.Contains(current, "/*=")
 	base := func(pc string) string {
-		fields := strings.Fields(pc)
+		fields := ProcessStampFields(pc)
 		if len(fields) == 0 {
 			return ""
 		}
@@ -631,7 +655,9 @@ func identityChanged(key, recorded, current string) bool {
 		for name, fields := range items {
 			out = append(out, CompactProcessBase(name, fields))
 		}
-		sort.Strings(out[1:])
+		if compact {
+			sort.Strings(out[1:])
+		}
 		return strings.Join(out, " ")
 	}
 	return base(recorded) != base(current)
