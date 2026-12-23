@@ -300,7 +300,7 @@ func (a *Agent) retireOfflineCopy(ctx context.Context, hash string, capturedAt t
 		return statErr
 	}
 	current, err := a.readPeerCapture(ctx, hash)
-	if err != nil && !apierrors.IsNotFound(err) {
+	if err != nil && !apierrors.IsNotFound(err) && !errors.Is(err, errReplicaReservation) {
 		return err
 	}
 	if err == nil && current.manifest.CapturedAt.Equal(capturedAt) {
@@ -329,6 +329,9 @@ var (
 // The caller holds captureFetchMu exclusively. Keep overlay preparation
 // excluded until the old directory has been retired or exchanged.
 func (a *Agent) withUnusedCapture(ctx context.Context, hash string, apply func() error) error {
+	if _, busy := a.pollPromotions.Load(hash); busy {
+		return errCaptureBusy
+	}
 	pods, err := a.kubeClient.CoreV1().Pods("").List(ctx, metav1.ListOptions{FieldSelector: fields.OneTermEqualSelector("spec.nodeName", a.config.NodeName).String()})
 	if err != nil {
 		return errCaptureUsers

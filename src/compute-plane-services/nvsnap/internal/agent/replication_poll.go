@@ -139,7 +139,8 @@ func extractCaptureHashes(objs []objectstore.ObjectInfo) []string {
 
 // replicateOne fetches a capture's manifest, applies the GPU/driver compat
 // gate, and (if compatible) pulls it through the normal replication path.
-// Skip the transfer when the L2 rox PVC is ready or, with L2 disabled,
+// Skip the transfer when another generation is registered, the L2 rox
+// PVC is ready or, with L2 disabled,
 // this node already has the published capture. Log failures and continue
 // to the next hash.
 func (a *Agent) replicateOne(ctx context.Context, hash string) {

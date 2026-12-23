@@ -49,12 +49,17 @@ type peerCaptureGeneration struct {
 	previous *checkpointstore.Manifest // local copy observed before downloading a replacement
 }
 
+var errReplicaReservation = errors.New("replica import has no published generation yet")
+
 func (a *Agent) readPeerCapture(ctx context.Context, hash string) (peerCaptureGeneration, error) {
 	var g peerCaptureGeneration
 	ns := a.criuFailedNamespace()
 	cm, err := a.kubeClient.CoreV1().ConfigMaps(ns).Get(ctx, checkpointstore.CMNameFor(hash), metav1.GetOptions{})
 	if err != nil {
 		return g, fmt.Errorf("read capture registration: %w", err)
+	}
+	if checkpointstore.IsReplicaReservation(cm, hash) {
+		return peerCaptureGeneration{cm: cm}, errReplicaReservation
 	}
 	if cm.UID == "" || cm.ResourceVersion == "" || cm.DeletionTimestamp != nil || cm.Annotations[checkpointstore.CMRetiring] != "" ||
 		cm.Annotations[checkpointstore.CMAnnotationHash] != hash || json.Unmarshal([]byte(cm.Data[checkpointstore.CMDataKey]), &g.manifest) != nil ||

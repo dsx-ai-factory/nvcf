@@ -472,6 +472,358 @@ func TestChainPutAfterNamespaceRecreation(t *testing.T) {
 	}
 }
 
+func pendingReplica(t *testing.T) (b *ConfigMapBackend, local *Local, k *fake.Clientset, old, next Manifest) {
+	t.Helper()
+	local, err := NewLocal(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	k = fake.NewSimpleClientset()
+	k.PrependReactor("create", "configmaps", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		cm := action.(k8stesting.CreateAction).GetObject().(*corev1.ConfigMap)
+		cm.UID, cm.ResourceVersion = "reg", "1"
+		return false, nil, nil
+	})
+	b = NewConfigMapBackend(local, k, "system", nil)
+	meta := map[string]string{"replica_origin_" + SourceNamespaceUIDMetaKey: "remote"}
+	FilesystemScope{Namespace: "dest", UID: "uid", Tenant: "org", Function: "fn"}.Stamp(meta)
+	const hash = "1111111111111111111111111111111111111111111111111111111111111111"
+	src := t.TempDir()
+	mustWrite(t, filepath.Join(src, "data"), "old")
+	old, err = local.putLocked(t.Context(), hash, []CaptureSource{{SrcPath: src}},
+		Manifest{CaptureMethod: "rootfs", CapturedOnNodes: []string{"n1"}, SourcePodMeta: meta}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next = old
+	next.SourcePodMeta = maps.Clone(meta)
+	next.CapturedAt = old.CapturedAt.Add(time.Second)
+	return b, local, k, old, next
+}
+
+func TestNewReplicaAfterInterruptedPublication(t *testing.T) {
+	for _, mode := range []string{"first import", "registered", "interrupted retirement", "removed volume"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := t.Context()
+			b, local, k, old, next := pendingReplica(t)
+			src := t.TempDir()
+			mustWrite(t, filepath.Join(src, "data"), "new")
+			sources := []CaptureSource{{SrcPath: src}}
+			var registration *corev1.ConfigMap
+			if mode == "registered" {
+				active := next
+				active.CapturedOnNodes = []string{"n2"}
+				if err := b.RecordManifest(ctx, next.Hash, active); err != nil {
+					t.Fatal(err)
+				}
+				var err error
+				registration, err = k.CoreV1().ConfigMaps("system").Get(ctx, CMNameFor(next.Hash), metav1.GetOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			dir := filepath.Join(local.Root(), next.Hash)
+			if mode == "removed volume" {
+				// RemoveAll deleted the rootfs volume before the agent
+				// stopped. Other files and the directory are still there.
+				old.Volumes = []VolumeMeta{{Type: "rootfs", Name: "rootfs"}}
+				if err := writeManifest(filepath.Join(dir, "manifest.json"), old); err != nil {
+					t.Fatal(err)
+				}
+				if _, _, err := readReplicaCopy(dir); err == nil {
+					t.Fatal("published a partial tree")
+				}
+			}
+			if mode == "interrupted retirement" {
+				if err := os.RemoveAll(filepath.Join(dir, "tree")); err != nil {
+					t.Fatal(err)
+				}
+				if _, _, err := readReplicaCopy(dir); err == nil {
+					t.Fatal("an incomplete tree was accepted for publication")
+				}
+			}
+			if err := b.RetireStalePendingReplica(ctx, next, registration); err != nil {
+				t.Fatal(err)
+			}
+			if registration != nil {
+				if err := b.PutRegisteredReplica(ctx, registration, sources, next, next); err != nil {
+					t.Fatal(err)
+				}
+			} else if _, err := b.Put(ctx, next.Hash, sources, next); err != nil {
+				t.Fatal(err)
+			}
+			if data, err := os.ReadFile(filepath.Join(dir, "tree", "data")); err != nil || string(data) != "new" {
+				t.Fatalf("local bytes = %q, %v", data, err)
+			}
+			if _, err := os.Lstat(filepath.Join(dir, PendingPublicationFile)); !os.IsNotExist(err) {
+				t.Fatalf("pending marker remains: %v", err)
+			}
+			if active, err := b.Stat(ctx, next.Hash); err != nil || !SameFilesystemCapture(active, next) || !allNodesPresent(active, next) {
+				t.Fatalf("missing new registration: %+v, %v", active, err)
+			}
+		})
+	}
+}
+
+// An update-only poll may not reserve a missing registration or use
+// another registration of the same generation to justify deletion.
+func TestPendingReplicaRegistrationChanged(t *testing.T) {
+	for _, mode := range []string{"deleted", "recreated", "updated"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := t.Context()
+			b, local, k, _, next := pendingReplica(t)
+			delete(next.SourcePodMeta, "replica_origin_"+SourceNamespaceUIDMetaKey)
+			if err := b.RecordManifest(ctx, next.Hash, next); err != nil {
+				t.Fatal(err)
+			}
+			cms := k.CoreV1().ConfigMaps("system")
+			seen, err := cms.Get(ctx, CMNameFor(next.Hash), metav1.GetOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch mode {
+			case "deleted":
+				if err := cms.Delete(ctx, seen.Name, metav1.DeleteOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			case "recreated":
+				seen.UID = "previous"
+			case "updated":
+				seen.ResourceVersion = "previous"
+			}
+			if err := b.RetireStalePendingReplica(ctx, next, seen); err == nil {
+				t.Error("stale registration used to retire a local copy")
+			}
+			if mode == "deleted" {
+				if _, err := cms.Get(ctx, seen.Name, metav1.GetOptions{}); err == nil {
+					t.Error("update-only poll recreated the registration")
+				}
+			}
+			if got := mustRead(t, filepath.Join(local.Root(), next.Hash, "tree", "data")); got != "old" {
+				t.Fatalf("old tree changed: %q", got)
+			}
+		})
+	}
+}
+
+// A slow Create for the pending tree can still arrive after a missing
+// registry read. Its name must be fenced even if the poller then crashes.
+func TestPendingReplicaReservation(t *testing.T) {
+	for _, mode := range []string{"retry", "lost reply", "newer commit"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := t.Context()
+			b, local, k, old, next := pendingReplica(t)
+			hash := old.Hash
+			name := CMNameFor(hash)
+			cms := k.CoreV1().ConfigMaps("system")
+			if mode == "lost reply" {
+				lost := true
+				k.PrependReactor("create", "configmaps", func(action k8stesting.Action) (bool, runtime.Object, error) {
+					if !lost {
+						return false, nil, nil
+					}
+					lost = false
+					cm := action.(k8stesting.CreateAction).GetObject().(*corev1.ConfigMap)
+					cm.UID, cm.ResourceVersion = "reg", "1"
+					if err := k.Tracker().Create(action.GetResource(), cm, cm.Namespace); err != nil {
+						t.Fatal(err)
+					}
+					return true, nil, errors.New("lost reply")
+				})
+				if err := b.RetireStalePendingReplica(ctx, next, nil); err == nil {
+					t.Fatal("unknown reservation outcome accepted")
+				}
+				if got := mustRead(t, filepath.Join(local.Root(), hash, "tree", "data")); got != "old" {
+					t.Fatalf("discarded uncertain copy: %q", got)
+				}
+			}
+			if err := b.RetireStalePendingReplica(ctx, next, nil); err != nil {
+				t.Fatal(err)
+			}
+			cm, err := cms.Get(ctx, name, metav1.GetOptions{})
+			if err != nil {
+				t.Fatalf("missing reservation: %v", err)
+			}
+			if !IsReplicaReservation(cm, hash) || len(cm.Data) != 0 || len(cm.Labels) != 0 || cm.Annotations[CMPeerNodes] != "" {
+				t.Fatal("reservation exposed a capture")
+			}
+			if _, err := b.Stat(ctx, hash); !errors.Is(err, ErrNotFound) {
+				t.Fatalf("reservation must be invisible: %v", err)
+			}
+			for _, key := range []string{"old", "equal timestamp", "different identity"} {
+				rejected := next
+				rejected.SourcePodMeta = maps.Clone(next.SourcePodMeta)
+				switch key {
+				case "old":
+					rejected = old
+				case "equal timestamp":
+					rejected.SourcePodMeta["image"] = "different"
+				case "different identity":
+					rejected.CapturedAt = next.CapturedAt.Add(time.Hour)
+					rejected.SourcePodMeta[SourceNamespaceUIDMetaKey] = "recreated"
+				}
+				if err := b.RecordManifest(ctx, hash, rejected); err == nil {
+					t.Errorf("%s writer took over reservation", key)
+				}
+			}
+			if mode == "newer commit" {
+				next.CapturedAt = next.CapturedAt.Add(time.Hour)
+			}
+			adopted := false
+			k.PrependReactor("update", "configmaps", func(action k8stesting.Action) (bool, runtime.Object, error) {
+				update := action.(k8stesting.UpdateAction).GetObject().(*corev1.ConfigMap)
+				adopted = true
+				if update.UID != cm.UID || update.ResourceVersion != cm.ResourceVersion || update.Annotations[cmReplicaReservation] != "" {
+					t.Error("adoption lost the reservation precondition")
+				}
+				return false, nil, nil
+			})
+			src := t.TempDir()
+			mustWrite(t, filepath.Join(src, "data"), "new")
+			if _, err := b.Put(ctx, hash, []CaptureSource{{SrcPath: src}}, next); err != nil {
+				t.Fatal(err)
+			}
+			if active, err := b.Stat(ctx, hash); err != nil || !adopted || !SameFilesystemCapture(active, next) {
+				t.Fatalf("reservation blocked retry: %+v, %v", active, err)
+			}
+		})
+	}
+}
+
+// A second interrupted import has its own pending bytes. The first
+// reservation cannot protect them against a late update for that import.
+func TestAdvanceReplicaReservationBeforeRetirement(t *testing.T) {
+	ctx := t.Context()
+	b, local, k, _, next := pendingReplica(t)
+	if err := b.RetireStalePendingReplica(ctx, next, nil); err != nil {
+		t.Fatal(err)
+	}
+	src := t.TempDir()
+	mustWrite(t, filepath.Join(src, "data"), "new")
+	if _, err := local.putLocked(ctx, next.Hash, []CaptureSource{{SrcPath: src}}, next, true); err != nil {
+		t.Fatal(err)
+	}
+	later := next
+	later.CapturedAt = next.CapturedAt.Add(time.Second)
+	busy := errors.New("registry changed")
+	reject := true
+	k.PrependReactor("update", "configmaps", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		cm := action.(k8stesting.UpdateAction).GetObject().(*corev1.ConfigMap)
+		if cm.UID != "reg" || cm.ResourceVersion != "1" {
+			t.Fatal("reservation advanced without preconditions")
+		}
+		if reject {
+			return true, nil, busy
+		}
+		return false, nil, nil
+	})
+	if err := b.RetireStalePendingReplica(ctx, later, nil); !errors.Is(err, busy) {
+		t.Fatalf("expected update failure, got %v", err)
+	}
+	if got := mustRead(t, filepath.Join(local.Root(), next.Hash, "tree", "data")); got != "new" {
+		t.Fatalf("data changed after failed update: %q", got)
+	}
+	reject = false
+	if err := b.RetireStalePendingReplica(ctx, later, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.RecordManifest(ctx, next.Hash, next); err == nil {
+		t.Fatal("previous reservation allowed a deleted generation to publish")
+	}
+}
+
+func TestRetireStalePendingReplicaGuards(t *testing.T) {
+	for _, mode := range []string{"active", "retiring", "malformed registration", "registry unavailable",
+		"deferred old", "deferred new", "unmarked", "invalid marker", "trailing JSON", "manifest symlink", "tree symlink", "busy",
+		"older", "no timestamp", "different method", "another node",
+		SourceNamespaceMetaKey, SourceNamespaceUIDMetaKey, SourceFunctionMetaKey, SourceTenantMetaKey} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := t.Context()
+			b, local, k, old, next := pendingReplica(t)
+			dir := filepath.Join(local.Root(), old.Hash)
+			marker := filepath.Join(dir, PendingPublicationFile)
+			cms := k.CoreV1().ConfigMaps("system")
+			switch mode {
+			case "active", "retiring", "malformed registration":
+				m := next
+				if mode == "active" {
+					m = old
+				}
+				if err := b.RecordManifest(ctx, old.Hash, m); err != nil {
+					t.Fatal(err)
+				}
+				cm, err := cms.Get(ctx, CMNameFor(old.Hash), metav1.GetOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				cm.UID, cm.ResourceVersion = "reg", "1"
+				switch mode {
+				case "retiring":
+					cm.Annotations[CMRetiring] = "true"
+				case "malformed registration":
+					delete(cm.Data, CMDataKey)
+				}
+				if _, err := cms.Update(ctx, cm, metav1.UpdateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			case "registry unavailable":
+				k.PrependReactor("get", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
+					return true, nil, errors.New("offline")
+				})
+			case "deferred old", "deferred new":
+				stamp := old.CapturedAt
+				if mode == "deferred new" {
+					stamp = next.CapturedAt
+				}
+				if _, err := cms.Create(ctx, DeferredRetirement("system", "n1", old.Hash, stamp), metav1.CreateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			case "busy":
+				mu := local.publicationLock(old.Hash)
+				mu.Lock()
+				defer mu.Unlock()
+			case "unmarked":
+				if err := os.Remove(marker); err != nil {
+					t.Fatal(err)
+				}
+			case "invalid marker":
+				mustWrite(t, marker, "unknown")
+			case "trailing JSON":
+				path := filepath.Join(dir, "manifest.json")
+				mustWrite(t, path, mustRead(t, path)+"{}")
+			case "manifest symlink", "tree symlink":
+				path := filepath.Join(dir, "manifest.json")
+				if mode == "tree symlink" {
+					path = filepath.Join(dir, "tree")
+				}
+				target := filepath.Join(t.TempDir(), "target")
+				if err := os.Rename(path, target); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(target, path); err != nil {
+					t.Fatal(err)
+				}
+			case "older":
+				next.CapturedAt = old.CapturedAt.Add(-time.Second)
+			case "no timestamp":
+				next.CapturedAt = time.Time{}
+			case "different method":
+				next.CaptureMethod = "cachedir"
+			case "another node":
+				next.CapturedOnNodes = []string{"n2"}
+			default:
+				next.SourcePodMeta[mode] = "changed"
+			}
+			if err := b.RetireStalePendingReplica(ctx, next, nil); err == nil {
+				t.Fatal("expected a refusal")
+			}
+			if data, err := os.ReadFile(filepath.Join(dir, "tree", "data")); err != nil || string(data) != "old" {
+				t.Fatalf("changed pending data: %q, %v", data, err)
+			}
+		})
+	}
+}
+
 func TestImportWaitsForDeferredRetirement(t *testing.T) {
 	ctx := t.Context()
 	hash := "1111111111111111111111111111111111111111111111111111111111111111"

@@ -33,6 +33,29 @@ The importer keeps the source
 identity for audit and re-export, binds the local copy to the live namespace
 UID, and registers the importing node for cleanup.
 
+**Automatic pulls.** With a provider and home bucket configured, the Helm
+chart defaults to polling every 30 seconds. Set
+`agent.replication.objectStore.pollInterval` to zero to disable polling.
+The legacy `agent.replication.pollInterval` takes precedence, including zero.
+See `deploy/helm/nvsnap/templates/agent-daemonset.yaml` and
+`internal/agent/replication_poll.go` (`replicationPollTick`).
+
+The elected agent reads the bucket manifest each tick. A different
+registered generation blocks the file transfer until retirement. Without
+L2, a registered holder with a matching local tree skips the transfer.
+With L2, the poller retries a missing reader volume. A failed promotion
+keeps the L1 registration. See `pollRegistration` and
+`publishPolledReplica` in `internal/agent/replication_pull.go`.
+
+If an interrupted import left a pending copy, a newer import in the same
+scope can retire it after checking for users. When the registration is
+missing, the agent first reserves its ConfigMap name against delayed
+writes. This record has no manifest and cannot serve restores. Another
+poll can finish the import. After two hours a fresh authorized import
+can take over an abandoned reservation by updating its exact version.
+See `RetireStalePendingReplica` and `ReplicaReservationAllows` in
+`internal/checkpointstore/cmregistry.go`.
+
 The rest of this note is the proposal as written.
 **Supersedes:** the custom `nvsnap-blobstore` CAS service (L4) as the durability/reach tier.
 **Related:** #18 (S3/GCS store), #46 (cross-cluster mobility), #163 (multi-zone L2), #171 (L2 too GCP-specific).

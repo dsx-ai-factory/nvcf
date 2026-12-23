@@ -130,6 +130,7 @@ where the files column says.
 | `nvsnap.io/rails-sources` | `railsAnnoSources` (internal/agent/rails_serve.go) | Lists, on a fetch pod, the nodes it reads from (railsLabelValue of each, comma-separated). |
 | `nvsnap.io/rails-wanted-until` | `railsAnnoWantedUntil` (internal/agent/rails_serve.go) | Keeps a serve pod until a fetcher that is waiting for it has created its fetch pod. |
 | `nvsnap.io/reclaim-pending` | `labelReclaimPending` (internal/checkpointstore/promoter_shared.go) | On a primary PV is the short hash of a delete that found it through a view and is waiting for the views to go: a later Delete finds the primary through it when no view is left. |
+| `nvsnap.io/replica-reservation` | `cmReplicaReservation` (internal/checkpointstore/cmregistry.go) | Reserves a capture name during recovery of an interrupted replica import. |
 | `nvsnap.io/restore-failure-threshold` | inline: internal/manifests/restore.go |  |
 | `nvsnap.io/restore-from` | `RestoreFromAnnotation` (internal/podtimings/podtimings.go)<br>`RestoreFromAnnotation` (internal/webhook/mutate.go) | Is the annotation key NVCA's Hook A stamps to tell NvSnap's restore webhook which checkpoint to inject. |
 | `nvsnap.io/restored` | inline: internal/webhook/criu_restore.go |  |

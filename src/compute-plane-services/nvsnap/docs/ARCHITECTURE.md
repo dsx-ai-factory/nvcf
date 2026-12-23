@@ -65,7 +65,7 @@ built. Anything not listed here is not claimed.
 | Cache-set refresh | Measured once | [results/HELM-CHART-CACHE-2026-09.md](results/HELM-CHART-CACHE-2026-09.md) (GB300, 2026-10-01; off by default) |
 | L2 volume pair and promotion | Exercised | `internal/checkpointstore/*_test.go` (`TestPerCapturePVCBackend_*`) |
 | L3 peer fetch | Exercised | `internal/agent/cascade_fetch_test.go` (`TestEnsureLocal_*`) |
-| L4 cross-cluster replication | Exercised | `internal/agent/replication_test.go` (`TestReplicateFromObjectStore_RoundTrip`) |
+| L4 cross-cluster replication | Exercised | [Automatic pulls and recovery](design/cross-cluster-replication.md). `internal/agent/replication_test.go` (`TestReplicateFromObjectStore_RoundTrip`, `TestReplicationPollLocalCopy`) |
 | Tenant scope on restore | Exercised | `TestCRIURestore_SameScopeInAnotherNamespace`, `TestRecordCRIUCapture_RecordsTheTenantScope`, `TestCRIUGroupKey_ScopedByTenant` |
 | Agent API authentication | Exercised | `internal/agent/auth_test.go` (`TestTokenGuard*`) |
 | Fetched node-bundle verification | Exercised | `internal/agent/bundle_digest_test.go` (`TestFetchedBundleIsVerified`) |

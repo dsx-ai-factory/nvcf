@@ -209,6 +209,199 @@ func (c *ConfigMapBackend) Put(ctx context.Context, hash string, sources []Captu
 	return stored, err
 }
 
+// RegisterExistingReplica repairs a lost registration after the poller
+// downloaded the same generation. A cache hit alone is not authority to
+// republish. The caller supplies the destination-authorized manifest.
+func (c *ConfigMapBackend) RegisterExistingReplica(ctx context.Context, m Manifest) error {
+	local, ok := c.inner.(*Local)
+	if !ok || !IsHash(m.Hash) || m.CapturedAt.IsZero() || len(m.CapturedOnNodes) != 1 || m.CapturedOnNodes[0] == "" {
+		return errors.New("missing local replica identity")
+	}
+	mu := local.publicationLock(m.Hash)
+	if !mu.TryLock() {
+		return errors.New("capture in progress")
+	}
+	defer mu.Unlock()
+	stored, pending, err := readReplicaCopy(filepath.Join(local.root, m.Hash))
+	if err != nil {
+		return err
+	}
+	if pending || !SameFilesystemCapture(stored, m) {
+		return errors.New("existing local replica differs from downloaded generation")
+	}
+	checkCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	return c.resumePublication(checkCtx, m.Hash, m)
+}
+
+// RetireStalePendingReplica clears a failed local publication before a
+// newer replica is installed. The caller excludes consumers and peer
+// transfers. A pending marker alone does not prove publication failed:
+// the registration may have succeeded despite a lost reply. A poll with
+// a registration (seen) may only update that version, never reserve it.
+func (c *ConfigMapBackend) RetireStalePendingReplica(ctx context.Context, incoming Manifest, seen *corev1.ConfigMap) error {
+	local, ok := c.inner.(*Local)
+	hash := incoming.Hash
+	if !ok || !IsHash(hash) || incoming.CapturedAt.IsZero() || len(incoming.CapturedOnNodes) != 1 || incoming.CapturedOnNodes[0] == "" {
+		return errors.New("missing local replica identity")
+	}
+	mu := local.publicationLock(hash)
+	if !mu.TryLock() {
+		return errors.New("capture in progress")
+	}
+	defer mu.Unlock()
+	dir := filepath.Join(local.root, hash)
+	if _, err := os.Lstat(dir); os.IsNotExist(err) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	old, pending, err := inspectReplicaCopy(dir, true)
+	if err != nil {
+		return err
+	}
+	if !pending || !slices.Equal(old.CapturedOnNodes, incoming.CapturedOnNodes) {
+		return errors.New("not a pending replica on this node")
+	}
+	if old.CapturedAt.Equal(incoming.CapturedAt) {
+		return nil // The publication path checks this exact retry.
+	}
+	// Reading a sibling namespace's capture does not authorize deleting it.
+	if old.SourcePodMeta[SourceNamespaceMetaKey] != incoming.SourcePodMeta[SourceNamespaceMetaKey] ||
+		!CanRefreshFilesystemCapture(old, incoming) {
+		return errors.New("cannot replace pending capture of another scope or generation")
+	}
+	if err := c.fencePendingReplica(ctx, incoming, seen); err != nil {
+		return err
+	}
+	// A removed registration can leave a retirement for the old tree.
+	// Never bypass that cleanup or discard the tree for a retiring import.
+	if err := c.checkDeferredRetirement(ctx, hash, old); err != nil {
+		return err
+	}
+	if err := c.checkDeferredRetirement(ctx, hash, incoming); err != nil {
+		return err
+	}
+	return local.retireLocked(ctx, hash, old.CapturedAt)
+}
+
+// Reserves a capture name during recovery of an interrupted replica import.
+// A timed-out Create can still commit after a missing read. Reserve the
+// name before removing the bytes it would advertise. The reservation
+// carries no manifest, scheduling labels or holders.
+const cmReplicaReservation = "nvsnap.io/replica-reservation"
+
+type replicaReservation struct {
+	CapturedAt time.Time `json:"captured_at"`
+	Scope      string    `json:"scope"`
+	Generation string    `json:"generation"`
+}
+
+func reservationFor(m Manifest) (replicaReservation, error) {
+	meta := m.SourcePodMeta
+	scope, _ := json.Marshal([]string{m.Hash, m.CaptureMethod, meta[SourceNamespaceMetaKey],
+		meta[SourceNamespaceUIDMetaKey], meta[SourceTenantMetaKey], meta[SourceFunctionMetaKey]})
+	m.CapturedOnNodes = nil // Any holder of the exact generation can finish.
+	data, err := json.Marshal(m)
+	if err != nil {
+		return replicaReservation{}, err
+	}
+	return replicaReservation{m.CapturedAt, fmt.Sprintf("%x", sha256.Sum256(scope)), fmt.Sprintf("%x", sha256.Sum256(data))}, nil
+}
+
+func (r replicaReservation) allows(cm *corev1.ConfigMap, next replicaReservation) bool {
+	// Bound an abandoned import's priority beyond the 100-minute
+	// promotion lease. The name stays occupied against delayed Creates.
+	// A fresh authorized publication still has to win the versioned
+	// update. Expiry never authorizes replacing a local tree.
+	if !cm.CreationTimestamp.IsZero() && time.Since(cm.CreationTimestamp.Time) >= 2*time.Hour {
+		return true
+	}
+	return r.Scope == next.Scope && (next.CapturedAt.After(r.CapturedAt) ||
+		(next.CapturedAt.Equal(r.CapturedAt) && next.Generation == r.Generation))
+}
+
+func readReservation(cm *corev1.ConfigMap, hash string) (replicaReservation, bool) {
+	var r replicaReservation
+	if cm == nil || !IsHash(hash) || cm.Name != CMNameFor(hash) || cm.UID == "" || cm.ResourceVersion == "" ||
+		cm.DeletionTimestamp != nil || cm.Annotations[CMAnnotationHash] != hash || cm.Annotations[CMRetiring] != "" ||
+		cm.Annotations[CMPeerNodes] != "" || cm.Labels[CMLabelKind] != "" || len(cm.Data) != 0 || len(cm.BinaryData) != 0 ||
+		json.Unmarshal([]byte(cm.Annotations[cmReplicaReservation]), &r) != nil {
+		return r, false
+	}
+	return r, !r.CapturedAt.IsZero() && IsHash(r.Scope) && IsHash(r.Generation)
+}
+
+// IsReplicaReservation reports whether the poller can resume an
+// interrupted replica import instead of treating it as a registration.
+func IsReplicaReservation(cm *corev1.ConfigMap, hash string) bool {
+	_, ok := readReservation(cm, hash)
+	return ok
+}
+
+// ReplicaReservationAllows avoids downloading a generation that cannot
+// acquire the reservation. Publication repeats this check on the live CM.
+func ReplicaReservationAllows(cm *corev1.ConfigMap, m Manifest) bool {
+	r, ok := readReservation(cm, m.Hash)
+	next, err := reservationFor(m)
+	return ok && err == nil && !m.CapturedAt.IsZero() && r.allows(cm, next)
+}
+
+func (c *ConfigMapBackend) fencePendingReplica(ctx context.Context, incoming Manifest, seen *corev1.ConfigMap) error {
+	hash := incoming.Hash
+	cms := c.client.CoreV1().ConfigMaps(c.namespace)
+	cm, err := cms.Get(ctx, CMNameFor(hash), metav1.GetOptions{})
+	create := apierrors.IsNotFound(err)
+	if err != nil && !create {
+		return err
+	}
+	if seen != nil && (create || cm.UID != seen.UID || cm.ResourceVersion != seen.ResourceVersion || cm.Annotations[cmReplicaReservation] != "") {
+		return errors.New("replica registration changed before local retirement")
+	}
+	if !create && cm.Annotations[cmReplicaReservation] == "" {
+		active, readErr := decodeManifestCM(cm, hash)
+		if readErr != nil {
+			return readErr
+		}
+		if cm.UID == "" || cm.ResourceVersion == "" || !SameFilesystemCapture(active, incoming) {
+			return errors.New("capture registration differs from incoming replica")
+		}
+		return nil
+	}
+	next, err := reservationFor(incoming)
+	if err != nil {
+		return err
+	}
+	data, err := json.Marshal(next)
+	if err != nil {
+		return err
+	}
+	if create {
+		cm = &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: CMNameFor(hash), Namespace: c.namespace,
+			Annotations: map[string]string{CMAnnotationHash: hash, cmReplicaReservation: string(data)}}}
+		cm, err = cms.Create(ctx, cm, metav1.CreateOptions{})
+	} else {
+		// A second interrupted import may itself have become stale.
+		// Advance its fence before removing the tree, on the version read.
+		prev, ok := readReservation(cm, hash)
+		if !ok || !prev.allows(cm, next) {
+			return errors.New("conflicting replica reservation")
+		}
+		if prev.Generation == next.Generation {
+			return nil
+		}
+		cm.Annotations[cmReplicaReservation] = string(data)
+		cm, err = cms.Update(ctx, cm, metav1.UpdateOptions{})
+	}
+	if err != nil {
+		return err
+	}
+	if !IsReplicaReservation(cm, hash) || cm.Annotations[cmReplicaReservation] != string(data) {
+		return errors.New("cannot confirm replica reservation")
+	}
+	return nil
+}
+
 // PutRegisteredReplica adds a local holder to the exact registration seen
 // by the poller. Unlike a new import this is an update only. The registry
 // resourceVersion fences retirement and replacement during the local copy.
@@ -258,34 +451,59 @@ func (c *ConfigMapBackend) PutRegisteredReplica(ctx context.Context, cm *corev1.
 	return nil
 }
 
+// readReplicaCopy verifies the local layout and reports whether the
+// publication marker installed by putLocked is still present.
+func readReplicaCopy(dir string) (Manifest, bool, error) {
+	return inspectReplicaCopy(dir, false)
+}
+
+func inspectReplicaCopy(dir string, retiring bool) (Manifest, bool, error) {
+	if info, err := os.Lstat(dir); err != nil || !info.IsDir() {
+		return Manifest{}, false, errors.New("missing local replica directory")
+	}
+	path := filepath.Join(dir, "manifest.json")
+	if info, err := os.Lstat(path); err != nil || !info.Mode().IsRegular() {
+		return Manifest{}, false, errors.New("invalid local replica manifest")
+	}
+	marker, err := os.Lstat(filepath.Join(dir, PendingPublicationFile))
+	if !os.IsNotExist(err) && (err != nil || !marker.Mode().IsRegular() || marker.Size() != 0) {
+		return Manifest{}, false, errors.New("invalid local replica publication marker")
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return Manifest{}, false, err
+	}
+	var stored Manifest
+	if decodeErr := json.Unmarshal(data, &stored); decodeErr != nil {
+		return Manifest{}, false, decodeErr
+	}
+	tree := filepath.Join(dir, "tree")
+	info, err := os.Lstat(tree)
+	// retireLocked removes the tree before the manifest. Only a retry
+	// of cleanup can accept this state, never a publication.
+	if retiring && (os.IsNotExist(err) || (err == nil && info.IsDir())) {
+		// A partial removal may also have left the directory in place
+		// after deleting some of the declared volumes.
+		return stored, marker != nil, nil
+	}
+	if err != nil || !info.IsDir() {
+		return Manifest{}, false, errors.New("missing local replica tree")
+	}
+	return stored, marker != nil, verifyTreeMatchesManifest(tree, stored)
+}
+
 // checkReplicaCopy runs under the hash publication lock. Earlier pollers
 // added an import stamp even to native copies. Only a pending copy with
 // the exact expected import stamp can be repaired in place.
 func checkReplicaCopy(dir string, m, imported Manifest) error {
-	for _, path := range []string{dir, filepath.Join(dir, "tree")} {
-		if info, err := os.Lstat(path); err != nil || !info.IsDir() {
-			return errors.New("missing local replica tree")
-		}
-	}
-	path := filepath.Join(dir, "manifest.json")
-	if info, err := os.Lstat(path); err != nil || !info.Mode().IsRegular() {
-		return errors.New("invalid local replica manifest")
-	}
-	marker, err := os.Lstat(filepath.Join(dir, PendingPublicationFile))
-	if !os.IsNotExist(err) && (err != nil || !marker.Mode().IsRegular()) {
-		return errors.New("invalid local replica publication marker")
-	}
-	stored, err := readManifest(path)
+	stored, pending, err := readReplicaCopy(dir)
 	if err != nil {
 		return err
-	}
-	if treeErr := verifyTreeMatchesManifest(filepath.Join(dir, "tree"), stored); treeErr != nil {
-		return treeErr
 	}
 	if SameFilesystemCapture(stored, m) {
 		return nil
 	}
-	if marker == nil || !slices.Equal(stored.CapturedOnNodes, m.CapturedOnNodes) || !SameFilesystemCapture(stored, imported) {
+	if !pending || !slices.Equal(stored.CapturedOnNodes, m.CapturedOnNodes) || !SameFilesystemCapture(stored, imported) {
 		return errors.New("local replica belongs to a different generation")
 	}
 	tmp, err := os.MkdirTemp(filepath.Dir(dir), m.Hash+".tmp.*")
@@ -297,7 +515,7 @@ func checkReplicaCopy(dir string, m, imported Manifest) error {
 	if err := writeManifest(next, m); err != nil {
 		return err
 	}
-	return os.Rename(next, path)
+	return os.Rename(next, filepath.Join(dir, "manifest.json"))
 }
 
 // put also tells a fan-out chain where to find the exact bytes of a
@@ -598,7 +816,13 @@ func (c *ConfigMapBackend) mergeManifestCM(ctx context.Context, existing *corev1
 		return errors.New("capture is retiring or belongs to another hash")
 	}
 	var old Manifest
-	if json.Unmarshal([]byte(existing.Data[CMDataKey]), &old) != nil || old.Hash != hash {
+	if existing.Annotations[cmReplicaReservation] != "" {
+		if m.Hash != hash || !ReplicaReservationAllows(existing, m) {
+			return errors.New("conflicting replica reservation")
+		}
+		delete(existing.Annotations, cmReplicaReservation)
+		old = m
+	} else if json.Unmarshal([]byte(existing.Data[CMDataKey]), &old) != nil || old.Hash != hash {
 		return errors.New("invalid existing capture manifest")
 	}
 	// CRIU records track successive checkpoint directories. A filesystem
@@ -633,6 +857,10 @@ func (c *ConfigMapBackend) readManifestCM(ctx context.Context, hash string) (Man
 		}
 		return Manifest{}, err
 	}
+	return decodeManifestCM(cm, hash)
+}
+
+func decodeManifestCM(cm *corev1.ConfigMap, hash string) (Manifest, error) {
 	if cm.Annotations[CMRetiring] != "" || cm.DeletionTimestamp != nil {
 		return Manifest{}, errRetiring
 	}

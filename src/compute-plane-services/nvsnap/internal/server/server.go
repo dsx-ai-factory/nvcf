@@ -1742,6 +1742,25 @@ func (s *Server) deleteL2Artifacts(ctx context.Context, namespace, hash string, 
 	snapName := "snap-" + short
 	leaseName := "nvsnap-promote-" + short
 
+	// After the manifest fence a new poll cannot start writing. A poll
+	// that already passed its check holds the lease until it finishes.
+	// Older deployments kept promotion leases in the workload namespace.
+	leaseNamespaces := []string{namespace}
+	if backend := s.config.L2Namespace; backend != "" && backend != namespace {
+		leaseNamespaces = append(leaseNamespaces, backend)
+	}
+	for _, ns := range leaseNamespaces {
+		active, err := checkpointstore.PromoteLeaseActive(ctx, s.kubeClient, ns, hash)
+		if err != nil {
+			result.Errors = append(result.Errors, fmt.Sprintf("check L2 Lease %s/%s: %v", ns, leaseName, err))
+			return
+		}
+		if active {
+			result.Errors = append(result.Errors, fmt.Sprintf("L2 promotion in progress under Lease %s/%s", ns, leaseName))
+			return
+		}
+	}
+
 	// The L2 storage class keeps volumes (reclaim Retain), so a deleted
 	// claim leaves its PV Released with the storage still allocated. Find
 	// the volumes provisioned for the two claims (a rox restored from a
@@ -1831,12 +1850,6 @@ func (s *Server) deleteL2Artifacts(ctx context.Context, namespace, hash string, 
 	case apierrors.IsNotFound(err):
 	default:
 		result.Errors = append(result.Errors, fmt.Sprintf("L2 VolumeSnapshot %s/%s: %v", namespace, snapName, err))
-	}
-	// Leases now live alongside the backend. Also retire leases created
-	// in the workload namespace by earlier deployments.
-	leaseNamespaces := []string{namespace}
-	if backend := s.config.L2Namespace; backend != "" && backend != namespace {
-		leaseNamespaces = append(leaseNamespaces, backend)
 	}
 	for _, ns := range leaseNamespaces {
 		removed, err := checkpointstore.DeleteExpiredPromoteLease(ctx, s.kubeClient, ns, hash)

@@ -324,6 +324,13 @@ func (b *PerCapturePVCBackend) applyDefaults() {
 // the CaptureSource list to copy in; m is the manifest carried
 // through. Returns the manifest with PVCName set on success.
 func (b *PerCapturePVCBackend) Put(ctx context.Context, hash string, sources []CaptureSource, m Manifest) (Manifest, error) {
+	return b.PutIfCurrent(ctx, hash, sources, m, nil)
+}
+
+// PutIfCurrent runs the optional registration check under the promotion
+// lease, before publishing state or touching storage. Retirement checks
+// the same lease after fencing the registration.
+func (b *PerCapturePVCBackend) PutIfCurrent(ctx context.Context, hash string, sources []CaptureSource, m Manifest, current func(context.Context) error) (Manifest, error) {
 	b.applyDefaults()
 	if b.StorageClass == "" {
 		return Manifest{}, errors.New("PerCapturePVCBackend: StorageClass is required")
@@ -358,10 +365,17 @@ func (b *PerCapturePVCBackend) Put(ctx context.Context, hash string, sources []C
 	// they correctly skip release. The LeaseDuration TTL is only a
 	// backstop for a crashed holder, not the primary release mechanism.
 	defer func() {
-		if relErr := deletePromoteLease(ctx, b.KubeClient, lease); relErr != nil {
+		release, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		if relErr := deletePromoteLease(release, b.KubeClient, lease); relErr != nil {
 			log.WithError(relErr).Warn("lease release failed; lease will expire on its own")
 		}
 	}()
+	if current != nil {
+		if checkErr := current(ctx); checkErr != nil {
+			return Manifest{}, checkErr
+		}
+	}
 
 	// Step 2: state pending → writing. Create rwx PVC + writer Job.
 	if stateErr := b.setState(hash, pvcStatePending, ""); stateErr != nil {
@@ -638,18 +652,28 @@ func deletePromoteLease(ctx context.Context, kube kubernetes.Interface, l *coord
 	return kube.CoordinationV1().Leases(l.Namespace).Delete(ctx, l.Name, metav1.DeleteOptions{Preconditions: &pre})
 }
 
+// A lease for another hash with the same short name is unrelated.
+func lookupPromoteLease(ctx context.Context, kube kubernetes.Interface, ns, hash string) (*coordv1.Lease, error) {
+	l, err := kube.CoordinationV1().Leases(ns).Get(ctx, "nvsnap-promote-"+ShortHash(hash), metav1.GetOptions{})
+	if apierrors.IsNotFound(err) || (err == nil && !isPromoteLease(l, hash)) {
+		return nil, nil
+	}
+	return l, err
+}
+
+// PromoteLeaseActive reports whether a writer can still be using the
+// storage for hash. Check after fencing the capture and before cleanup.
+func PromoteLeaseActive(ctx context.Context, kube kubernetes.Interface, ns, hash string) (bool, error) {
+	l, err := lookupPromoteLease(ctx, kube, ns, hash)
+	return err == nil && l != nil && !expiredPromoteLease(l), err
+}
+
 // DeleteExpiredPromoteLease discards only an abandoned promotion lock.
 // An active, replaced, or unrelated lease is never removed by retention.
 func DeleteExpiredPromoteLease(ctx context.Context, kube kubernetes.Interface, ns, hash string) (bool, error) {
-	l, err := kube.CoordinationV1().Leases(ns).Get(ctx, "nvsnap-promote-"+ShortHash(hash), metav1.GetOptions{})
-	if apierrors.IsNotFound(err) {
-		return false, nil
-	}
-	if err != nil {
+	l, err := lookupPromoteLease(ctx, kube, ns, hash)
+	if err != nil || l == nil || !expiredPromoteLease(l) {
 		return false, err
-	}
-	if !isPromoteLease(l, hash) || !expiredPromoteLease(l) {
-		return false, nil
 	}
 	if err = deletePromoteLease(ctx, kube, l); apierrors.IsNotFound(err) {
 		return false, nil
