@@ -11,11 +11,15 @@ import (
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/toollog"
 )
 
-// toolProgress is n bytes of the GPU tool's progress lines, ending in a
-// newline.
+// Keep real progress lines on either side of the padding. Repeating
+// the same quiesce reply 140,000 times per offset would benchmark the
+// reply parser instead of testing the capture boundary.
 func toolProgress(n int) []byte {
-	b := bytes.Repeat([]byte("pid=1150 quiesce: ok quiesced\n"), n/30+1)[:n]
-	b[n-1] = '\n'
+	const progress = "pid=1150 quiesce: ok quiesced\n"
+	b := bytes.Repeat([]byte{'x'}, n)
+	copy(b, progress)
+	b[n-len(progress)-1] = '\n'
+	copy(b[n-len(progress):], progress)
 	return b
 }
 

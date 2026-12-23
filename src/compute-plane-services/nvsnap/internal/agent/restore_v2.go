@@ -63,7 +63,7 @@ import (
 // a GPU workload: a pod restored before, or not a placeholder at all.
 var errNotPlaceholder = report.Sentinel(report.NewCode("NOT_PLACEHOLDER"), report.Msg("refusing to restore into a non-placeholder"))
 
-func (a *Agent) restoreV2(ctx context.Context, metadata *CheckpointMetadata, checkpointDir string, placeholderInfo *containerd.ContainerInfo, startTime time.Time, group restoreV2Group, log *logrus.Entry) (*RestoreResult, error) {
+func (a *Agent) restoreV2(ctx context.Context, procBase string, metadata *CheckpointMetadata, checkpointDir string, placeholderInfo *containerd.ContainerInfo, startTime time.Time, group restoreV2Group, log *logrus.Entry) (*RestoreResult, error) {
 	if placeholderInfo == nil {
 		return nil, fmt.Errorf("criu-v2 restore requires a placeholder pod (placeholderPodName/placeholderNamespace)")
 	}
@@ -73,10 +73,6 @@ func (a *Agent) restoreV2(ctx context.Context, metadata *CheckpointMetadata, che
 		return nil, errors.New("criu-v2: an address map needs a group restore session to unlock the network")
 	}
 	hostPID := int(placeholderInfo.PID)
-	procBase := "/proc"
-	if _, err := os.Stat("/host/proc"); err == nil {
-		procBase = "/host/proc"
-	}
 	root := filepath.Join(procBase, strconv.Itoa(hostPID), "root")
 
 	// Refuse to restore into a container that is running a GPU workload.

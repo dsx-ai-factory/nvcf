@@ -560,7 +560,7 @@ func (a *Agent) Restore(ctx context.Context, req RestoreRequest) (*RestoreResult
 	// applies. The shared placeholder prep above (pod-IP alias, unix-sk
 	// dirs, rootfs-diff + mount replay) has already run.
 	if metadata.CapturePath == CapturePathCRIUV2 {
-		return a.restoreV2(ctx, &metadata, checkpointDir, placeholderInfo, startTime, restoreV2GroupOf(req), log)
+		return a.restoreV2(ctx, hostProcBase(), &metadata, checkpointDir, placeholderInfo, startTime, restoreV2GroupOf(req), log)
 	}
 
 	// Every checkpoint this agent writes is criu-v2 (Checkpoint stamps

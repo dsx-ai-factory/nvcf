@@ -13,6 +13,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
@@ -292,15 +293,11 @@ func TestConsiderColdStart_FinishesAHalfDoneColdStart(t *testing.T) {
 	kc := fake.NewSimpleClientset(pod)
 	a := &Agent{kubeClient: kc, log: logrus.New(), runtime: pidRuntime{pid: procPID(cmd)}}
 	c := a.criuRestorer()
-	// Child exit does not join the cold-start goroutine. Wait before
-	// startPlaceholder restores containerRoot, even on t.Fatal.
-	t.Cleanup(func() {
-		eventually(t, "the cold-start worker to finish", func() bool {
-			_, busy := c.attempted.Load("cold-start/" + string(pod.UID))
-			return !busy
-		})
+	// Join the worker before checking the child. Waiting for the child
+	// alone races the restart and leaves containerRoot in use at cleanup.
+	synctest.Test(t, func(*testing.T) {
+		c.considerColdStart(context.Background(), pod)
 	})
-	c.considerColdStart(context.Background(), pod)
 	if !exited(cmd) {
 		t.Fatal("the idling container was not restarted")
 	}

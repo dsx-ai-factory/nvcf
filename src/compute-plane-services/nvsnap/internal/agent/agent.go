@@ -733,7 +733,7 @@ func (a *Agent) Run(ctx context.Context) error {
 	router := a.newRouter()
 
 	// Node-local model cache: its peer routes and its controller.
-	a.startNodeModelCache(ctx, router)
+	a.startNodeModelCache(ctx, router, buildKubeClient)
 
 	a.server = &http.Server{
 		Addr:              a.config.ListenAddr,

@@ -1192,7 +1192,7 @@ func (a *Agent) webhookNodeModelCache() *webhook.NodeModelCache {
 // startNodeModelCache wires the cache into the agent: its controller and
 // its peer routes. It refuses to start unless agent API auth is required:
 // the routes serve a tenant's model to any caller that can reach the node.
-func (a *Agent) startNodeModelCache(ctx context.Context, router *mux.Router) {
+func (a *Agent) startNodeModelCache(ctx context.Context, router *mux.Router, newClient func() (kubernetes.Interface, error)) {
 	cfg := a.config.NodeModelCache
 	if !cfg.Enabled {
 		return
@@ -1212,7 +1212,7 @@ func (a *Agent) startNodeModelCache(ctx context.Context, router *mux.Router) {
 	kube := a.kubeClient
 	if kube == nil {
 		var err error
-		if kube, err = buildKubeClient(); err != nil {
+		if kube, err = newClient(); err != nil {
 			log.WithError(err).Error("model cache: no kube client; the cache is off")
 			return
 		}
