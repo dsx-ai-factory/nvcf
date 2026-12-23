@@ -687,9 +687,27 @@ func TestGroupRestore_LateGPUShareOptOut(t *testing.T) {
 				t.Fatalf("wrong group classification: restore failed=%t, err=%v", failed, err)
 			}
 			c, kc, leader := groupFixture(t)
+			setRecord(t, kc, map[string]string{"gpushare": "true"})
+			if _, createErr := kc.AppsV1().StatefulSets("fn").Create(ctx, parallelSTS(), metav1.CreateOptions{}); createErr != nil {
+				t.Fatal(createErr)
+			}
 			c.failGroup(ctx, leader, "k1", failed, err, quietFabricLog())
 			if d := groupData(t, kc); d["state"] != criuGroupStateComplete || d["stalls"] != "" || d[groupNodeRefusalsKey] != "" || d[groupRestoreFailuresKey] != tc.wantFailures {
 				t.Errorf("record = %v, want restore failures %q and no other charges", d, tc.wantFailures)
+			}
+			// A mutating webhook can opt out the replacement again. Its
+			// instance must start cold without affecting another instance.
+			g, ok := c.a.lookupCRIUGroup(ctx, "k1")
+			if !ok {
+				t.Fatal("the shared capture should still be available")
+			}
+			for _, owner := range []types.UID{"sts-a", "sts-c"} {
+				next := stsRank("kimi-1", "1", "2", owner, false)
+				next.UID = "new-uid"
+				wantRestore := tc.independent || owner != "sts-a"
+				if admitted, why := c.a.criuGroupAdmits(ctx, &next, g); admitted != wantRestore {
+					t.Errorf("owner %s: replacement admitted=%v (%s), want %v", owner, admitted, why, wantRestore)
+				}
 			}
 		})
 	}

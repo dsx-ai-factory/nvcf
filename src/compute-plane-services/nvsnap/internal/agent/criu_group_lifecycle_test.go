@@ -944,6 +944,31 @@ func TestRestoreGroupColdGPUShareRank(t *testing.T) {
 	}
 }
 
+// A single ReplicaSet worker can restore as a group with its companion.
+// The next pod has a different name and attempt, but the same controller.
+func TestLateOptOutReplicaSetWithCompanion(t *testing.T) {
+	ctx := t.Context()
+	c, kc, leader := groupFixture(t)
+	setRecord(t, kc, map[string]string{"gpushare": "true", "companion.1": "true"})
+	leader.OwnerReferences[0].Kind = "ReplicaSet"
+	if _, err := kc.CoreV1().Pods("fn").Update(ctx, leader, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	c.failRanks(ctx, leader, "k1", nil, false, errRankOptedOut.Wrap(errCheckpointUnavailable), quietFabricLog())
+	g, ok := c.a.lookupCRIUGroup(ctx, "k1")
+	if !ok || g.Ranks() != 1 {
+		t.Fatal("expected the capture with its companion to remain available")
+	}
+	next := stsRank("next", "0", "1", "sts-a", false)
+	next.OwnerReferences[0].Kind = "ReplicaSet"
+	if groupAttemptKey(leader) == groupAttemptKey(&next) {
+		t.Fatal("replacement reused the old attempt")
+	}
+	if admitted, _ := c.a.criuGroupAdmits(ctx, &next, g); admitted {
+		t.Fatal("replacement of an opted-out worker was readmitted for restore")
+	}
+}
+
 // A placeholder scheduled to a node no agent will run on (a pod without
 // GPUs on a CPU node) is never restored: the restore does not run, the
 // checkpoints stay usable, and the instance starts cold at once rather than

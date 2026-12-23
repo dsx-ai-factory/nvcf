@@ -376,6 +376,23 @@ the information to rule it out. A checkpoint recorded without gpushare
 remains eligible. If a GPU rank opts out of a gpushare restore, the
 instance starts cold together.
 
+A later webhook can opt out a v1 pod after nvsnap made it a restore
+placeholder. The agent verifies the placeholder and tries to start a
+lone pod cold in place. If a controller must replace it, the agent
+records a 10-minute hold on that namespace, controller UID and checkpoint
+before deletion. For a worker with an identity pool the hold also covers
+the pool, even while its old pod owns the last slot. A multi-pod restore
+records the hold for the affected instance in its group record.
+Other controllers can still restore the checkpoint.
+
+During the hold the replacement starts cold without a new gpushare
+preload or capture hold. If the agent cannot confirm the lone pod's hold,
+it keeps the placeholder and retries on the next pod event or resync.
+A missing opt-out list means no holds. If admission cannot read the list,
+it starts the affected pod cold. See `holdLoneOptOut` and
+`criuGPUShareOptedOut` in `internal/agent/criu_auto_restore.go` and
+`holdInstanceCold` in `internal/agent/criu_group.go`.
+
 ![gpushare in nvsnap: admission, capture, the checkpoint, and the restore of a placeholder](../figures/nvsnap-gpushare-integration.svg)
 
 At admission, the webhook changes every container that requests GPUs: it

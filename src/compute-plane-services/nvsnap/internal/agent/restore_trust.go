@@ -419,17 +419,17 @@ func (a *Agent) verifyPlaceholder(ctx context.Context, req RestoreRequest, gpuSh
 	if p.DeletionTimestamp != nil || coldStarted(p) || p.Annotations[webhook.CRIURestoreContainerAnnotation] != req.PlaceholderContainerName {
 		return fmt.Errorf("%w: placeholder changed", errPlaceholderReplaced)
 	}
-	// Another webhook or a later edit may have opted this pod out after
-	// admission. Check the downloaded checkpoint before starting CRIU.
-	if gpuShare && p.Annotations[webhook.GPUShareAnnotation] == "false" {
-		return errRankOptedOut.Wrap(errCheckpointUnavailable)
-	}
 	why, err := c.targetRefusal(ctx, p)
 	if err != nil {
 		return fmt.Errorf("%w: %w", errCheckpointUnavailable, err)
 	}
 	if why != "" {
 		return fmt.Errorf("%w: %s", errCheckpointUnavailable, why)
+	}
+	// A later webhook may have opted the pod out after admission.
+	// Only a verified placeholder can take the in-place cold start.
+	if gpuShare && p.Annotations[webhook.GPUShareAnnotation] == "false" {
+		return errRankOptedOut.Wrap(errCheckpointUnavailable)
 	}
 	return nil
 }

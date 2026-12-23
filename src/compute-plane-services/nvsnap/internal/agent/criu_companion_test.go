@@ -432,6 +432,60 @@ func TestCompanionColdGPUShareRank(t *testing.T) {
 	}
 }
 
+// A webhook that opts out only placeholders leaves the replacement GPU
+// rank unmarked. Its companion may already be waiting when it starts cold.
+func TestCompanionBeforeHeldGPUShareRank(t *testing.T) {
+	for _, mode := range []string{"held", "expired", "other instance", "other configuration"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := t.Context()
+			c, kc, leader := groupFixture(t)
+			c.a.events = k8sevents.NewFakeRecorder(16)
+			pods := kc.CoreV1().Pods("fn")
+			if err := pods.Delete(ctx, "other-0", metav1.DeleteOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			vouchCRIU(t, c, "fn", true, "cc")
+			setRecord(t, kc, map[string]string{"gpushare": "true", "stalls": "2", "size": "3", "companion.2": "true", "checkpoint.2": "cc"})
+			c.failGroup(ctx, leader, "k1", false, errRankOptedOut.Wrap(errCheckpointUnavailable), quietFabricLog())
+			if mode == "expired" {
+				setRecord(t, kc, map[string]string{orphanHoldPrefix + optOutHoldKey(leader): time.Now().Add(-time.Minute).Format(time.RFC3339Nano)})
+			}
+			comp := companionPlaceholder("frontend", "k1", "2")
+			comp.UID, comp.CreationTimestamp = "frontend", metav1.Now()
+			comp.Annotations[webhook.CRIUGroupSizeAnnotation] = "3"
+			comp.Annotations[webhook.CRIURestoreAnnotation] = "cc"
+			if _, err := pods.Create(ctx, comp, metav1.CreateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			c.considerCompanionPlaceholder(ctx, comp)
+			namedPods(t, kc, "fn", "frontend")
+			rank := stsRank("kimi-0", "0", "2", "sts-a", false)
+			rank.UID, rank.CreationTimestamp = "replacement", metav1.Now()
+			switch mode {
+			case "other instance":
+				rank.OwnerReferences[0].UID = "sts-b"
+			case "other configuration":
+				rank.Annotations[cacheURIAnnotation] = "cache://other"
+			}
+			if _, err := pods.Create(ctx, &rank, metav1.CreateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			c.considerCompanionPlaceholder(ctx, comp)
+			want := "3"
+			if mode == "held" {
+				want = "2"
+			}
+			if got := groupData(t, kc)["stalls"]; got != want {
+				t.Errorf("stalls %s, want %s", got, want)
+			}
+			if _, err := pods.Get(ctx, comp.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+				t.Errorf("companion still waiting: %v", err)
+			}
+			namedPods(t, kc, "fn", rank.Name)
+		})
+	}
+}
+
 // Only a pod's running containers are asked for connections: a container in
 // a crash loop holds none, and asking for it failed the whole capture.
 func TestRunningContainers(t *testing.T) {

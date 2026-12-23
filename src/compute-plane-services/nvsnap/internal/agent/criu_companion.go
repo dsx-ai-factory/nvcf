@@ -515,7 +515,7 @@ func (c *criuAutoRestorer) companionRankOptedOut(ctx context.Context, comp *core
 	var g webhook.CRIUGroup
 	for i := range pods {
 		p := &pods[i]
-		if p.Annotations[webhook.GPUShareAnnotation] != "false" || !coldRolloutRank(comp, p) || !hasInstance(p) ||
+		if !coldRolloutRank(comp, p) || !hasInstance(p) ||
 			p.Annotations[webhook.CRIURestoreAnnotation] != "" || p.Status.Phase == corev1.PodFailed || p.Status.Phase == corev1.PodSucceeded {
 			continue
 		}
@@ -530,7 +530,13 @@ func (c *criuAutoRestorer) companionRankOptedOut(ctx context.Context, comp *core
 				return false
 			}
 		}
-		if n != g.Ranks() || c.a.leavingPod(g, p, time.Now()) {
+		// A late opt-out on the previous placeholder can hold this
+		// replacement cold without marking the replacement itself.
+		now := time.Now()
+		if p.Annotations[webhook.GPUShareAnnotation] != "false" && !now.Before(g.ColdUntil[optOutHoldKey(p)]) {
+			continue
+		}
+		if n != g.Ranks() || c.a.leavingPod(g, p, now) {
 			continue
 		}
 		if why, err := c.groupKeyRefusal(ctx, p, key); err != nil || why != "" {

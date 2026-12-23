@@ -476,6 +476,25 @@ func TestRestoreScopeRechecked(t *testing.T) {
 	}
 }
 
+// Only a trusted placeholder qualifies for an in-place cold start. A
+// late opt-out cannot override a refusal for another tenant's checkpoint.
+func TestLateOptOutRequiresTrustedPlaceholder(t *testing.T) {
+	c, kc := trustFixture(t)
+	p := placeholderPod(ownedBy("ReplicaSet", true))
+	p.Namespace = "tenant"
+	p.Annotations[webhook.CRIURestoreAnnotation] = "v0"
+	p.Annotations[webhook.GPUShareAnnotation] = "false"
+	if _, err := kc.CoreV1().Pods(p.Namespace).Create(t.Context(), p, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	req := RestoreRequest{CheckpointID: "v0", PlaceholderNamespace: p.Namespace, PlaceholderPodName: p.Name,
+		PlaceholderPodUID: string(p.UID), PlaceholderContainerName: "inference", VerifyPlaceholder: true}
+	err := c.a.verifyPlaceholder(t.Context(), req, true)
+	if !errors.Is(err, errCheckpointUnavailable) || errors.Is(err, errRankOptedOut) {
+		t.Fatalf("untrusted placeholder qualified for the opt-out fallback: %v", err)
+	}
+}
+
 func TestRestoreRechecksGPUShareOptOut(t *testing.T) {
 	b := newCrossBed(t)
 	p := b.placeholder("b", "w-0", "1", "ck-w", true)

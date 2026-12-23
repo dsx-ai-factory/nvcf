@@ -2522,11 +2522,23 @@ func isGroupPlaceholder(pod *corev1.Pod) bool {
 	return pod.Annotations[webhook.CRIUGroupAnnotation] != "" && ok && s >= 2
 }
 
-// An expired follower without a driver can outlive a webhook failure on
-// the leader. A short hold on just this instance makes its replacement
-// start cold even if the leader never appeared. Other deployments using
-// the same capture can still restore.
+// A short hold makes this instance's replacements start cold. It covers
+// orphaned followers and an opt-out discovered only after admission.
+// Other instances using the same capture can still restore.
 const orphanHoldPrefix = "orphaned."
+
+func holdInstanceCold(d map[string]string, instance string) {
+	now := time.Now()
+	for k, v := range d {
+		if strings.HasPrefix(k, orphanHoldPrefix) {
+			until, _ := time.Parse(time.RFC3339Nano, v)
+			if !now.Before(until) {
+				delete(d, k)
+			}
+		}
+	}
+	d[orphanHoldPrefix+instance] = now.Add(criuGroupPlaceholderWait).UTC().Format(time.RFC3339Nano)
+}
 
 func (c *criuAutoRestorer) recoverOrphanedRank(ctx context.Context, seen *corev1.Pod) {
 	if isCompanion(seen) || seen.CreationTimestamp.IsZero() || time.Since(seen.CreationTimestamp.Time) < groupPlaceholderWait || !waitingV1Placeholder(seen) {
@@ -2566,16 +2578,7 @@ func (c *criuAutoRestorer) recoverOrphanedRank(ctx context.Context, seen *corev1
 				return false
 			}
 		}
-		now := time.Now()
-		for k, v := range d {
-			if strings.HasPrefix(k, orphanHoldPrefix) {
-				until, _ := time.Parse(time.RFC3339Nano, v)
-				if !now.Before(until) {
-					delete(d, k)
-				}
-			}
-		}
-		d[orphanHoldPrefix+instance] = now.Add(criuGroupPlaceholderWait).UTC().Format(time.RFC3339Nano)
+		holdInstanceCold(d, instance)
 		held = true
 		return true
 	})
@@ -3472,8 +3475,19 @@ func groupAttemptKey(pod *corev1.Pod) string {
 	if o := metav1.GetControllerOf(pod); o != nil && o.Kind == "ReplicaSet" && strings.HasPrefix(id, "owner:") {
 		id = "pod:" + string(pod.UID)
 	}
-	sum := sha256.Sum256([]byte(pod.Namespace + "\x00" + id))
-	return groupAttemptPrefix + hex.EncodeToString(sum[:8])
+	return groupAttemptPrefix + instanceDigest(pod.Namespace, id)
+}
+
+// A ReplicaSet worker with companions has a per-pod attempt, but only
+// one replica may use the companions (replicasShareCompanions). Its
+// replacement needs the hold even though it has a fresh pod UID.
+func optOutHoldKey(pod *corev1.Pod) string {
+	return "optout." + instanceDigest(pod.Namespace, instanceIdentity(pod))
+}
+
+func instanceDigest(namespace, id string) string {
+	sum := sha256.Sum256([]byte(namespace + "\x00" + id))
+	return hex.EncodeToString(sum[:8])
 }
 
 // parseAttempt splits an attempt entry into its driver's namespace and
@@ -3823,6 +3837,14 @@ func (c *criuAutoRestorer) endGroup(ctx context.Context, leader *corev1.Pod, key
 			if !attemptCurrent(d[k], leader.UID, includeRestored) {
 				stale = true
 				return false
+			}
+			// A refusal from the restore itself can recur on every
+			// replacement. Fence the next admission before deleting any
+			// rank, only for the current attempt and capture.
+			if !restoreFailed && errors.Is(cause, errRankOptedOut) && errors.Is(cause, errCheckpointUnavailable) &&
+				recordUsable(d) && d["checkpoint.0"] == leaderID {
+				holdInstanceCold(d, optOutHoldKey(leader))
+				return true
 			}
 			switch {
 			case restoreFailed && fault != nil:

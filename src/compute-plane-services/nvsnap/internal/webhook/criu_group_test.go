@@ -133,7 +133,7 @@ func TestCRIUGroupRestore_ColdStarts(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			m, _ := groupMutator(t, tc.g, tc.blocked)
-			if p := m.criuGroupRestorePatches(context.Background(), lwsRank("0")); p != nil {
+			if p := m.criuGroupRestorePatches(context.Background(), new(admissionPlan), lwsRank("0")); p != nil {
 				t.Errorf("want a cold start, got %d patches", len(p))
 			}
 		})
@@ -266,7 +266,7 @@ func TestCRIUGroupRestore_PlaceholderWithoutTheModelStartsCold(t *testing.T) {
 		return CRIUGroup{Key: "k", Checkpoints: []string{"r0__1"}, GPUShare: true}, true
 	}
 	pod := ngcFunctionPod()
-	if p := m.criuGroupRestorePatches(context.Background(), pod); p != nil {
+	if p := m.criuGroupRestorePatches(context.Background(), new(admissionPlan), pod); p != nil {
 		t.Errorf("admitted as a placeholder without its model landing: %v", p)
 	}
 	if jobs, _ := kc.BatchV1().Jobs("sr-fn").List(context.Background(), metav1.ListOptions{}); len(jobs.Items) != 0 {

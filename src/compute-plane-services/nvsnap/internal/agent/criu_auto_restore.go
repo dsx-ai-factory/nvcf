@@ -13,12 +13,14 @@ package agent
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
 	"os/exec"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -41,6 +43,9 @@ const (
 	// criuRestoreFailedConfigMap lists checkpoints that failed to restore
 	// (key: checkpoint id, value: when and why).
 	criuRestoreFailedConfigMap = "nvsnap-criu-restore-failed"
+	// A short hold for replacements of verified lone placeholders that
+	// opted out too late and could not start cold in place.
+	criuOptOutConfigMap = "nvsnap-criu-opt-outs"
 	// criuAutoRestoreTimeout bounds a restore, the fetch of a checkpoint
 	// from another node's copy included (a rank of a large model holds
 	// its GPU memory: a TB and more).
@@ -705,7 +710,14 @@ func (c *criuAutoRestorer) restore(ctx context.Context, ns, pod string, uid type
 	}
 	recordFailed := func(change func(map[string]string) bool) { record(withRestoreEvidence(evidence, change)) }
 	inPlace := false
+	var optedOutID string
 	switch {
+	case errors.Is(err, errRankOptedOut):
+		// A later webhook can opt out every replacement too. A cold
+		// start runs the pod's command without the checkpoint's library.
+		log.WithError(err).Warn("CRIU auto-restore refused: the pod opted out of gpushare after admission")
+		optedOutID = id
+		inPlace = a.coldInPlaceAllowed(context.WithoutCancel(ctx), ns, uid, kube, log)
 	case errors.Is(err, errNIXLResumeUnavailable):
 		// The node's, not the checkpoint's nor the configuration's: not a
 		// stall (recordFailure). The pod starts cold in place, where a
@@ -727,8 +739,12 @@ func (c *criuAutoRestorer) restore(ctx context.Context, ns, pod string, uid type
 	default:
 		log.WithError(err).Error("CRIU auto-restore failed; its capture was verified, so it is kept and the replacement restores from it again")
 	}
-	if a.disposeFailedPlaceholderIn(context.WithoutCancel(ctx), ns, pod, uid, container, inPlace, log) {
+	if a.disposeFailedPlaceholderIn(context.WithoutCancel(ctx), ns, pod, uid, container, inPlace, optedOutID, log) {
 		releaseNotServing(err)
+	} else if optedOutID != "" {
+		// Nothing was restored. On the next pod event (or informer
+		// resync), verify the live placeholder again before retrying.
+		c.attempted.CompareAndDelete(uid, struct{}{})
 	}
 }
 
@@ -737,6 +753,112 @@ func (a *Agent) criuFailedNamespace() string {
 		return ns
 	}
 	return "nvsnap-system"
+}
+
+// A replacement keeps its controller UID even when the pod's name changes.
+// Keep its opt-out separate from the failed-checkpoint list: another
+// controller can still restore the very same capture.
+func loneOptOutKey(pod *corev1.Pod, id string) string {
+	owner := metav1.GetControllerOf(pod)
+	if owner == nil || owner.UID == "" || pod.Namespace == "" || id == "" || !podRecreatedOnDelete(pod) {
+		return ""
+	}
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(pod.Namespace+"\x00"+string(owner.UID)+"\x00"+id)))
+}
+
+// While a terminating pod still owns its identity the next admission can
+// find a different slot of the pool, or no free slot at all.
+func poolOptOutKey(pod *corev1.Pod, key string) string {
+	base, _, _ := strings.Cut(key, "-s")
+	if _, ok := poolSlotOf(base, key); !ok || base == "" {
+		return ""
+	}
+	return loneOptOutKey(pod, "pool\x00"+base)
+}
+
+func (a *Agent) holdLoneOptOut(ctx context.Context, pod *corev1.Pod, id string) error {
+	key := loneOptOutKey(pod, id)
+	if key == "" || pod.Annotations[webhook.CRIURestoreAnnotation] != id || pod.Annotations[webhook.GPUShareAnnotation] != "false" {
+		return errors.New("cannot confirm the opted-out placeholder and its controller")
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	var poolKey string
+	if group := pod.Annotations[webhook.CRIUGroupAnnotation]; group != "" {
+		d, err := a.groupRecordData(ctx, group)
+		if err != nil && !apierrors.IsNotFound(err) {
+			return err
+		}
+		// A slot retired since verification cannot authorize a new
+		// pool hold. Still finish the old checkpoint's disposal.
+		if d["size"] == "1" && d["checkpoint.0"] == id && (hasIdentity(d) || len(recordInstanceIDs(d)) > 0) {
+			poolKey = poolOptOutKey(pod, group)
+		}
+	}
+	cms := a.kubeClient.CoreV1().ConfigMaps(a.criuFailedNamespace())
+	return retry.OnError(retry.DefaultRetry, func(err error) bool {
+		return apierrors.IsConflict(err) || apierrors.IsAlreadyExists(err)
+	}, func() error {
+		cm, err := cms.Get(ctx, criuOptOutConfigMap, metav1.GetOptions{})
+		create := apierrors.IsNotFound(err)
+		switch {
+		case create:
+			cm = &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: criuOptOutConfigMap,
+				Labels: map[string]string{"app.kubernetes.io/managed-by": "nvsnap"}}}
+		case err != nil:
+			return err
+		case cm.DeletionTimestamp != nil:
+			return errors.New("opt-out record is being deleted")
+		}
+		if cm.Data == nil {
+			cm.Data = map[string]string{}
+		}
+		holdInstanceCold(cm.Data, key)
+		if poolKey != "" {
+			holdInstanceCold(cm.Data, poolKey)
+		}
+		if create {
+			_, err = cms.Create(ctx, cm, metav1.CreateOptions{})
+		} else {
+			_, err = cms.Update(ctx, cm, metav1.UpdateOptions{})
+		}
+		return err
+	})
+}
+
+// Multi-pod attempts already carry the hold in their group record. Read
+// a lone pod's hold live: the replacement may arrive at any replica
+// immediately after the write. A missing list means no holds. On a read
+// failure admit cold because a replacement's opt-out may be hidden.
+func (a *Agent) criuGPUShareOptedOut(ctx context.Context, pod *corev1.Pod, id string, group *webhook.CRIUGroup) bool {
+	if group != nil && len(group.Checkpoints) > 1 {
+		return time.Now().Before(group.ColdUntil[optOutHoldKey(pod)])
+	}
+	key := loneOptOutKey(pod, id)
+	var poolKey string
+	if group != nil {
+		poolKey = poolOptOutKey(pod, group.Key)
+	}
+	if key == "" && poolKey == "" {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	cm, err := a.kubeClient.CoreV1().ConfigMaps(a.criuFailedNamespace()).Get(ctx, criuOptOutConfigMap, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return false
+	}
+	if err != nil {
+		a.log.WithError(err).Warn("CRIU restore: cannot read replacement opt-outs; cold start")
+		return true
+	}
+	for _, k := range []string{key, poolKey} {
+		until, _ := time.Parse(time.RFC3339Nano, cm.Data[orphanHoldPrefix+k])
+		if k != "" && time.Now().Before(until) {
+			return true
+		}
+	}
+	return false
 }
 
 // markFailed records id in the blocked list.
