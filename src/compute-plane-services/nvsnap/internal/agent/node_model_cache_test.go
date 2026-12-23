@@ -5,6 +5,7 @@ package agent
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -18,10 +19,13 @@ import (
 	dto "github.com/prometheus/client_model/go"
 	"github.com/sirupsen/logrus"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/metrics"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/modelcache"
@@ -274,6 +278,24 @@ func TestModelCacheFetchesFromAPeerForAWaitingPod(t *testing.T) {
 func TestModelCacheCoalescesPeerFetchAndRelays(t *testing.T) {
 	ctx := t.Context()
 	kube := fake.NewSimpleClientset()
+	// The two relay targets may read the same source list. The API server
+	// rejects the second stale write, but the fake silently loses a source.
+	// Reactors run under the fake's lock. Force one conflict as well so
+	// even a serial run exercises updateSources' retry.
+	revision := 0
+	kube.PrependReactor("update", "configmaps", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		cm := a.(k8stesting.UpdateAction).GetObject().(*corev1.ConfigMap)
+		cur, err := kube.Tracker().Get(a.GetResource(), a.GetNamespace(), cm.Name)
+		if err != nil {
+			return true, nil, err
+		}
+		revision++
+		if revision == 1 || cur.(*corev1.ConfigMap).ResourceVersion != cm.ResourceVersion {
+			return true, nil, apierrors.NewConflict(corev1.Resource("configmaps"), cm.Name, fmt.Errorf("stale source list"))
+		}
+		cm.ResourceVersion = fmt.Sprint(revision)
+		return true, cm, kube.Tracker().Update(a.GetResource(), cm, a.GetNamespace())
+	})
 	urls := map[string]string{}
 	a, b := newMCNode(t, kube, "a", urls), newMCNode(t, kube, "b", urls)
 	c, d := newMCNode(t, kube, "c", urls), newMCNode(t, kube, "d", urls)
