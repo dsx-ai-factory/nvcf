@@ -1404,11 +1404,16 @@ and passes the call on to the caller's UCX copy. No engine code is involved.
   file table of its own (`unshare(CLONE_FILES)`,
   `close_range(CLOSE_RANGE_UNSHARE)`, found with `kcmp(KCMP_FILES)` over
   `/proc/self/task`) may hold dups and epoll sets that `/proc/self/fd`
-  does not list and `dup2` cannot reach: `release` refuses the same way,
-  nothing destroyed (`err ucx-efd-aliases: ... a thread has a file table
-  of its own ...`); after its endpoints close it marks UCX broken, and a
-  rebuild fails (test `test_ucx_release.py`
-  `test_a_thread_with_its_own_file_table_refuses_the_release_untouched`).
+  does not list and `dup2` cannot reach. An exiting thread can still
+  appear there after dropping its files. On a mismatch the library
+  checks the full task list again, immediately and then up to four
+  times within a 25 ms retry window. Only a complete scan with no
+  private table clears the mismatch. A persistent mismatch or an
+  unreadable table still makes `release` refuse before it destroys
+  anything. If the check fails after endpoints close, the library
+  marks UCX broken and refuses to rebuild it. See
+  `test_a_thread_with_its_own_file_table_refuses_the_release_untouched`
+  in `test_ucx_release.py`.
 - **Release reserves, then destroys:** the stand-in eventfd for every
   worker is made before anything is destroyed. With too few fds free,
   `release` refuses (`err UCX cannot be released: no stand-in eventfd for
