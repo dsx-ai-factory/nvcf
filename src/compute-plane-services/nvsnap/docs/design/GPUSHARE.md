@@ -748,8 +748,22 @@ library (`docker/agent/gpushare/nvsnap_ibv.c`), and:
   process holds no RDMA device file.
 - `load`, once GPU memory is back, opens the devices of the same name and
   creates every object again. GPU memory registered through a dma-buf gets a
-  new dma-buf of the same range from CUDA. The queue pairs go to INIT, and
-  the receives NCCL had posted that were still outstanding are posted again.
+  new dma-buf of the same range from CUDA. Queue pairs that had reached
+  INIT go back to INIT. The library reposts their outstanding receives.
+  - The application must serialize state changes on each queue pair.
+    If it successfully moves a queue pair to RESET, the
+    library forgets the old peer and the saved INIT, RTR and RTS steps.
+    The application can initialize it again. A failed RESET changes none
+    of those records. The library never resets a connection to force a
+    changed peer through a retry.
+  - A RESET with a receive or fence write still outstanding makes capture
+    unsafe until that queue pair is destroyed. A poll may have picked up
+    a completion whose ID the application reuses after RESET, so the
+    library stops recording receives on that queue pair. The same limit
+    applies if the application ever attempted to send on that queue pair
+    before RESET. Sends can be unsignaled, and a fence after RESET cannot
+    prove they finished. These limits leave the application's calls to
+    the provider unchanged.
 - `fabmap` adds the new GIDs, LIDs, queue pair numbers and keys to the
   exchange (`nvsnap_ibv_map`), with each process's count of its keys per
   port and, on each queue pair row, the process's token. It adds them only
@@ -829,8 +843,9 @@ library (`docker/agent/gpushare/nvsnap_ibv.c`), and:
     its queue pair.
   - While NCCL's calls are held, `nvsnap_ibv_connect` checks retained
     queue pairs against the exchange too. Each keeps its real peer
-    number, LID and global destination GID until its provider object is
-    replaced. If another rank re-created its queue pairs with different
+    number, LID and global destination GID until the provider object is
+    replaced or the application successfully resets it.
+    If another rank re-created its queue pairs with different
     addresses or numbers, the retained connection cannot reach them,
     so the remap refuses. A rollback before a fence, while NCCL already
     runs, keeps the old table. A `remap` with no queue pair to reconnect

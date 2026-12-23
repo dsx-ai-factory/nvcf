@@ -258,14 +258,16 @@ struct vqp {
     int markers;     /* fence writes posted and not completed yet (omu, or the gate closed) */
     int fence_wait;  /* the current fence waits for this one's markers */
     int failed;      /* a completion failed: which receives finished is unknown */
+    int sent;        /* an application send reached the provider, possibly unsignaled */
+    int reset_unsafe; /* RESET with uncertain work: never replay this QP (rmu) */
     int no_addr;     /* its port (at INIT), or at RTR its GID or LID, could not be read: not restorable */
     int path_moved;  /* an alternate path, or a port set after INIT: its port is not tracked (never cleared) */
     int slot;
     uint32_t slot_token;  /* immutable while published, including across restore */
     struct vqp *retired_next;
     int fresh;  /* re-created by a restore: 1 needs RTR and RTS, 2 RTS */
-    /* The peer the provider installed at RTR. known lasts until this real
-     * QP is replaced. set refers only to the current reconnect attempt. */
+    /* The peer installed at RTR. known lasts until a successful RESET or
+     * replacement of the real QP. set refers only to this reconnect attempt. */
     struct { int set, known; uint32_t qpn; uint16_t lid; union ibv_gid gid; } rtr;
 };
 
@@ -1703,8 +1705,30 @@ EXPORT int ibv_modify_qp(struct ibv_qp *qp, struct ibv_qp_attr *a, int mask)
         }
     }
     int r = R.modify_qp(q->real, (struct ibv_qp_attr *)pa, mask);
+    if (!r && (mask & IBV_QP_STATE) && a->qp_state == IBV_QPS_RESET) {
+        /* The application disconnected this QP. Never replay its old INIT
+         * or connection, even if it stays at RESET through the next load. */
+        omu_lock();
+        memset(q->mask, 0, sizeof(q->mask));
+        memset(q->attr, 0, sizeof(q->attr));
+        memset(&q->rtr, 0, sizeof(q->rtr));
+        q->fresh = q->has_ece = 0;
+        __atomic_store_n(&q->remote, -1, __ATOMIC_SEQ_CST);
+        omu_unlock_log();
+        /* A receive remains recorded until recv_done takes rmu, even
+         * while its completion is in a poller's hands. A late completion
+         * cannot be matched against a reused wr_id after RESET. Stop
+         * recording in that case. A fence cannot prove pre-RESET sends
+         * complete either. Leave failed and the outstanding markers alone. */
+        pthread_mutex_lock(&q->rmu);
+        if (q->n_recvs || __atomic_load_n(&q->markers, __ATOMIC_SEQ_CST) || __atomic_load_n(&q->sent, __ATOMIC_SEQ_CST)) {
+            q->reset_unsafe = 1;
+            q->n_recvs = 0;
+        }
+        pthread_mutex_unlock(&q->rmu);
+    }
     if (!r && k == 1 && (mask & IBV_QP_AV)) {
-        q->remote = ri;
+        __atomic_store_n(&q->remote, ri, __ATOMIC_SEQ_CST);
         if (ri >= 0) __atomic_store_n(&translated, 1, __ATOMIC_SEQ_CST);
     }
     if (!r && k == 0 && q->mask[0]) {
@@ -1717,7 +1741,7 @@ EXPORT int ibv_modify_qp(struct ibv_qp *qp, struct ibv_qp_attr *a, int mask)
         if (had & IBV_QP_ACCESS_FLAGS) m.qp_access_flags = q->attr[0].qp_access_flags;
         if (had & IBV_QP_QKEY) m.qkey = q->attr[0].qkey;
         q->attr[0] = m, q->mask[0] = mask | had;
-    } else if (!r && k >= 0) q->attr[k] = *a, q->mask[k] = mask;
+    } else if (!r && (k == 0 || k == 2)) q->attr[k] = *a, q->mask[k] = mask;
     if (!r && ((mask & IBV_QP_ALT_PATH) || (k != 0 && (mask & IBV_QP_PORT)))) {
         /* Only the port set at INIT is tracked (checked at a restore by
          * position, translated by the exchange): refuse rather than
@@ -1741,6 +1765,7 @@ EXPORT int ibv_modify_qp(struct ibv_qp *qp, struct ibv_qp_attr *a, int mask)
     }
     if (!r && k >= 1) {  /* NCCL connected it itself (it was not connected at the capture): not for "connect" */
         omu_lock();
+        if (k == 1) q->attr[1] = *a, q->mask[1] = mask;
         q->fresh = 0, q->rtr.set = 0;
         if (k == 1 && (mask & IBV_QP_AV) && (mask & IBV_QP_DEST_QPN)) {
             q->rtr.known = 1;
@@ -1774,7 +1799,11 @@ EXPORT int ibv_query_qp(struct ibv_qp *qp, struct ibv_qp_attr *a, int mask, stru
     struct vqp *q = (struct vqp *)qp;
     enter(); int r = R.query_qp(q->real, a, mask, ia);
     if (!r && ia) ia->send_cq = q->v.send_cq, ia->recv_cq = q->v.recv_cq, ia->srq = NULL;
-    if (!r && (mask & IBV_QP_DEST_QPN) && q->mask[1] & IBV_QP_DEST_QPN) a->dest_qp_num = q->attr[1].dest_qp_num;
+    if (!r && (mask & IBV_QP_DEST_QPN)) {
+        omu_lock();
+        if (q->mask[1] & IBV_QP_DEST_QPN) a->dest_qp_num = q->attr[1].dest_qp_num;
+        omu_unlock_log();
+    }
     leave();
     return r;
 }
@@ -2075,6 +2104,13 @@ static void *post_buf(void *stack, size_t fits, size_t n, size_t size)
         for (__typeof__(wr) w_ = (wr); w_; w_ = w_->next) (nw)++, (ns) += w_->num_sge > 0 ? (size_t)w_->num_sge : 0; \
     } while (0)
 
+/* A chain can partially succeed. Remember the first attempt, before the
+ * provider sees it, without a shared write on every post. */
+static inline void note_send(struct vqp *q, const struct ibv_send_wr *wr)
+{
+    if (wr && !__atomic_load_n(&q->sent, __ATOMIC_RELAXED)) __atomic_store_n(&q->sent, 1, __ATOMIC_SEQ_CST);
+}
+
 static int w_post_send(struct ibv_qp *qp, struct ibv_send_wr *wr, struct ibv_send_wr **bad)
 {
     NOCANCEL;
@@ -2082,6 +2118,7 @@ static int w_post_send(struct ibv_qp *qp, struct ibv_send_wr *wr, struct ibv_sen
     enter();
     int r;
     if (!__atomic_load_n(&translated, __ATOMIC_RELAXED)) {
+        note_send(q, wr);
         r = q->real->context->ops.post_send(q->real, wr, bad);
     } else {
         /* Copy the chain with real keys; NCCL's stays as it wrote it. A copy
@@ -2100,7 +2137,9 @@ static int w_post_send(struct ibv_qp *qp, struct ibv_send_wr *wr, struct ibv_sen
             leave();
             return ENOMEM;
         }
-        struct rport *rp = q->remote >= 0 ? &rports[q->remote] : NULL;
+        note_send(q, wr);
+        int remote = __atomic_load_n(&q->remote, __ATOMIC_SEQ_CST);
+        struct rport *rp = remote >= 0 ? &rports[remote] : NULL;
         size_t i = 0, s = 0;
         for (struct ibv_send_wr *w = wr; w; w = w->next, i++) {
             cw[i] = *w;
@@ -2157,7 +2196,7 @@ static int w_post_recv(struct ibv_qp *qp, struct ibv_recv_wr *wr, struct ibv_rec
     uint64_t first = 0;
     int wide = 0;
     pthread_mutex_lock(&q->rmu);
-    if (!cw || !cs || recv_add(q, wr, nr, &first)) {
+    if (!cw || !cs || (!q->reset_unsafe && recv_add(q, wr, nr, &first))) {
         pthread_mutex_unlock(&q->rmu);
         if (cw != cw_stack) free(cw);
         if (cs != cs_stack) free(cs);
@@ -2182,7 +2221,7 @@ static int w_post_recv(struct ibv_qp *qp, struct ibv_recv_wr *wr, struct ibv_rec
         if (cw != cw_stack) free(cw);
         if (cs != cs_stack) free(cs);
     }
-    if (r) {
+    if (r && !q->reset_unsafe) {
         size_t k = 0;
         for (struct ibv_recv_wr *w = *bad; w; w = w->next) k++;
         if (k > nr) k = nr;
@@ -2505,6 +2544,10 @@ static int untracked(char *reply, size_t n)
         if (__atomic_load_n(&qps[i]->failed, __ATOMIC_SEQ_CST) || qps[i]->slot < 0) {
             snprintf(reply, n, "err queue pair %u %s: its outstanding receives are not known", qps[i]->v.qp_num,
                      qps[i]->slot < 0 ? "is not tracked (too many created)" : "had a failed completion");
+            return -1;
+        }
+        if (qps[i]->reset_unsafe) {
+            snprintf(reply, n, "err queue pair %u: cannot verify work outstanding at RESET", qps[i]->v.qp_num);
             return -1;
         }
         if (__atomic_load_n(&qps[i]->no_addr, __ATOMIC_SEQ_CST)) {

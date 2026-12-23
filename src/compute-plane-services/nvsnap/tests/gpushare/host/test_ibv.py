@@ -598,6 +598,11 @@ struct ibv_qp *ibv_create_qp(struct ibv_pd *pd, struct ibv_qp_init_attr *a)
 int ibv_modify_qp(struct ibv_qp *qp, struct ibv_qp_attr *a, int mask)
 {
     struct fqp *q = (struct fqp *)qp;
+    if ((mask & IBV_QP_STATE) && a->qp_state == IBV_QPS_RESET) {
+        if (getenv("FAKE_FAIL_RESET")) return EINVAL;
+        q->nr = 0;
+        q->dest = 0;
+    }
     if ((mask & IBV_QP_STATE) && a->qp_state == IBV_QPS_RTR && __atomic_load_n(&modify_block, __ATOMIC_SEQ_CST)) {
         __atomic_add_fetch(&modify_in, 1, __ATOMIC_SEQ_CST);
         while (__atomic_load_n(&modify_block, __ATOMIC_SEQ_CST)) usleep(1000);
@@ -3008,6 +3013,108 @@ int main(int argc, char **argv)
         printf("refused=%d grew=%ld\n", refused, (long)after - (long)before);
         return 0;
     }
+    if (!strcmp(c, "appreset")) {
+        up(1);
+        if (getenv("PRIOR_RESTORE") && cycle()) return 1;
+        struct vqp *a = (struct vqp *)qa;
+        struct ibv_qp_attr init = a->attr[0], rtr = a->attr[1], rts = a->attr[2];
+        int mi = a->mask[0], mrtr = a->mask[1], mrts = a->mask[2], remote = a->remote;
+        struct ibv_sge sg = { (uintptr_t)buf, 4, mr->lkey };
+        struct ibv_recv_wr w = { .wr_id = 7, .sg_list = &sg, .num_sge = 1 }, *bad;
+        struct ibv_qp_attr reset = { .qp_state = IBV_QPS_RESET };
+        if (qa->context->ops.post_recv(qa, &w, &bad)) return 1;
+        if (getenv("FAKE_FAIL_RESET")) {
+            int err = ibv_modify_qp(qa, &reset, IBV_QP_STATE);
+            int kept = qa->state == IBV_QPS_RTS && a->rtr.known && a->remote == remote &&
+                       a->mask[0] == mi && a->mask[1] == mrtr && a->mask[2] == mrts && a->n_recvs == 1;
+            if (nvsnap_ibv_fence(rep, sizeof(rep))) return 1;
+            int refused = reconnect_edited("omit", qb->qp_num, 0) != 0;
+            nvsnap_ibv_open();
+            printf("failed=%d kept=%d refused=%d received=%d\n", err == EINVAL, kept, refused,
+                   !cycle() && complete_one());
+            return 0;
+        }
+        if (!complete_one() || ibv_modify_qp(qa, &reset, IBV_QP_STATE) || ibv_destroy_qp(qb)) return 1;
+        struct ibv_qp_attr queried = { 0 };
+        struct ibv_qp_init_attr ia;
+        if (ibv_query_qp(qa, &queried, IBV_QP_DEST_QPN, &ia)) return 1;
+        printf("cleared=%d ", !a->rtr.known && !a->rtr.set && !a->fresh && a->remote == -1 &&
+               !a->mask[0] && !a->mask[1] && !a->mask[2] && !queried.dest_qp_num);
+        if (getenv("REINIT") && ibv_modify_qp(qa, &init, mi)) return 1;
+        if (nvsnap_ibv_fence(rep, sizeof(rep))) return 1;
+        int kept = reconnect();
+        nvsnap_ibv_open();
+        int rebuilt = cycle();
+        printf("kept=%d rebuilt=%d\n", kept, rebuilt);
+        if (rebuilt) return 0;
+        printf("state=%d ", fake_qp_state(a->real) == (getenv("REINIT") ? IBV_QPS_INIT : IBV_QPS_RESET));
+        /* The application binds the queue pair to a different peer. */
+        qb = ibv_create_qp(pd, &a->init);
+        if (!qb || ibv_modify_qp(qb, &init, mi) || (!getenv("REINIT") && ibv_modify_qp(qa, &init, mi))) return 1;
+        rtr.dest_qp_num = qb->qp_num;
+        if (ibv_modify_qp(qa, &rtr, mrtr) || ibv_modify_qp(qa, &rts, mrts)) return 1;
+        rtr.dest_qp_num = qa->qp_num;
+        if (ibv_modify_qp(qb, &rtr, mrtr) || ibv_modify_qp(qb, &rts, mrts)) return 1;
+        send_t(NULL);
+        struct ibv_wc wc;
+        int ok = cq->context->ops.poll_cq(cq, 1, &wc) == 1 && wc.wr_id == 11 && wc.status == IBV_WC_SUCCESS;
+        if (nvsnap_ibv_fence(rep, sizeof(rep))) return 1;
+        printf("sent=%d checked=%d\n", ok, reconnect_edited("omit", qb->qp_num, 0) != 0);
+        return 0;
+    }
+    if (!strcmp(c, "busyreset")) {
+        up(1);
+        if (getenv("PRIOR_RESTORE") && cycle()) return 1;
+        struct vqp *a = (struct vqp *)qa;
+        struct ibv_qp_attr init = a->attr[0], reset = { .qp_state = IBV_QPS_RESET };
+        int mi = a->mask[0], late = !strcmp(argv[2], "late");
+        struct ibv_sge sg = { (uintptr_t)buf, 4, mr->lkey };
+        struct ibv_recv_wr w = { .wr_id = 7, .sg_list = &sg, .num_sge = 1 }, *bad;
+        struct ibv_context *real = a->real->context;
+        if (late || !strcmp(argv[2], "posted")) {
+            if (qa->context->ops.post_recv(qa, &w, &bad)) return 1;
+            if (late) {
+                real_poll_cq = real->ops.poll_cq;
+                real->ops.poll_cq = delayed_poll;
+                pthread_barrier_init(&slot_barrier, NULL, 2);
+                pthread_create(&t, NULL, slot_complete, NULL);
+                pthread_barrier_wait(&slot_barrier);
+            }
+        } else if (!strcmp(argv[2], "marker")) {
+            fake_fail_marker(2);
+            if (!nvsnap_ibv_fence(rep, sizeof(rep)) || !a->markers) return 1;
+        } else if (!strcmp(argv[2], "error")) {
+            struct ibv_wc wc = { .qp_num = a->real->qp_num, .status = IBV_WC_WR_FLUSH_ERR };
+            seen_wc((struct vcq *)cq, &wc);
+        } else {
+            struct ibv_send_wr sw = { .opcode = IBV_WR_RDMA_WRITE }, *sb; /* unsignaled */
+            if (qa->context->ops.post_send(qa, &sw, &sb)) return 1;
+        }
+        if (ibv_modify_qp(qa, &reset, IBV_QP_STATE) || ibv_modify_qp(qa, &init, mi)) return 1;
+        if (late) {
+            /* Reuse the wr_id before a poll has processed its old completion. */
+            if (qa->context->ops.post_recv(qa, &w, &bad)) return 1;
+            /* Disabled recording still translates keys and returns the
+             * original failed request, even after a device change. */
+            sg.lkey = 0x12345678;
+            bad = NULL;
+            if (qa->context->ops.post_recv(qa, &w, &bad) != EINVAL || bad != &w) return 1;
+            int before = a->n_recvs;
+            pthread_barrier_wait(&slot_barrier);
+            void *done;
+            pthread_join(t, &done);
+            real->ops.poll_cq = real_poll_cq;
+            printf("delivered=%d intact=%d\n", !!done, before == a->n_recvs && fake_qp_receives(a->real) == 1);
+        }
+        struct ibv_wc wc;
+        if (cq->context->ops.poll_cq(cq, 1, &wc)) return 1; /* markers stay hidden */
+        if (ibv_destroy_qp(qb)) return 1;
+        int refused = nvsnap_ibv_fence(rep, sizeof(rep)) != 0;
+        nvsnap_ibv_open();
+        if (ibv_destroy_qp(qa)) return 1;
+        printf("refused=%d after=%d\n", refused, nvsnap_ibv_fence(rep, sizeof(rep)));
+        return 0;
+    }
     if (!strcmp(c, "keptpeer")) {
         /* This rank kept its connected QPs. A peer can still have
          * re-created one of its own and changed its destination. */
@@ -5330,6 +5437,27 @@ class Ibv(unittest.TestCase):
         # NCCL then makes itself, with the numbers from before, is translated.
         self.assertEqual(out["alt_connect"], "0", self.probe_stdout)
         self.assertEqual((out["nccl_connect"], out["alt_completed"]), ("0", "1"), out)
+
+    def test_application_reset_forgets_the_old_peer_and_replay_steps(self):
+        for prior in ({}, {"PRIOR_RESTORE": "1"}):
+            for reinit in ({}, {"REINIT": "1"}):
+                with self.subTest(prior=prior, reinit=reinit):
+                    out = self.probe("appreset", **prior, **reinit)
+                    self.assertEqual((out["kept"], out["rebuilt"]), ("0", "0"), self.probe_stdout)
+                    self.assertEqual(tuple(out[k] for k in ("cleared", "state", "sent", "checked")), ("1",) * 4, out)
+
+    def test_failed_application_reset_preserves_peer_and_recv(self):
+        out = self.probe("appreset", FAKE_FAIL_RESET="1", PRIOR_RESTORE="1")
+        self.assertEqual(tuple(out[k] for k in ("failed", "kept", "refused", "received")), ("1",) * 4, out)
+
+    def test_application_reset_with_uncertain_work_refuses_capture_until_destroy(self):
+        for prior in ({}, {"PRIOR_RESTORE": "1"}):
+            for case in ("posted", "late", "marker", "error", "send"):
+                with self.subTest(prior=prior, case=case):
+                    out = self.probe("busyreset", case, **prior)
+                    self.assertEqual((out["refused"], out["after"]), ("1", "0"), out)
+                    if case == "late":
+                        self.assertEqual((out["delivered"], out["intact"]), ("1", "1"), out)
 
     def test_remap_checks_kept_queue_pairs_before_and_after_a_restore(self):
         for prior in ({}, {"PRIOR_RESTORE": "1"}):
