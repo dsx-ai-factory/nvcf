@@ -159,7 +159,7 @@ func (a *Agent) fetchFromL2(ctx context.Context, checkpointID, localDir string) 
 		}
 	}()
 
-	bytes, err := copyL2Tree(ctx, src, localDir, log)
+	bytes, err := copyL2Tree(ctx, src, localDir, log, a.config.L2Workers())
 	span.SetAttributes(attribute.Int64("nvsnap.bytes_copied", bytes))
 	if err != nil {
 		return fail(fmt.Errorf("L2 fetch %s: %w", checkpointID, err))
@@ -303,14 +303,13 @@ func releaseQuietly(ctx context.Context, release func(context.Context) error, lo
 // copyL2Tree copies the mounted L2 tree src into localDir. Existing
 // directories are filled in place (treecopy creates with MkdirAll and
 // writes files with O_TRUNC), so bind mounts under localDir stay put.
-// treecopy reads with direct I/O on NVSNAP_L2_FETCH_WORKERS workers
+// treecopy reads with direct I/O on --l2-fetch-workers workers
 // (32 by default): a TB and more per rank of a large model, in chunk
 // files of up to 64 MiB, read from a network volume.
-func copyL2Tree(ctx context.Context, src, localDir string, log *logrus.Entry) (int64, error) {
+func copyL2Tree(ctx context.Context, src, localDir string, log *logrus.Entry, workers int) (int64, error) {
 	start := time.Now()
 	log.WithFields(logrus.Fields{"src": src, "dst": localDir}).Info("L2 fetch: copy starting")
 	// lost+found is the volume's filesystem, not the checkpoint.
-	workers := l2CopyWorkers()
 	tc := treecopy.NewCopier([]string{"/lost+found"}, log)
 	tc.SetWorkers(workers)
 	// The checkpoint as captured: its rootfs-diff is an overlay upper

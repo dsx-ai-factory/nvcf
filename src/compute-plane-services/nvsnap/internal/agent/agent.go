@@ -147,6 +147,10 @@ type Config struct {
 	// See prewarm.go.
 	Prewarm bool
 
+	// L2FetchWorkers bounds file copies from a mounted L2 checkpoint.
+	// Zero keeps the environment setting or its default.
+	L2FetchWorkers int
+
 	// RootfsCapture is the optional rootfs-only capture loop config. Off
 	// by default; opt in per node via cmd flags. See rootfsonly_integration.go.
 	RootfsCapture RootfsCaptureConfig

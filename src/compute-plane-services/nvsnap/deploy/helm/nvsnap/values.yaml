@@ -601,7 +601,7 @@ agent:
       #     degrades gracefully — you still warm the last `limit` bytes).
       # Clusters that restore trees larger than this should raise it; it
       # is a LIMIT not a request, so it does not reserve node memory. Set
-      # NVSNAP_PREWARM=0 to disable prewarm.
+      # agent.prewarm=false to disable prewarm.
       memory: "96Gi"
 
   # How workloads are captured and restored: "cachedir" (the engine's
@@ -613,6 +613,20 @@ agent:
   # set (modelVolume still shares the model), no cachedir capture watcher
   # and no admission election. podCacheDir and election are then unused.
   captureMethod: cachedir
+
+  # Unset fields preserve the agent defaults and any legacy environment
+  # settings. Explicit values take precedence. Leave the worker settings
+  # unset when running an agent image without these flags.
+  # Concurrent requests per peer fetch, 1 to 256. Default 8.
+  peerFetchConcurrency: null
+  # Concurrent files copied from an L2 volume, 1 to 256. Default 32.
+  l2FetchWorkers: null
+  # Read the captured model into the page cache on restore. Default true.
+  prewarm: null
+  # Permit capturing the whole filesystem when podCacheDir is empty.
+  # Default false. A whole filesystem can contain credentials.
+  allowWholeRootfs: null
+
   # Multi-pod instances (a Helm StatefulSet, LeaderWorkerSet or Grove group)
   # are captured only on request: their pods annotated
   # nvsnap.io/criu-capture: "true", or matched here, for pods whose spec

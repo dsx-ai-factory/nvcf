@@ -55,3 +55,18 @@ counts. Paths, credentials and workload settings stay out of that log.
 When adding a daemon setting, run `python3 scripts/docs/reference.py`
 from the nvsnap directory. It updates the reference and the list of
 environment variables the daemon accepts from the same Go readers.
+
+### Fetch settings
+
+| Chart value | Agent flag | Default | Legacy environment fallback |
+|---|---|---|---|
+| `agent.peerFetchConcurrency` | `--peer-fetch-concurrency` | 8 | `NVSNAP_PEER_FETCH_CONCURRENCY` |
+| `agent.l2FetchWorkers` | `--l2-fetch-workers` | 32 | `NVSNAP_L2_FETCH_WORKERS` |
+| `agent.prewarm` | `--prewarm` | true | `NVSNAP_PREWARM=0` disables prewarm |
+| `agent.allowWholeRootfs` | `--allow-whole-rootfs` | false | `NVSNAP_ALLOW_WHOLE_ROOTFS=1` enables whole-rootfs capture |
+
+Explicit flags take precedence. Worker flags accept 1 to 256. Leaving
+each chart value unset preserves existing deployments. Upgrade the
+agent before setting worker flags on a cluster with older images.
+Whole-rootfs capture can include credentials. Keep it disabled when
+capturing only the model cache.

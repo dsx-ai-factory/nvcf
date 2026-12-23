@@ -162,7 +162,7 @@ func TestCopyL2TreeFillsExistingDirs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	n, err := copyL2Tree(context.Background(), src, localDir, logrus.NewEntry(logrus.New()))
+	n, err := copyL2Tree(context.Background(), src, localDir, logrus.NewEntry(logrus.New()), l2CopyDefaultWorkers)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -176,6 +176,10 @@ func TestFetchFromL2ReadyCopiesAndReleases(t *testing.T) {
 	srv := l2Catalog(t, "ck1", "ready")
 	claim := "rox-" + checkpointstore.ShortHash(l2TestHash)
 	a := l2TestAgent(srv.URL, &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: claim, Namespace: "fn-ns"}, Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound}})
+	t.Setenv(l2CopyWorkersEnv, "2")
+	a.config.L2FetchWorkers = 7
+	var logs strings.Builder
+	a.log.SetOutput(&logs)
 	src := writeL2Tree(t)
 
 	var gotNS, gotClaim, gotName string
@@ -194,6 +198,9 @@ func TestFetchFromL2ReadyCopiesAndReleases(t *testing.T) {
 	before, _ := os.Stat(filepath.Join(localDir, "gpushare"))
 	if err := a.fetchFromL2(context.Background(), "ck1", localDir); err != nil {
 		t.Fatal(err)
+	}
+	if !strings.Contains(logs.String(), "workers=7") {
+		t.Fatalf("agent did not pass the configured worker count to the L2 copy: %s", logs.String())
 	}
 	if gotNS != "fn-ns" || gotClaim != claim {
 		t.Fatalf("attached %s/%s, want fn-ns/%s", gotNS, gotClaim, claim)

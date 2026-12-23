@@ -9,6 +9,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
 	"testing"
 
 	"github.com/sirupsen/logrus"
@@ -240,5 +242,29 @@ func TestPeerClientDoesNotFollowRedirects(t *testing.T) {
 	}
 	if err := peerHTTPClient.CheckRedirect(req, nil); err != http.ErrUseLastResponse {
 		t.Errorf("CheckRedirect = %v, want http.ErrUseLastResponse", err)
+	}
+}
+
+// The client is shared across fetches. Exercise its one startup override
+// in a fresh process, away from any worker using the test process's pool.
+func TestPeerClientStartupOverride(t *testing.T) {
+	const run = "GO_WANT_NVSNAP_PEER_STARTUP"
+	if os.Getenv(run) != "1" {
+		cmd := exec.CommandContext(t.Context(), "/proc/self/exe", "-test.run=^TestPeerClientStartupOverride$")
+		cmd.Env = []string{run + "=1", "NVSNAP_PEER_FETCH_CONCURRENCY=4"}
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("peer startup: %v: %s", err, out)
+		}
+		return
+	}
+	if PeerFetchConcurrency() != 4 {
+		t.Fatal("peer setting ignored the legacy environment")
+	}
+	ConfigurePeerFetchConcurrency(6)
+	ConfigurePeerFetchConcurrency(7)
+	auth, ok := peerHTTPClient.Transport.(*authTransport)
+	if !ok || auth.base != peerTransport || PeerFetchConcurrency() != 6 ||
+		peerTransport.MaxIdleConns != 12 || peerTransport.MaxIdleConnsPerHost != 12 {
+		t.Fatal("peer request limit and authenticated client's idle pool disagree after startup")
 	}
 }

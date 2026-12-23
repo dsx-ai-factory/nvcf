@@ -4,9 +4,11 @@
 package main
 
 import (
+	"flag"
 	"fmt"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/sirupsen/logrus"
@@ -57,10 +59,31 @@ func checkAgentEnvironment(environ []string, log logrus.FieldLogger) error {
 	return nil
 }
 
+// Only explicit flags override the environment. Existing DaemonSets can
+// keep their previous worker counts during an image-only upgrade.
+func registerFetchFlags(fs *flag.FlagSet, cfg *agent.Config) *int {
+	count := func(target *int) func(string) error {
+		return func(value string) error {
+			n, err := strconv.Atoi(value)
+			if err != nil || n < 1 || n > 256 {
+				return fmt.Errorf("expected a worker count from 1 to 256")
+			}
+			*target = n
+			return nil
+		}
+	}
+	var peer int
+	fs.Func("peer-fetch-concurrency", "Concurrent peer requests per fetch, 1 to 256 (default 8, legacy NVSNAP_PEER_FETCH_CONCURRENCY)", count(&peer))
+	fs.Func("l2-fetch-workers", "Concurrent files copied from an L2 volume, 1 to 256 (default 32, legacy NVSNAP_L2_FETCH_WORKERS)", count(&cfg.L2FetchWorkers))
+	return &peer
+}
+
 // Only booleans and counts are safe. URLs, paths, selectors, tokens and
 // workload settings must never be copied into startup logs.
 func logAgentConfig(log logrus.FieldLogger, cfg *agent.Config) {
 	log.WithFields(logrus.Fields{
+		"peer_fetch_concurrency":    agent.PeerFetchConcurrency(),
+		"l2_fetch_workers":          cfg.L2Workers(),
 		"prewarm":                   cfg.Prewarm,
 		"auth_required":             cfg.AuthMode == agent.AuthRequired,
 		"auth_permissive":           cfg.AuthMode == agent.AuthPermissive,

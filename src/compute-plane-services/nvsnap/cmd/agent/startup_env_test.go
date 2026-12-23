@@ -5,6 +5,7 @@ package main
 
 import (
 	"os/exec"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -81,5 +82,39 @@ func TestAgentStartupDoesNotCheckSubcommandEnvironments(t *testing.T) {
 				t.Errorf("subcommand failed daemon validation: %s", out)
 			}
 		})
+	}
+}
+
+func TestAgentStartupFetchSettings(t *testing.T) {
+	env := []string{"NVSNAP_PEER_FETCH_CONCURRENCY=17", "NVSNAP_L2_FETCH_WORKERS=19"}
+	for _, tt := range []struct {
+		name      string
+		env, args []string
+		peer, l2  string
+	}{
+		{"defaults", nil, nil, "8", "32"},
+		{"legacy", env, nil, "17", "19"},
+		{"legacy fallback", []string{"NVSNAP_PEER_FETCH_CONCURRENCY=invalid", "NVSNAP_L2_FETCH_WORKERS=-1"}, nil, "8", "32"},
+		{"flags take precedence", env, []string{"--peer-fetch-concurrency=1", "--l2-fetch-workers=256"}, "1", "256"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			out := startAgentForTest(t, tt.env, tt.args...)
+			if !strings.Contains(out, "invalid tool log directory") {
+				t.Fatalf("did not reach directory checks: %s", out)
+			}
+			for _, want := range []string{"peer_fetch_concurrency=" + tt.peer, "l2_fetch_workers=" + tt.l2} {
+				if !slices.Contains(strings.Fields(out), want) {
+					t.Fatalf("startup log missing %q: %s", want, out)
+				}
+			}
+		})
+	}
+	for _, flag := range []string{"--peer-fetch-concurrency", "--l2-fetch-workers"} {
+		for _, value := range []string{"0", "-1", "257", "invalid"} {
+			out := startAgentForTest(t, nil, flag+"="+value)
+			if !strings.Contains(out, "1 to 256") || strings.Contains(out, "invalid tool log directory") {
+				t.Fatalf("invalid setting %s=%s: %s", flag, value, out)
+			}
+		}
 	}
 }

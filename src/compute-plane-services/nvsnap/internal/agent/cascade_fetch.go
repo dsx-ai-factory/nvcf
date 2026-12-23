@@ -116,6 +116,33 @@ func peerFetchTimeout(size int64) time.Duration {
 	return peerFetchTimeoutPerFile
 }
 
+var peerTransport = &http.Transport{
+	MaxIdleConns:        peerFetchConcurrency * 2,
+	MaxIdleConnsPerHost: peerFetchConcurrency * 2,
+	IdleConnTimeout:     90 * time.Second,
+	// Disable HTTP/2 forced upgrade; we want plain HTTP/1.1 so we
+	// can reason about TCP stream count for the Cilium-multi-stream
+	// hypothesis. Re-enable explicitly if/when we switch to h2c.
+	ForceAttemptHTTP2: false,
+}
+
+// PeerFetchConcurrency reports the shared limit for requests to peers.
+func PeerFetchConcurrency() int { return peerFetchConcurrency }
+
+// ConfigurePeerFetchConcurrency applies the daemon's override once, before
+// the first agent, client request or worker. All peers use this transport.
+func ConfigurePeerFetchConcurrency(workers int) {
+	configurePeerFetch.Do(func() {
+		if workers > 0 {
+			peerFetchConcurrency = workers
+			peerTransport.MaxIdleConns = 2 * workers
+			peerTransport.MaxIdleConnsPerHost = 2 * workers
+		}
+	})
+}
+
+var configurePeerFetch sync.Once
+
 // peerHTTPClient is the HTTP client used for peer + blob-store fetches.
 // http.DefaultClient's default Transport has MaxIdleConnsPerHost: 2,
 // which forces a fresh TCP handshake on most concurrent requests when
@@ -134,15 +161,7 @@ var peerHTTPClient = &http.Client{
 	// agent-to-agent request carries the bearer token (a no-op until one is
 	// configured) without any cascade call site knowing about auth. See
 	// auth.go and GH #486.
-	Transport: &authTransport{base: &http.Transport{
-		MaxIdleConns:        peerFetchConcurrency * 2,
-		MaxIdleConnsPerHost: peerFetchConcurrency * 2,
-		IdleConnTimeout:     90 * time.Second,
-		// Disable HTTP/2 forced upgrade; we want plain HTTP/1.1 so we
-		// can reason about TCP stream count for the Cilium-multi-stream
-		// hypothesis. Re-enable explicitly if/when we switch to h2c.
-		ForceAttemptHTTP2: false,
-	}},
+	Transport: &authTransport{base: peerTransport},
 	// Do not follow redirects. net/http drops Authorization when a redirect
 	// crosses origins, but authTransport runs on the redirected request too
 	// and re-adds it -- so a peer that answers a fetch with a 302 to any host

@@ -152,6 +152,23 @@ if alerts != want:
 ' || fail "nvsnap-health PrometheusRule is wrong"
 pass "health alerts always render as PrometheusRule nvsnap-health beside nvsnap"
 
+# An image-only rollback must not see new flags unless an operator opts in.
+if grep -Eq -- '--(peer-fetch-concurrency|l2-fetch-workers|prewarm|allow-whole-rootfs)=' <<<"$RENDER"; then
+  fail "unset agent tuning overrides the binary defaults"
+fi
+TUNED=$(helm template "$RELEASE" "$CHART" --namespace "$NS" "${BASE[@]}" \
+  --set agent.peerFetchConcurrency=1 --set agent.l2FetchWorkers=256 \
+  --set agent.prewarm=false --set agent.allowWholeRootfs=false)
+for flag in peer-fetch-concurrency=1 l2-fetch-workers=256 prewarm=false allow-whole-rootfs=false; do
+  grep -Fq -- "- --$flag" <<<"$TUNED" || fail "agent lost --$flag"
+done
+for invalid in peerFetchConcurrency=0 peerFetchConcurrency=257 l2FetchWorkers=-1 l2FetchWorkers=3.5 prewarm=no allowWholeRootfs=1; do
+  if helm template "$RELEASE" "$CHART" --namespace "$NS" "${BASE[@]}" --set "agent.$invalid" >/dev/null 2>&1; then
+    fail "agent accepted $invalid"
+  fi
+done
+pass "agent worker counts and boolean settings"
+
 # 2. ClusterRole 'nvsnap-server' has the nvsnap.io rule block (nvsnap#54)
 # Split the rendered output on '---\n' (YAML doc separators), then
 # pick the document that's both a ClusterRole AND named nvsnap-server.
