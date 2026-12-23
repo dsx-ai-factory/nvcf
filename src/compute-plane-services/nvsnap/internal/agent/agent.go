@@ -151,6 +151,10 @@ type Config struct {
 	// Zero keeps the environment setting or its default.
 	L2FetchWorkers int
 
+	// ReplayEmptyDirLimit applies to each emptyDir outside the replay
+	// allowlist. Nil keeps the environment fallback. Zero is a real limit.
+	ReplayEmptyDirLimit *int64
+
 	// RootfsCapture is the optional rootfs-only capture loop config. Off
 	// by default; opt in per node via cmd flags. See rootfsonly_integration.go.
 	RootfsCapture RootfsCaptureConfig

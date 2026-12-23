@@ -615,12 +615,19 @@ agent:
   captureMethod: cachedir
 
   # Unset fields preserve the agent defaults and any legacy environment
-  # settings. Explicit values take precedence. Leave the worker settings
-  # unset when running an agent image without these flags.
+  # settings. Explicit values take precedence. Leave new settings unset
+  # when running an agent image without the corresponding flags.
   # Concurrent requests per peer fetch, 1 to 256. Default 8.
   peerFetchConcurrency: null
   # Concurrent files copied from an L2 volume, 1 to 256. Default 32.
   l2FetchWorkers: null
+  # Default concurrent files per tree copy in the agent, 1 to 256.
+  # Defaults to 8 capped at twice GOMAXPROCS. L2 fetches use l2FetchWorkers.
+  treecopyWorkers: null
+  # Maximum bytes per emptyDir outside the replay allowlist, 0 to
+  # 9007199254740991. Default 4294967296 (4 GiB). Zero skips nonempty
+  # volumes with file data. The allowlist still applies at any size.
+  replayEmptyDirMaxBytes: null
   # Read the captured model into the page cache on restore. Default true.
   prewarm: null
   # Permit capturing the whole filesystem when podCacheDir is empty.

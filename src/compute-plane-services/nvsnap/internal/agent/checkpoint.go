@@ -1620,7 +1620,7 @@ func (a *Agent) captureReplayMounts(ctx context.Context, containerInfo *containe
 		spanNoted(replaySpan, report.SafeOf(miErr, codeInternal))
 		log.WithError(miErr).Warn("Failed to parse mountinfo for replay-mount snapshot")
 	}
-	emptyDirMax := ReplayEmptyDirMaxBytes()
+	emptyDirMax := a.config.ReplayEmptyDirMaxBytes()
 	for _, mi := range mis {
 		if classifyMount(mi.Root, mi.MountPoint, mi.FsType, mi.Opts, allowlist) != MountClassReplay {
 			continue

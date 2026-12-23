@@ -134,3 +134,37 @@ func TestAgentStartupFetchSettings(t *testing.T) {
 		}
 	}
 }
+
+func TestAgentStartupReplayAndTreecopy(t *testing.T) {
+	legacy := []string{"NVSNAP_REPLAY_EMPTYDIR_MAX_BYTES=73", "NVSNAP_TREECOPY_WORKERS=19"}
+	for _, tc := range []struct {
+		name           string
+		env, flags     []string
+		limit, workers string
+	}{
+		{"defaults", []string{"GOMAXPROCS=2"}, nil, "4294967296", "4"},
+		{"legacy", legacy, nil, "73", "19"},
+		{"legacy zero", []string{"NVSNAP_REPLAY_EMPTYDIR_MAX_BYTES=0", "NVSNAP_TREECOPY_WORKERS=0", "GOMAXPROCS=6"}, nil, "0", "8"},
+		{"explicit zero", legacy, []string{"--replay-emptydir-max-bytes=0", "--treecopy-workers=1"}, "0", "1"},
+		{"maximum", legacy, []string{"--replay-emptydir-max-bytes=9007199254740991", "--treecopy-workers=256"}, "9007199254740991", "256"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out := startAgentForTest(t, tc.env, tc.flags...)
+			for _, want := range []string{"replay_emptydir_max_bytes=" + tc.limit, "treecopy_workers=" + tc.workers, "l2_fetch_workers=32"} {
+				if !slices.Contains(strings.Fields(out), want) {
+					t.Fatalf("missing %s in startup log: %s", want, out)
+				}
+			}
+		})
+	}
+	for _, arg := range []string{
+		"--replay-emptydir-max-bytes=-1", "--replay-emptydir-max-bytes=9007199254740992",
+		"--replay-emptydir-max-bytes=1.5", "--replay-emptydir-max-bytes=9223372036854775808",
+		"--treecopy-workers=0", "--treecopy-workers=257", "--treecopy-workers=bad",
+	} {
+		out := startAgentForTest(t, legacy, arg)
+		if !strings.Contains(out, "invalid value") || strings.Contains(out, "nvsnap-agent configuration") {
+			t.Fatalf("invalid flag %s: %s", arg, out)
+		}
+	}
+}

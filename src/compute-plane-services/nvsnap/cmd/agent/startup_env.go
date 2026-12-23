@@ -14,6 +14,7 @@ import (
 	"github.com/sirupsen/logrus"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/agent"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/treecopy"
 )
 
 // A pod gets the service's host and port plus optional named ports and
@@ -61,7 +62,7 @@ func checkAgentEnvironment(environ []string, log logrus.FieldLogger) error {
 
 // Only explicit flags override the environment. Existing DaemonSets can
 // keep their previous worker counts during an image-only upgrade.
-func registerFetchFlags(fs *flag.FlagSet, cfg *agent.Config) *int {
+func registerCopyFlags(fs *flag.FlagSet, cfg *agent.Config) (peerWorkers, treeWorkers *int) {
 	count := func(target *int) func(string) error {
 		return func(value string) error {
 			n, err := strconv.Atoi(value)
@@ -72,10 +73,21 @@ func registerFetchFlags(fs *flag.FlagSet, cfg *agent.Config) *int {
 			return nil
 		}
 	}
-	var peer int
+	var peer, tree int
 	fs.Func("peer-fetch-concurrency", "Concurrent peer requests per fetch, 1 to 256 (default 8, legacy NVSNAP_PEER_FETCH_CONCURRENCY)", count(&peer))
 	fs.Func("l2-fetch-workers", "Concurrent files copied from an L2 volume, 1 to 256 (default 32, legacy NVSNAP_L2_FETCH_WORKERS)", count(&cfg.L2FetchWorkers))
-	return &peer
+	fs.Func("treecopy-workers", "Default file copy workers, 1 to 256 (default 8 capped at twice GOMAXPROCS, legacy NVSNAP_TREECOPY_WORKERS)", count(&tree))
+	// Keep integer bytes exact even when Helm decodes JSON numbers as float64.
+	const maxExactBytes = 1<<53 - 1
+	fs.Func("replay-emptydir-max-bytes", "Largest emptyDir to replay outside the allowlist, 0 to 9007199254740991 bytes (default 4 GiB, legacy NVSNAP_REPLAY_EMPTYDIR_MAX_BYTES)", func(value string) error {
+		n, err := strconv.ParseInt(value, 10, 64)
+		if err != nil || n < 0 || n > maxExactBytes {
+			return fmt.Errorf("expected a byte limit from 0 to %d", maxExactBytes)
+		}
+		cfg.ReplayEmptyDirLimit = &n
+		return nil
+	})
+	return &peer, &tree
 }
 
 // Only booleans and counts are safe. URLs, paths, selectors, tokens and
@@ -84,6 +96,7 @@ func logAgentConfig(log logrus.FieldLogger, cfg *agent.Config) {
 	log.WithFields(logrus.Fields{
 		"peer_fetch_concurrency":    agent.PeerFetchConcurrency(),
 		"l2_fetch_workers":          cfg.L2Workers(),
+		"treecopy_workers":          treecopy.DefaultWorkers(),
 		"prewarm":                   cfg.Prewarm,
 		"auth_required":             cfg.AuthMode == agent.AuthRequired,
 		"auth_permissive":           cfg.AuthMode == agent.AuthPermissive,
@@ -99,6 +112,6 @@ func logAgentConfig(log logrus.FieldLogger, cfg *agent.Config) {
 		"model_volume":              cfg.ModelVolume.Enabled,
 		"webhook":                   cfg.Webhook.Enabled,
 		"replay_mounts":             len(agent.ReplayMountAllowlist()),
-		"replay_emptydir_max_bytes": agent.ReplayEmptyDirMaxBytes(),
+		"replay_emptydir_max_bytes": cfg.ReplayEmptyDirMaxBytes(),
 	}).Info("nvsnap-agent configuration")
 }

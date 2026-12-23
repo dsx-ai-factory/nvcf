@@ -37,6 +37,7 @@ import (
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/agent"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/nscapture"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/redact"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/treecopy"
 )
 
 func main() {
@@ -127,7 +128,7 @@ func main() {
 		"Agent API authentication: disabled (default), permissive (check, log failures, still serve), or required (401). Token comes from NVSNAP_AGENT_TOKEN. See GH #486.")
 	// The data and tool log paths (registerPathFlags).
 	registerPathFlags(flag.CommandLine, &config, os.Getenv)
-	peerWorkers := registerFetchFlags(flag.CommandLine, &config)
+	peerWorkers, treeWorkers := registerCopyFlags(flag.CommandLine, &config)
 	flag.StringVar(&config.CRIUPath, "criu-path", "/usr/local/sbin/criu", "Path to CRIU binary (on host filesystem)")
 	flag.StringVar(&config.CudaCheckpointPath, "cuda-checkpoint-path", "/usr/local/bin/cuda-checkpoint", "Path to cuda-checkpoint binary (on host filesystem)")
 	flag.StringVar(&config.ContainerdSocket, "containerd-socket", "/run/containerd/containerd.sock", "containerd socket path")
@@ -364,6 +365,7 @@ func main() {
 		logrus.WithError(err).Fatal("invalid agent environment")
 	}
 	agent.ConfigurePeerFetchConcurrency(*peerWorkers)
+	treecopy.ConfigureDefaultWorkers(*treeWorkers)
 	config.NamespaceCapture.IndexLabelKeys = nscapture.SplitList(*nsIndexLabels)
 	for _, s := range strings.Split(*railsPullSecrets, ",") {
 		if s = strings.TrimSpace(s); s != "" {
