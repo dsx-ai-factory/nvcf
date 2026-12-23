@@ -824,6 +824,14 @@ replacements (3 each), starting cold from then on (`criu_group.go`).
 
 ## 9. Security model
 
+The bearer token travels over HTTP. Neither `required` nor disabling
+redirects provides transport confidentiality. The server
+(`internal/server/agent_auth.go` `agentAuthTransport`), the peer client
+(`internal/agent/auth.go` `authTransport`) and the mount-prep URL
+(`internal/webhook/mount_prep_init.go`) rely on a trusted node network.
+The [transport proposal](design/AGENT-TRANSPORT.md) describes the remaining
+exposure, a possible rollout and how to measure transfer cost.
+
 | Condition | Enforcing code |
 |---|---|
 | With `agent.auth.enabled`, the agent API checks a bearer token: `required` rejects a call without it, `permissive` logs and counts the failure and serves the call (the rollout state). The chart default is `enabled: false`, which checks nothing | `internal/agent/auth.go` `tokenGuard`, `ParseAuthMode` |

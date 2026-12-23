@@ -343,3 +343,49 @@ func TestRangeFetchRejectsWrongRange(t *testing.T) {
 		})
 	}
 }
+
+// BenchmarkPeerTransport compares the same HTTP/1.1 range and file
+// publication path with and without server-authenticated TLS. It includes
+// fsync. Use an in-memory destination to measure a fast receiver. The
+// test server's client trusts its certificate without disabling checks.
+func BenchmarkPeerTransport(b *testing.B) {
+	payload := make([]byte, 128<<20)
+	if _, err := rand.Read(payload); err != nil {
+		b.Fatal(err)
+	}
+	for _, secure := range []bool{false, true} {
+		b.Run(fmt.Sprintf("tls=%t", secure), func(b *testing.B) {
+			h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				http.ServeContent(w, r, "pages.img", time.Time{}, &readSeekerAt{data: payload})
+			})
+			s := httptest.NewUnstartedServer(h)
+			if secure {
+				s.StartTLS()
+			} else {
+				s.Start()
+			}
+			defer s.Close()
+			dst := filepath.Join(b.TempDir(), "pages.img")
+			client := s.Client()
+			copyFile := func() {
+				ctx, cancel := context.WithTimeout(b.Context(), time.Minute)
+				defer cancel()
+				pool := newRangePool(ctx, client, []peerInfo{{NodeName: "source", AgentURL: s.URL}})
+				if err := pool.downloadToFile(ctx, "/pages.img", int64(len(payload)), dst); err != nil {
+					b.Fatal(err)
+				}
+			}
+			copyFile()
+			b.SetBytes(int64(len(payload)))
+			b.ResetTimer()
+			for range b.N {
+				copyFile()
+			}
+			b.StopTimer()
+			got, err := os.ReadFile(dst)
+			if err != nil || !equalBytes(got, payload) {
+				b.Fatalf("transferred data differs, read error %v", err)
+			}
+		})
+	}
+}
