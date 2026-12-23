@@ -570,6 +570,23 @@ type Agent struct {
 	prewarmed sync.Map
 }
 
+// PeerFetchConcurrency reports the shared limit for requests to peers.
+func PeerFetchConcurrency() int { return peerFetchConcurrency }
+
+// ConfigurePeerFetchConcurrency applies the daemon's override once, before
+// the first agent, client request or worker. All peers use this transport.
+func ConfigurePeerFetchConcurrency(workers int) {
+	configurePeerFetch.Do(func() {
+		if workers > 0 {
+			peerFetchConcurrency = workers
+			peerTransport.MaxIdleConns = 2 * workers
+			peerTransport.MaxIdleConnsPerHost = 2 * workers
+		}
+	})
+}
+
+var configurePeerFetch sync.Once
+
 // newAgentLogger is the agent's logger. Every entry is redacted
 // (internal/redact) before any hook or the formatter sees it: a log field
 // can hold a workload's log, or an error naming a signed URL.

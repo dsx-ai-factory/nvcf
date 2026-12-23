@@ -126,23 +126,6 @@ var peerTransport = &http.Transport{
 	ForceAttemptHTTP2: false,
 }
 
-// PeerFetchConcurrency reports the shared limit for requests to peers.
-func PeerFetchConcurrency() int { return peerFetchConcurrency }
-
-// ConfigurePeerFetchConcurrency applies the daemon's override once, before
-// the first agent, client request or worker. All peers use this transport.
-func ConfigurePeerFetchConcurrency(workers int) {
-	configurePeerFetch.Do(func() {
-		if workers > 0 {
-			peerFetchConcurrency = workers
-			peerTransport.MaxIdleConns = 2 * workers
-			peerTransport.MaxIdleConnsPerHost = 2 * workers
-		}
-	})
-}
-
-var configurePeerFetch sync.Once
-
 // peerHTTPClient is the HTTP client used for peer + blob-store fetches.
 // http.DefaultClient's default Transport has MaxIdleConnsPerHost: 2,
 // which forces a fresh TCP handshake on most concurrent requests when
