@@ -7,7 +7,7 @@
 #   ci/build-image.sh <component>
 #
 # <component> is one of:
-#   base server blobstore l2-wait        # self-contained / CRIU
+#   base server l2-wait        # self-contained / CRIU
 #   agent                                # base and Go binaries, one commit
 #
 # Tags come from scripts/versions.sh (the single source of truth). The
@@ -61,10 +61,6 @@ case "$COMPONENT" in
   server)
     build "$REG/nvsnap-server:$NVSNAP_SERVER_VERSION" \
         -f docker/Dockerfile.server --build-arg VERSION="$NVSNAP_SERVER_VERSION"
-    ;;
-  blobstore)
-    build "$REG/nvsnap-blobstore:$NVSNAP_BLOBSTORE_VERSION" \
-        -f docker/nvsnap-blobstore/Dockerfile --build-arg VERSION="$NVSNAP_BLOBSTORE_VERSION"
     ;;
   l2-wait)
     build "$REG/nvsnap-l2-wait:$NVSNAP_L2WAIT_VERSION" \

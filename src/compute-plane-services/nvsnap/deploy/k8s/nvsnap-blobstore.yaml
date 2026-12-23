@@ -3,10 +3,8 @@
 
 # nvsnap-blobstore — Phase 5d.2 durable backstop for cross-node restore.
 #
-# Custom HTTP content-addressed blob store. NOT MinIO/S3-compat;
-# implemented in internal/blobstore/. Single replica is fine for
-# v1 — when the blob store is unreachable, peers still serve hot
-# captures, only cold-tier fanout breaks.
+# Legacy standalone deployment for installations with the separate
+# blobstore image. The current build does not produce that image.
 #
 # Deploy: kubectl apply -f deploy/k8s/nvsnap-blobstore.yaml
 

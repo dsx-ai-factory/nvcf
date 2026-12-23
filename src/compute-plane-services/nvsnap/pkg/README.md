@@ -7,7 +7,9 @@ SPDX-License-Identifier: Apache-2.0
 Importable Go packages — the public surface other modules may depend on.
 Everything else is repo-private under [`../internal/`](../internal/).
 
-Nothing in this repository imports these packages, and no binary links them.
+The service binaries have no dependency on these packages. Removing them
+would break external Go imports. Keep the containerd/cgroups Gazelle
+override in the repository module while discovery is built.
 
 ## Package map
 

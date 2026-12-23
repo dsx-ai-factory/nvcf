@@ -35,16 +35,6 @@ server no UI (the comments beside them). The `image-push-manual` GitHub
 workflow (manual dispatch, or a PR labelled `deploy-to-stg`) finds them by
 their `_index` targets and pushes them to the dev registry.
 
-## Stale or unreferenced
-
-- `Dockerfile.agent`: copies `docker/phase2/criu-src/` and builds
-  `cmd/restore-entrypoint`, neither of which exists; nothing builds it.
-- `phase2/`: built by `scripts/build-container.sh`, which nothing calls and
-  which copies a `bin/restore-entrypoint` whose source no longer exists.
-- `criu-builder/`: nothing references its two Dockerfiles.
-- `ci/build-image.sh blobstore` builds `docker/nvsnap-blobstore/Dockerfile`,
-  which does not exist.
-
 ## Rules
 
 - Every Docker-built image has a checked-in Dockerfile; never build from an

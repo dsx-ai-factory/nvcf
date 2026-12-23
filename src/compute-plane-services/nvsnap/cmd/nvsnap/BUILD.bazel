@@ -1,4 +1,4 @@
-load("@rules_go//go:def.bzl", "go_binary", "go_library")
+load("@rules_go//go:def.bzl", "go_binary", "go_library", "go_test")
 
 go_library(
     name = "nvsnap_lib",
@@ -22,4 +22,10 @@ go_binary(
     name = "nvsnap",
     embed = [":nvsnap_lib"],
     visibility = ["//visibility:public"],
+)
+
+go_test(
+    name = "nvsnap_test",
+    srcs = ["main_test.go"],
+    embed = [":nvsnap_lib"],
 )

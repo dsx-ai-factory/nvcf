@@ -29,7 +29,6 @@ ui/dist/
 *.env
 credentials*
 
-# Keep docker/phase2/criu-src/ for CRIU build
 # Keep docker/agent/cuda-checkpoint
 
 # Local CRIU checkouts (the image fetches its own)

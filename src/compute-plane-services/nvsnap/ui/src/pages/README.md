@@ -24,5 +24,3 @@ Axios: `CheckpointDetail.tsx` (`/api/v1/checkpoints/:id/files` and
 - `Events.tsx` (`/events`): the audit log. `Settings.tsx` (`/settings`):
   server health and recent audit entries.
 - `Clusters.tsx` (`/clusters`): built from the node list.
-- `Blobstore.tsx` (`/blobstore`): calls `/api/v1/blobstore/*`, which
-  nvsnap-server does not serve.

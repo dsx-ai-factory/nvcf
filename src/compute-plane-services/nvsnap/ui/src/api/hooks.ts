@@ -23,21 +23,11 @@ import {
   createRetentionPolicy,
   deleteRetentionPolicy,
   fetchAuditLog,
-  fetchBlobstoreStats,
-  fetchBlobstoreCaptures,
   type RetentionPolicy,
 } from './client';
 
 export function useNodes() {
   return useQuery({ queryKey: ['nodes'], queryFn: fetchNodes });
-}
-
-export function useBlobstoreStats() {
-  return useQuery({ queryKey: ['blobstore', 'stats'], queryFn: fetchBlobstoreStats, refetchInterval: 5000 });
-}
-
-export function useBlobstoreCaptures() {
-  return useQuery({ queryKey: ['blobstore', 'captures'], queryFn: fetchBlobstoreCaptures, refetchInterval: 5000 });
 }
 
 export function usePods(namespace?: string) {

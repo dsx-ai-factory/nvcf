@@ -8,6 +8,10 @@ SPDX-License-Identifier: Apache-2.0
 Tests that are not Go unit tests. Go tests live next to their packages
 (`*_test.go`); the cluster test scripts are in [`scripts/`](../scripts/).
 
+For a control plane and worker without a GPU, run
+`kind create cluster --config test/kind-config.yaml` from the service root.
+The local test configuration maps host ports 80 and 443.
+
 ## Subdirectories
 
 - [`gpushare/`](gpushare/): tests of the gpushare libraries and

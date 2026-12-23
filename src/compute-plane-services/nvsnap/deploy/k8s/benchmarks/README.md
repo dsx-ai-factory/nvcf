@@ -18,6 +18,5 @@ model (for example `gpt-oss-120b.yaml` and `gpt-oss-120b-restore.yaml`).
 
 Each `<name>.yaml` is a source pod and `<name>-restore.yaml` its restore
 pod, except Whisper, which `test-bench.sh` restores from
-`whisper-large-v3-rootfs-restore.yaml`; `whisper-large-v3-restore.yaml` is
-referenced nowhere. The `case` arms of `test-bench.sh` name the pair each
+`whisper-large-v3-rootfs-restore.yaml`. The `case` arms of `test-bench.sh` name the pair each
 workload uses.
