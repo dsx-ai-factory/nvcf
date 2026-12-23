@@ -459,3 +459,149 @@ func TestNewLastClusterTrackerZeroConfigOutcomeIsConsistent(t *testing.T) {
 	}
 	tracker.Drain(context.Background())
 }
+
+func TestNewRateLimiterStopUsesShutdownTimeoutBudget(t *testing.T) {
+	ctx := context.Background()
+	cfg := config.Default()
+	cfg.Olric = olrictest.NodeConfig(t, nil)
+	cfg.Olric.ShutdownTimeout = 5 * time.Second
+	cfg.RateLimiter.Enabled = true
+	cfg.RateLimiter.FailOpen = true
+
+	rt, err := startOlric(ctx, cfg)
+	if err != nil {
+		t.Fatalf("startOlric() error = %v", err)
+	}
+	t.Cleanup(func() { rt.stop(context.Background()) })
+
+	shortCfg := *cfg
+	shortCfg.Olric.ShutdownTimeout = time.Nanosecond
+
+	limiter, stop, err := newRateLimiter(&shortCfg, rt.node)
+	if err != nil {
+		if limiter != nil || stop != nil {
+			t.Fatalf("newRateLimiter() returned non-nil results with error %v", err)
+		}
+		return
+	}
+	if limiter == nil || stop == nil {
+		t.Fatal("newRateLimiter() returned nil limiter or stop with nil error")
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		stop()
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("stop() did not return within 10s despite a 1ns shutdown budget")
+	}
+}
+
+func TestNewLastClusterTrackerOlricDMapErrorWhenNodeStopped(t *testing.T) {
+	ctx := context.Background()
+	cfg := config.Default()
+	cfg.Olric = olrictest.NodeConfig(t, nil)
+	cfg.Olric.ShutdownTimeout = 5 * time.Second
+	cfg.Stargate.LastCluster.Enabled = true
+
+	rt, err := startOlric(ctx, cfg)
+	if err != nil {
+		t.Fatalf("startOlric() error = %v", err)
+	}
+	// Stop the node before opening the DMap so any client-side error from the
+	// NewDMap call is surfaced through newLastClusterTracker.
+	rt.stop(ctx)
+
+	tracker, err := newLastClusterTracker(ctx, cfg, rt.node)
+	if err != nil {
+		if tracker != nil {
+			t.Fatalf("newLastClusterTracker() tracker = %v, want nil on error", tracker)
+		}
+		if !strings.Contains(err.Error(), "create olric dmap") {
+			t.Fatalf("newLastClusterTracker() error = %v, want olric dmap context", err)
+		}
+		return
+	}
+	if tracker == nil {
+		t.Fatal("newLastClusterTracker() tracker = nil with nil error")
+	}
+}
+
+func TestNewRateLimiterWithStoppedOlricNodeOutcome(t *testing.T) {
+	ctx := context.Background()
+	cfg := config.Default()
+	cfg.Olric = olrictest.NodeConfig(t, nil)
+	cfg.Olric.ShutdownTimeout = 2 * time.Second
+	cfg.RateLimiter.Enabled = true
+	cfg.RateLimiter.FailOpen = true
+
+	rt, err := startOlric(ctx, cfg)
+	if err != nil {
+		t.Fatalf("startOlric() error = %v", err)
+	}
+	rt.stop(ctx)
+
+	limiter, stop, err := newRateLimiter(cfg, rt.node)
+	if err != nil {
+		if limiter != nil || stop != nil {
+			t.Fatalf("newRateLimiter() returned non-nil results with error %v", err)
+		}
+		return
+	}
+	if limiter == nil || stop == nil {
+		t.Fatal("newRateLimiter() returned nil limiter or stop with nil error")
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		stop()
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("stop() did not return within 10s for a stopped node")
+	}
+}
+
+func TestNewWithOlricRateLimiterShutdownIsBounded(t *testing.T) {
+	cfg := testConfig("http://127.0.0.1:1")
+	cfg.Olric = olrictest.NodeConfig(t, nil)
+	cfg.Olric.ShutdownTimeout = 200 * time.Millisecond
+	cfg.RateLimiter.Enabled = true
+	cfg.RateLimiter.FailOpen = true
+	cfg.Stargate.LastCluster.Enabled = false
+
+	inferenceProvider, err := provider.NewStargateProvider(cfg.Stargate)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	gateway, err := New(cfg, inferenceProvider, nil)
+	if err != nil {
+		if gateway != nil {
+			t.Fatalf("New() gateway = %v, want nil on error", gateway)
+		}
+		return
+	}
+	if gateway == nil {
+		t.Fatal("New() gateway = nil with nil error")
+	}
+	if gateway.state.stopLimiter == nil || gateway.state.drain == nil || gateway.state.stopOlric == nil {
+		t.Fatal("Gateway shutdown hooks must be wired")
+	}
+
+	done := make(chan error, 1)
+	go func() { done <- gateway.Shutdown(context.Background()) }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Shutdown() error = %v", err)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("Shutdown() did not return within 15s")
+	}
+}

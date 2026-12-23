@@ -1135,3 +1135,349 @@ func TestStargateProviderStreamReportsBodyReadErrorAfterPartialChunk(t *testing.
 	require.Equal(t, 1, chunks)
 	require.ErrorIs(t, streamErr, io.ErrClosedPipe)
 }
+
+func TestOutboundChatRequestBodyReportsTypedRequestMarshalFailure(t *testing.T) {
+	t.Parallel()
+
+	zero := float32(0)
+	nan := zero / zero
+	request := &NormalizedRequest{
+		ChatRequest: &models.ChatCompletionRequest{
+			Model:       "upstream-model",
+			Messages:    &[]models.ChatMessage{{Role: models.ChatCompletionRoleUser, Content: models.SingleTextContent("hi")}},
+			Temperature: &nan,
+		},
+	}
+
+	_, err := outboundChatRequestBody(request, false)
+	require.ErrorContains(t, err, "marshal stargate request")
+}
+
+func TestMergeUnmodeledChunkMembersSkipsInvalidChoiceAndIgnoresNullAfterString(t *testing.T) {
+	t.Parallel()
+
+	response := &models.ChatCompletionResponse{}
+	acc := &chatCompletionChoiceAccumulator{}
+	choices := map[uint32]*chatCompletionChoiceAccumulator{0: acc}
+	var usage json.RawMessage
+	raw := json.RawMessage(`{
+        "choices": [
+            {"index": "invalid"},
+            {"index": 0, "delta": {"vendor_text": "first"}},
+            {"index": 0, "delta": {"vendor_text": null}}
+        ],
+        "usage": {"prompt_tokens": 2, "total_tokens": 2}
+    }`)
+
+	mergeUnmodeledChunkMembers(raw, response, choices, &usage)
+
+	require.JSONEq(t, `{"prompt_tokens":2,"total_tokens":2}`, string(usage))
+	extensions := acc.messageExtensions()
+	require.JSONEq(t, `"first"`, string(extensions["vendor_text"]))
+}
+
+func TestChatCompletionChoiceAccumulatorMergesFunctionCallDeltas(t *testing.T) {
+	t.Parallel()
+
+	acc := &chatCompletionChoiceAccumulator{}
+	acc.merge(models.ChatCompletionChunkChoice{
+		Delta: models.ChatCompletionChunkDelta{
+			FunctionCall: &models.ChatCompletionFunctionCall{Name: "lookup", Arguments: `{"q":`},
+		},
+	})
+	acc.merge(models.ChatCompletionChunkChoice{
+		Delta: models.ChatCompletionChunkDelta{
+			FunctionCall: &models.ChatCompletionFunctionCall{Name: "ignored", Arguments: `"x"}`},
+		},
+	})
+
+	require.NotNil(t, acc.functionCall)
+	require.Equal(t, "lookup", acc.functionCall.Name)
+	require.Equal(t, `{"q":"x"}`, acc.functionCall.Arguments)
+}
+
+func TestStargateProviderCompleteAssemblesFunctionCallFromDeltas(t *testing.T) {
+	t.Parallel()
+
+	chunk1, err := json.Marshal(map[string]interface{}{
+		"id": "c",
+		"choices": []interface{}{map[string]interface{}{
+			"index": 0,
+			"delta": map[string]interface{}{
+				"role": "assistant",
+				"function_call": map[string]interface{}{
+					"name":      "lookup",
+					"arguments": `{"q":`,
+				},
+			},
+		}},
+	})
+	require.NoError(t, err)
+	chunk2, err := json.Marshal(map[string]interface{}{
+		"id": "c",
+		"choices": []interface{}{map[string]interface{}{
+			"index": 0,
+			"delta": map[string]interface{}{
+				"function_call": map[string]interface{}{
+					"name":      "ignored",
+					"arguments": `"x"}`,
+				},
+			},
+			"finish_reason": "function_call",
+		}},
+	})
+	require.NoError(t, err)
+
+	sse := "data: " + string(chunk1) + "\n\ndata: " + string(chunk2) + "\n\ndata: [DONE]\n\n"
+	provider, err := NewStargateProvider(config.StargateConfig{URL: "http://stargate.example"})
+	require.NoError(t, err)
+	provider.client = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{headerContentType: []string{contentTypeSSE}},
+			Body:       io.NopCloser(strings.NewReader(sse)),
+		}, nil
+	})}
+
+	response, err := provider.Complete(
+		context.Background(),
+		&requestctx.RequestContext{RequestID: "req-fn"},
+		normalizedChatRequestFromBody(t, `{"model":"m","messages":[{"role":"user","content":"hi"}]}`),
+	)
+	require.NoError(t, err)
+	require.Len(t, response.Choices, 1)
+
+	encoded, err := json.Marshal(response)
+	require.NoError(t, err)
+	var decoded struct {
+		Choices []struct {
+			Message struct {
+				FunctionCall *struct {
+					Name      string `json:"name"`
+					Arguments string `json:"arguments"`
+				} `json:"function_call"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
+	require.NoError(t, json.Unmarshal(encoded, &decoded))
+	require.Len(t, decoded.Choices, 1)
+	require.NotNil(t, decoded.Choices[0].Message.FunctionCall)
+	require.Equal(t, "lookup", decoded.Choices[0].Message.FunctionCall.Name)
+	require.Equal(t, `{"q":"x"}`, decoded.Choices[0].Message.FunctionCall.Arguments)
+}
+
+func TestEchoProviderCompleteEchoesLastUserMessageAndUsage(t *testing.T) {
+	t.Parallel()
+
+	provider := NewEchoProvider()
+	reqCtx := &requestctx.RequestContext{RequestID: "req-echo", RoutingKey: "route-a"}
+	request := &NormalizedRequest{
+		ChatRequest: &models.ChatCompletionRequest{
+			Model: "echo-model",
+			Messages: &[]models.ChatMessage{
+				{Role: models.ChatCompletionRoleUser, Content: models.SingleTextContent("old message")},
+				{Role: models.ChatCompletionRoleAssistant, Content: models.SingleTextContent("assistant reply")},
+			},
+			ServiceTier: ptr.To("priority"),
+		},
+		InputTokens: 9,
+	}
+
+	response, err := provider.Complete(context.Background(), reqCtx, request)
+	require.NoError(t, err)
+	require.NotNil(t, response)
+
+	const expectedText = "routing key route-a received: old message"
+	require.True(t, strings.HasPrefix(response.ID, "chatcmpl_"))
+	require.Equal(t, models.ObjectChatCompletion, response.Object)
+	require.Greater(t, response.CreatedAt, int64(0))
+	require.Equal(t, "echo-model", response.Model)
+	require.Equal(t, ptr.Deref(request.ChatRequest.ServiceTier), response.ServiceTier)
+	require.Len(t, response.Choices, 1)
+
+	choice := response.Choices[0]
+	require.Equal(t, models.ChatCompletionRoleAssistant, choice.Message.Role)
+	require.Equal(t, expectedText, ptr.Deref(choice.Message.Content))
+	require.Equal(t, models.FinishReasonStop, choice.FinishReason)
+	require.Equal(t, uint32(9), response.Usage.PromptTokens)
+	require.Equal(t, uint32(len(expectedText)/4), response.Usage.CompletionTokens)
+}
+
+func TestEchoProviderCompleteHandlesEmptyModelAndMessages(t *testing.T) {
+	t.Parallel()
+
+	provider := NewEchoProvider()
+	reqCtx := &requestctx.RequestContext{}
+	request := &NormalizedRequest{
+		ChatRequest: &models.ChatCompletionRequest{
+			Model:    "",
+			Messages: &[]models.ChatMessage{},
+		},
+		InputTokens: 0,
+	}
+
+	expectedText := responseText(reqCtx, request)
+	response, err := provider.Complete(context.Background(), reqCtx, request)
+	require.NoError(t, err)
+	require.NotNil(t, response)
+
+	require.Equal(t, "", response.Model)
+	require.Equal(t, "", response.ServiceTier)
+	require.Len(t, response.Choices, 1)
+	require.Equal(t, expectedText, ptr.Deref(response.Choices[0].Message.Content))
+	require.Equal(t, uint32(0), response.Usage.PromptTokens)
+	require.Equal(t, uint32(len(expectedText)/4), response.Usage.CompletionTokens)
+}
+
+func TestEchoProviderCompleteSkipsNonUserMessagesAndUsesEarlierUser(t *testing.T) {
+	t.Parallel()
+
+	provider := NewEchoProvider()
+	reqCtx := &requestctx.RequestContext{RoutingKey: "route-b"}
+	request := &NormalizedRequest{
+		ChatRequest: &models.ChatCompletionRequest{
+			Model: "echo-model",
+			Messages: &[]models.ChatMessage{
+				{Role: models.ChatCompletionRoleAssistant, Content: models.SingleTextContent("leading assistant")},
+				{Role: models.ChatCompletionRoleUser, Content: models.SingleTextContent("first user")},
+				{Role: models.ChatCompletionRoleAssistant, Content: models.SingleTextContent("trailing assistant")},
+			},
+		},
+	}
+
+	response, err := provider.Complete(context.Background(), reqCtx, request)
+	require.NoError(t, err)
+	require.Len(t, response.Choices, 1)
+	require.Equal(t, "routing key route-b received: first user", ptr.Deref(response.Choices[0].Message.Content))
+}
+
+func TestEchoProviderHelpersHandleMissingInputs(t *testing.T) {
+	t.Parallel()
+
+	require.Equal(t, "", effectiveModel(&requestctx.RequestContext{}, nil))
+	require.Equal(t, "", effectiveModel(&requestctx.RequestContext{}, &NormalizedRequest{}))
+	require.Equal(t, "", effectiveModel(&requestctx.RequestContext{}, &NormalizedRequest{ChatRequest: &models.ChatCompletionRequest{Model: ""}}))
+
+	reqCtx := &requestctx.RequestContext{RoutingKey: "route-fallback"}
+	fallback := responseText(reqCtx, nil)
+	require.Equal(t, fallback, responseText(reqCtx, &NormalizedRequest{}))
+	require.Equal(t, fallback, responseText(reqCtx, &NormalizedRequest{ChatRequest: &models.ChatCompletionRequest{}}))
+	require.Equal(t, fallback, responseText(reqCtx, &NormalizedRequest{
+		ChatRequest: &models.ChatCompletionRequest{Messages: &[]models.ChatMessage{}},
+	}))
+}
+
+func TestEchoProviderStreamSplitsTextAndEmitsUsage(t *testing.T) {
+	t.Parallel()
+
+	provider := NewEchoProvider()
+	reqCtx := &requestctx.RequestContext{RoutingKey: "route-c"}
+	request := &NormalizedRequest{
+		ChatRequest: &models.ChatCompletionRequest{
+			Model: "stream-model",
+			Messages: &[]models.ChatMessage{
+				{Role: models.ChatCompletionRoleUser, Content: models.SingleTextContent("one two three")},
+			},
+			ServiceTier: ptr.To("flex"),
+		},
+		InputTokens: 7,
+	}
+
+	expectedText := responseText(reqCtx, request)
+	expectedWords := strings.Fields(expectedText)
+	require.NotEmpty(t, expectedWords)
+	events, err := provider.Stream(context.Background(), reqCtx, request)
+	require.NoError(t, err)
+	require.NotNil(t, events)
+
+	var chunks []*models.ChatCompletionChunk
+	for event := range events {
+		require.NoError(t, event.Err)
+		require.NotNil(t, event.Chunk)
+		require.Empty(t, event.Raw)
+		chunks = append(chunks, event.Chunk)
+	}
+	require.Len(t, chunks, len(expectedWords)+1)
+
+	responseID := chunks[0].ID
+	require.True(t, strings.HasPrefix(responseID, "chatcmpl_"))
+	for _, chunk := range chunks {
+		require.Equal(t, responseID, chunk.ID)
+		require.Equal(t, models.ObjectChatCompletionChunk, chunk.Object)
+		require.Greater(t, chunk.CreatedAt, int64(0))
+		require.Equal(t, "stream-model", chunk.Model)
+		require.Equal(t, ptr.Deref(request.ChatRequest.ServiceTier), chunk.ServiceTier)
+	}
+
+	for i, chunk := range chunks[:len(expectedWords)] {
+		require.Len(t, chunk.Choices, 1)
+		require.Equal(t, uint32(0), chunk.Choices[0].Index)
+		require.Equal(t, models.ChatCompletionRoleAssistant, ptr.Deref(chunk.Choices[0].Delta.Role))
+		expectedDelta := expectedWords[i]
+		if i < len(expectedWords)-1 {
+			expectedDelta += " "
+		}
+		require.Equal(t, expectedDelta, ptr.Deref(chunk.Choices[0].Delta.Content))
+		require.Nil(t, chunk.Choices[0].FinishReason)
+	}
+
+	finish := chunks[len(expectedWords)]
+	require.Len(t, finish.Choices, 1)
+	require.Equal(t, models.FinishReasonStop, ptr.Deref(finish.Choices[0].FinishReason))
+	require.Nil(t, finish.Choices[0].Delta.Role)
+	require.Nil(t, finish.Choices[0].Delta.Content)
+	require.NotNil(t, finish.Usage)
+	require.Equal(t, uint32(7), finish.Usage.PromptTokens)
+	require.Equal(t, uint32(len(expectedText)/4), finish.Usage.CompletionTokens)
+}
+
+func TestEchoProviderStreamHandlesEmptyResponseText(t *testing.T) {
+	t.Parallel()
+
+	provider := NewEchoProvider()
+	reqCtx := &requestctx.RequestContext{}
+	request := &NormalizedRequest{
+		ChatRequest: &models.ChatCompletionRequest{
+			Model:    "empty-stream-model",
+			Messages: &[]models.ChatMessage{},
+		},
+		InputTokens: 2,
+	}
+
+	expectedText := responseText(reqCtx, request)
+	expectedWords := strings.Fields(expectedText)
+	if len(expectedWords) == 0 {
+		expectedWords = []string{expectedText}
+	}
+
+	events, err := provider.Stream(context.Background(), reqCtx, request)
+	require.NoError(t, err)
+	require.NotNil(t, events)
+
+	var chunks []*models.ChatCompletionChunk
+	for event := range events {
+		require.NoError(t, event.Err)
+		require.NotNil(t, event.Chunk)
+		chunks = append(chunks, event.Chunk)
+	}
+	require.Len(t, chunks, len(expectedWords)+1)
+
+	for i, chunk := range chunks[:len(expectedWords)] {
+		require.Len(t, chunk.Choices, 1)
+		require.Equal(t, uint32(0), chunk.Choices[0].Index)
+		require.Equal(t, models.ChatCompletionRoleAssistant, ptr.Deref(chunk.Choices[0].Delta.Role))
+		expectedDelta := expectedWords[i]
+		if i < len(expectedWords)-1 {
+			expectedDelta += " "
+		}
+		require.Equal(t, expectedDelta, ptr.Deref(chunk.Choices[0].Delta.Content))
+		require.Nil(t, chunk.Choices[0].FinishReason)
+	}
+
+	finish := chunks[len(expectedWords)]
+	require.Len(t, finish.Choices, 1)
+	require.Equal(t, models.FinishReasonStop, ptr.Deref(finish.Choices[0].FinishReason))
+	require.NotNil(t, finish.Usage)
+	require.Equal(t, uint32(2), finish.Usage.PromptTokens)
+	require.Equal(t, uint32(len(expectedText)/4), finish.Usage.CompletionTokens)
+}

@@ -1856,3 +1856,101 @@ func TestMinimaxM2ParseTools_MalformedInvokeBlockWithGroupLessPattern(t *testing
 	require.Empty(t, preceding)
 	require.Nil(t, calls)
 }
+
+func TestGLMParseConfigParseTools_MalformedBlockUsingGroupLessPatternViaTextUnmarshal(t *testing.T) {
+	originalPattern := _glmToolCallPattern
+	t.Cleanup(func() {
+		_glmToolCallPattern = originalPattern
+	})
+
+	groupLessPattern := _glmToolCallPattern
+	groupLessPattern = nil
+	require.NoError(t, json.Unmarshal([]byte(`"x"`), &groupLessPattern))
+	require.NotNil(t, groupLessPattern)
+	require.Equal(t, 0, groupLessPattern.NumSubexp())
+
+	_glmToolCallPattern = groupLessPattern
+
+	remaining, calls, err := NewGLMParseConfig().ParseTools(Params{}, "x")
+	require.ErrorIs(t, err, ErrToolParseFailed)
+	require.ErrorContains(t, err, "malformed tool call block")
+	require.Empty(t, calls)
+	require.Empty(t, remaining)
+}
+
+func TestMinimaxM2ParseTools_AdditionalLaterBlockWithoutInvokeStopsParsing(t *testing.T) {
+	cfg := NewMinimaxM2ParseConfig()
+
+	message := "intro\n<minimax:tool_call>\n<invoke name=\"alpha\">\n<parameter name=\"x\">1</parameter>\n</invoke>\n</minimax:tool_call>\n<minimax:tool_call>\nnot-an-invoke\n</minimax:tool_call>"
+
+	preceding, calls, err := cfg.ParseTools(Params{ParallelToolCalls: true}, message)
+	require.NoError(t, err)
+	require.Equal(t, "intro", preceding)
+	require.Len(t, calls, 1)
+}
+
+func TestMinimaxM2ParseTools_AdditionalLaterInvokeWhitespaceNameStopsParsing(t *testing.T) {
+	cfg := NewMinimaxM2ParseConfig()
+
+	message := `<minimax:tool_call><invoke name="alpha"><parameter name="x">1</parameter></invoke><invoke name="   "></invoke></minimax:tool_call>`
+
+	preceding, calls, err := cfg.ParseTools(Params{ParallelToolCalls: true}, message)
+	require.NoError(t, err)
+	require.Empty(t, preceding)
+	require.Len(t, calls, 1)
+}
+
+func TestMinimaxM2ParseTools_AdditionalLaterToolBlockWhitespaceInvokeStopsParsing(t *testing.T) {
+	cfg := NewMinimaxM2ParseConfig()
+
+	message := `<minimax:tool_call><invoke name="alpha"></invoke></minimax:tool_call><minimax:tool_call><invoke name="  "></invoke></minimax:tool_call>`
+
+	preceding, calls, err := cfg.ParseTools(Params{ParallelToolCalls: true}, message)
+	require.NoError(t, err)
+	require.Empty(t, preceding)
+	require.Len(t, calls, 1)
+}
+
+func TestMinimaxM2ParseTools_AdditionalNonParallelIgnoresLaterMalformedBlock(t *testing.T) {
+	cfg := NewMinimaxM2ParseConfig()
+
+	message := `before<minimax:tool_call><invoke name="alpha"></invoke></minimax:tool_call><minimax:tool_call>garbage</minimax:tool_call>`
+
+	preceding, calls, err := cfg.ParseTools(Params{ParallelToolCalls: false}, message)
+	require.NoError(t, err)
+	require.Equal(t, "before", preceding)
+	require.Len(t, calls, 1)
+}
+
+func TestMinimaxM2ParseTools_AdditionalParallelParsesMultipleValidBlocks(t *testing.T) {
+	cfg := NewMinimaxM2ParseConfig()
+
+	message := `<minimax:tool_call><invoke name="alpha"><parameter name="x">1</parameter></invoke></minimax:tool_call><minimax:tool_call><invoke name="beta"><parameter name="y">2</parameter></invoke></minimax:tool_call>`
+
+	preceding, calls, err := cfg.ParseTools(Params{ParallelToolCalls: true}, message)
+	require.NoError(t, err)
+	require.Empty(t, preceding)
+	require.Len(t, calls, 2)
+}
+
+func TestMinimaxM2ParseTools_AdditionalFirstBlockWithoutInvokeErrors(t *testing.T) {
+	cfg := NewMinimaxM2ParseConfig()
+
+	message := `<minimax:tool_call>no invoke here</minimax:tool_call>`
+
+	preceding, calls, err := cfg.ParseTools(Params{ParallelToolCalls: true}, message)
+	require.ErrorIs(t, err, ErrToolParseFailed)
+	require.Empty(t, preceding)
+	require.Nil(t, calls)
+}
+
+func TestMinimaxM2ParseTools_AdditionalWhitespaceFunctionNameErrors(t *testing.T) {
+	cfg := NewMinimaxM2ParseConfig()
+
+	message := `<minimax:tool_call><invoke name="   "></invoke></minimax:tool_call>`
+
+	preceding, calls, err := cfg.ParseTools(Params{ParallelToolCalls: true}, message)
+	require.ErrorIs(t, err, ErrToolParseFailed)
+	require.Empty(t, preceding)
+	require.Nil(t, calls)
+}

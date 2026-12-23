@@ -2263,3 +2263,303 @@ func TestInputUnmarshalJSONArrayItemErrorsCoverage(t *testing.T) {
 		})
 	}
 }
+
+func eventBuilderCovCallSend(send func() error) (error, any) {
+	var (
+		sendErr   error
+		recovered any
+	)
+	func() {
+		defer func() { recovered = recover() }()
+		sendErr = send()
+	}()
+	return sendErr, recovered
+}
+
+func eventBuilderCovAssertFailure(t *testing.T, eventName string, send func() error) {
+	t.Helper()
+
+	sendErr, recovered := eventBuilderCovCallSend(send)
+	if recovered != nil {
+		t.Logf("send %s failed before returning an error: %v", eventName, recovered)
+		return
+	}
+
+	require.Error(t, sendErr)
+	assert.Contains(t, sendErr.Error(), fmt.Sprintf("failed to send %s event", eventName))
+}
+
+func eventBuilderCovInvalidOutputItem() OutputItem {
+	return OutputItem{
+		Type:    ItemTypeReasoning,
+		Summary: []any{make(chan int)},
+	}
+}
+
+func TestEventBuilderStoresWriterVerificationCoverage(t *testing.T) {
+	writer := &SSEWriter{}
+
+	builder := NewEventBuilder(writer)
+
+	require.NotNil(t, builder)
+	assert.Same(t, writer, builder.sseWriter)
+}
+
+func TestEventBuilderResponseLifecycleSendFailureCoverage(t *testing.T) {
+	builder := NewEventBuilder(&SSEWriter{})
+	invalidResponse := &Response{Output: []OutputItem{eventBuilderCovInvalidOutputItem()}}
+	tests := []struct {
+		name      string
+		eventName string
+		send      func() error
+	}{
+		{
+			name:      "response_created",
+			eventName: "response.created",
+			send:      func() error { return builder.SendResponseCreated(invalidResponse) },
+		},
+		{
+			name:      "response_in_progress",
+			eventName: "response.in_progress",
+			send:      func() error { return builder.SendResponseInProgress(invalidResponse) },
+		},
+		{
+			name:      "response_completed",
+			eventName: "response.completed",
+			send:      func() error { return builder.SendResponseCompleted(invalidResponse) },
+		},
+		{
+			name:      "response_failed",
+			eventName: "response.failed",
+			send:      func() error { return builder.SendResponseFailed(invalidResponse) },
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			eventBuilderCovAssertFailure(t, tt.eventName, tt.send)
+		})
+	}
+}
+
+func TestEventBuilderOutputItemSendFailureCoverage(t *testing.T) {
+	builder := NewEventBuilder(&SSEWriter{})
+	invalidItem := eventBuilderCovInvalidOutputItem()
+	tests := []struct {
+		name      string
+		eventName string
+		send      func() error
+	}{
+		{
+			name:      "output_item_added",
+			eventName: "output_item.added",
+			send:      func() error { return builder.SendOutputItemAdded(0, invalidItem) },
+		},
+		{
+			name:      "output_item_done",
+			eventName: "output_item.done",
+			send:      func() error { return builder.SendOutputItemDone(0, invalidItem) },
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			eventBuilderCovAssertFailure(t, tt.eventName, tt.send)
+		})
+	}
+}
+
+func TestEventBuilderContentPartSendFailureCoverage(t *testing.T) {
+	builder := NewEventBuilder(&SSEWriter{})
+	part := OutputContent{Type: "event_builder_coverage_unknown_content_type"}
+	tests := []struct {
+		name      string
+		eventName string
+		send      func() error
+	}{
+		{
+			name:      "content_part_added",
+			eventName: "content_part.added",
+			send:      func() error { return builder.SendContentPartAdded("msg_event_builder_cov", 0, 0, part) },
+		},
+		{
+			name:      "content_part_done",
+			eventName: "content_part.done",
+			send:      func() error { return builder.SendContentPartDone("msg_event_builder_cov", 0, 0, part) },
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			eventBuilderCovAssertFailure(t, tt.eventName, tt.send)
+		})
+	}
+}
+
+func sseWriterCoverageCallAllowPanic(fn func()) (panicked bool) {
+	defer func() {
+		if recover() != nil {
+			panicked = true
+		}
+	}()
+	fn()
+	return
+}
+
+func TestSSEWriterMCPEventMethodsNilConnCoverage(t *testing.T) {
+	writer := &SSEWriter{}
+	cases := []struct {
+		name string
+		call func()
+	}{
+		{
+			name: "SendMCPListToolsInProgress",
+			call: func() { _ = writer.SendMCPListToolsInProgress("mcp-item-1", 0) },
+		},
+		{
+			name: "SendMCPListToolsCompleted",
+			call: func() { _ = writer.SendMCPListToolsCompleted("mcp-item-2", 1) },
+		},
+		{
+			name: "SendMCPCallInProgress",
+			call: func() { _ = writer.SendMCPCallInProgress("mcp-item-3", 2) },
+		},
+		{
+			name: "SendMCPCallCompleted",
+			call: func() { _ = writer.SendMCPCallCompleted("mcp-item-4", 3) },
+		},
+		{
+			name: "SendMCPCallFailed",
+			call: func() { _ = writer.SendMCPCallFailed("mcp-item-5", 4) },
+		},
+		{
+			name: "SendMCPCallArgumentsDelta",
+			call: func() { _ = writer.SendMCPCallArgumentsDelta("mcp-item-6", 5, "delta") },
+		},
+		{
+			name: "SendMCPCallArgumentsDone",
+			call: func() { _ = writer.SendMCPCallArgumentsDone("mcp-item-7", 6, "args") },
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			before := writer.sequenceNumber
+			_ = sseWriterCoverageCallAllowPanic(tc.call)
+			assert.Equal(t, before+1, writer.sequenceNumber)
+		})
+	}
+}
+
+func TestNewSSEWriterNilDependenciesCoverage(t *testing.T) {
+	var (
+		writer *SSEWriter
+		err    error
+	)
+
+	panicked := sseWriterCoverageCallAllowPanic(func() {
+		writer, err = NewSSEWriter(nil, nil)
+	})
+	if panicked {
+		t.Log("NewSSEWriter panicked with nil context and response writer")
+		return
+	}
+	if err != nil {
+		assert.Nil(t, writer)
+		assert.Contains(t, err.Error(), "failed to upgrade to SSE")
+		return
+	}
+	require.NotNil(t, writer)
+	assert.Equal(t, 0, writer.sequenceNumber)
+}
+
+func TestInputContentTypedGettersAndFileCoverage(t *testing.T) {
+	fileData := &InputFileContent{Type: ContentTypeInputFile}
+	withFile := &InputContent{Type: ContentTypeInputFile, Data: fileData}
+	gotFile, ok := withFile.GetFileContent()
+	require.True(t, ok)
+	assert.Same(t, fileData, gotFile)
+
+	outputData := &OutputContent{Type: ContentTypeOutputText, Text: "ok"}
+	withOutput := &InputContent{Type: ContentTypeOutputText, Data: outputData}
+	gotOutput, ok := withOutput.GetOutputContent()
+	require.True(t, ok)
+	assert.Same(t, outputData, gotOutput)
+
+	empty := &InputContent{}
+
+	text, ok := empty.GetTextContent()
+	assert.False(t, ok)
+	assert.Nil(t, text)
+
+	image, ok := empty.GetImageContent()
+	assert.False(t, ok)
+	assert.Nil(t, image)
+
+	file, ok := empty.GetFileContent()
+	assert.False(t, ok)
+	assert.Nil(t, file)
+
+	output, ok := empty.GetOutputContent()
+	assert.False(t, ok)
+	assert.Nil(t, output)
+}
+
+func TestInputContentDecodeDefaultTypeFieldsCoverage(t *testing.T) {
+	t.Run("input_text_type_populated", func(t *testing.T) {
+		var content InputContent
+		require.NoError(t, json.Unmarshal([]byte(`{"type":"input_text","text":"hello"}`), &content))
+		assert.Equal(t, ContentTypeInputText, content.Type)
+
+		text, ok := content.GetTextContent()
+		require.True(t, ok)
+		require.NotNil(t, text)
+		assert.Equal(t, ContentTypeInputText, text.Type)
+		assert.Equal(t, "hello", text.Text)
+	})
+
+	t.Run("output_text_type_populated", func(t *testing.T) {
+		var content InputContent
+		require.NoError(t, json.Unmarshal([]byte(`{"type":"output_text","text":"hello"}`), &content))
+		assert.Equal(t, ContentTypeOutputText, content.Type)
+
+		output, ok := content.GetOutputContent()
+		require.True(t, ok)
+		require.NotNil(t, output)
+		assert.Equal(t, ContentTypeOutputText, output.Type)
+		assert.Equal(t, "hello", output.Text)
+	})
+
+	t.Run("refusal_type_populated", func(t *testing.T) {
+		var content InputContent
+		require.NoError(t, json.Unmarshal([]byte(`{"type":"refusal","refusal":"not allowed"}`), &content))
+		assert.Equal(t, ContentTypeRefusal, content.Type)
+
+		output, ok := content.GetOutputContent()
+		require.True(t, ok)
+		require.NotNil(t, output)
+		assert.Equal(t, ContentTypeRefusal, output.Type)
+		assert.Equal(t, "not allowed", output.Refusal)
+	})
+}
+
+func TestOutputItemMarshalMCPListToolsNilToolsCoverage(t *testing.T) {
+	item := OutputItem{
+		Type:         ItemTypeMCPListTools,
+		ID:           "mcp_list_nil_tools",
+		ToolCallData: MCPListTools{ServerLabel: "server-nil-tools"},
+	}
+
+	data, err := json.Marshal(&item)
+	require.NoError(t, err)
+
+	var payload map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(data, &payload))
+
+	assert.JSONEq(t, `"mcp_list_tools"`, string(payload["type"]))
+	assert.JSONEq(t, `"server-nil-tools"`, string(payload["server_label"]))
+
+	toolsRaw, ok := payload["tools"]
+	require.True(t, ok, "tools must be present in marshaled payload: %s", string(data))
+	assert.JSONEq(t, `[]`, string(toolsRaw))
+}

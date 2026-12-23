@@ -759,3 +759,154 @@ func TestOpenAIChatCompletionMessageUnmarshalErrors(t *testing.T) {
 		}
 	}
 }
+
+func TestChatCompletionExtensionCarriersMarshalManualExtensions(t *testing.T) {
+	t.Run("logprobs", func(t *testing.T) {
+		logprobs := ChatCompletionLogprobs{Extensions: map[string]json.RawMessage{
+			"vendor_logprobs": json.RawMessage(`{"confidence":0.9}`),
+		}}
+		assertExtensionMember(t, logprobs, "vendor_logprobs", `{"confidence":0.9}`)
+	})
+
+	t.Run("choice", func(t *testing.T) {
+		choice := ChatCompletionChoice{Index: 7, FinishReason: "stop", Extensions: map[string]json.RawMessage{
+			"vendor_choice": json.RawMessage(`{"rank":1}`),
+		}}
+		assertExtensionMember(t, choice, "vendor_choice", `{"rank":1}`)
+	})
+
+	t.Run("response", func(t *testing.T) {
+		response := ChatCompletionResponse{ID: "chatcmpl-test", Object: ObjectChatCompletion, Extensions: map[string]json.RawMessage{
+			"vendor_response": json.RawMessage(`{"keep":true}`),
+		}}
+		assertExtensionMember(t, response, "vendor_response", `{"keep":true}`)
+	})
+
+	t.Run("message", func(t *testing.T) {
+		message := ChatCompletionMessage{Role: "assistant", Extensions: map[string]json.RawMessage{
+			"vendor_message": json.RawMessage(`{"source":"test"}`),
+		}}
+		assertExtensionMember(t, message, "vendor_message", `{"source":"test"}`)
+	})
+}
+
+func assertExtensionMember(t *testing.T, value any, key, want string) {
+	t.Helper()
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var members map[string]json.RawMessage
+	if err := json.Unmarshal(encoded, &members); err != nil {
+		t.Fatal(err)
+	}
+	got, ok := members[key]
+	if !ok {
+		t.Fatalf("marshaled value missing extension %q: %s", key, encoded)
+	}
+	if string(got) != want {
+		t.Fatalf("extension %q = %s, want %s", key, got, want)
+	}
+}
+
+func TestChatCompletionMarshalErrorsFromNestedRawMessages(t *testing.T) {
+	bad := json.RawMessage(`{"token":`)
+	logprobs := ChatCompletionLogprobs{Content: []json.RawMessage{bad}}
+	if got, err := json.Marshal(logprobs); err == nil {
+		t.Fatalf("logprobs marshal = %s, want error", got)
+	}
+	if got, err := json.Marshal(ChatCompletionChoice{Logprobs: &logprobs}); err == nil {
+		t.Fatalf("choice marshal = %s, want error", got)
+	}
+	if got, err := json.Marshal(ChatCompletionResponse{Choices: []ChatCompletionChoice{{Logprobs: &logprobs}}}); err == nil {
+		t.Fatalf("response marshal = %s, want error", got)
+	}
+}
+
+func TestChatCompletionResponseFirstFinishReasonEdgeCases(t *testing.T) {
+	var nilResponse *ChatCompletionResponse
+	if got := nilResponse.FirstFinishReason(); got != "" {
+		t.Fatalf("nil FirstFinishReason() = %q, want empty", got)
+	}
+	if got := (&ChatCompletionResponse{}).FirstFinishReason(); got != "" {
+		t.Fatalf("empty FirstFinishReason() = %q, want empty", got)
+	}
+	response := &ChatCompletionResponse{Choices: []ChatCompletionChoice{
+		{},
+		{FinishReason: ""},
+		{FinishReason: "stop"},
+		{FinishReason: "length"},
+	}}
+	if got := response.FirstFinishReason(); got != "stop" {
+		t.Fatalf("FirstFinishReason() = %q, want stop", got)
+	}
+}
+
+func TestChatMessageContentMarshalRejectsNilPointerContentParts(t *testing.T) {
+	tests := []struct {
+		name string
+		part ContentPart
+	}{
+		{"image_url", (*ContentPartImageURL)(nil)},
+		{"audio_url", (*ContentPartAudioURL)(nil)},
+		{"input_audio", (*ContentPartInputAudio)(nil)},
+		{"video_url", (*ContentPartVideoURL)(nil)},
+		{"document", (*ContentPartDocument)(nil)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if _, err := json.Marshal(ChatMessageContent{tt.part}); err == nil {
+				t.Fatal("marshal succeeded, want error for nil content part")
+			}
+		})
+	}
+}
+
+func TestChatMessageContentUnmarshalEmptyBytesIsNoop(t *testing.T) {
+	content := ChatMessageContent{ContentPartText("keep")}
+	for _, data := range [][]byte{nil, []byte{}} {
+		if err := content.UnmarshalJSON(data); err != nil {
+			t.Fatal(err)
+		}
+		if len(content) != 1 {
+			t.Fatalf("content length = %d, want 1", len(content))
+		}
+		text, ok := content[0].(ContentPartText)
+		if !ok || text != ContentPartText("keep") {
+			t.Fatalf("content = %#v, want keep", content)
+		}
+	}
+}
+
+func TestChatCompletionExtensionCarriersRejectNonObjectJSON(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		target any
+	}{
+		{"logprobs", &ChatCompletionLogprobs{}},
+		{"choice", &ChatCompletionChoice{}},
+		{"response", &ChatCompletionResponse{}},
+		{"message", &ChatCompletionMessage{}},
+		{"delta", &ChatCompletionChunkDelta{}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if err := json.Unmarshal([]byte(`[]`), tt.target); err == nil {
+				t.Fatal("unmarshal succeeded, want error")
+			}
+		})
+	}
+}
+
+func TestEmbeddingInputFieldMalformedArrayReturnsErrorAndKeepsPreviousValue(t *testing.T) {
+	for _, body := range []string{"[", "[1,", `["hello"`, `[{"x":1}`} {
+		t.Run(body, func(t *testing.T) {
+			field := EmbeddingInputField{{Text: "previous"}}
+			if err := field.UnmarshalJSON([]byte(body)); err == nil {
+				t.Fatalf("UnmarshalJSON(%q) succeeded, want error", body)
+			}
+			if len(field) != 1 || field[0].Text != "previous" {
+				t.Fatalf("field after error = %#v, want previous value", field)
+			}
+		})
+	}
+}

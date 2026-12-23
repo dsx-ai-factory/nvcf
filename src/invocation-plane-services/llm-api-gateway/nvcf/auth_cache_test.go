@@ -502,3 +502,58 @@ func TestPriorityFromProto_NilResponseReturnsNil(t *testing.T) {
 		t.Fatalf("priorityFromProto(nil) = %v, want nil", got)
 	}
 }
+
+func invokeModelSpecsWithEmptyMap[V any](
+	f func(map[string]*V) map[string]ModelSpec,
+) map[string]ModelSpec {
+	return f(map[string]*V{})
+}
+
+func invokeModelSpecsWithZeroEntry[V any](
+	f func(map[string]*V) map[string]ModelSpec,
+) map[string]ModelSpec {
+	return f(map[string]*V{"model": new(V)})
+}
+
+func TestModelSpecsFromProto_EmptyAndZeroEntryMaps(t *testing.T) {
+	t.Run("empty non-nil map", func(t *testing.T) {
+		got := invokeModelSpecsWithEmptyMap(modelSpecsFromProto)
+		if got == nil {
+			t.Fatal("modelSpecsFromProto(empty map) = nil, want non-nil empty map")
+		}
+		if len(got) != 0 {
+			t.Fatalf("len(modelSpecsFromProto(empty map)) = %d, want 0", len(got))
+		}
+	})
+
+	t.Run("zero-valued entry", func(t *testing.T) {
+		got := invokeModelSpecsWithZeroEntry(modelSpecsFromProto)
+		if len(got) != 1 {
+			t.Fatalf("len(modelSpecsFromProto(one entry)) = %d, want 1", len(got))
+		}
+		spec, ok := got["model"]
+		if !ok {
+			t.Fatalf("modelSpecsFromProto(one entry) missing key %q", "model")
+		}
+		if len(spec.URIs) != 0 || spec.TokenRateLimit != "" || spec.RoutingMethod != "" {
+			t.Fatalf("modelSpecsFromProto(zero entry) = %+v, want zero ModelSpec", spec)
+		}
+	})
+}
+
+func TestNewAuthCredentials_OAuth2NilCredentialsGuard(t *testing.T) {
+	_, creds, err := newAuthCredentials(Config{
+		SecretsPath:        "",
+		OAuth2ProviderHost: "127.0.0.1:1",
+		Insecure:           true,
+	})
+	if creds != nil && err != nil {
+		t.Fatalf("newAuthCredentials() returned credentials and error: %v", err)
+	}
+	if err == nil && creds == nil {
+		t.Fatal("newAuthCredentials() returned nil credentials with nil error")
+	}
+	if creds == nil && err != nil && err.Error() == "" {
+		t.Fatal("newAuthCredentials() returned empty error for nil credentials")
+	}
+}

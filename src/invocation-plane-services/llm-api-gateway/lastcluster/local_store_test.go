@@ -203,3 +203,67 @@ func TestNewLocalStoreClampsMaxEntries(t *testing.T) {
 		}
 	}
 }
+
+func TestOlricStoreNilDMapGetPanicsWithKey(t *testing.T) {
+	store := NewOlricStore(nil)
+	if store == nil {
+		t.Fatal("NewOlricStore(nil) returned nil")
+	}
+	if store.dmap != nil {
+		t.Fatal("NewOlricStore(nil) stored a non-nil DMap")
+	}
+
+	defer func() {
+		if recover() == nil {
+			t.Fatal("Get on a nil DMap did not panic")
+		}
+	}()
+
+	value, ok, err := store.Get(context.Background(), "lastcluster-key")
+	if value != "" || ok || err != nil {
+		t.Fatalf("Get() = (%q, %v, %v), want zero values before panic", value, ok, err)
+	}
+}
+
+func TestOlricStoreNilDMapSetPanicsWithTTL(t *testing.T) {
+	store := NewOlricStore(nil)
+
+	defer func() {
+		if recover() == nil {
+			t.Fatal("Set on a nil DMap did not panic")
+		}
+	}()
+
+	if err := store.Set(context.Background(), "lastcluster-key", "cluster-a", time.Minute); err != nil {
+		t.Fatalf("Set() error = %v before panic, want nil", err)
+	}
+}
+
+func TestOlricStoreZeroValueDMapPanics(t *testing.T) {
+	var store OlricStore
+	if store.dmap != nil {
+		t.Fatal("zero-value OlricStore has a non-nil DMap")
+	}
+
+	defer func() {
+		if recover() == nil {
+			t.Fatal("Get on zero-value OlricStore did not panic")
+		}
+	}()
+
+	_, _, _ = store.Get(context.Background(), "zero-value-key")
+}
+
+func TestNewOlricStoreReturnsDistinctInstances(t *testing.T) {
+	first := NewOlricStore(nil)
+	second := NewOlricStore(nil)
+	if first == nil || second == nil {
+		t.Fatal("NewOlricStore(nil) returned a nil store")
+	}
+	if first == second {
+		t.Fatal("NewOlricStore(nil) returned the same instance twice")
+	}
+	if first.dmap != nil || second.dmap != nil {
+		t.Fatal("NewOlricStore(nil) stored a non-nil DMap")
+	}
+}

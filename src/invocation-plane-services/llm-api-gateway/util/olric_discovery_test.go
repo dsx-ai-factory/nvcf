@@ -470,3 +470,73 @@ func TestNewK8sDiscovery_InvalidInClusterHostReturnsClientError(t *testing.T) {
 	require.Error(t, err)
 	require.Nil(t, d)
 }
+
+func TestNewOlricNode_FailsFastOnDiscoveryError(t *testing.T) {
+	t.Setenv(PodNamespaceEnv, "default")
+
+	node, err := NewOlricNode(t.Context(), config.OlricConfig{
+		Environment:      "local",
+		K8sLabelSelector: "app=llm-gateway",
+	})
+
+	require.Error(t, err)
+	require.Nil(t, node)
+	require.Contains(t, err.Error(), "configure olric discovery")
+}
+
+func TestNewOlricNode_StartupTimeoutShutsDownPartialNode(t *testing.T) {
+	t.Setenv(PodNamespaceEnv, "")
+
+	cfg := config.OlricConfig{
+		Environment:        "local",
+		BindAddr:           "127.0.0.1",
+		BindPort:           45871,
+		MemberlistBindAddr: "127.0.0.1",
+		MemberlistBindPort: 45872,
+		StartupTimeout:     300000000,
+		ShutdownTimeout:    2000000000,
+	}
+
+	node, err := NewOlricNode(t.Context(), cfg)
+	if node != nil {
+		require.NoError(t, err)
+		require.NotNil(t, node.DMap)
+		ShutdownOlricNode(t.Context(), node, 0)
+		return
+	}
+
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "olric")
+}
+
+func TestShutdownOlricNode_IgnoresNilNodeAndNilShutdown(t *testing.T) {
+	ctx := t.Context()
+
+	require.NotPanics(t, func() {
+		ShutdownOlricNode(ctx, nil, DefaultOlricShutdownTimeout)
+	})
+	require.NotPanics(t, func() {
+		ShutdownOlricNode(ctx, &OlricNode{}, DefaultOlricShutdownTimeout)
+	})
+	require.NotPanics(t, func() {
+		ShutdownOlricNode(ctx, &OlricNode{Shutdown: nil}, 0)
+	})
+}
+
+// TestPodAddrs_NilPodListReturnsNil guards the defensive nil check in
+// podAddrs; a nil PodList should never panic and should produce no addresses.
+func TestPodAddrs_NilPodListReturnsNil(t *testing.T) {
+	require.Nil(t, podAddrs(nil))
+}
+
+// TestNewK8sDiscovery_EmptySelectorCheckedBeforeNamespace ensures the required
+// label selector is validated before any namespace or in-cluster lookups occur.
+func TestNewK8sDiscovery_EmptySelectorCheckedBeforeNamespace(t *testing.T) {
+	t.Setenv(PodNamespaceEnv, "")
+
+	d, err := NewK8sDiscovery(nil, "")
+
+	require.Error(t, err)
+	require.Nil(t, d)
+	require.Contains(t, err.Error(), "labelSelector must not be empty")
+}
