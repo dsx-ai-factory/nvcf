@@ -359,3 +359,396 @@ func TestValidatedPubSubConfigsRequireCommonFields(t *testing.T) {
 		})
 	}
 }
+
+func TestValidatedNATSConfigRequiresAddress(t *testing.T) {
+	t.Parallel()
+
+	cfg := config.Default()
+	cfg.RateLimitSync.ClusterName = "cluster-a"
+	if n := testSetNATSSettings(cfg, ""); n == 0 {
+		t.Fatal("could not locate NATS settings in config")
+	}
+
+	if _, err := validatedNATSConfig(cfg); err == nil {
+		t.Fatal("validatedNATSConfig() error = nil, want error when NATS address is empty")
+	}
+}
+
+func TestValidatedNATSConfigAcceptsFilledSettings(t *testing.T) {
+	t.Parallel()
+
+	cfg := config.Default()
+	cfg.RateLimitSync.ClusterName = "cluster-a"
+	if n := testSetNATSSettings(cfg, "nats://127.0.0.1:4222"); n == 0 {
+		t.Fatal("could not locate NATS settings in config")
+	}
+
+	if _, err := validatedNATSConfig(cfg); err != nil {
+		t.Fatalf("validatedNATSConfig() error = %v, want nil", err)
+	}
+}
+
+func TestConnectNATSRejectsMalformedAddress(t *testing.T) {
+	t.Parallel()
+
+	cfg := config.Default()
+	cfg.RateLimitSync.ClusterName = "cluster-a"
+	if n := testSetNATSSettings(cfg, "nats://["); n == 0 {
+		t.Fatal("could not locate NATS settings in config")
+	}
+	testSetNATSByHint(cfg, "user", "pass")
+
+	if _, _, err := connectNATS(cfg); err == nil {
+		t.Fatal("connectNATS() error = nil, want malformed URL error")
+	}
+}
+
+func TestNewPublisherRuntimePropagatesNATSConnectError(t *testing.T) {
+	t.Parallel()
+
+	cfg := config.Default()
+	cfg.RateLimitSync.Transport = "nats"
+	cfg.RateLimitSync.ClusterName = "cluster-a"
+	if n := testSetNATSSettings(cfg, "nats://["); n == 0 {
+		t.Fatal("could not locate NATS settings in config")
+	}
+	testSetNATSByHint(cfg, "user", "pass")
+
+	runtime, err := NewPublisherRuntime(cfg)
+	if err == nil {
+		t.Fatal("NewPublisherRuntime() error = nil, want NATS startup error")
+	}
+	if runtime != nil {
+		t.Fatalf("NewPublisherRuntime() runtime = %#v, want nil on error", runtime)
+	}
+	if lower := strings.ToLower(err.Error()); !testContainsAny(lower, "nats", "connect", "invalid", "url") {
+		t.Fatalf("NewPublisherRuntime() error = %q, want NATS connect diagnostic", err.Error())
+	}
+}
+
+func TestRunNATSWorkerPropagatesNATSConnectError(t *testing.T) {
+	t.Parallel()
+
+	cfg := config.Default()
+	cfg.RateLimitSync.Transport = "nats"
+	cfg.RateLimitSync.ClusterName = "cluster-a"
+	if n := testSetNATSSettings(cfg, "nats://["); n == 0 {
+		t.Fatal("could not locate NATS settings in config")
+	}
+	testSetNATSByHint(cfg, "user", "pass")
+
+	err := runNATSWorker(context.Background(), cfg, nil)
+	if err == nil {
+		t.Fatal("runNATSWorker() error = nil, want NATS startup error")
+	}
+	if lower := strings.ToLower(err.Error()); !testContainsAny(lower, "nats", "connect", "invalid", "url") {
+		t.Fatalf("runNATSWorker() error = %q, want NATS connect diagnostic", err.Error())
+	}
+}
+
+func TestRunWorkerReportsOlricStartupFailure(t *testing.T) {
+	cfg := config.Default()
+	cfg.Olric.Enabled = true
+	cfg.RateLimitSync.Transport = "nats"
+	cfg.RateLimitSync.ClusterName = ""
+
+	if n := testPoisonOlricConfig(cfg); n == 0 {
+		t.Fatal("could not locate Olric address/port settings in config")
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	err := RunWorker(ctx, cfg)
+	if err == nil {
+		t.Fatal("RunWorker() error = nil, want Olric startup error")
+	}
+	if !strings.Contains(strings.ToLower(err.Error()), "olric") {
+		t.Fatalf("RunWorker() error = %q, want Olric startup diagnostic", err.Error())
+	}
+}
+
+func TestNewPublisherRuntimeBuildsOrRejectsPubSubClient(t *testing.T) {
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", "/nonexistent/ratelimitsync-test-credentials.json")
+	t.Setenv("PUBSUB_EMULATOR_HOST", "")
+
+	cfg := config.Default()
+	cfg.RateLimitSync.Transport = "pubsub"
+	cfg.RateLimitSync.ClusterName = "cluster-a"
+	cfg.RateLimitSync.PubSub.ProjectID = "project-a"
+	cfg.RateLimitSync.PubSub.Topic = "topic-a"
+	cfg.RateLimitSync.PubSub.Subscription = "subscription-a"
+
+	runtime, err := NewPublisherRuntime(cfg)
+	if err != nil {
+		if runtime != nil {
+			t.Fatalf("NewPublisherRuntime() runtime = %#v, want nil on client error", runtime)
+		}
+		return
+	}
+	if runtime == nil || runtime.Synchronizer == nil {
+		t.Fatal("NewPublisherRuntime() returned runtime without synchronizer")
+	}
+	runtime.Stop()
+	runtime.Stop()
+}
+
+func TestRunPubSubWorkerHandlesCanceledContext(t *testing.T) {
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", "/nonexistent/ratelimitsync-test-credentials.json")
+	t.Setenv("PUBSUB_EMULATOR_HOST", "")
+
+	cfg := config.Default()
+	cfg.RateLimitSync.Transport = "pubsub"
+	cfg.RateLimitSync.ClusterName = "cluster-a"
+	cfg.RateLimitSync.PubSub.ProjectID = "project-a"
+	cfg.RateLimitSync.PubSub.Topic = "topic-a"
+	cfg.RateLimitSync.PubSub.Subscription = "subscription-a"
+
+	if _, err := validatedPubSubWorkerConfig(cfg); err != nil {
+		t.Fatalf("test fixture invalid: validatedPubSubWorkerConfig() error = %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	err := runPubSubWorker(ctx, cfg, nil)
+	if err != nil {
+		lower := strings.ToLower(err.Error())
+		if testContainsAny(lower, "cluster", "project", "topic", "subscription") {
+			t.Fatalf("runPubSubWorker() rejected valid fixture: %v", err)
+		}
+	}
+}
+
+func TestRunPubSubWorkerRequiresSubscriptionBeforeClient(t *testing.T) {
+	t.Parallel()
+
+	cfg := config.Default()
+	cfg.RateLimitSync.Transport = "pubsub"
+	cfg.RateLimitSync.ClusterName = "cluster-a"
+	cfg.RateLimitSync.PubSub.ProjectID = "project-a"
+	cfg.RateLimitSync.PubSub.Topic = "topic-a"
+	cfg.RateLimitSync.PubSub.Subscription = ""
+
+	err := runPubSubWorker(context.Background(), cfg, nil)
+	if err == nil {
+		t.Fatal("runPubSubWorker() error = nil, want missing subscription error")
+	}
+	if !strings.Contains(strings.ToLower(err.Error()), "subscription") {
+		t.Fatalf("runPubSubWorker() error = %q, want subscription diagnostic", err.Error())
+	}
+}
+
+func TestValidatedPubSubWorkerConfigAcceptsSubscription(t *testing.T) {
+	t.Parallel()
+
+	cfg := config.Default()
+	cfg.RateLimitSync.ClusterName = "cluster-a"
+	cfg.RateLimitSync.PubSub.ProjectID = "project-a"
+	cfg.RateLimitSync.PubSub.Topic = "topic-a"
+	cfg.RateLimitSync.PubSub.Subscription = "subscription-a"
+
+	pubsubCfg, err := validatedPubSubWorkerConfig(cfg)
+	if err != nil {
+		t.Fatalf("validatedPubSubWorkerConfig() error = %v, want nil", err)
+	}
+	if pubsubCfg.Subscription != "subscription-a" {
+		t.Fatalf("worker subscription = %q, want subscription-a", pubsubCfg.Subscription)
+	}
+}
+
+func testSetNATSSettings(cfg *config.Config, address string) int {
+	root := reflect.ValueOf(cfg).Elem().FieldByName("RateLimitSync")
+	return testSetNATSValue(root, "", address)
+}
+
+func testSetNATSValue(v reflect.Value, path, address string) int {
+	if !v.IsValid() {
+		return 0
+	}
+	if v.Kind() == reflect.Ptr {
+		if v.IsNil() {
+			if !v.CanSet() || !strings.Contains(strings.ToLower(path), "nats") {
+				return 0
+			}
+			v.Set(reflect.New(v.Type().Elem()))
+		}
+		return testSetNATSValue(v.Elem(), path, address)
+	}
+	if v.Kind() != reflect.Struct {
+		return 0
+	}
+
+	count := 0
+	typ := v.Type()
+	for i := 0; i < v.NumField(); i++ {
+		f := v.Field(i)
+		if !f.CanSet() {
+			continue
+		}
+		name := typ.Field(i).Name
+		childPath := name
+		if path != "" {
+			childPath = path + "." + name
+		}
+		if !strings.Contains(strings.ToLower(childPath), "nats") {
+			continue
+		}
+
+		lowerName := strings.ToLower(name)
+		switch {
+		case f.Kind() == reflect.String:
+			if testIsNATSAddressField(lowerName) {
+				f.SetString(address)
+				count++
+			} else if testIsNATSRequiredField(lowerName) {
+				f.SetString("ratelimit")
+				count++
+			}
+		case f.Kind() == reflect.Slice && f.Type().Elem().Kind() == reflect.String:
+			value := ""
+			if testIsNATSAddressField(lowerName) {
+				value = address
+			} else if testIsNATSRequiredField(lowerName) {
+				value = "ratelimit"
+			} else {
+				continue
+			}
+			if value == "" {
+				f.Set(reflect.MakeSlice(f.Type(), 0, 0))
+			} else {
+				slice := reflect.MakeSlice(f.Type(), 1, 1)
+				slice.Index(0).SetString(value)
+				f.Set(slice)
+			}
+			count++
+		case f.Kind() == reflect.Struct || f.Kind() == reflect.Ptr:
+			count += testSetNATSValue(f, childPath, address)
+		}
+	}
+	return count
+}
+
+func testSetNATSByHint(cfg *config.Config, hints ...string) int {
+	root := reflect.ValueOf(cfg).Elem().FieldByName("RateLimitSync")
+	return testSetNATSByHintValue(root, "", hints)
+}
+
+func testSetNATSByHintValue(v reflect.Value, path string, hints []string) int {
+	if !v.IsValid() {
+		return 0
+	}
+	if v.Kind() == reflect.Ptr {
+		if v.IsNil() {
+			if !v.CanSet() || !strings.Contains(strings.ToLower(path), "nats") {
+				return 0
+			}
+			v.Set(reflect.New(v.Type().Elem()))
+		}
+		return testSetNATSByHintValue(v.Elem(), path, hints)
+	}
+	if v.Kind() != reflect.Struct {
+		return 0
+	}
+
+	count := 0
+	typ := v.Type()
+	for i := 0; i < v.NumField(); i++ {
+		f := v.Field(i)
+		if !f.CanSet() {
+			continue
+		}
+		name := typ.Field(i).Name
+		childPath := name
+		if path != "" {
+			childPath = path + "." + name
+		}
+		if !strings.Contains(strings.ToLower(childPath), "nats") {
+			continue
+		}
+
+		lowerName := strings.ToLower(name)
+		switch {
+		case f.Kind() == reflect.String && testContainsAny(lowerName, hints...):
+			f.SetString("x")
+			count++
+		case f.Kind() == reflect.Slice && f.Type().Elem().Kind() == reflect.String && testContainsAny(lowerName, hints...):
+			slice := reflect.MakeSlice(f.Type(), 1, 1)
+			slice.Index(0).SetString("x")
+			f.Set(slice)
+			count++
+		case f.Kind() == reflect.Struct || f.Kind() == reflect.Ptr:
+			count += testSetNATSByHintValue(f, childPath, hints)
+		}
+	}
+	return count
+}
+
+func testIsNATSAddressField(name string) bool {
+	return testContainsAny(name, "url", "server", "addr", "host", "endpoint")
+}
+
+func testIsNATSRequiredField(name string) bool {
+	return testContainsAny(name, "stream", "subject", "bucket", "prefix", "consumer", "durable", "queue", "group", "topic")
+}
+
+func testPoisonOlricConfig(cfg *config.Config) int {
+	return testPoisonOlricValue(reflect.ValueOf(&cfg.Olric).Elem())
+}
+
+func testPoisonOlricValue(v reflect.Value) int {
+	if !v.IsValid() {
+		return 0
+	}
+	if v.Kind() == reflect.Ptr {
+		if v.IsNil() || v.Type().Elem().Kind() != reflect.Struct {
+			return 0
+		}
+		return testPoisonOlricValue(v.Elem())
+	}
+	if v.Kind() != reflect.Struct {
+		return 0
+	}
+
+	count := 0
+	typ := v.Type()
+	for i := 0; i < v.NumField(); i++ {
+		f := v.Field(i)
+		if !f.CanSet() {
+			continue
+		}
+		name := strings.ToLower(typ.Field(i).Name)
+		switch {
+		case f.Kind() == reflect.String && testContainsAny(name, "addr", "bind", "listen", "host", "endpoint", "server"):
+			f.SetString("invalid://olric")
+			count++
+		case f.Kind() == reflect.Slice && f.Type().Elem().Kind() == reflect.String && testContainsAny(name, "peer", "member", "server", "addr", "host"):
+			slice := reflect.MakeSlice(f.Type(), 1, 1)
+			slice.Index(0).SetString("invalid://olric")
+			f.Set(slice)
+			count++
+		case (f.Kind() == reflect.Int || f.Kind() == reflect.Int8 || f.Kind() == reflect.Int16 || f.Kind() == reflect.Int32 || f.Kind() == reflect.Int64) && strings.Contains(name, "port"):
+			f.SetInt(-1)
+			count++
+		case (f.Kind() == reflect.Uint || f.Kind() == reflect.Uint8 || f.Kind() == reflect.Uint16 || f.Kind() == reflect.Uint32 || f.Kind() == reflect.Uint64) && strings.Contains(name, "port"):
+			if f.Type().Bits() > 16 {
+				f.SetUint(70000)
+			} else {
+				f.SetUint(0)
+			}
+			count++
+		case f.Kind() == reflect.Struct:
+			count += testPoisonOlricValue(f)
+		case f.Kind() == reflect.Ptr && !f.IsNil() && f.Type().Elem().Kind() == reflect.Struct:
+			count += testPoisonOlricValue(f.Elem())
+		}
+	}
+	return count
+}
+
+func testContainsAny(s string, subs ...string) bool {
+	for _, sub := range subs {
+		if strings.Contains(s, sub) {
+			return true
+		}
+	}
+	return false
+}

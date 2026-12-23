@@ -429,3 +429,429 @@ data: [DONE]
 	logprobs := decodeJSONObject(t, choice["logprobs"])
 	require.JSONEq(t, `2`, string(logprobs["vendor_rank"]))
 }
+
+func newStargateProviderWithTestTransport(t *testing.T, transport http.RoundTripper) *StargateProvider {
+	t.Helper()
+
+	provider, err := NewStargateProvider(config.StargateConfig{URL: "http://stargate.example"})
+	require.NoError(t, err)
+	provider.client = &http.Client{Transport: transport}
+	return provider
+}
+
+type stargateTestReadErrorBody struct {
+	data    []byte
+	err     error
+	errSent bool
+	closed  bool
+}
+
+func (b *stargateTestReadErrorBody) Read(p []byte) (int, error) {
+	if len(b.data) > 0 {
+		n := copy(p, b.data)
+		b.data = b.data[n:]
+		return n, nil
+	}
+	if !b.errSent && b.err != nil {
+		b.errSent = true
+		return 0, b.err
+	}
+	return 0, io.EOF
+}
+
+func (b *stargateTestReadErrorBody) Close() error {
+	b.closed = true
+	return nil
+}
+
+func TestNewStargateProviderRejectsInvalidURLs(t *testing.T) {
+	t.Parallel()
+
+	for _, rawURL := range []string{"", "http://[::1", "http:///v1"} {
+		provider, err := NewStargateProvider(config.StargateConfig{URL: rawURL})
+		require.Error(t, err, rawURL)
+		require.Nil(t, provider, rawURL)
+	}
+}
+
+func TestStargateProviderNewOutboundRequestValidation(t *testing.T) {
+	t.Parallel()
+
+	provider, err := NewStargateProvider(config.StargateConfig{URL: "http://stargate.example"})
+	require.NoError(t, err)
+	validRequest := normalizedChatRequestFromBody(
+		t,
+		`{"model":"m","messages":[{"role":"user","content":"hi"}]}`,
+	)
+
+	_, err = provider.newOutboundRequest(nil, validRequest, false)
+	require.ErrorContains(t, err, "request context is required")
+
+	_, err = provider.newOutboundRequest(&requestctx.RequestContext{}, nil, false)
+	require.ErrorContains(t, err, "normalized chat request is required")
+
+	invalidRequest := &NormalizedRequest{
+		ChatRequest: &models.ChatCompletionRequest{Model: "m"},
+		RawBody:     []byte(`[]`),
+	}
+	_, err = provider.newOutboundRequest(&requestctx.RequestContext{}, invalidRequest, false)
+	require.Error(t, err)
+
+	_, err = provider.newOutboundRequest(
+		&requestctx.RequestContext{MaxOutboundBodyBytes: 1},
+		validRequest,
+		false,
+	)
+	require.Error(t, err)
+
+	brokenProvider, err := NewStargateProvider(config.StargateConfig{URL: "http://stargate.example"})
+	require.NoError(t, err)
+	brokenProvider.baseURL.Host = "["
+	_, err = brokenProvider.newOutboundRequest(
+		&requestctx.RequestContext{RequestID: "req-1"},
+		validRequest,
+		false,
+	)
+	require.ErrorContains(t, err, "build stargate request")
+}
+
+func TestStargateProviderProxyValidation(t *testing.T) {
+	t.Parallel()
+
+	provider, err := NewStargateProvider(config.StargateConfig{URL: "http://stargate.example"})
+	require.NoError(t, err)
+
+	_, err = provider.Proxy(context.Background(), nil, nil)
+	require.ErrorContains(t, err, "proxy request is required")
+
+	_, err = provider.Proxy(context.Background(), nil, &ProxyRequest{})
+	require.ErrorContains(t, err, "proxy path is required")
+
+	_, err = provider.Proxy(
+		context.Background(),
+		&requestctx.RequestContext{MaxOutboundBodyBytes: 1},
+		&ProxyRequest{Path: "/v1/decisions", ContentLength: 2},
+	)
+	require.Error(t, err)
+}
+
+func TestStargateProviderProxyAppliesGatewayHeadersAndStripsClientControls(t *testing.T) {
+	t.Parallel()
+
+	var captured http.Header
+	provider := newStargateProviderWithTestTransport(t, roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		captured = r.Header.Clone()
+		return nil, io.ErrUnexpectedEOF
+	}))
+
+	reqCtx := &requestctx.RequestContext{
+		RequestID:        "req-1",
+		TargetRegion:     "us-east",
+		RoutingKey:       "routing-key",
+		RoutingMethod:    "gateway",
+		CacheAffinityKey: "cache-key",
+		Model:            "m",
+	}
+	request := &ProxyRequest{
+		Method:        http.MethodPost,
+		Path:          "/v1/decisions",
+		RawQuery:      "x=1",
+		Body:          io.NopCloser(strings.NewReader("{}")),
+		ContentLength: 2,
+		Header: http.Header{
+			headerAuthorization:         []string{"Bearer client-token"},
+			headerPriority:              []string{"7"},
+			headerRoutingMethod:         []string{"client-routing-method"},
+			headerStargateErrorCode:     []string{"client-error-code"},
+			headerStargateLastClusterID: []string{"stale-cluster"},
+			"X-Stargate-Custom":         []string{"client-value"},
+		},
+	}
+
+	_, err := provider.Proxy(context.Background(), reqCtx, request)
+	require.Error(t, err)
+	require.NotNil(t, captured)
+
+	require.Equal(t, "us-east", captured.Get(headerTargetRegion))
+	require.Equal(t, "us-east", captured.Get(headerLegacyTargetRegion))
+	require.Equal(t, "req-1", captured.Get(headerRequestID))
+	require.Equal(t, "routing-key", captured.Get(headerRoutingKey))
+	require.Equal(t, "gateway", captured.Get(headerRoutingMethod))
+	require.Equal(t, "cache-key", captured.Get(headerCacheAffinityKey))
+	require.Equal(t, "m", captured.Get(headerModel))
+	require.Equal(t, "identity", captured.Get("Accept-Encoding"))
+	require.Empty(t, captured.Get(headerAuthorization))
+	require.Empty(t, captured.Get(headerPriority))
+	require.Empty(t, captured.Get(headerStargateErrorCode))
+	require.Empty(t, captured.Get(headerStargateLastClusterID))
+	require.Empty(t, captured.Get("X-Stargate-Custom"))
+}
+
+func TestStargateProviderProxyBuildRequestError(t *testing.T) {
+	t.Parallel()
+
+	provider, err := NewStargateProvider(config.StargateConfig{URL: "http://stargate.example"})
+	require.NoError(t, err)
+	provider.baseURL.Host = "["
+
+	_, err = provider.Proxy(
+		context.Background(),
+		&requestctx.RequestContext{RequestID: "req-1"},
+		&ProxyRequest{
+			Method:        http.MethodPost,
+			Path:          "/v1/decisions",
+			Body:          io.NopCloser(strings.NewReader("{}")),
+			ContentLength: 2,
+		},
+	)
+	require.ErrorContains(t, err, "build stargate proxy request")
+}
+
+func TestProxyResponseBodyCloseHandlesNilReceiverAndNilBody(t *testing.T) {
+	t.Parallel()
+
+	var nilBody *proxyResponseBody
+	require.NoError(t, nilBody.Close())
+
+	cancelCalls := 0
+	body := &proxyResponseBody{cancel: func() { cancelCalls++ }}
+	require.NoError(t, body.Close())
+	require.Equal(t, 1, cancelCalls)
+
+	closer := &stargateTestReadErrorBody{}
+	cancelCalls = 0
+	body = &proxyResponseBody{
+		ReadCloser: closer,
+		cancel:     func() { cancelCalls++ },
+	}
+	require.NoError(t, body.Close())
+	require.True(t, closer.closed)
+	require.Equal(t, 1, cancelCalls)
+}
+
+func TestStargateProviderCompleteRejectsUpstreamStatusAndTransportErrors(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		status int
+		code   string
+	}{
+		{http.StatusBadRequest, "invalid_request_error"},
+		{http.StatusTooManyRequests, "rate_limit_error"},
+		{http.StatusServiceUnavailable, "unavailable"},
+		{statusOverloaded, overloadErrorCode},
+	} {
+		provider := newStargateProviderWithTestTransport(t, roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: tc.status,
+				Header: http.Header{
+					headerContentType:       []string{contentTypeJSON},
+					headerStargateErrorCode: []string{tc.code},
+				},
+				Body: io.NopCloser(strings.NewReader(`{"error":{"message":"upstream failed"}}`)),
+			}, nil
+		}))
+
+		_, err := provider.Complete(
+			context.Background(),
+			&requestctx.RequestContext{RequestID: "req-1"},
+			normalizedChatRequestFromBody(t, `{"model":"m","messages":[{"role":"user","content":"hi"}]}`),
+		)
+		require.Error(t, err, tc.status)
+	}
+
+	provider := newStargateProviderWithTestTransport(t, roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return nil, io.ErrUnexpectedEOF
+	}))
+	_, err := provider.Complete(
+		context.Background(),
+		&requestctx.RequestContext{RequestID: "req-1"},
+		normalizedChatRequestFromBody(t, `{"model":"m","messages":[{"role":"user","content":"hi"}]}`),
+	)
+	require.Error(t, err)
+}
+
+func TestStargateProviderStreamRejectsUpstreamStatusAndTransportErrors(t *testing.T) {
+	t.Parallel()
+
+	for _, status := range []int{http.StatusBadRequest, http.StatusServiceUnavailable, statusOverloaded} {
+		provider := newStargateProviderWithTestTransport(t, roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: status,
+				Header: http.Header{
+					headerContentType:       []string{contentTypeJSON},
+					headerStargateErrorCode: []string{overloadErrorCode},
+				},
+				Body: io.NopCloser(strings.NewReader(`{"error":{"message":"upstream failed"}}`)),
+			}, nil
+		}))
+
+		events, err := provider.Stream(
+			context.Background(),
+			&requestctx.RequestContext{RequestID: "req-1"},
+			normalizedChatRequestFromBody(t, `{"model":"m","messages":[{"role":"user","content":"hi"}]}`),
+		)
+		if err != nil {
+			require.Error(t, err)
+			continue
+		}
+		require.NotNil(t, events)
+		var streamErr error
+		for event := range events {
+			if event.Err != nil {
+				streamErr = event.Err
+			}
+		}
+		require.Error(t, streamErr, status)
+	}
+
+	provider := newStargateProviderWithTestTransport(t, roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return nil, io.ErrUnexpectedEOF
+	}))
+	events, err := provider.Stream(
+		context.Background(),
+		&requestctx.RequestContext{RequestID: "req-1"},
+		normalizedChatRequestFromBody(t, `{"model":"m","messages":[{"role":"user","content":"hi"}]}`),
+	)
+	if err != nil {
+		require.Error(t, err)
+		return
+	}
+	require.NotNil(t, events)
+	var streamErr error
+	for event := range events {
+		if event.Err != nil {
+			streamErr = event.Err
+		}
+	}
+	require.Error(t, streamErr)
+}
+
+func TestStargateProviderCompleteRejectsMalformedAndTruncatedStreams(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name string
+		body io.ReadCloser
+	}{
+		{
+			name: "malformed chunk",
+			body: io.NopCloser(strings.NewReader("data: {\"choices\":[}\n\n")),
+		},
+		{
+			name: "read error",
+			body: &stargateTestReadErrorBody{
+				data: []byte("data: {\"id\":\"x\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\n"),
+				err:  io.ErrUnexpectedEOF,
+			},
+		},
+	} {
+		provider := newStargateProviderWithTestTransport(t, roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{headerContentType: []string{contentTypeSSE}},
+				Body:       tc.body,
+			}, nil
+		}))
+
+		_, err := provider.Complete(
+			context.Background(),
+			&requestctx.RequestContext{RequestID: "req-1"},
+			normalizedChatRequestFromBody(t, `{"model":"m","messages":[{"role":"user","content":"hi"}]}`),
+		)
+		require.Error(t, err, tc.name)
+	}
+}
+
+func TestStargateProviderStreamReportsMalformedTruncatedAndOversizedStreams(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name string
+		body io.ReadCloser
+	}{
+		{
+			name: "malformed chunk",
+			body: io.NopCloser(strings.NewReader("data: {\"choices\":[}\n\n")),
+		},
+		{
+			name: "read error",
+			body: &stargateTestReadErrorBody{
+				data: []byte("data: {\"id\":\"x\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\n"),
+				err:  io.ErrUnexpectedEOF,
+			},
+		},
+		{
+			name: "oversized event",
+			body: io.NopCloser(strings.NewReader("data: " + strings.Repeat("x", sseMaxToken+1) + "\n\n")),
+		},
+	} {
+		provider := newStargateProviderWithTestTransport(t, roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{headerContentType: []string{contentTypeSSE}},
+				Body:       tc.body,
+			}, nil
+		}))
+
+		events, err := provider.Stream(
+			context.Background(),
+			&requestctx.RequestContext{RequestID: "req-1"},
+			normalizedChatRequestFromBody(t, `{"model":"m","messages":[{"role":"user","content":"hi"}]}`),
+		)
+		if err != nil {
+			require.Error(t, err, tc.name)
+			continue
+		}
+		require.NotNil(t, events, tc.name)
+		var streamErr error
+		for event := range events {
+			if event.Err != nil {
+				streamErr = event.Err
+			}
+		}
+		require.Error(t, streamErr, tc.name)
+	}
+}
+
+func TestReadUpstreamErrorBodyRejectsNilBodyAndInvalidEncodings(t *testing.T) {
+	t.Parallel()
+
+	require.Nil(t, ReadUpstreamErrorBody(nil, ""))
+	require.Nil(t, ReadUpstreamErrorBody(nil, "gzip"))
+	require.Nil(t, ReadUpstreamErrorBody(strings.NewReader("not-a-gzip-stream"), "gzip"))
+	require.Nil(t, ReadUpstreamErrorBody(strings.NewReader("not-a-gzip-stream"), "x-gzip"))
+	require.Nil(t, ReadUpstreamErrorBody(strings.NewReader("body"), "br"))
+	require.Equal(t, []byte("plain error"), ReadUpstreamErrorBody(strings.NewReader("plain error"), " identity "))
+}
+
+func TestUpstreamErrorMessageFallsBackToOverloadedStatus(t *testing.T) {
+	t.Parallel()
+
+	upstreamErr := &UpstreamError{Status: statusOverloaded}
+	require.Equal(t, "Overloaded", upstreamErr.Message())
+}
+
+func TestValidationErrorMessageSkipsEntriesWithoutMessage(t *testing.T) {
+	t.Parallel()
+
+	got := validationErrorMessage(json.RawMessage(`[
+		{"loc":["body","messages"],"msg":""},
+		{"loc":["body","model"],"msg":"Field required"},
+		{"loc":[],"msg":"missing top-level detail"}
+	]`))
+	require.Equal(t, "body.model: Field required; missing top-level detail", got)
+
+	require.Empty(t, validationErrorMessage(json.RawMessage(`[{"loc":["body"],"msg":""}]`)))
+}
+
+func TestBytesBodyCloseReturnsNilAndPreservesBytes(t *testing.T) {
+	t.Parallel()
+
+	body := BytesBody([]byte("payload"))
+	data, err := io.ReadAll(body)
+	require.NoError(t, err)
+	require.Equal(t, "payload", string(data))
+	require.NoError(t, body.Close())
+	require.NoError(t, body.Close(), "Close must be safe to call repeatedly")
+}

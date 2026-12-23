@@ -509,3 +509,1055 @@ Either use tools (follow TOOL_INSTRUCTIONS) or reply with text (follow TEXT_INST
 		})
 	}
 }
+
+func TestGetToolCallJSONString_ValidMalformedAndEmptyCalls(t *testing.T) {
+	t.Run("empty", func(t *testing.T) {
+		calls := []models.ChatToolCall{}
+		got, err := GetToolCallJSONString(&calls)
+		require.NoError(t, err)
+		require.Empty(t, got)
+	})
+
+	t.Run("valid calls are encoded", func(t *testing.T) {
+		calls := []models.ChatToolCall{
+			{
+				ID:   "call-1",
+				Type: models.ToolTypeFunction,
+				Function: models.ChatToolCallFunction{
+					Name:      "first_fn",
+					Arguments: `{"alpha":1,"nested":{"ok":true}}`,
+				},
+			},
+			{
+				ID:   "call-2",
+				Type: models.ToolTypeFunction,
+				Function: models.ChatToolCallFunction{
+					Name:      "second_fn",
+					Arguments: `{"beta":"two"}`,
+				},
+			},
+		}
+
+		got, err := GetToolCallJSONString(&calls)
+		require.NoError(t, err)
+		require.Contains(t, got, "call-1")
+		require.Contains(t, got, "first_fn")
+		require.Contains(t, got, "alpha")
+		require.Contains(t, got, "call-2")
+		require.Contains(t, got, "second_fn")
+		require.Contains(t, got, "beta")
+	})
+
+	t.Run("malformed arguments are skipped", func(t *testing.T) {
+		calls := []models.ChatToolCall{
+			{
+				ID:   "bad-call",
+				Type: models.ToolTypeFunction,
+				Function: models.ChatToolCallFunction{
+					Name:      "bad_fn",
+					Arguments: `{"unterminated":`,
+				},
+			},
+			{
+				ID:   "good-call",
+				Type: models.ToolTypeFunction,
+				Function: models.ChatToolCallFunction{
+					Name:      "good_fn",
+					Arguments: `{"ok":true}`,
+				},
+			},
+		}
+
+		got, err := GetToolCallJSONString(&calls)
+		require.NoError(t, err)
+		require.NotContains(t, got, "bad_fn")
+		require.NotContains(t, got, "bad-call")
+		require.Contains(t, got, "good_fn")
+		require.Contains(t, got, "good-call")
+
+		var decoded map[string]any
+		require.NoError(t, json.Unmarshal([]byte(got), &decoded))
+
+		id, ok := getToolCallJSONFieldForTest(decoded, "id", "ID")
+		require.True(t, ok)
+		require.Equal(t, "good-call", id)
+
+		name, ok := getToolCallJSONFieldForTest(decoded, "name", "Name")
+		require.True(t, ok)
+		require.Equal(t, "good_fn", name)
+
+		argsAny, ok := getToolCallJSONFieldForTest(decoded, "arguments", "Arguments")
+		require.True(t, ok)
+		args, ok := argsAny.(map[string]any)
+		require.True(t, ok)
+		require.Equal(t, true, args["ok"])
+	})
+
+	t.Run("all malformed arguments yield empty output", func(t *testing.T) {
+		calls := []models.ChatToolCall{
+			{
+				ID:   "bad-1",
+				Type: models.ToolTypeFunction,
+				Function: models.ChatToolCallFunction{
+					Name:      "bad_fn_1",
+					Arguments: `{`,
+				},
+			},
+			{
+				ID:   "bad-2",
+				Type: models.ToolTypeFunction,
+				Function: models.ChatToolCallFunction{
+					Name:      "bad_fn_2",
+					Arguments: `not-json`,
+				},
+			},
+		}
+
+		got, err := GetToolCallJSONString(&calls)
+		require.NoError(t, err)
+		require.Empty(t, got)
+	})
+}
+
+func TestGetToolCallJSONStringFromFunctionCall_ValidAndMalformedArguments(t *testing.T) {
+	t.Run("malformed arguments", func(t *testing.T) {
+		call := &models.ChatCompletionFunctionCall{
+			Name:      "bad_fn",
+			Arguments: `{"unterminated":`,
+		}
+		got, err := GetToolCallJSONStringFromFunctionCall(call)
+		require.Error(t, err)
+		require.Empty(t, got)
+	})
+
+	t.Run("valid arguments", func(t *testing.T) {
+		call := &models.ChatCompletionFunctionCall{
+			Name:      "named_fn",
+			Arguments: `{"n":1,"ok":true}`,
+		}
+		got, err := GetToolCallJSONStringFromFunctionCall(call)
+		require.NoError(t, err)
+		require.NotEmpty(t, got)
+
+		var decoded map[string]any
+		require.NoError(t, json.Unmarshal([]byte(got), &decoded))
+
+		id, _ := getToolCallJSONFieldForTest(decoded, "id", "ID")
+		require.Nil(t, id)
+
+		name, ok := getToolCallJSONFieldForTest(decoded, "name", "Name")
+		require.True(t, ok)
+		require.Equal(t, "named_fn", name)
+
+		argsAny, ok := getToolCallJSONFieldForTest(decoded, "arguments", "Arguments")
+		require.True(t, ok)
+		args, ok := argsAny.(map[string]any)
+		require.True(t, ok)
+		require.EqualValues(t, 1, args["n"])
+		require.Equal(t, true, args["ok"])
+	})
+}
+
+func getToolCallJSONFieldForTest(m map[string]any, names ...string) (any, bool) {
+	for _, name := range names {
+		if value, ok := m[name]; ok {
+			return value, true
+		}
+	}
+	return nil, false
+}
+
+type nativeRoleHeaderTestWriter struct {
+	written []string
+}
+
+func (w *nativeRoleHeaderTestWriter) WriteString(s string) (int, error) {
+	w.written = append(w.written, s)
+	return len(s), nil
+}
+
+func TestNativeParseConfigReasoningConfigAndToolParseConfig(t *testing.T) {
+	emptyConfig := &NativeParseConfig{}
+	require.Nil(t, emptyConfig.ReasoningConfig())
+	require.Same(t, emptyConfig, emptyConfig.ToolParseConfig())
+
+	reasoningConfig := &NativeParseConfig{
+		ReasoningBeginToken: "<<<",
+	}
+	reasoningConfig.ReasoningBeginToken = "<<<"
+	reasoningConfig.ReasoningBeginToken = "re"
+	reasoningConfig.ReasoningBeginToken = ""
+	reasoningConfig.ReasoningBeginToken = "thinking-start"
+	reasoningConfig.ReasoningEndToken = "thinking-end"
+	reasoningConfig.ReasoningPrefill = "Let me reason"
+	require.NotNil(t, reasoningConfig.ReasoningConfig())
+	require.Same(t, reasoningConfig, reasoningConfig.ToolParseConfig())
+}
+
+func TestNativeParseConfigMarkersAndGeneratedID(t *testing.T) {
+	config := &NativeParseConfig{
+		ToolUseBeginToken:  "<tool-use>",
+		ToolUseEndToken:    "</tool-use>",
+		ToolNameBeginToken: "<name>",
+		ToolNameEndToken:   "</name>",
+	}
+	require.Equal(t, "<tool-use>", config.ToolUseBeginMarker())
+	require.Equal(t, "</tool-use>", config.ToolUseEndMarker())
+	require.Equal(t, "<name>", config.ToolNameBeginMarker())
+	require.Equal(t, "</name>", config.ToolNameEndMarker())
+	require.NotEmpty(t, config.GenerateToolCallID())
+}
+
+func TestNativeParseConfigCanBeToolCall(t *testing.T) {
+	config := &NativeParseConfig{ToolUseBeginToken: "<tool-use>"}
+	for _, test := range []struct {
+		name  string
+		value string
+		want  bool
+	}{
+		{"empty value is a prefix", "", true},
+		{"partial token is a prefix", "<tool", true},
+		{"token itself matches", "<tool-use>", true},
+		{"longer value starting with token matches", "<tool-use>tail", true},
+		{"short non-prefix does not match", "<x", false},
+		{"long non-prefix does not match", "<other>tail", false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			require.Equal(t, test.want, config.CanBeToolCall(test.value))
+		})
+	}
+}
+
+func TestNativeParseConfigWriteRoleHeader(t *testing.T) {
+	config := &NativeParseConfig{
+		HeaderBeginToken: "<|im_start|>",
+		HeaderEndToken:   "<|im_end|>\n",
+	}
+	writer := &nativeRoleHeaderTestWriter{}
+	config.WriteRoleHeader(writer, "assistant")
+	require.Equal(t, []string{"<|im_start|>", "assistant", "<|im_end|>\n"}, writer.written)
+}
+
+func TestNativeParseConfigGenerateSysPrompt(t *testing.T) {
+	config := &NativeParseConfig{}
+	require.Equal(t, "", config.GenerateSysPrompt("", ""))
+	require.Equal(t, "", config.GenerateSysPrompt(" \n\t ", ""))
+
+	extractedOnly := config.GenerateSysPrompt("  extracted  ", "")
+	require.NotEmpty(t, extractedOnly)
+	require.Contains(t, extractedOnly, "extracted")
+	require.NotContains(t, extractedOnly, "  extracted  ")
+
+	systemOnly := config.GenerateSysPrompt("   ", "base system")
+	require.NotEmpty(t, systemOnly)
+	require.Contains(t, systemOnly, "base system")
+
+	both := config.GenerateSysPrompt("  extracted  ", "base system")
+	require.NotEmpty(t, both)
+	require.Contains(t, both, "extracted")
+}
+
+func TestNativeParseConfigParseTools(t *testing.T) {
+	config := &NativeParseConfig{}
+
+	t.Run("no tool calls returns original message", func(t *testing.T) {
+		message := "No native tool calls here"
+		remaining, calls, err := config.ParseTools(Params{}, message)
+		require.NoError(t, err)
+		require.Equal(t, message, remaining)
+		require.Nil(t, calls)
+	})
+
+	t.Run("single call preserves prefix and decodes arguments", func(t *testing.T) {
+		message := "prefix<function=get_weather>{\"city\":\"Paris\",\"unit\":\"celsius\"}</function>suffix"
+		remaining, calls, err := config.ParseTools(Params{}, message)
+		require.NoError(t, err)
+		require.Equal(t, "prefix", remaining)
+		require.Len(t, calls, 1)
+		require.Equal(t, "get_weather", calls[0].Name)
+		rawArgs, marshalErr := json.Marshal(calls[0].Arguments)
+		require.NoError(t, marshalErr)
+		require.JSONEq(t, "{\"city\":\"Paris\",\"unit\":\"celsius\"}", string(rawArgs))
+	})
+
+	t.Run("empty and null argument payloads produce nil arguments", func(t *testing.T) {
+		message := "<function=empty></function><function=nullargs>null</function>"
+		remaining, calls, err := config.ParseTools(Params{ParallelToolCalls: true}, message)
+		require.NoError(t, err)
+		require.Equal(t, "", remaining)
+		require.Len(t, calls, 2)
+		require.Equal(t, "empty", calls[0].Name)
+		require.Nil(t, calls[0].Arguments)
+		require.Equal(t, "nullargs", calls[1].Name)
+		require.Nil(t, calls[1].Arguments)
+	})
+
+	t.Run("invalid arguments return parse error", func(t *testing.T) {
+		remaining, calls, err := config.ParseTools(Params{}, "<function=broken>{\"unterminated\":</function>")
+		require.ErrorIs(t, err, ErrToolParseFailed)
+		require.Equal(t, "", remaining)
+		require.Nil(t, calls)
+	})
+
+	t.Run("parallel false stops after first call", func(t *testing.T) {
+		message := "<function=first>{}</function><function=second>{}</function>"
+		remaining, calls, err := config.ParseTools(Params{ParallelToolCalls: false}, message)
+		require.NoError(t, err)
+		require.Equal(t, "", remaining)
+		require.Len(t, calls, 1)
+		require.Equal(t, "first", calls[0].Name)
+		require.Empty(t, calls[0].Arguments)
+	})
+
+	t.Run("parallel true returns all calls", func(t *testing.T) {
+		message := "<function=first>{}</function><function=second>{}</function>"
+		remaining, calls, err := config.ParseTools(Params{ParallelToolCalls: true}, message)
+		require.NoError(t, err)
+		require.Equal(t, "", remaining)
+		require.Len(t, calls, 2)
+		require.Equal(t, "first", calls[0].Name)
+		require.Equal(t, "second", calls[1].Name)
+	})
+}
+
+func TestMinimaxM2MarkersAndCanBeToolCall(t *testing.T) {
+	cfg := NewMinimaxM2ParseConfig()
+	require.Equal(t, "<minimax:tool_call>", cfg.ToolUseBeginMarker())
+	require.Equal(t, "</minimax:tool_call>", cfg.ToolUseEndMarker())
+
+	minimaxCfg := &MinimaxM2ParseConfig{}
+	require.Equal(t, "<minimax:tool_call>", minimaxCfg.ToolUseBeginMarker())
+	require.Equal(t, "</minimax:tool_call>", minimaxCfg.ToolUseEndMarker())
+
+	for _, test := range []struct {
+		name     string
+		value    string
+		expected bool
+	}{
+		{name: "empty value", value: "", expected: true},
+		{name: "shorter prefix of begin marker", value: "<minimax:tool_call", expected: true},
+		{name: "shorter non-prefix", value: "<minimax:tool_calX", expected: false},
+		{name: "exact begin marker", value: "<minimax:tool_call>", expected: true},
+		{name: "begin marker with suffix", value: "<minimax:tool_call>body", expected: true},
+		{name: "same length but different", value: "<minimax:tool_callX", expected: false},
+		{name: "longer with marker in middle", value: "prefix<minimax:tool_call>", expected: false},
+		{name: "unrelated short value", value: "<other>", expected: false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			require.Equal(t, test.expected, minimaxCfg.CanBeToolCall(test.value))
+		})
+	}
+}
+
+func TestMinimaxM2ParseTools_ParsesInvokesAndParameters(t *testing.T) {
+	cfg := &MinimaxM2ParseConfig{}
+	msg := "  preceding  \n<minimax:tool_call>\n<invoke name=\" get_weather \">\n" +
+		"<parameter name=\"city\">Paris</parameter>\n" +
+		"<parameter name=\"count\">2</parameter>\n" +
+		"<parameter name=\"enabled\">true</parameter>\n" +
+		"<parameter name=\"meta\">{\"a\":1}</parameter>\n" +
+		"<parameter name=\"text\">\nhello\n</parameter>\n" +
+		"</invoke>\n<invoke name=\"second\">\n<parameter name=\"x\">y</parameter>\n</invoke>\n</minimax:tool_call> trailing"
+
+	preceding, calls, err := cfg.ParseTools(Params{ParallelToolCalls: true}, msg)
+	require.NoError(t, err)
+	require.Equal(t, "preceding", preceding)
+	require.Len(t, calls, 2)
+
+	require.Equal(t, "get_weather", calls[0].Name)
+	require.NotEmpty(t, calls[0].ID)
+	require.Equal(t, map[string]any{
+		"city":    "Paris",
+		"count":   float64(2),
+		"enabled": true,
+		"meta":    map[string]any{"a": float64(1)},
+		"text":    "hello",
+	}, calls[0].Arguments)
+
+	require.Equal(t, "second", calls[1].Name)
+	require.NotEmpty(t, calls[1].ID)
+	require.Equal(t, map[string]any{"x": "y"}, calls[1].Arguments)
+}
+
+func TestMinimaxM2ParseTools_NoToolCallReturnsMessage(t *testing.T) {
+	cfg := &MinimaxM2ParseConfig{}
+	msg := "plain response with <invoke name=\"ignored\"></invoke>"
+
+	preceding, calls, err := cfg.ParseTools(Params{}, msg)
+	require.NoError(t, err)
+	require.Equal(t, msg, preceding)
+	require.Nil(t, calls)
+}
+
+func TestMinimaxM2ParseTools_ParallelToolCallSelection(t *testing.T) {
+	cfg := &MinimaxM2ParseConfig{}
+	msg := "intro" +
+		"<minimax:tool_call><invoke name=\"first\"><parameter name=\"p\">1</parameter></invoke></minimax:tool_call>" +
+		"middle" +
+		"<minimax:tool_call><invoke name=\"second\"><parameter name=\"p\">2</parameter></invoke></minimax:tool_call>"
+
+	preceding, calls, err := cfg.ParseTools(Params{}, msg)
+	require.NoError(t, err)
+	require.Equal(t, "intro", preceding)
+	require.Len(t, calls, 1)
+	require.Equal(t, "first", calls[0].Name)
+	require.Equal(t, map[string]any{"p": float64(1)}, calls[0].Arguments)
+
+	preceding, calls, err = cfg.ParseTools(Params{ParallelToolCalls: true}, msg)
+	require.NoError(t, err)
+	require.Equal(t, "intro", preceding)
+	require.Len(t, calls, 2)
+	require.Equal(t, "first", calls[0].Name)
+	require.Equal(t, "second", calls[1].Name)
+}
+
+func TestMinimaxM2ParseTools_ErrorsAndMalformedBlocks(t *testing.T) {
+	cfg := &MinimaxM2ParseConfig{}
+
+	t.Run("whitespace function name in first invoke errors", func(t *testing.T) {
+		preceding, calls, err := cfg.ParseTools(
+			Params{},
+			"<minimax:tool_call><invoke name=\"   \"></invoke></minimax:tool_call>",
+		)
+		require.ErrorIs(t, err, ErrToolParseFailed)
+		require.ErrorContains(t, err, "empty function name")
+		require.Empty(t, preceding)
+		require.Nil(t, calls)
+	})
+
+	t.Run("first tool call block without invoke errors", func(t *testing.T) {
+		preceding, calls, err := cfg.ParseTools(
+			Params{},
+			"<minimax:tool_call>not an invoke</minimax:tool_call>",
+		)
+		require.ErrorIs(t, err, ErrToolParseFailed)
+		require.ErrorContains(t, err, "no invoke found")
+		require.Empty(t, preceding)
+		require.Nil(t, calls)
+	})
+
+	t.Run("empty invoke name on later invoke stops parsing", func(t *testing.T) {
+		msg := "<minimax:tool_call>" +
+			"<invoke name=\"valid\"><parameter name=\"p\">v</parameter></invoke>" +
+			"<invoke name=\"   \"><parameter name=\"q\">w</parameter></invoke>" +
+			"</minimax:tool_call>"
+		preceding, calls, err := cfg.ParseTools(Params{ParallelToolCalls: true}, msg)
+		require.NoError(t, err)
+		require.Empty(t, preceding)
+		require.Len(t, calls, 1)
+		require.Equal(t, "valid", calls[0].Name)
+		require.Equal(t, map[string]any{"p": "v"}, calls[0].Arguments)
+	})
+
+	t.Run("tool call block without invoke stops on later block", func(t *testing.T) {
+		msg := "<minimax:tool_call><invoke name=\"valid\"></invoke></minimax:tool_call>" +
+			"<minimax:tool_call>not an invoke</minimax:tool_call>"
+		preceding, calls, err := cfg.ParseTools(Params{ParallelToolCalls: true}, msg)
+		require.NoError(t, err)
+		require.Empty(t, preceding)
+		require.Len(t, calls, 1)
+		require.Equal(t, "valid", calls[0].Name)
+	})
+}
+
+func TestCallParametersExtractCallsIterAndCount(t *testing.T) {
+	params := &CallParameters{
+		Name:       "lookup",
+		Parameters: map[string]any{"query": "go", "limit": float64(5)},
+	}
+	want := []Call{{Name: "lookup", Arguments: params.Parameters}}
+	require.Equal(t, want, params.ExtractCalls())
+	require.Equal(t, 1, params.NumCalls())
+
+	var iterCalls []Call
+	for call := range params.ExtractCallsIter() {
+		iterCalls = append(iterCalls, call)
+	}
+	require.Equal(t, want, iterCalls)
+}
+
+func TestSingleCallExtractCallsIterAndCount(t *testing.T) {
+	toolCall := callObject{
+		ID:       "call-1",
+		Type:     "function",
+		Function: functionObject{Name: "search"},
+		Parameters: map[string]any{
+			"q": "golang",
+		},
+	}
+	single := SingleCall{ToolCall: toolCall}
+	want := []Call{{Name: "search", Arguments: toolCall.Parameters}}
+
+	require.Equal(t, want, single.ExtractCalls())
+	require.Equal(t, 1, single.NumCalls())
+
+	var iterCalls []Call
+	for call := range single.ExtractCallsIter() {
+		iterCalls = append(iterCalls, call)
+	}
+	require.Equal(t, want, iterCalls)
+}
+
+func TestParallelCallsExtractCallsIterAndCount(t *testing.T) {
+	toolCalls := []callObject{
+		{
+			ID:         "call-1",
+			Type:       "function",
+			Function:   functionObject{Name: "first"},
+			Parameters: map[string]any{"a": "one"},
+		},
+		{
+			ID:         "call-2",
+			Type:       "function",
+			Function:   functionObject{Name: "second"},
+			Parameters: map[string]any{"b": "two"},
+		},
+	}
+	parallel := ParallelCalls{ToolCalls: toolCalls}
+	want := []Call{
+		{Name: "first", Arguments: toolCalls[0].Parameters},
+		{Name: "second", Arguments: toolCalls[1].Parameters},
+	}
+
+	require.Equal(t, want, parallel.ExtractCalls())
+	require.Equal(t, 2, parallel.NumCalls())
+
+	var iterCalls []Call
+	for call := range parallel.ExtractCallsIter() {
+		iterCalls = append(iterCalls, call)
+	}
+	require.Equal(t, want, iterCalls)
+
+	var stoppedCalls []Call
+	for call := range parallel.ExtractCallsIter() {
+		stoppedCalls = append(stoppedCalls, call)
+		break
+	}
+	require.Equal(t, want[:1], stoppedCalls)
+}
+
+func TestParallelCallsEmptyExtractAndIter(t *testing.T) {
+	parallel := ParallelCalls{}
+	require.Empty(t, parallel.ExtractCalls())
+	require.Zero(t, parallel.NumCalls())
+
+	count := 0
+	for range parallel.ExtractCallsIter() {
+		count++
+	}
+	require.Zero(t, count)
+}
+
+func TestHandleGenericToolCalling_NoToolsReturnsTranslatedMessages(t *testing.T) {
+	userMessage := models.ChatMessage{
+		Role:    models.ChatCompletionRoleUser,
+		Content: models.SingleTextContent("hello"),
+	}
+
+	got, err := HandleGenericToolCalling(
+		[]models.ChatMessage{userMessage},
+		Params{},
+		"<tool-use>",
+		"</tool-use>",
+	)
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+	require.Equal(t, models.ChatCompletionRoleUser, got[0].Role)
+	require.Equal(t, userMessage.Content, got[0].Content)
+}
+
+func TestHandleGenericToolCalling_ReturnsTranslationError(t *testing.T) {
+	messages := []models.ChatMessage{
+		{
+			Role: models.ChatCompletionRoleAssistant,
+			ToolCalls: &[]models.ChatToolCall{
+				{
+					ID:   "1",
+					Type: models.ToolTypeFunction,
+					Function: models.ChatToolCallFunction{
+						Name:      "first",
+						Arguments: `{}`,
+					},
+				},
+				{
+					ID:   "2",
+					Type: models.ToolTypeFunction,
+					Function: models.ChatToolCallFunction{
+						Name:      "second",
+						Arguments: `{}`,
+					},
+				},
+			},
+		},
+	}
+
+	got, err := HandleGenericToolCalling(
+		messages,
+		Params{ParallelToolCalls: false},
+		"<tool-use>",
+		"</tool-use>",
+	)
+	require.Error(t, err)
+	require.Nil(t, got)
+	require.ErrorContains(t, err, "parallel tool calling is disabled")
+}
+
+func TestHandleGenericToolCalling_AppendsPromptWhenToolsPresent(t *testing.T) {
+	userMessage := models.ChatMessage{
+		Role:    models.ChatCompletionRoleUser,
+		Content: models.SingleTextContent("hello"),
+	}
+	params := Params{
+		Tools: []Tool{
+			{
+				Type: models.ToolTypeFunction,
+				Function: ChatFunctionSpec{
+					Name: "lookup",
+				},
+			},
+		},
+	}
+
+	got, err := HandleGenericToolCalling(
+		[]models.ChatMessage{userMessage},
+		params,
+		"<tool-use>",
+		"</tool-use>",
+	)
+	require.NoError(t, err)
+	require.Len(t, got, 2)
+	require.Equal(t, models.ChatCompletionRoleSystem, got[1].Role)
+}
+
+func TestGenericToolPromptInternal_MarshalToolsError(t *testing.T) {
+	params := Params{
+		Tools: []Tool{
+			{
+				Type: models.ToolTypeFunction,
+				Function: ChatFunctionSpec{
+					Name: "bad",
+					Parameters: ptr.To(map[string]any{
+						"unsupported": make(chan int),
+					}),
+				},
+			},
+		},
+	}
+
+	prompt, err := genericToolPrompt(
+		params,
+		"<tool-use>",
+		"</tool-use>",
+	)
+	require.Error(t, err)
+	require.Empty(t, prompt)
+	require.ErrorContains(t, err, "failed to marshal tools")
+}
+
+func TestGenericToolPromptInternal_TemplateExecuteError(t *testing.T) {
+	originalTemplate := _genericToolCallSysPromptTmpl
+	defer func() {
+		_genericToolCallSysPromptTmpl = originalTemplate
+	}()
+
+	cloned, err := originalTemplate.Clone()
+	require.NoError(t, err)
+	tmpl, err := cloned.New("bad-template").Parse("{{.NoSuchField}}")
+	require.NoError(t, err)
+	_genericToolCallSysPromptTmpl = tmpl
+
+	params := Params{
+		Tools: []Tool{
+			{
+				Type: models.ToolTypeFunction,
+				Function: ChatFunctionSpec{
+					Name: "lookup",
+				},
+			},
+		},
+	}
+
+	prompt, err := genericToolPrompt(
+		params,
+		"<tool-use>",
+		"</tool-use>",
+	)
+	require.Error(t, err)
+	require.Empty(t, prompt)
+	require.ErrorContains(t, err, "NoSuchField")
+}
+
+func TestTranslateToolCalls_EncodeErrorPaths(t *testing.T) {
+	begin, end := "<tool-use>", "</tool-use>"
+
+	t.Run("function call encode error", func(t *testing.T) {
+		messages := []models.ChatMessage{
+			{
+				Role: models.ChatCompletionRoleAssistant,
+				FunctionCall: &models.ChatCompletionFunctionCall{
+					Name:      "bad",
+					Arguments: `{invalid`,
+				},
+			},
+		}
+
+		got, err := translateToolCalls(messages, false, begin, end)
+		require.Error(t, err)
+		require.Nil(t, got)
+		require.ErrorContains(t, err, "failed to marshal function call")
+	})
+
+	t.Run("single tool call encode error", func(t *testing.T) {
+		messages := []models.ChatMessage{
+			{
+				Role: models.ChatCompletionRoleAssistant,
+				ToolCalls: &[]models.ChatToolCall{
+					{
+						ID:   "1",
+						Type: models.ToolTypeFunction,
+						Function: models.ChatToolCallFunction{
+							Name:      "bad",
+							Arguments: `{invalid`,
+						},
+					},
+				},
+			},
+		}
+
+		got, err := translateToolCalls(messages, false, begin, end)
+		require.Error(t, err)
+		require.Nil(t, got)
+		require.ErrorContains(t, err, "failed to marshal tool calls")
+	})
+
+	t.Run("parallel tool call encode error", func(t *testing.T) {
+		messages := []models.ChatMessage{
+			{
+				Role: models.ChatCompletionRoleAssistant,
+				ToolCalls: &[]models.ChatToolCall{
+					{
+						ID:   "1",
+						Type: models.ToolTypeFunction,
+						Function: models.ChatToolCallFunction{
+							Name:      "bad",
+							Arguments: `{invalid`,
+						},
+					},
+				},
+			},
+		}
+
+		got, err := translateToolCalls(messages, true, begin, end)
+		require.Error(t, err)
+		require.Nil(t, got)
+		require.ErrorContains(t, err, "failed to marshal tool calls")
+	})
+}
+
+func TestKimiParseConfig_MarkersCanBeToolCallAndGenerateID(t *testing.T) {
+	cfg := &KimiParseConfig{}
+
+	require.Equal(t, _kimiToolSectionBeginMarker, cfg.ToolUseBeginMarker())
+	require.Equal(t, _kimiToolSectionEndMarker, cfg.ToolUseEndMarker())
+	require.NotEmpty(t, cfg.GenerateToolCallID())
+
+	for _, tt := range []struct {
+		name  string
+		value string
+		want  bool
+	}{
+		{name: "exact marker", value: _kimiToolSectionBeginMarker, want: true},
+		{name: "shorter matching prefix", value: _kimiToolSectionBeginMarker[:10], want: true},
+		{name: "shorter non-matching prefix", value: "not-kimi", want: false},
+		{name: "longer value starting with marker", value: _kimiToolSectionBeginMarker + "extra", want: true},
+		{name: "longer value not starting with marker", value: "prefix" + _kimiToolSectionBeginMarker, want: false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			require.Equal(t, tt.want, cfg.CanBeToolCall(tt.value))
+		})
+	}
+}
+
+func TestParseKimiNameAndID_ValidAndInvalid(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		input    string
+		wantName string
+		wantID   string
+		wantErr  error
+	}{
+		{name: "valid", input: "functions.get_weather:0", wantName: "get_weather", wantID: "0"},
+		{name: "valid with colon in function name", input: "functions.ns.tool:name:12", wantName: "ns.tool:name", wantID: "12"},
+		{name: "missing functions prefix", input: "get_weather:0", wantErr: ErrToolParseFailed},
+		{name: "missing colon", input: "functions.get_weather", wantErr: ErrToolParseFailed},
+		{name: "colon at start", input: "functions.:0", wantErr: ErrToolParseFailed},
+		{name: "colon at end", input: "functions.get_weather:", wantErr: ErrToolParseFailed},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			name, id, err := parseKimiNameAndID(tt.input)
+			if tt.wantErr != nil {
+				require.ErrorIs(t, err, tt.wantErr)
+				require.Empty(t, name)
+				require.Empty(t, id)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tt.wantName, name)
+			require.Equal(t, tt.wantID, id)
+		})
+	}
+}
+
+func TestKimiParseConfigParseTools_NonParallelStopsAfterFirstCall(t *testing.T) {
+	cfg := &KimiParseConfig{}
+	message := "intro " +
+		_kimiToolSectionBeginMarker +
+		`<|tool_call_begin|>functions.first:0<|tool_call_argument_begin|>{"a":1}<|tool_call_end|>` +
+		`<|tool_call_begin|>functions.second:1<|tool_call_argument_begin|>{"b":2}<|tool_call_end|>` +
+		_kimiToolSectionEndMarker
+
+	preceding, calls, err := cfg.ParseTools(Params{ParallelToolCalls: false}, message)
+	require.NoError(t, err)
+	require.Equal(t, "intro ", preceding)
+	require.Len(t, calls, 1)
+	require.Equal(t, "first", calls[0].Name)
+	require.Equal(t, "functions.first:0", calls[0].ID)
+	require.Equal(t, map[string]any{"a": float64(1)}, calls[0].Arguments)
+}
+
+func TestKimiParseConfigParseTools_ErrorAndRepairPaths(t *testing.T) {
+	cfg := &KimiParseConfig{}
+	makeMessage := func(toolCallID, args string) string {
+		return _kimiToolSectionBeginMarker +
+			"<|tool_call_begin|>" + toolCallID + "<|tool_call_argument_begin|>" + args + "<|tool_call_end|>" +
+			_kimiToolSectionEndMarker
+	}
+
+	t.Run("invalid id breaks parsing", func(t *testing.T) {
+		_, calls, err := cfg.ParseTools(
+			Params{ParallelToolCalls: true},
+			makeMessage("notfunctions.foo:0", "{}"),
+		)
+		require.ErrorIs(t, err, ErrToolParseFailed)
+		require.Nil(t, calls)
+	})
+
+	t.Run("unrepairable json breaks parsing", func(t *testing.T) {
+		_, calls, err := cfg.ParseTools(
+			Params{ParallelToolCalls: true},
+			makeMessage("functions.bad_json:0", `{"x":"\uZZZZ"}`),
+		)
+		require.ErrorIs(t, err, ErrToolParseFailed)
+		require.Nil(t, calls)
+	})
+
+	t.Run("repaired non-object json breaks parsing", func(t *testing.T) {
+		_, calls, err := cfg.ParseTools(
+			Params{ParallelToolCalls: true},
+			makeMessage("functions.array_args:0", `[1,2]`),
+		)
+		require.ErrorIs(t, err, ErrToolParseFailed)
+		require.Nil(t, calls)
+	})
+}
+
+func TestArrayParseConfigSchemaMarkersAndCanBeToolCall(t *testing.T) {
+	cfg := arrayParseConfig{}
+
+	require.True(t, cfg.CanBeToolCall("[{\"name\":\"x\"}]"))
+	require.False(t, cfg.CanBeToolCall("{\"name\":\"x\"}"))
+	require.Equal(t, "[", cfg.ToolUseBeginMarker())
+	require.Equal(t, "]", cfg.ToolUseEndMarker())
+	require.NotEmpty(t, cfg.GenerateToolCallID())
+
+	schema := BareArrayParametersCallSchema()
+	require.Equal(t, _bareArrayParametersCallSchema, schema)
+	require.NotEmpty(t, schema)
+	require.Contains(t, schema, "parameters")
+
+	envelope, ok := cfg.ToolEnvelope(Params{})
+	require.True(t, ok)
+	require.Equal(t, "[", envelope.BeginMarker)
+	require.Equal(t, "]", envelope.EndMarker)
+	require.Equal(t, _bareArrayCallSchema, envelope.Schema)
+}
+
+func TestParseArrayWithParametersToolCalls_ParsesParametersAndPrecedingText(t *testing.T) {
+	preceding, calls, err := ParseArrayWithParametersToolCalls(
+		Params{},
+		`prefix [{"name":"lookup","parameters":{"key":"value"}}]`,
+	)
+	require.NoError(t, err)
+	require.Equal(t, "prefix ", preceding)
+	require.Len(t, calls, 1)
+
+	rendered := fmt.Sprintf("%+v", calls[0])
+	require.Contains(t, rendered, "lookup")
+	require.Contains(t, rendered, "key")
+	require.Contains(t, rendered, "value")
+}
+
+func TestParseArrayToolCalls_InvalidJSONSchemaAndDecodeErrors(t *testing.T) {
+	t.Run("invalid json", func(t *testing.T) {
+		_, _, err := parseArrayToolCalls(Params{}, `[}`, _bareArrayCallParseConfig)
+		require.ErrorIs(t, err, ErrToolParseFailed)
+	})
+
+	t.Run("schema validation error", func(t *testing.T) {
+		cfg := NewSchemaConfig(
+			`{"$schema":"http://json-schema.org/draft-07/schema#","type":"array","items":{"type":"object","required":["name"]}}`,
+			func() CallExtractor { return &Call{} },
+		)
+		_, _, err := parseArrayToolCalls(Params{}, `[{}]`, cfg)
+		require.Error(t, err)
+	})
+
+	t.Run("mapstructure decode error", func(t *testing.T) {
+		cfg := NewSchemaConfig(
+			`{"$schema":"http://json-schema.org/draft-07/schema#","type":"array"}`,
+			func() CallExtractor { return &Call{} },
+		)
+		_, _, err := parseArrayToolCalls(Params{}, `[{"name":{"nested":"value"}}]`, cfg)
+		require.ErrorIs(t, err, ErrToolParseFailed)
+	})
+}
+
+func TestGLMParseConfig_MarkersCanBeToolCallAndGeneratedID(t *testing.T) {
+	cfg, ok := NewGLMParseConfig().(*GLMParseConfig)
+	require.True(t, ok)
+
+	require.Equal(t, "<tool_call>", cfg.ToolUseBeginMarker())
+	require.Equal(t, "</tool_call>", cfg.ToolUseEndMarker())
+
+	for _, tc := range []struct {
+		name     string
+		value    string
+		expected bool
+	}{
+		{name: "empty value is a prefix of the marker", value: "", expected: true},
+		{name: "short partial prefix", value: "<tool", expected: true},
+		{name: "marker itself", value: "<tool_call>", expected: true},
+		{name: "marker followed by function name", value: "<tool_call>get_weather", expected: true},
+		{name: "shorter non-prefix value", value: "<x", expected: false},
+		{name: "same length but different marker", value: "<tool_calX>", expected: false},
+		{name: "value not starting with marker", value: "prefix<tool_call>", expected: false},
+		{name: "plain text", value: "hello", expected: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.expected, cfg.CanBeToolCall(tc.value))
+		})
+	}
+
+	id1 := cfg.GenerateToolCallID()
+	id2 := cfg.GenerateToolCallID()
+	require.NotEmpty(t, id1)
+	require.NotEmpty(t, id2)
+	require.NotEqual(t, id1, id2)
+}
+
+func TestGLMParseConfigParseTools_ParsesParallelAndNonParallelCalls(t *testing.T) {
+	cfg := NewGLMParseConfig().(*GLMParseConfig)
+
+	message := "I will call two tools.\n" +
+		"<tool_call>get_weather\n<arg_key>city</arg_key>\n<arg_value>Boston</arg_value>\n</tool_call>\n" +
+		"<tool_call>count_items\n<arg_key>limit</arg_key>\n<arg_value>5</arg_value>\n" +
+		"<arg_key>enabled</arg_key>\n<arg_value>true</arg_value>\n</tool_call>"
+
+	preceding, calls, err := cfg.ParseTools(Params{ParallelToolCalls: true}, message)
+	require.NoError(t, err)
+	require.Equal(t, "I will call two tools.", preceding)
+	require.Len(t, calls, 2)
+
+	require.Equal(t, "get_weather", calls[0].Name)
+	require.Equal(t, map[string]any{"city": "Boston"}, calls[0].Arguments)
+	require.NotEmpty(t, calls[0].ID)
+
+	require.Equal(t, "count_items", calls[1].Name)
+	require.Equal(t, "5", fmt.Sprint(calls[1].Arguments["limit"]))
+	require.Equal(t, true, calls[1].Arguments["enabled"])
+	require.NotEmpty(t, calls[1].ID)
+	require.NotEqual(t, calls[0].ID, calls[1].ID)
+
+	preceding, calls, err = cfg.ParseTools(Params{}, message)
+	require.NoError(t, err)
+	require.Equal(t, "I will call two tools.", preceding)
+	require.Len(t, calls, 1)
+	require.Equal(t, "get_weather", calls[0].Name)
+	require.Equal(t, map[string]any{"city": "Boston"}, calls[0].Arguments)
+}
+
+func TestGLMParseConfigParseTools_ParsesJSONArgumentsAndEmptyValue(t *testing.T) {
+	cfg := NewGLMParseConfig().(*GLMParseConfig)
+
+	message := "<tool_call>configure\n" +
+		"<arg_key>options</arg_key>\n<arg_value>{\"retries\": 3, \"verbose\": false}</arg_value>\n" +
+		"<arg_key>empty</arg_key>\n<arg_value></arg_value>\n</tool_call>"
+
+	preceding, calls, err := cfg.ParseTools(Params{}, message)
+	require.NoError(t, err)
+	require.Equal(t, "", preceding)
+	require.Len(t, calls, 1)
+	require.Equal(t, "configure", calls[0].Name)
+
+	options, ok := calls[0].Arguments["options"].(map[string]any)
+	require.True(t, ok)
+	require.Equal(t, "3", fmt.Sprint(options["retries"]))
+	require.Equal(t, "false", fmt.Sprint(options["verbose"]))
+	require.Equal(t, "", calls[0].Arguments["empty"])
+}
+
+func TestGLMParseConfigParseTools_NoToolCallAndErrors(t *testing.T) {
+	cfg := NewGLMParseConfig().(*GLMParseConfig)
+
+	preceding, calls, err := cfg.ParseTools(Params{}, "plain response")
+	require.NoError(t, err)
+	require.Equal(t, "plain response", preceding)
+	require.Nil(t, calls)
+
+	_, _, err = cfg.ParseTools(Params{}, "<tool_call></tool_call>")
+	require.ErrorIs(t, err, ErrToolParseFailed)
+	require.ErrorContains(t, err, "empty or invalid function name")
+
+	_, _, err = cfg.ParseTools(Params{}, "<tool_call><arg_key>a</arg_key><arg_value>b</arg_value></tool_call>")
+	require.ErrorIs(t, err, ErrToolParseFailed)
+	require.ErrorContains(t, err, "empty or invalid function name")
+}
+
+func TestGLMParseConfigParseTools_BreaksAfterInvalidLaterBlock(t *testing.T) {
+	cfg := NewGLMParseConfig().(*GLMParseConfig)
+
+	message := "<tool_call>first\n<arg_key>k</arg_key><arg_value>v</arg_value>\n</tool_call>" +
+		"<tool_call></tool_call>" +
+		"<tool_call>third\n</tool_call>"
+
+	preceding, calls, err := cfg.ParseTools(Params{ParallelToolCalls: true}, message)
+	require.NoError(t, err)
+	require.Equal(t, "", preceding)
+	require.Len(t, calls, 1)
+	require.Equal(t, "first", calls[0].Name)
+	require.Equal(t, map[string]any{"k": "v"}, calls[0].Arguments)
+}
+
+func TestNewCallIDReturnsCallPrefixedIdentifier(t *testing.T) {
+	id := NewCallID()
+	require.NotEmpty(t, id)
+	require.GreaterOrEqual(t, len(id), len("call_")+1)
+	require.Equal(t, "call_", id[:len("call_")])
+}
+
+func TestNewShortCallIDReturnsConfiguredSuffixLength(t *testing.T) {
+	shortID := NewShortCallID()
+	require.Len(t, shortID, _callIDLength)
+}
+
+func TestNewMistralToolCallIDUsesAllowedCharsetAndLength(t *testing.T) {
+	const allowedCharset = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+
+	for i := 0; i < 8; i++ {
+		id := NewMistralToolCallID()
+		require.Len(t, id, _callIDLength)
+		for _, r := range id {
+			require.Contains(t, allowedCharset, string(r))
+		}
+	}
+}

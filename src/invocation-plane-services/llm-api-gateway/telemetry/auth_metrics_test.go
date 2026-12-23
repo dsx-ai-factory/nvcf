@@ -98,3 +98,234 @@ func TestCanonicalGRPCStatusesCoversStandardSet(t *testing.T) {
 		}
 	}
 }
+
+func TestRuntimeInitFromEnvInvalidMetricsPort(t *testing.T) {
+	t.Setenv("METRICS_PORT", "not-a-port")
+
+	rt, err := InitFromEnv(t.Context())
+	if err == nil {
+		t.Fatal("InitFromEnv() error = nil, want invalid METRICS_PORT error")
+	}
+	if rt != nil {
+		t.Fatalf("InitFromEnv() runtime = %#v, want nil", rt)
+	}
+}
+
+func TestRuntimeInitFromEnvZeroMetricsPort(t *testing.T) {
+	t.Setenv("METRICS_PORT", "0")
+	t.Setenv("OTEL_TRACES_EXPORTER", "none")
+	t.Setenv("OTEL_METRICS_EXPORTER", "none")
+	t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "")
+
+	rt, err := InitFromEnv(t.Context())
+	if err != nil {
+		t.Fatalf("InitFromEnv() error = %v, want nil", err)
+	}
+	if rt == nil {
+		t.Fatal("InitFromEnv() runtime = nil, want non-nil")
+	}
+	if err := rt.Shutdown(t.Context()); err != nil {
+		t.Fatalf("Shutdown() error = %v, want nil", err)
+	}
+}
+
+func TestRuntimeInitPropagatesTracingError(t *testing.T) {
+	t.Setenv("OTEL_TRACES_EXPORTER", "bogus")
+	t.Setenv("OTEL_METRICS_EXPORTER", "none")
+
+	rt, err := Init(t.Context(), RuntimeConfig{})
+	if err == nil {
+		t.Fatal("Init() error = nil, want tracing exporter error")
+	}
+	if rt != nil {
+		t.Fatalf("Init() runtime = %#v, want nil", rt)
+	}
+}
+
+func TestRuntimeInitPropagatesMetricsError(t *testing.T) {
+	t.Setenv("OTEL_TRACES_EXPORTER", "none")
+	t.Setenv("OTEL_METRICS_EXPORTER", "bogus")
+
+	rt, err := Init(t.Context(), RuntimeConfig{})
+	if err == nil {
+		t.Fatal("Init() error = nil, want metrics exporter error")
+	}
+	if rt != nil {
+		t.Fatalf("Init() runtime = %#v, want nil", rt)
+	}
+}
+
+func TestRuntimeInitTracingSuccess(t *testing.T) {
+	var lastErr error
+	for _, exporter := range []string{"stdout", "console"} {
+		t.Setenv("OTEL_TRACES_EXPORTER", exporter)
+		t.Setenv("OTEL_METRICS_EXPORTER", "none")
+
+		rt, err := Init(t.Context(), RuntimeConfig{})
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if rt == nil {
+			t.Fatalf("Init() with exporter %q returned nil runtime", exporter)
+		}
+		if rt.tracerProvider == nil {
+			t.Fatalf("Init() with exporter %q did not set tracerProvider", exporter)
+		}
+		if err := rt.Shutdown(t.Context()); err != nil {
+			t.Fatalf("Shutdown() with exporter %q error = %v, want nil", exporter, err)
+		}
+		return
+	}
+	t.Fatalf("Init() failed for all supported stdout exporters: %v", lastErr)
+}
+
+func TestRuntimeInitTracingDisabledExporter(t *testing.T) {
+	t.Setenv("OTEL_TRACES_EXPORTER", "none")
+
+	rt := &Runtime{}
+	if err := rt.initTracing(t.Context(), ""); err != nil {
+		t.Fatalf("initTracing() error = %v, want nil", err)
+	}
+	if rt.tracerProvider != nil {
+		t.Fatal("initTracing() set tracerProvider despite disabled exporter")
+	}
+}
+
+func TestRuntimeInitMetricsDisabledExporter(t *testing.T) {
+	for _, exporter := range []string{"", "none"} {
+		t.Setenv("OTEL_METRICS_EXPORTER", exporter)
+
+		rt := &Runtime{}
+		if err := rt.initMetrics(t.Context(), RuntimeConfig{MetricsPort: 0}); err != nil {
+			t.Fatalf("initMetrics(%q) error = %v, want nil", exporter, err)
+		}
+		if rt.meterProvider != nil {
+			t.Fatalf("initMetrics(%q) set meterProvider despite disabled metrics", exporter)
+		}
+	}
+}
+
+func TestRuntimeNewResource(t *testing.T) {
+	t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "invalid")
+	res, err := newResource()
+	if err != nil {
+		t.Fatalf("newResource() with malformed attributes error = %v, want nil", err)
+	}
+	if res == nil {
+		t.Fatal("newResource() with malformed attributes = nil, want non-nil")
+	}
+
+	t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "")
+	res, err = newResource()
+	if err != nil {
+		t.Fatalf("newResource() error = %v, want nil", err)
+	}
+	if res == nil {
+		t.Fatal("newResource() = nil, want non-nil")
+	}
+}
+
+func TestRuntimeProviderConstructionAndShutdown(t *testing.T) {
+	t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "")
+
+	res, err := newResource()
+	if err != nil {
+		t.Fatalf("newResource() error = %v, want nil", err)
+	}
+	if res == nil {
+		t.Fatal("newResource() = nil, want non-nil")
+	}
+
+	tp, err := newTracerProvider(t.Context(), "stdout", res, "")
+	if err != nil {
+		tp, err = newTracerProvider(t.Context(), "console", res, "")
+	}
+	if err != nil {
+		t.Fatalf("newTracerProvider() error = %v, want nil", err)
+	}
+	if tp == nil {
+		t.Fatal("newTracerProvider() = nil, want non-nil provider")
+	}
+
+	mp, gatherer, err := newMeterProvider(t.Context(), "none", res, true, "")
+	if err != nil {
+		t.Fatalf("newMeterProvider() error = %v, want nil", err)
+	}
+	if mp == nil {
+		t.Fatal("newMeterProvider() provider = nil, want non-nil provider")
+	}
+	if gatherer == nil {
+		t.Fatal("newMeterProvider() gatherer = nil, want Prometheus gatherer")
+	}
+
+	rt := &Runtime{
+		tracerProvider:  tp,
+		meterProvider:   mp,
+		metricsGatherer: gatherer,
+	}
+	if err := rt.Shutdown(t.Context()); err != nil {
+		t.Fatalf("Shutdown() error = %v, want nil", err)
+	}
+}
+
+func TestRuntimeShutdownEmpty(t *testing.T) {
+	rt := &Runtime{}
+	if err := rt.Shutdown(t.Context()); err != nil {
+		t.Fatalf("Shutdown() error = %v, want nil", err)
+	}
+}
+
+func TestRegisterRateLimitSynchronizerQueueLengthNilObserverResets(t *testing.T) {
+	queueLengthMu.Lock()
+	previous := append([]func() int64(nil), queueLengthObservers...)
+	queueLengthMu.Unlock()
+	t.Cleanup(func() {
+		queueLengthMu.Lock()
+		queueLengthObservers = previous
+		queueLengthMu.Unlock()
+	})
+
+	RegisterRateLimitSynchronizerQueueLength(func() int64 { return 3 })
+	RegisterRateLimitSynchronizerQueueLength(func() int64 { return 4 })
+
+	if got := observedRateLimitSynchronizerQueueLength(); got != 7 {
+		t.Fatalf("observedRateLimitSynchronizerQueueLength() = %d, want 7", got)
+	}
+
+	RegisterRateLimitSynchronizerQueueLength(nil)
+
+	queueLengthMu.RLock()
+	if queueLengthObservers != nil {
+		queueLengthMu.RUnlock()
+		t.Fatalf("queueLengthObservers = %#v, want nil after registering nil observer", queueLengthObservers)
+	}
+	queueLengthMu.RUnlock()
+
+	if got := observedRateLimitSynchronizerQueueLength(); got != -1 {
+		t.Fatalf("observedRateLimitSynchronizerQueueLength() = %d, want -1 after reset", got)
+	}
+}
+
+func TestRegisterRateLimitSynchronizerQueueLengthNilWhenEmpty(t *testing.T) {
+	queueLengthMu.Lock()
+	previous := append([]func() int64(nil), queueLengthObservers...)
+	queueLengthObservers = nil
+	queueLengthMu.Unlock()
+	t.Cleanup(func() {
+		queueLengthMu.Lock()
+		queueLengthObservers = previous
+		queueLengthMu.Unlock()
+	})
+
+	RegisterRateLimitSynchronizerQueueLength(nil)
+
+	queueLengthMu.RLock()
+	defer queueLengthMu.RUnlock()
+	if queueLengthObservers != nil {
+		t.Fatalf("queueLengthObservers = %#v, want nil", queueLengthObservers)
+	}
+	if got := observedRateLimitSynchronizerQueueLength(); got != -1 {
+		t.Fatalf("observedRateLimitSynchronizerQueueLength() = %d, want -1", got)
+	}
+}

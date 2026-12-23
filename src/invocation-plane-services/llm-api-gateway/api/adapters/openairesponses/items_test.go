@@ -877,3 +877,897 @@ func TestSSEWriterSequenceNumberConcurrentUniquenessCoverage(t *testing.T) {
 	}
 	assert.Equal(t, total, writer.sequenceNumber)
 }
+
+func sseCoverageInvokeUnderRecovery(fn func() error) (err error, panicked bool) {
+	defer func() {
+		if recover() != nil {
+			panicked = true
+		}
+	}()
+	err = fn()
+	return err, panicked
+}
+
+func sseCoverageAssertNilConnSend(t *testing.T, call func(*SSEWriter) error) {
+	t.Helper()
+	writer := &SSEWriter{}
+	err, panicked := sseCoverageInvokeUnderRecovery(func() error { return call(writer) })
+	assert.Equal(t, 1, writer.sequenceNumber)
+	assert.True(t, panicked || err != nil, "expected sending through a nil SSE connection to fail")
+}
+
+func TestSSEWriterSendEventNilConnectionCoverage(t *testing.T) {
+	writer := &SSEWriter{}
+	err, panicked := sseCoverageInvokeUnderRecovery(func() error {
+		return writer.SendEvent("response.test", map[string]string{"value": "test"})
+	})
+	assert.True(t, panicked || err != nil, "expected SendEvent through a nil connection to fail")
+	assert.Equal(t, 0, writer.sequenceNumber)
+}
+
+func TestSSEWriterResponseLifecycleMethodsNilConnectionCoverage(t *testing.T) {
+	calls := []struct {
+		name string
+		call func(*SSEWriter) error
+	}{
+		{"SendResponseCreated", func(w *SSEWriter) error { return w.SendResponseCreated(&Response{}) }},
+		{"SendResponseInProgress", func(w *SSEWriter) error { return w.SendResponseInProgress(&Response{}) }},
+		{"SendResponseCompleted", func(w *SSEWriter) error { return w.SendResponseCompleted(&Response{}) }},
+		{"SendResponseFailed", func(w *SSEWriter) error { return w.SendResponseFailed(&Response{}) }},
+		{"SendResponseIncomplete", func(w *SSEWriter) error { return w.SendResponseIncomplete(&Response{}) }},
+	}
+
+	for _, tc := range calls {
+		t.Run(tc.name, func(t *testing.T) {
+			sseCoverageAssertNilConnSend(t, tc.call)
+		})
+	}
+}
+
+func TestSSEWriterOutputItemAndContentPartMethodsNilConnectionCoverage(t *testing.T) {
+	calls := []struct {
+		name string
+		call func(*SSEWriter) error
+	}{
+		{"SendOutputItemAdded", func(w *SSEWriter) error { return w.SendOutputItemAdded(0, OutputItem{}) }},
+		{"SendOutputItemDone", func(w *SSEWriter) error { return w.SendOutputItemDone(0, OutputItem{}) }},
+		{"SendContentPartAdded", func(w *SSEWriter) error {
+			return w.SendContentPartAdded("item_1", 0, 0, OutputContent{})
+		}},
+		{"SendContentPartDone", func(w *SSEWriter) error {
+			return w.SendContentPartDone("item_1", 0, 0, OutputContent{})
+		}},
+	}
+
+	for _, tc := range calls {
+		t.Run(tc.name, func(t *testing.T) {
+			sseCoverageAssertNilConnSend(t, tc.call)
+		})
+	}
+}
+
+func TestOutputItemUnmarshalErrorPathsCoverage(t *testing.T) {
+	var item OutputItem
+	require.Error(t, json.Unmarshal([]byte(`{`), &item))
+
+	var msgErr OutputItem
+	require.Error(t, json.Unmarshal([]byte(`{"type":"message","id":"msg_bad","content":123}`), &msgErr))
+
+	var helper OutputItem
+	invalid := []byte(`{`)
+	require.Error(t, helper.unmarshalOutputMessage(invalid))
+	require.Error(t, helper.unmarshalFunctionCall(invalid))
+	require.Error(t, helper.unmarshalWebSearchCall(invalid))
+	require.Error(t, helper.unmarshalCodeInterpreterCall(invalid))
+	require.Error(t, helper.unmarshalReasoning(invalid))
+	require.Error(t, helper.unmarshalMCPListTools(invalid))
+	require.Error(t, helper.unmarshalMCPCall(invalid))
+	require.Error(t, helper.unmarshalMCPApprovalRequest(invalid))
+	require.Error(t, helper.unmarshalCustomToolCall(invalid))
+}
+
+func TestInputItemCustomToolCallDecodeErrorAndContentPresenceCoverage(t *testing.T) {
+	var item InputItem
+	require.Error(t, item.unmarshalCustomToolCallInput([]byte(`{`)))
+
+	require.True(t, (&InputItem{Type: ItemTypeFunctionCall}).hasRequiredContent())
+	require.False(t, (&InputItem{Type: ItemTypeMessage}).hasRequiredContent())
+	require.False(t, (&InputItem{}).hasRequiredContent())
+}
+
+func TestOutputItemJSONRoundTripAllTypesCoverage(t *testing.T) {
+	tests := []struct {
+		name      string
+		raw       string
+		itemType  string
+		itemID    string
+		checkTool bool
+	}{
+		{
+			name:     "message",
+			raw:      `{"type":"message","id":"msg_rt","role":"assistant","status":"completed","content":[{"type":"output_text","text":"hello"}]}`,
+			itemType: ItemTypeMessage,
+			itemID:   "msg_rt",
+		},
+		{
+			name:      "function_call",
+			raw:       `{"type":"function_call","id":"fc_rt","call_id":"call_rt","name":"lookup","arguments":"{}","status":"completed"}`,
+			itemType:  ItemTypeFunctionCall,
+			itemID:    "fc_rt",
+			checkTool: true,
+		},
+		{
+			name:      "web_search_call",
+			raw:       `{"type":"web_search_call","id":"ws_rt","status":"completed"}`,
+			itemType:  ItemTypeWebSearchCall,
+			itemID:    "ws_rt",
+			checkTool: true,
+		},
+		{
+			name:      "code_interpreter_call",
+			raw:       `{"type":"code_interpreter_call","id":"ci_rt","status":"completed","container_id":"cont_rt","code":"print(1)"}`,
+			itemType:  ItemTypeCodeInterpreterCall,
+			itemID:    "ci_rt",
+			checkTool: true,
+		},
+		{
+			name:     "reasoning",
+			raw:      `{"type":"reasoning","id":"rs_rt","summary":[{"type":"summary_text","text":"Step 1"}],"content":[{"type":"reasoning_text","text":"thought"},{"type":"output_text","text":"visible"},{"type":"refusal","refusal":"no"}]}`,
+			itemType: ItemTypeReasoning,
+			itemID:   "rs_rt",
+		},
+		{
+			name:      "mcp_list_tools",
+			raw:       `{"type":"mcp_list_tools","id":"mlt_rt","server_label":"srv","tools":[{"name":"lookup","description":"desc","input_schema":{"type":"object"},"annotations":{"read_only":true}}],"error":"none"}`,
+			itemType:  ItemTypeMCPListTools,
+			itemID:    "mlt_rt",
+			checkTool: true,
+		},
+		{
+			name:      "mcp_call",
+			raw:       `{"type":"mcp_call","id":"mc_rt","server_label":"srv","name":"lookup","arguments":"{}","output":"ok"}`,
+			itemType:  ItemTypeMCPCall,
+			itemID:    "mc_rt",
+			checkTool: true,
+		},
+		{
+			name:      "mcp_approval_request",
+			raw:       `{"type":"mcp_approval_request","id":"mar_rt","server_label":"srv","name":"lookup","arguments":"{}"}`,
+			itemType:  ItemTypeMCPApprovalRequest,
+			itemID:    "mar_rt",
+			checkTool: true,
+		},
+		{
+			name:      "custom_tool_call",
+			raw:       `{"type":"custom_tool_call","id":"ctc_rt","call_id":"call_rt","name":"tool","input":"value"}`,
+			itemType:  ItemTypeCustomToolCall,
+			itemID:    "ctc_rt",
+			checkTool: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var item OutputItem
+			require.NoError(t, json.Unmarshal([]byte(tc.raw), &item))
+			assert.Equal(t, tc.itemType, item.Type)
+			assert.Equal(t, tc.itemID, item.ID)
+			if tc.checkTool {
+				require.NotNil(t, item.ToolCallData)
+			}
+			if tc.itemType == ItemTypeMessage {
+				assert.Equal(t, "assistant", item.Role)
+				assert.NotEmpty(t, item.Content)
+			}
+
+			encoded, err := json.Marshal(&item)
+			require.NoError(t, err)
+			require.True(t, json.Valid(encoded))
+
+			var decoded map[string]json.RawMessage
+			require.NoError(t, json.Unmarshal(encoded, &decoded))
+			var gotType string
+			require.NoError(t, json.Unmarshal(decoded["type"], &gotType))
+			assert.Equal(t, tc.itemType, gotType)
+		})
+	}
+}
+
+func TestInputItemJSONRoundTripAllTypesCoverage(t *testing.T) {
+	tests := []struct {
+		name     string
+		raw      string
+		itemType string
+		wantTool bool
+		wantRaw  bool
+	}{
+		{
+			name:     "easy_message",
+			raw:      `{"role":"user","content":"hello"}`,
+			itemType: "",
+		},
+		{
+			name:     "typed_message",
+			raw:      `{"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]}`,
+			itemType: ItemTypeMessage,
+		},
+		{
+			name:     "function_call",
+			raw:      `{"type":"function_call","id":"fc_in","call_id":"call_in","name":"lookup","arguments":"{}"}`,
+			itemType: ItemTypeFunctionCall,
+			wantTool: true,
+		},
+		{
+			name:     "function_call_output",
+			raw:      `{"type":"function_call_output","call_id":"call_in","output":"ok"}`,
+			itemType: ItemTypeFunctionCallOutput,
+			wantTool: true,
+		},
+		{
+			name:     "item_reference",
+			raw:      `{"type":"item_reference","id":"ref_in"}`,
+			itemType: ItemTypeReference,
+		},
+		{
+			name:     "mcp_list_tools",
+			raw:      `{"type":"mcp_list_tools","id":"mlt_in","server_label":"srv","tools":[{"name":"lookup","description":"desc","input_schema":{"type":"object"},"annotations":{"read_only":true}}],"error":"none"}`,
+			itemType: ItemTypeMCPListTools,
+			wantTool: true,
+		},
+		{
+			name:     "mcp_call",
+			raw:      `{"type":"mcp_call","id":"mc_in","server_label":"srv","name":"lookup","arguments":"{}","output":"ok"}`,
+			itemType: ItemTypeMCPCall,
+			wantTool: true,
+		},
+		{
+			name:     "mcp_approval_request",
+			raw:      `{"type":"mcp_approval_request","id":"mar_in","server_label":"srv","name":"lookup","arguments":"{}"}`,
+			itemType: ItemTypeMCPApprovalRequest,
+			wantTool: true,
+		},
+		{
+			name:     "mcp_approval_response",
+			raw:      `{"type":"mcp_approval_response","id":"mresp_in","approval_request_id":"mar_in","approve":true}`,
+			itemType: ItemTypeMCPApprovalResponse,
+			wantTool: true,
+		},
+		{
+			name:     "custom_tool_call",
+			raw:      `{"type":"custom_tool_call","id":"ctc_in","call_id":"call_in","name":"tool","input":"value"}`,
+			itemType: ItemTypeCustomToolCall,
+			wantTool: true,
+		},
+		{
+			name:     "custom_tool_call_output",
+			raw:      `{"type":"custom_tool_call_output","call_id":"call_in","output":"result"}`,
+			itemType: ItemTypeCustomToolCallOutput,
+			wantTool: true,
+		},
+		{
+			name:     "unknown_raw_future_item",
+			raw:      `{"type":"future_item","role":"user","payload":{"x":1}}`,
+			itemType: "future_item",
+			wantRaw:  true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var item InputItem
+			require.NoError(t, json.Unmarshal([]byte(tc.raw), &item))
+			assert.Equal(t, tc.itemType, item.Type)
+			if tc.wantTool {
+				require.NotNil(t, item.ToolCallData)
+			}
+			if tc.wantRaw {
+				require.NotEmpty(t, item.Raw)
+			}
+			if tc.itemType == ItemTypeMessage {
+				assert.Equal(t, "user", item.Role)
+				assert.NotEmpty(t, item.MessageContent)
+			}
+
+			encoded, err := json.Marshal(&item)
+			require.NoError(t, err)
+			require.True(t, json.Valid(encoded))
+
+			var decoded map[string]json.RawMessage
+			require.NoError(t, json.Unmarshal(encoded, &decoded))
+			if tc.itemType != "" {
+				var gotType string
+				require.NoError(t, json.Unmarshal(decoded["type"], &gotType))
+				assert.Equal(t, tc.itemType, gotType)
+			}
+		})
+	}
+}
+
+func TestInputContentRoundTripAdditionalTypesCoverage(t *testing.T) {
+	tests := []struct {
+		name        string
+		body        string
+		contentType string
+		field       string
+		value       string
+	}{
+		{
+			name:        "input_text",
+			body:        `{"type":"input_text","text":"hello"}`,
+			contentType: ContentTypeInputText,
+			field:       "text",
+			value:       "hello",
+		},
+		{
+			name:        "input_image",
+			body:        `{"type":"input_image","image_url":"https://example.com/image.png","detail":"high"}`,
+			contentType: ContentTypeInputImage,
+			field:       "image_url",
+			value:       "https://example.com/image.png",
+		},
+		{
+			name:        "input_file",
+			body:        `{"type":"input_file","file_id":"file_123"}`,
+			contentType: ContentTypeInputFile,
+			field:       "file_id",
+			value:       "file_123",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var content InputContent
+			require.NoError(t, json.Unmarshal([]byte(tc.body), &content))
+			assert.Equal(t, tc.contentType, content.Type)
+
+			encoded, err := json.Marshal(&content)
+			require.NoError(t, err)
+			require.True(t, json.Valid(encoded))
+
+			var decoded map[string]json.RawMessage
+			require.NoError(t, json.Unmarshal(encoded, &decoded))
+			var gotType string
+			require.NoError(t, json.Unmarshal(decoded["type"], &gotType))
+			assert.Equal(t, tc.contentType, gotType)
+			var gotValue string
+			require.NoError(t, json.Unmarshal(decoded[tc.field], &gotValue))
+			assert.Equal(t, tc.value, gotValue)
+		})
+	}
+
+	var raw InputContent
+	rawBody := `{"type":"input_future","payload":{"x":1}}`
+	require.NoError(t, json.Unmarshal([]byte(rawBody), &raw))
+	assert.Equal(t, "input_future", raw.Type)
+	encoded, err := json.Marshal(&raw)
+	require.NoError(t, err)
+	assert.JSONEq(t, rawBody, string(encoded))
+}
+
+func TestOutputContentRoundTripAdditionalTypesCoverage(t *testing.T) {
+	tests := []struct {
+		name        string
+		body        string
+		contentType string
+		field       string
+		value       string
+	}{
+		{
+			name:        "output_text",
+			body:        `{"type":"output_text","text":"hello","annotations":[],"logprobs":[]}`,
+			contentType: ContentTypeOutputText,
+			field:       "text",
+			value:       "hello",
+		},
+		{
+			name:        "reasoning_text",
+			body:        `{"type":"reasoning_text","text":"thought"}`,
+			contentType: ContentTypeReasoningText,
+			field:       "text",
+			value:       "thought",
+		},
+		{
+			name:        "refusal",
+			body:        `{"type":"refusal","refusal":"cannot help"}`,
+			contentType: ContentTypeRefusal,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var content OutputContent
+			require.NoError(t, json.Unmarshal([]byte(tc.body), &content))
+			assert.Equal(t, tc.contentType, content.Type)
+
+			encoded, err := json.Marshal(&content)
+			require.NoError(t, err)
+			require.True(t, json.Valid(encoded))
+
+			var decoded map[string]json.RawMessage
+			require.NoError(t, json.Unmarshal(encoded, &decoded))
+			var gotType string
+			require.NoError(t, json.Unmarshal(decoded["type"], &gotType))
+			assert.Equal(t, tc.contentType, gotType)
+			if tc.field != "" {
+				var gotValue string
+				require.NoError(t, json.Unmarshal(decoded[tc.field], &gotValue))
+				assert.Equal(t, tc.value, gotValue)
+			}
+		})
+	}
+}
+
+func TestCustomToolValidateCoverage(t *testing.T) {
+	t.Run("missing_type", func(t *testing.T) {
+		tool := &CustomTool{
+			ToolBase: ToolBase{},
+			Name:     "custom_tool",
+		}
+		require.Error(t, tool.Validate())
+	})
+
+	t.Run("wrong_type", func(t *testing.T) {
+		tool := &CustomTool{
+			ToolBase: ToolBase{Type: ToolTypeFunction},
+			Name:     "custom_tool",
+		}
+		err := tool.Validate()
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "custom")
+	})
+
+	t.Run("valid", func(t *testing.T) {
+		tool := &CustomTool{
+			ToolBase: ToolBase{Type: ToolTypeCustom},
+			Name:     "custom_tool",
+		}
+		require.NoError(t, tool.Validate())
+	})
+}
+
+func TestToolSearchToolValidateCoverage(t *testing.T) {
+	t.Run("missing_type", func(t *testing.T) {
+		tool := &ToolSearchTool{ToolBase: ToolBase{}}
+		require.Error(t, tool.Validate())
+	})
+
+	t.Run("wrong_type", func(t *testing.T) {
+		tool := &ToolSearchTool{ToolBase: ToolBase{Type: ToolTypeFunction}}
+		err := tool.Validate()
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "tool_search")
+	})
+
+	t.Run("valid", func(t *testing.T) {
+		tool := &ToolSearchTool{ToolBase: ToolBase{Type: ToolTypeToolSearch}}
+		require.NoError(t, tool.Validate())
+	})
+}
+
+func TestNamespaceToolValidateCoverage(t *testing.T) {
+	t.Run("missing_type", func(t *testing.T) {
+		tool := &NamespaceTool{}
+		require.Error(t, tool.Validate())
+	})
+
+	t.Run("wrong_type", func(t *testing.T) {
+		tool := &NamespaceTool{
+			ToolBase:    ToolBase{Type: ToolTypeFunction},
+			Name:        "namespace_tool",
+			Description: "namespace description",
+			Tools: []Tool{
+				&FunctionTool{
+					ToolBase: ToolBase{Type: ToolTypeFunction},
+					Name:     "nested_function",
+				},
+			},
+		}
+		err := tool.Validate()
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "namespace")
+	})
+
+	t.Run("valid", func(t *testing.T) {
+		tool := &NamespaceTool{
+			ToolBase:    ToolBase{Type: ToolTypeNamespace},
+			Name:        "namespace_tool",
+			Description: "namespace description",
+			Tools: []Tool{
+				&FunctionTool{
+					ToolBase: ToolBase{Type: ToolTypeFunction},
+					Name:     "nested_function",
+				},
+				&CustomTool{
+					ToolBase: ToolBase{Type: ToolTypeCustom},
+					Name:     "nested_custom",
+				},
+			},
+		}
+		require.NoError(t, tool.Validate())
+	})
+
+	t.Run("nested_tool_validation_failure", func(t *testing.T) {
+		tool := &NamespaceTool{
+			ToolBase:    ToolBase{Type: ToolTypeNamespace},
+			Name:        "namespace_tool",
+			Description: "namespace description",
+			Tools: []Tool{
+				&FunctionTool{ToolBase: ToolBase{Type: ToolTypeFunction}},
+			},
+		}
+		err := tool.Validate()
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "tools[0]")
+	})
+}
+
+func TestNamespaceToolUnmarshalJSONCoverage(t *testing.T) {
+	body := `{"type":"namespace","name":"ns","description":"desc","tools":[{"type":"function","name":"fn"},{"type":"custom","name":"cu"},{"type":"browser_search"}]}`
+	var ns NamespaceTool
+	require.NoError(t, json.Unmarshal([]byte(body), &ns))
+	require.Len(t, ns.Tools, 3)
+
+	fn, ok := ns.Tools[0].(*FunctionTool)
+	require.True(t, ok)
+	assert.Equal(t, "fn", fn.Name)
+
+	custom, ok := ns.Tools[1].(*CustomTool)
+	require.True(t, ok)
+	assert.Equal(t, "cu", custom.Name)
+
+	require.NotNil(t, ns.Tools[2])
+
+	badNested := `{"type":"function","name":123}`
+	var fallback NamespaceTool
+	require.NoError(t, json.Unmarshal([]byte(`{"tools":[`+badNested+`]}`), &fallback))
+	require.Len(t, fallback.Tools, 1)
+	require.NotNil(t, fallback.Tools[0])
+
+	var invalid NamespaceTool
+	err := json.Unmarshal([]byte(`{"tools":"not-an-array"}`), &invalid)
+	require.Error(t, err)
+}
+
+func TestBrowserSearchToolValidateCoverage(t *testing.T) {
+	t.Run("missing_type", func(t *testing.T) {
+		tool := &BrowserSearchTool{}
+		require.Error(t, tool.Validate())
+	})
+
+	t.Run("wrong_type", func(t *testing.T) {
+		tool := &BrowserSearchTool{ToolBase: ToolBase{Type: ToolTypeFunction}}
+		err := tool.Validate()
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "browser_search")
+	})
+
+	t.Run("valid_variants", func(t *testing.T) {
+		for _, toolType := range []string{ToolTypeBrowserSearch, "web_search", "web_search_preview"} {
+			tool := &BrowserSearchTool{ToolBase: ToolBase{Type: toolType}}
+			require.NoError(t, tool.Validate())
+		}
+	})
+}
+
+func TestCodeInterpreterToolValidateCoverage(t *testing.T) {
+	t.Run("missing_type", func(t *testing.T) {
+		tool := &CodeInterpreterTool{}
+		require.Error(t, tool.Validate())
+	})
+
+	t.Run("wrong_type", func(t *testing.T) {
+		tool := &CodeInterpreterTool{ToolBase: ToolBase{Type: ToolTypeFunction}}
+		err := tool.Validate()
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "code_interpreter")
+	})
+
+	t.Run("valid", func(t *testing.T) {
+		tool := &CodeInterpreterTool{ToolBase: ToolBase{Type: ToolTypeCodeInterpreter}}
+		require.NoError(t, tool.Validate())
+	})
+}
+
+func TestMCPToolValidateCoverage(t *testing.T) {
+	t.Run("missing_type", func(t *testing.T) {
+		tool := &MCPTool{}
+		require.Error(t, tool.Validate())
+	})
+
+	t.Run("wrong_type", func(t *testing.T) {
+		tool := &MCPTool{
+			ToolBase:    ToolBase{Type: ToolTypeFunction},
+			ServerLabel: "label",
+			ServerURL:   "https://example.invalid/mcp",
+		}
+		err := tool.Validate()
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "mcp")
+	})
+
+	t.Run("missing_server_label", func(t *testing.T) {
+		tool := &MCPTool{
+			ToolBase:  ToolBase{Type: ToolTypeMCP},
+			ServerURL: "https://example.invalid/mcp",
+		}
+		err := tool.Validate()
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "server_label")
+	})
+
+	t.Run("missing_server_url_and_connector_id", func(t *testing.T) {
+		tool := &MCPTool{
+			ToolBase:    ToolBase{Type: ToolTypeMCP},
+			ServerLabel: "label",
+		}
+		err := tool.Validate()
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "connector_id")
+	})
+
+	t.Run("valid_with_server_url", func(t *testing.T) {
+		tool := &MCPTool{
+			ToolBase:    ToolBase{Type: ToolTypeMCP},
+			ServerLabel: "label",
+			ServerURL:   "https://example.invalid/mcp",
+		}
+		require.NoError(t, tool.Validate())
+	})
+
+	t.Run("valid_with_connector_id", func(t *testing.T) {
+		tool := &MCPTool{
+			ToolBase:    ToolBase{Type: ToolTypeMCP},
+			ServerLabel: "label",
+			ConnectorID: "connector_123",
+		}
+		require.NoError(t, tool.Validate())
+	})
+}
+
+func TestMCPRequireApprovalUnmarshalJSONCoverage(t *testing.T) {
+	t.Run("always_string", func(t *testing.T) {
+		var approval MCPRequireApproval
+		require.NoError(t, json.Unmarshal([]byte(`"always"`), &approval))
+		require.NotNil(t, approval.String)
+		assert.Equal(t, RequireApprovalAlways, *approval.String)
+		assert.Nil(t, approval.Object)
+	})
+
+	t.Run("never_string", func(t *testing.T) {
+		var approval MCPRequireApproval
+		require.NoError(t, json.Unmarshal([]byte(`"never"`), &approval))
+		require.NotNil(t, approval.String)
+		assert.Equal(t, RequireApprovalNever, *approval.String)
+		assert.Nil(t, approval.Object)
+	})
+
+	t.Run("invalid_string", func(t *testing.T) {
+		var approval MCPRequireApproval
+		require.Error(t, json.Unmarshal([]byte(`"sometimes"`), &approval))
+	})
+
+	t.Run("object_with_always", func(t *testing.T) {
+		var approval MCPRequireApproval
+		require.NoError(t, json.Unmarshal([]byte(`{"always":true}`), &approval))
+		require.NotNil(t, approval.Object)
+		assert.JSONEq(t, "true", string(approval.Object.Always))
+		assert.Nil(t, approval.Object.Never)
+	})
+
+	t.Run("object_with_never", func(t *testing.T) {
+		var approval MCPRequireApproval
+		require.NoError(t, json.Unmarshal([]byte(`{"never":{"tool_names":["safe","readonly"]}}`), &approval))
+		require.NotNil(t, approval.Object)
+		require.NotNil(t, approval.Object.Never)
+		assert.Equal(t, []string{"safe", "readonly"}, approval.Object.Never.ToolNames)
+	})
+
+	t.Run("invalid_object_field_type", func(t *testing.T) {
+		var approval MCPRequireApproval
+		require.Error(t, json.Unmarshal([]byte(`{"never":{"tool_names":123}}`), &approval))
+	})
+}
+
+func TestMCPToolRequireApprovalMethodsCoverage(t *testing.T) {
+	t.Run("nil_require_approval", func(t *testing.T) {
+		tool := &MCPTool{}
+		assert.Nil(t, tool.GetRequireApproval())
+		assert.False(t, tool.RequiresApprovalForTool("any_tool"))
+	})
+
+	t.Run("string_always", func(t *testing.T) {
+		tool := &MCPTool{
+			RequireApproval: &MCPRequireApproval{String: ptr.To(RequireApprovalAlways)},
+		}
+		approval := tool.GetRequireApproval()
+		require.NotNil(t, approval)
+		require.NotNil(t, approval.String)
+		assert.Equal(t, RequireApprovalAlways, *approval.String)
+		assert.Nil(t, approval.Object)
+		assert.True(t, tool.RequiresApprovalForTool("any_tool"))
+	})
+
+	t.Run("string_never", func(t *testing.T) {
+		tool := &MCPTool{
+			RequireApproval: &MCPRequireApproval{String: ptr.To(RequireApprovalNever)},
+		}
+		assert.False(t, tool.RequiresApprovalForTool("any_tool"))
+	})
+
+	t.Run("empty_object_require_approval", func(t *testing.T) {
+		tool := &MCPTool{RequireApproval: &MCPRequireApproval{}}
+		assert.False(t, tool.RequiresApprovalForTool("any_tool"))
+	})
+
+	t.Run("object_always_true", func(t *testing.T) {
+		var approval MCPRequireApproval
+		require.NoError(t, json.Unmarshal([]byte(`{"always":true}`), &approval))
+		tool := &MCPTool{RequireApproval: &approval}
+
+		converted := tool.GetRequireApproval()
+		require.NotNil(t, converted)
+		require.NotNil(t, converted.Object)
+		assert.JSONEq(t, "true", string(converted.Object.Always))
+		assert.True(t, tool.RequiresApprovalForTool("any_tool"))
+	})
+
+	t.Run("object_always_false", func(t *testing.T) {
+		var approval MCPRequireApproval
+		require.NoError(t, json.Unmarshal([]byte(`{"always":false}`), &approval))
+		require.NotNil(t, approval.Object)
+		assert.JSONEq(t, "false", string(approval.Object.Always))
+		tool := &MCPTool{RequireApproval: &approval}
+
+		converted := tool.GetRequireApproval()
+		require.NotNil(t, converted)
+		require.NotNil(t, converted.Object)
+		assert.JSONEq(t, "false", string(converted.Object.Always))
+		// The current implementation treats a present "always" entry as requiring approval.
+		assert.True(t, tool.RequiresApprovalForTool("any_tool"))
+	})
+
+	t.Run("object_never_list", func(t *testing.T) {
+		var approval MCPRequireApproval
+		require.NoError(t, json.Unmarshal([]byte(`{"never":{"tool_names":["safe","readonly"]}}`), &approval))
+		tool := &MCPTool{RequireApproval: &approval}
+
+		converted := tool.GetRequireApproval()
+		require.NotNil(t, converted)
+		require.NotNil(t, converted.Object)
+		require.NotNil(t, converted.Object.Never)
+		assert.Equal(t, []string{"safe", "readonly"}, converted.Object.Never.ToolNames)
+
+		assert.False(t, tool.RequiresApprovalForTool("safe"))
+		assert.False(t, tool.RequiresApprovalForTool("readonly"))
+		assert.True(t, tool.RequiresApprovalForTool("dangerous"))
+	})
+}
+
+func TestResponseEventLifecycleHelpersCoverage(t *testing.T) {
+	response := &Response{}
+
+	created := NewResponseCreatedEvent(response)
+	assert.Equal(t, EventTypeResponseCreated, created.Type)
+	assert.Same(t, response, created.Response)
+	assert.Zero(t, created.SequenceNumber)
+
+	inProgress := NewResponseInProgressEvent(response)
+	assert.Equal(t, EventTypeResponseInProgress, inProgress.Type)
+	assert.Same(t, response, inProgress.Response)
+	assert.Zero(t, inProgress.SequenceNumber)
+
+	completed := NewResponseCompletedEvent(response)
+	assert.Equal(t, EventTypeResponseCompleted, completed.Type)
+	assert.Same(t, response, completed.Response)
+	assert.Zero(t, completed.SequenceNumber)
+
+	failed := NewResponseFailedEvent(response)
+	assert.Equal(t, EventTypeResponseFailed, failed.Type)
+	assert.Same(t, response, failed.Response)
+	assert.Zero(t, failed.SequenceNumber)
+
+	incomplete := NewResponseIncompleteEvent(response)
+	assert.Equal(t, EventTypeResponseIncomplete, incomplete.Type)
+	assert.Same(t, response, incomplete.Response)
+	assert.Zero(t, incomplete.SequenceNumber)
+}
+
+func TestResponseItemContentAndTextEventHelpersCoverage(t *testing.T) {
+	item := OutputItem{
+		Type: ItemTypeMessage,
+		ID:   "item_1",
+		Role: "assistant",
+	}
+
+	itemAdded := NewResponseOutputItemAddedEvent(2, item)
+	assert.Equal(t, EventTypeResponseOutputItemAdded, itemAdded.Type)
+	assert.Equal(t, 2, itemAdded.OutputIndex)
+	assert.Equal(t, item, itemAdded.Item)
+
+	itemDone := NewResponseOutputItemDoneEvent(3, item)
+	assert.Equal(t, EventTypeResponseOutputItemDone, itemDone.Type)
+	assert.Equal(t, 3, itemDone.OutputIndex)
+	assert.Equal(t, item, itemDone.Item)
+
+	part := OutputContent{
+		Type: ContentTypeOutputText,
+		Text: "part",
+	}
+
+	partAdded := NewResponseContentPartAddedEvent("item_1", 1, 2, part)
+	assert.Equal(t, EventTypeResponseContentPartAdded, partAdded.Type)
+	assert.Equal(t, "item_1", partAdded.ItemID)
+	assert.Equal(t, 1, partAdded.OutputIndex)
+	assert.Equal(t, 2, partAdded.ContentIndex)
+	assert.Equal(t, part, partAdded.Part)
+
+	partDone := NewResponseContentPartDoneEvent("item_1", 1, 2, part)
+	assert.Equal(t, EventTypeResponseContentPartDone, partDone.Type)
+	assert.Equal(t, "item_1", partDone.ItemID)
+	assert.Equal(t, 1, partDone.OutputIndex)
+	assert.Equal(t, 2, partDone.ContentIndex)
+	assert.Equal(t, part, partDone.Part)
+
+	outputTextDelta := NewResponseOutputTextDeltaEvent("item_1", 4, 5, "token")
+	assert.Equal(t, EventTypeResponseOutputTextDelta, outputTextDelta.Type)
+	assert.Equal(t, "item_1", outputTextDelta.ItemID)
+	assert.Equal(t, 4, outputTextDelta.OutputIndex)
+	assert.Equal(t, 5, outputTextDelta.ContentIndex)
+	assert.Equal(t, "token", outputTextDelta.Delta)
+
+	reasoningDelta := NewResponseReasoningTextDeltaEvent("item_1", 4, 5, "thought")
+	assert.Equal(t, EventTypeResponseReasoningTextDelta, reasoningDelta.Type)
+	assert.Equal(t, "item_1", reasoningDelta.ItemID)
+	assert.Equal(t, 4, reasoningDelta.OutputIndex)
+	assert.Equal(t, 5, reasoningDelta.ContentIndex)
+	assert.Equal(t, "thought", reasoningDelta.Delta)
+
+	outputTextDone := NewResponseOutputTextDoneEvent("item_1", 4, 5, "final text")
+	assert.Equal(t, EventTypeResponseOutputTextDone, outputTextDone.Type)
+	assert.Equal(t, "item_1", outputTextDone.ItemID)
+	assert.Equal(t, 4, outputTextDone.OutputIndex)
+	assert.Equal(t, 5, outputTextDone.ContentIndex)
+	assert.Equal(t, "final text", outputTextDone.Text)
+
+	reasoningDone := NewResponseReasoningTextDoneEvent("item_1", 4, 5, "final thought")
+	assert.Equal(t, EventTypeResponseReasoningTextDone, reasoningDone.Type)
+	assert.Equal(t, "item_1", reasoningDone.ItemID)
+	assert.Equal(t, 4, reasoningDone.OutputIndex)
+	assert.Equal(t, 5, reasoningDone.ContentIndex)
+	assert.Equal(t, "final thought", reasoningDone.Text)
+}
+
+func TestResponseFunctionCallArgumentsDeltaEventHelperCoverage(t *testing.T) {
+	argsDelta := NewResponseFunctionCallArgumentsDeltaEvent("item_fc", 6, "partial")
+	assert.Equal(t, EventTypeResponseFunctionCallArgumentsDelta, argsDelta.Type)
+	assert.Equal(t, "item_fc", argsDelta.ItemID)
+	assert.Equal(t, 6, argsDelta.OutputIndex)
+	assert.Equal(t, "partial", argsDelta.Delta)
+}
+
+func TestResponseUnmarshalJSONErrorCoverage(t *testing.T) {
+	var resp Response
+	err := json.Unmarshal([]byte(`{"id":`), &resp)
+	require.Error(t, err)
+	assert.Empty(t, resp.ID)
+
+	require.NoError(t, json.Unmarshal([]byte(`{"id":"resp_valid"}`), &resp))
+	assert.Equal(t, "resp_valid", resp.ID)
+}
+
+func TestInputUnmarshalJSONArraySyntaxErrorCoverage(t *testing.T) {
+	var input Input
+	err := json.Unmarshal([]byte(`[{"role":"user"},`), &input)
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), "`input`: must be string or array of input items")
+	assert.Nil(t, input.Items)
+
+	err = json.Unmarshal([]byte(`{"unexpected":"object"}`), &input)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "`input`: must be string or array of input items")
+
+	var valid Input
+	require.NoError(t, json.Unmarshal([]byte(`[{"role":"user","content":"hello"}]`), &valid))
+	require.Len(t, valid.Items, 1)
+	assert.Equal(t, "user", valid.Items[0].Role)
+}

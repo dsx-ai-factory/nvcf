@@ -90,3 +90,116 @@ func TestLocalStoreEvictsLeastRecentlyUsed(t *testing.T) {
 		}
 	}
 }
+
+func TestOlricStoreNilDMap(t *testing.T) {
+	ctx := context.Background()
+	store := NewOlricStore(nil)
+	if store == nil {
+		t.Fatal("NewOlricStore(nil) returned nil")
+	}
+
+	for name, fn := range map[string]func(){
+		"Get": func() { _, _, _ = store.Get(ctx, "k") },
+		"Set": func() { _ = store.Set(ctx, "k", "v", time.Minute) },
+	} {
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Errorf("%s on nil dmap did not panic", name)
+				}
+			}()
+			fn()
+		}()
+	}
+}
+
+type lookupResultStore struct {
+	returned chan struct{}
+	value    string
+}
+
+func (s *lookupResultStore) Get(ctx context.Context, key string) (string, bool, error) {
+	defer close(s.returned)
+	return s.value, true, nil
+}
+
+func (s *lookupResultStore) Set(ctx context.Context, key, value string, ttl time.Duration) error {
+	return nil
+}
+
+type lookupDeadlineContext struct {
+	storeReturned <-chan struct{}
+	done          chan struct{}
+}
+
+func (c *lookupDeadlineContext) Deadline() (time.Time, bool) {
+	return time.Time{}, false
+}
+
+func (c *lookupDeadlineContext) Done() <-chan struct{} {
+	<-c.storeReturned
+	time.Sleep(5 * time.Millisecond)
+	return c.done
+}
+
+func (c *lookupDeadlineContext) Err() error {
+	return context.Canceled
+}
+
+func (c *lookupDeadlineContext) Value(key any) any {
+	return nil
+}
+
+func TestTrackerRunLookupPrefersResultAtDeadline(t *testing.T) {
+	for i := 0; i < 30; i++ {
+		store := &lookupResultStore{returned: make(chan struct{}), value: "cluster-a"}
+		tracker := NewTracker(store, Options{TTL: time.Minute, LookupTimeout: time.Second})
+		ctx := &lookupDeadlineContext{storeReturned: store.returned, done: make(chan struct{})}
+		close(ctx.done)
+
+		tracker.lookupSlots <- struct{}{}
+		res := tracker.runLookup(ctx, "key")
+		if res.err != nil || !res.ok || res.value != "cluster-a" {
+			t.Fatalf("call %d: runLookup() = %+v, want cluster-a result even at deadline", i, res)
+		}
+	}
+}
+
+func TestTrackerDrainReturnsWhenContextDone(t *testing.T) {
+	tracker := NewTracker(nil, Options{})
+	tracker.writes = 1
+	tracker.idle = make(chan struct{})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	start := time.Now()
+	tracker.Drain(ctx)
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("Drain() took %v after context cancellation, want prompt return", elapsed)
+	}
+}
+
+func TestNewLocalStoreClampsMaxEntries(t *testing.T) {
+	ctx := context.Background()
+
+	for _, maxEntries := range []int{0, -5} {
+		store := NewLocalStore(maxEntries)
+		if store.maxEntries != 1 {
+			t.Fatalf("NewLocalStore(%d).maxEntries = %d, want 1", maxEntries, store.maxEntries)
+		}
+
+		_ = store.Set(ctx, "a", "A", time.Minute)
+		_ = store.Set(ctx, "b", "B", time.Minute)
+
+		if store.Len() != 1 {
+			t.Fatalf("NewLocalStore(%d): Len() = %d, want 1", maxEntries, store.Len())
+		}
+		if _, ok, _ := store.Get(ctx, "a"); ok {
+			t.Fatalf("NewLocalStore(%d): Get(a) = hit, want evicted entry to miss", maxEntries)
+		}
+		if value, ok, _ := store.Get(ctx, "b"); !ok || value != "B" {
+			t.Fatalf("NewLocalStore(%d): Get(b) = %q, %v; want B, true", maxEntries, value, ok)
+		}
+	}
+}

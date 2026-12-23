@@ -134,3 +134,128 @@ func TestGatewayShutdownReleasesStateOnceInOrder(t *testing.T) {
 		t.Fatalf("shutdown steps = %s, want limiter,drain,olric once", got)
 	}
 }
+
+func TestStateShutdownDefaultTimeoutWhenUnset(t *testing.T) {
+	for _, timeout := range []time.Duration{0, -time.Second} {
+		var (
+			order    []string
+			deadline time.Time
+			hasDL    bool
+		)
+		s := stateShutdown{
+			stopLimiter: func() { order = append(order, "limiter") },
+			drain: func(ctx context.Context) {
+				deadline, hasDL = ctx.Deadline()
+				if !hasDL {
+					t.Error("drain context has no deadline")
+				}
+				order = append(order, "drain")
+			},
+			stopOlric: func(context.Context) { order = append(order, "olric") },
+			timeout:   timeout,
+		}
+
+		s.run()
+
+		if got := strings.Join(order, ","); got != "limiter,drain,olric" {
+			t.Fatalf("timeout %v: shutdown steps = %q, want limiter,drain,olric", timeout, got)
+		}
+		if !hasDL || !deadline.After(time.Now()) {
+			t.Fatalf("timeout %v: drain deadline = %v (present=%v), want future deadline", timeout, deadline, hasDL)
+		}
+	}
+}
+
+func TestStartSetsAddrAndReturnsListenError(t *testing.T) {
+	cfg := testConfig("http://127.0.0.1:1")
+	inferenceProvider, err := provider.NewStargateProvider(cfg.Stargate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, err := New(cfg, inferenceProvider, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = g.Shutdown(context.Background()) }()
+
+	const addr = "127.0.0.1:-1"
+	if err := Start(g.Echo, addr); err == nil {
+		t.Fatal("Start() error = nil, want listen error")
+	}
+	if got := g.Server.Addr; got != addr {
+		t.Fatalf("Server.Addr = %q, want %q", got, addr)
+	}
+}
+
+func TestNewRateLimiterWithoutOlricUsesConfiguredFailMode(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		failOpen bool
+	}{
+		{name: "fail open", failOpen: true},
+		{name: "fail closed", failOpen: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := config.Default()
+			cfg.RateLimiter.Enabled = true
+			cfg.RateLimiter.FailOpen = tc.failOpen
+
+			limiter, stop, err := newRateLimiter(cfg, nil)
+			if err != nil {
+				t.Fatalf("newRateLimiter() error = %v", err)
+			}
+			if limiter == nil {
+				t.Fatal("newRateLimiter() limiter = nil")
+			}
+			if stop == nil {
+				t.Fatal("newRateLimiter() stop = nil")
+			}
+			stop()
+		})
+	}
+}
+
+func TestNewRateLimiterDisabledReturnsAllowAllAndNoop(t *testing.T) {
+	cfg := config.Default()
+	cfg.RateLimiter.Enabled = false
+
+	limiter, stop, err := newRateLimiter(cfg, nil)
+	if err != nil {
+		t.Fatalf("newRateLimiter() error = %v", err)
+	}
+	if limiter == nil {
+		t.Fatal("newRateLimiter() limiter = nil")
+	}
+	if stop == nil {
+		t.Fatal("newRateLimiter() stop = nil")
+	}
+	// The noop stop function must be safe to call more than once.
+	stop()
+	stop()
+}
+
+func TestOlricRuntimeStopWithoutNodeIsNoop(t *testing.T) {
+	rt := &olricRuntime{timeout: time.Second}
+	rt.stop(context.Background())
+}
+
+func TestStartOlricDisabledReturnsRuntimeWithTimeout(t *testing.T) {
+	cfg := config.Default()
+	cfg.Olric.Enabled = false
+	cfg.Olric.ShutdownTimeout = 3 * time.Second
+
+	rt, err := startOlric(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("startOlric() error = %v", err)
+	}
+	if rt == nil {
+		t.Fatal("startOlric() runtime = nil")
+	}
+	if rt.node != nil {
+		t.Fatalf("startOlric() node = %v, want nil when disabled", rt.node)
+	}
+	if rt.timeout != 3*time.Second {
+		t.Fatalf("startOlric() timeout = %v, want 3s", rt.timeout)
+	}
+	rt.stop(context.Background())
+}

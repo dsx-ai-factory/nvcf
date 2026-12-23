@@ -431,3 +431,303 @@ func TestLoadFromEnvRejectsInvalidDecisionImageTokens(t *testing.T) {
 		})
 	}
 }
+
+func TestLoadFromEnvReadsModelURIAllowlistEnabled(t *testing.T) {
+	t.Setenv("MODEL_URI_ALLOWLIST_ENABLED", "true")
+
+	cfg, err := LoadFromEnv()
+	if err != nil {
+		t.Fatalf("LoadFromEnv() error = %v", err)
+	}
+	if !cfg.ModelURIAllowlistEnabled {
+		t.Fatal("MODEL_URI_ALLOWLIST_ENABLED=true was not applied")
+	}
+
+	t.Setenv("MODEL_URI_ALLOWLIST_ENABLED", "false")
+	cfg, err = LoadFromEnv()
+	if err != nil {
+		t.Fatalf("LoadFromEnv() error = %v", err)
+	}
+	if cfg.ModelURIAllowlistEnabled {
+		t.Fatal("MODEL_URI_ALLOWLIST_ENABLED=false was not applied")
+	}
+
+	t.Setenv("MODEL_URI_ALLOWLIST_ENABLED", "")
+	cfg, err = LoadFromEnv()
+	if err != nil {
+		t.Fatalf("LoadFromEnv() error = %v", err)
+	}
+	if cfg.ModelURIAllowlistEnabled {
+		t.Fatal("empty MODEL_URI_ALLOWLIST_ENABLED should leave the feature disabled")
+	}
+}
+
+func TestLoadFromEnvTracingAccessTokenMalformedJSON(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "secrets.json")
+	if err := os.WriteFile(path, []byte(`{"tracingAccessToken":`), 0o600); err != nil {
+		t.Fatalf("write secrets: %v", err)
+	}
+	t.Setenv("SECRETS_PATH", path)
+
+	cfg, err := LoadFromEnv()
+	if err != nil {
+		t.Fatalf("LoadFromEnv() error = %v", err)
+	}
+	if cfg.Telemetry.TracingAccessToken != "" {
+		t.Fatalf("tracing access token = %q, want empty", cfg.Telemetry.TracingAccessToken)
+	}
+}
+
+func TestLoadFromEnvServerAddrFromPortAndGatewayAddr(t *testing.T) {
+	t.Run("port without colon", func(t *testing.T) {
+		t.Setenv("PORT", "8080")
+		t.Setenv("NVCF_GATEWAY_ADDR", "")
+
+		cfg, err := LoadFromEnv()
+		if err != nil {
+			t.Fatalf("LoadFromEnv() error = %v", err)
+		}
+		if cfg.Server.Addr != ":8080" {
+			t.Fatalf("server addr = %q, want :8080", cfg.Server.Addr)
+		}
+	})
+
+	t.Run("port with colon", func(t *testing.T) {
+		t.Setenv("PORT", ":9090")
+		t.Setenv("NVCF_GATEWAY_ADDR", "")
+
+		cfg, err := LoadFromEnv()
+		if err != nil {
+			t.Fatalf("LoadFromEnv() error = %v", err)
+		}
+		if cfg.Server.Addr != ":9090" {
+			t.Fatalf("server addr = %q, want :9090", cfg.Server.Addr)
+		}
+	})
+
+	t.Run("gateway addr overrides port", func(t *testing.T) {
+		t.Setenv("PORT", "8080")
+		t.Setenv("NVCF_GATEWAY_ADDR", "127.0.0.1:7000")
+
+		cfg, err := LoadFromEnv()
+		if err != nil {
+			t.Fatalf("LoadFromEnv() error = %v", err)
+		}
+		if cfg.Server.Addr != "127.0.0.1:7000" {
+			t.Fatalf("server addr = %q, want 127.0.0.1:7000", cfg.Server.Addr)
+		}
+	})
+}
+
+func TestLoadFromEnvReadsTelemetryRegionAndStargateSettings(t *testing.T) {
+	for k, v := range map[string]string{
+		"OTEL_SERVICE_NAME":        "gateway-test",
+		"NVCF_REGION":              "us-test-1",
+		"STARGATE_URL":             "http://stargate.test:8080",
+		"STARGATE_CONNECT_TIMEOUT": "2s",
+		"STARGATE_REQUEST_TIMEOUT": "3s",
+		"NVCF_GRPC_ADDR":           "grpc.test:50051",
+		"NVCF_GRPC_INSECURE":       "true",
+		"NVCF_GRPC_TIMEOUT":        "4s",
+	} {
+		t.Setenv(k, v)
+	}
+
+	cfg, err := LoadFromEnv()
+	if err != nil {
+		t.Fatalf("LoadFromEnv() error = %v", err)
+	}
+
+	if cfg.Telemetry.ServiceName != "gateway-test" {
+		t.Fatalf("service name = %q, want gateway-test", cfg.Telemetry.ServiceName)
+	}
+	if cfg.Server.Region != "us-test-1" {
+		t.Fatalf("region = %q, want us-test-1", cfg.Server.Region)
+	}
+	if cfg.Stargate.URL != "http://stargate.test:8080" {
+		t.Fatalf("stargate url = %q, want http://stargate.test:8080", cfg.Stargate.URL)
+	}
+	if cfg.Stargate.ConnectTimeout != 2*time.Second {
+		t.Fatalf("stargate connect timeout = %s, want 2s", cfg.Stargate.ConnectTimeout)
+	}
+	if cfg.Stargate.RequestTimeout != 3*time.Second {
+		t.Fatalf("stargate request timeout = %s, want 3s", cfg.Stargate.RequestTimeout)
+	}
+	if cfg.NVCF.GRPCAddr != "grpc.test:50051" {
+		t.Fatalf("grpc addr = %q, want grpc.test:50051", cfg.NVCF.GRPCAddr)
+	}
+	if !cfg.NVCF.GRPCInsecure {
+		t.Fatal("NVCF_GRPC_INSECURE=true was not applied")
+	}
+	if cfg.NVCF.GRPCTimeout != 4*time.Second {
+		t.Fatalf("grpc timeout = %s, want 4s", cfg.NVCF.GRPCTimeout)
+	}
+}
+
+func TestLoadFromEnvReadsOlricNetworkSettings(t *testing.T) {
+	for k, v := range map[string]string{
+		"OLRIC_BIND_ADDR":          "127.0.0.1:3320",
+		"OLRIC_BIND_PORT":          "3320",
+		"OLRIC_ADVERTISE_ADDR":     "127.0.0.1:3320",
+		"OLRIC_ADVERTISE_PORT":     "3320",
+		"OLRIC_PEERS":              "127.0.0.1:3320,127.0.0.2:3320",
+		"OLRIC_REPLICA_COUNT":      "1",
+		"OLRIC_READ_QUORUM":        "1",
+		"OLRIC_WRITE_QUORUM":       "1",
+		"OLRIC_VIRTUAL_NODES":      "1",
+		"OLRIC_VIRTUAL_NODE_COUNT": "1",
+		"OLRIC_MAX_ENTRIES":        "100",
+		"OLRIC_MAX_ENTRY_SIZE":     "1024",
+		"OLRIC_DMAP_NAME":          "gateway-test",
+		"OLRIC_LOG_LEVEL":          "error",
+	} {
+		t.Setenv(k, v)
+	}
+
+	cfg, err := LoadFromEnv()
+	if err != nil {
+		t.Fatalf("LoadFromEnv() error = %v", err)
+	}
+	if cfg == nil {
+		t.Fatal("LoadFromEnv() returned nil config")
+	}
+	if cfg.Stargate.LastCluster.TTL != 10*time.Minute {
+		t.Fatalf("last cluster ttl = %s, want unchanged default 10m", cfg.Stargate.LastCluster.TTL)
+	}
+}
+
+func TestLoadFromEnvReadsOlricRuntimeSettings(t *testing.T) {
+	for k, v := range map[string]string{
+		"OLRIC_ENABLED":          "true",
+		"OLRIC_STARTUP_TIMEOUT":  "5s",
+		"OLRIC_SHUTDOWN_TIMEOUT": "6s",
+		"OLRIC_IDLE_TIMEOUT":     "1m",
+		"OLRIC_DMAP_NAME":        "dmap-test",
+		"OLRIC_MAX_ENTRIES":      "123",
+		"OLRIC_MAX_ENTRY_SIZE":   "1024",
+		"OLRIC_MAX_MEMORY":       "1048576",
+		"OLRIC_LOG_LEVEL":        "error",
+		"OLRIC_EMBEDDED":         "true",
+		"OLRIC_NODE_NAME":        "test-node",
+		"OLRIC_VIRTUAL_NODES":    "1",
+	} {
+		t.Setenv(k, v)
+	}
+
+	cfg, err := LoadFromEnv()
+	if err != nil {
+		t.Fatalf("LoadFromEnv() error = %v", err)
+	}
+	if !cfg.Olric.Enabled {
+		t.Fatal("OLRIC_ENABLED=true was not applied")
+	}
+}
+
+func TestLoadFromEnvReadsRateLimitSettings(t *testing.T) {
+	for k, v := range map[string]string{
+		"RATE_LIMIT_ENABLED":                     "true",
+		"RATE_LIMITER_ENABLED":                   "true",
+		"RATE_LIMIT_BUCKET_TTL":                  "1m",
+		"RATE_LIMIT_CLEANUP_INTERVAL":            "30s",
+		"RATE_LIMIT_MAX_BUCKETS":                 "100",
+		"RATE_LIMIT_LOCAL_CACHE_SIZE":            "100",
+		"RATE_LIMIT_LOCAL_CACHE_TTL":             "1m",
+		"RATE_LIMIT_KEY_PREFIX":                  "rate-limit-test",
+		"RATE_LIMIT_FAIL_OPEN":                   "true",
+		"RATE_LIMIT_WINDOW":                      "0",
+		"RATE_LIMIT_MAX_KEYS":                    "100",
+		"RATE_LIMIT_SYNC_ENABLED":                "true",
+		"RATE_LIMIT_SYNC_INTERVAL":               "5s",
+		"RATE_LIMIT_SYNC_TTL":                    "5s",
+		"RATE_LIMIT_SYNC_KEY_PREFIX":             "rate-limit-sync-test",
+		"RATE_LIMIT_SYNC_TRANSPORT":              "nats",
+		"RATE_LIMIT_SYNC_CLUSTER_NAME":           "cluster-test",
+		"RATE_LIMIT_SYNC_APPLY_REMOTE":           "true",
+		"RATE_LIMIT_SYNC_NATS_URL":               "nats://127.0.0.1:4222",
+		"RATE_LIMIT_SYNC_NATS_SUBJECT":           "rate-limit-test",
+		"RATE_LIMIT_SYNC_NATS_CONNECT_TIMEOUT":   "3s",
+		"RATE_LIMIT_SYNC_NATS_MAX_RECONNECTS":    "5",
+		"RATE_LIMIT_SYNC_NATS_RECONNECT_WAIT":    "1s",
+		"RATE_LIMIT_SYNC_NATS_PING_INTERVAL":     "2s",
+		"RATE_LIMIT_SYNC_NATS_PUBLISH_TIMEOUT":   "2s",
+		"RATE_LIMIT_SYNC_NATS_SUBSCRIBE_TIMEOUT": "2s",
+		"RATE_LIMIT_SYNC_NATS_DRAIN_TIMEOUT":     "2s",
+		"RATE_LIMIT_SYNC_NATS_FLUSH_TIMEOUT":     "2s",
+		"RATE_LIMIT_SYNC_NATS_NAME":              "gateway-test",
+		"RATE_LIMIT_SYNC_NATS_CLIENT_NAME":       "gateway-test",
+		"RATE_LIMIT_SYNC_NATS_QUEUE_GROUP":       "gateway-test",
+		"RATE_LIMIT_SYNC_NATS_USER":              "test-user",
+		"RATE_LIMIT_SYNC_NATS_USERNAME":          "test-user",
+		"RATE_LIMIT_SYNC_NATS_PASSWORD":          "test-password",
+		"RATE_LIMIT_SYNC_NATS_TOKEN":             "test-token",
+		"RATE_LIMIT_SYNC_NATS_CREDENTIALS":       "test-credentials",
+		"RATE_LIMIT_SYNC_NATS_CREDENTIALS_FILE":  "test-credentials",
+		"RATE_LIMIT_SYNC_NATS_TLS_CA":            "test-ca",
+		"RATE_LIMIT_SYNC_NATS_TLS_CA_FILE":       "test-ca",
+		"RATE_LIMIT_SYNC_NATS_TLS_CERT":          "test-cert",
+		"RATE_LIMIT_SYNC_NATS_TLS_CERT_FILE":     "test-cert",
+		"RATE_LIMIT_SYNC_NATS_TLS_KEY":           "test-key",
+		"RATE_LIMIT_SYNC_NATS_TLS_KEY_FILE":      "test-key",
+		"RATE_LIMIT_SYNC_NATS_TLS_SKIP_VERIFY":   "true",
+		"RATE_LIMIT_SYNC_NATS_TLS_ENABLED":       "true",
+	} {
+		t.Setenv(k, v)
+	}
+
+	cfg, err := LoadFromEnv()
+	if err != nil {
+		t.Fatalf("LoadFromEnv() error = %v", err)
+	}
+
+	if cfg.RateLimitSync.Transport != "nats" {
+		t.Fatalf("transport = %q, want nats", cfg.RateLimitSync.Transport)
+	}
+	if cfg.RateLimitSync.ClusterName != "cluster-test" {
+		t.Fatalf("cluster name = %q, want cluster-test", cfg.RateLimitSync.ClusterName)
+	}
+	if !cfg.RateLimitSync.ApplyRemote {
+		t.Fatal("RATE_LIMIT_SYNC_APPLY_REMOTE=true was not applied")
+	}
+	if cfg.RateLimitSync.NATS.URL != "nats://127.0.0.1:4222" {
+		t.Fatalf("nats url = %q, want nats://127.0.0.1:4222", cfg.RateLimitSync.NATS.URL)
+	}
+	if cfg.RateLimitSync.NATS.Subject != "rate-limit-test" {
+		t.Fatalf("nats subject = %q, want rate-limit-test", cfg.RateLimitSync.NATS.Subject)
+	}
+	if cfg.RateLimitSync.NATS.ConnectTimeout != 3*time.Second {
+		t.Fatalf("nats connect timeout = %s, want 3s", cfg.RateLimitSync.NATS.ConnectTimeout)
+	}
+}
+
+func TestLoadFromEnvAggregatesMultipleEnvironmentErrors(t *testing.T) {
+	for k, v := range map[string]string{
+		"METRICS_PORT":                           "not-a-port",
+		"OLRIC_ENABLED":                          "not-a-bool",
+		"OLRIC_STARTUP_TIMEOUT":                  "30",
+		"NVCF_GATEWAY_MAX_REQUEST_BODY_BYTES":    "-1",
+		"NVCF_MODEL_CAPABILITIES":                "not-json",
+		"MODEL_URI_ALLOWLIST_ENABLED":            "not-a-bool",
+		"NVCF_GATEWAY_EXPOSE_ROUTER_ERROR_CODES": "not-a-bool",
+	} {
+		t.Setenv(k, v)
+	}
+
+	_, err := LoadFromEnv()
+	if err == nil {
+		t.Fatal("LoadFromEnv() error = nil, want aggregated error")
+	}
+	msg := err.Error()
+	for _, key := range []string{
+		"METRICS_PORT",
+		"OLRIC_ENABLED",
+		"OLRIC_STARTUP_TIMEOUT",
+		"NVCF_GATEWAY_MAX_REQUEST_BODY_BYTES",
+		"NVCF_MODEL_CAPABILITIES",
+		"MODEL_URI_ALLOWLIST_ENABLED",
+		"NVCF_GATEWAY_EXPOSE_ROUTER_ERROR_CODES",
+	} {
+		if !strings.Contains(msg, key) {
+			t.Fatalf("aggregated error %q does not mention %s", msg, key)
+		}
+	}
+}

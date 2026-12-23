@@ -269,3 +269,223 @@ func TestCachedClient_AuthorizeInvocation_EvictionKeepsCacheBounded(t *testing.T
 		t.Fatalf("cache size = %d, want <= %d", size, maxEntries)
 	}
 }
+
+func TestNewClient_ConfigValidationAndCredentialErrors(t *testing.T) {
+	t.Run("missing addr", func(t *testing.T) {
+		client, err := NewClient(Config{SecretsPath: "secrets.json"})
+		if err == nil || client != nil {
+			t.Fatalf("NewClient() = (%v, %v), want (nil, error)", client, err)
+		}
+		if err.Error() != "nvcf grpc addr is required" {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
+
+	t.Run("missing secrets path", func(t *testing.T) {
+		client, err := NewClient(Config{Addr: "passthrough:///localhost:0"})
+		if err == nil || client != nil {
+			t.Fatalf("NewClient() = (%v, %v), want (nil, error)", client, err)
+		}
+		if err.Error() != "nvcf secrets path is required" {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
+
+	t.Run("tls transport and missing secrets", func(t *testing.T) {
+		client, err := NewClient(Config{
+			Addr:        "passthrough:///localhost:0",
+			SecretsPath: "/nonexistent/nvcf-secrets.json",
+		})
+		if err == nil || client != nil {
+			t.Fatalf("NewClient() = (%v, %v), want (nil, error)", client, err)
+		}
+	})
+
+	t.Run("oauth2 credentials error", func(t *testing.T) {
+		_, _, err := newAuthCredentials(Config{
+			SecretsPath:        "/nonexistent/nvcf-secrets.json",
+			OAuth2ProviderHost: "127.0.0.1:1",
+			Insecure:           true,
+		})
+		if err == nil {
+			t.Fatal("newAuthCredentials() error = nil, want error")
+		}
+	})
+}
+
+func TestReadNVCFAPIToken_ReadAndJSONErrors(t *testing.T) {
+	if token, err := readNVCFAPIToken("/nonexistent/nvcf-secrets.json"); err == nil || token != "" {
+		t.Fatalf("readNVCFAPIToken(missing) = (%q, %v), want empty and error", token, err)
+	}
+	if token, err := readNVCFAPIToken("client.go"); err == nil || token != "" {
+		t.Fatalf("readNVCFAPIToken(client.go) = (%q, %v), want empty and error", token, err)
+	}
+}
+
+func TestNewCachedTokenSource_ReturnsCachedOnReadAndParseErrors(t *testing.T) {
+	if got := newCachedTokenSource("/nonexistent/nvcf-secrets.json")(); got != "" {
+		t.Fatalf("token from missing file = %q, want empty", got)
+	}
+	if got := newCachedTokenSource("client.go")(); got != "" {
+		t.Fatalf("token from invalid json = %q, want empty", got)
+	}
+}
+
+func TestGRPCClient_NilReceiverAndClose(t *testing.T) {
+	var nilClient *GRPCClient
+	if err := nilClient.Close(); err != nil {
+		t.Fatalf("nil Close() error = %v", err)
+	}
+
+	empty := &GRPCClient{}
+	if err := empty.Close(); err != nil {
+		t.Fatalf("empty Close() error = %v", err)
+	}
+
+	if _, err := nilClient.AuthorizeInvocation(context.Background(), "token", "fn"); err == nil || err.Error() != "nvcf grpc client is nil" {
+		t.Fatalf("nil AuthorizeInvocation() error = %v, want nvcf grpc client is nil", err)
+	}
+	if _, err := empty.AuthorizeInvocation(context.Background(), "token", "fn"); err == nil || err.Error() != "nvcf grpc client is nil" {
+		t.Fatalf("empty AuthorizeInvocation() error = %v, want nvcf grpc client is nil", err)
+	}
+}
+
+func TestGRPCClient_AuthorizeInvocation_NilContextDoesNotSucceed(t *testing.T) {
+	client := NewClientWithConn(nil, nil, 0)
+	var (
+		recovered interface{}
+		err       error
+	)
+	func() {
+		defer func() { recovered = recover() }()
+		_, err = client.AuthorizeInvocation(nil, "token", "fn")
+	}()
+	if recovered == nil && err == nil {
+		t.Fatal("AuthorizeInvocation(nil, ...) succeeded with nil connection")
+	}
+}
+
+type closeRecordingAuthClient struct {
+	fakeAuthClient
+	closeCalls int
+	closeErr   error
+}
+
+func (c *closeRecordingAuthClient) Close() error {
+	c.closeCalls++
+	return c.closeErr
+}
+
+func TestNewCachedClient_DefaultsToCaching(t *testing.T) {
+	fake := &fakeAuthClient{}
+	client := NewCachedClient(fake)
+
+	cached, ok := client.(*cachedClient)
+	if !ok {
+		t.Fatalf("NewCachedClient() returned %T, want *cachedClient", client)
+	}
+	if cached.cache == nil {
+		t.Fatal("NewCachedClient() returned a cached client with nil cache")
+	}
+
+	for range 3 {
+		resp, err := client.AuthorizeInvocation(context.Background(), "token", "fn")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if resp.RoutingKey != "fn" {
+			t.Fatalf("RoutingKey = %q, want fn", resp.RoutingKey)
+		}
+	}
+	if got := fake.calls.Load(); got != 1 {
+		t.Fatalf("upstream calls = %d, want 1", got)
+	}
+}
+
+func TestCachedClient_CloseDelegatesToInner(t *testing.T) {
+	errClose := errors.New("close failed")
+	tests := []struct {
+		name    string
+		wantErr error
+	}{
+		{name: "nil error"},
+		{name: "propagates inner error", wantErr: errClose},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			inner := &closeRecordingAuthClient{closeErr: tt.wantErr}
+			client := newCachedClient(inner, time.Minute, authCacheMaxEntries)
+
+			err := client.Close()
+			if tt.wantErr == nil {
+				if err != nil {
+					t.Fatalf("Close() error = %v, want nil", err)
+				}
+			} else if !errors.Is(err, tt.wantErr) {
+				t.Fatalf("Close() error = %v, want %v", err, tt.wantErr)
+			}
+			if inner.closeCalls != 1 {
+				t.Fatalf("inner Close() calls = %d, want 1", inner.closeCalls)
+			}
+		})
+	}
+}
+
+func TestInvocationAuthResponse_CloneNilReceiver(t *testing.T) {
+	var response *InvocationAuthResponse
+	if cloned := response.clone(); cloned != nil {
+		t.Fatalf("clone() on nil receiver = %#v, want nil", cloned)
+	}
+}
+
+func TestInvocationAuthResponse_CloneCopiesAndPreservesNilFields(t *testing.T) {
+	priority := uint32(7)
+	original := &InvocationAuthResponse{
+		RoutingKey:                  "routing-key",
+		ClientAuthID:                "client-auth-id",
+		ProjectID:                   "project-id",
+		AuthContext:                 map[string]string{"ncaId": "nca-1"},
+		RateLimitKey:                "nca-1",
+		ModelSpecs:                  map[string]ModelSpec{"model-a": {URIs: []string{"uri-a", "uri-b"}, TokenRateLimit: "10", RoutingMethod: "rr"}},
+		Priority:                    &priority,
+		AccountInputTokenRateLimit:  "100",
+		AccountOutputTokenRateLimit: "200",
+	}
+
+	cloned := original.clone()
+	if cloned == nil {
+		t.Fatal("clone() = nil, want non-nil copy")
+	}
+	if cloned == original {
+		t.Fatal("clone() returned the original pointer")
+	}
+
+	original.AuthContext["ncaId"] = "mutated"
+	original.ModelSpecs["model-a"] = ModelSpec{URIs: []string{"mutated"}}
+	*original.Priority = 99
+
+	if cloned.RoutingKey != "routing-key" || cloned.ClientAuthID != "client-auth-id" || cloned.ProjectID != "project-id" {
+		t.Fatalf("clone() scalar fields = %+v", cloned)
+	}
+	if cloned.AuthContext["ncaId"] != "nca-1" {
+		t.Fatalf("clone() AuthContext leaked mutation: %q", cloned.AuthContext["ncaId"])
+	}
+	if got := cloned.ModelSpecs["model-a"]; got.URIs[0] != "uri-a" || got.TokenRateLimit != "10" || got.RoutingMethod != "rr" {
+		t.Fatalf("clone() ModelSpecs leaked mutation: %+v", got)
+	}
+	if *cloned.Priority != 7 {
+		t.Fatalf("clone() Priority leaked mutation: %d", *cloned.Priority)
+	}
+	if cloned.AccountInputTokenRateLimit != "100" || cloned.AccountOutputTokenRateLimit != "200" {
+		t.Fatalf("clone() account token limits = (%q, %q)", cloned.AccountInputTokenRateLimit, cloned.AccountOutputTokenRateLimit)
+	}
+
+	nilFields := (&InvocationAuthResponse{RoutingKey: "empty"}).clone()
+	if nilFields == nil {
+		t.Fatal("clone() with nil collections = nil, want non-nil copy")
+	}
+	if nilFields.AuthContext != nil || nilFields.ModelSpecs != nil || nilFields.Priority != nil {
+		t.Fatalf("clone() did not preserve nil fields: %+v", nilFields)
+	}
+}
