@@ -62,11 +62,12 @@ pass "agent and server share the L2 namespace and replication can discover desti
 
 # The poller runs only with replication enabled. Both value paths must
 # preserve numeric zero, including an old override of the chart default.
+# The poller uses the L2 namespace for its Lease even without a storage class.
 check_poll_interval() {
   local want=$1
   shift
   helm template "$RELEASE" "$CHART" --namespace "$NS" "${BASE[@]}" \
-    --show-only templates/agent-daemonset.yaml "$@" | python3 -c '
+    --show-only templates/agent-daemonset.yaml --set agent.l2.namespace=poller-ns "$@" | python3 -c '
 import sys, yaml
 ds = next(d for d in yaml.safe_load_all(sys.stdin) if d and d["kind"] == "DaemonSet")
 agent = next(c for c in ds["spec"]["template"]["spec"]["containers"] if c["name"] == "agent")
@@ -74,6 +75,11 @@ got = [e["value"] for e in agent["env"] if e["name"] == "NVSNAP_REPLICATION_POLL
 want = [sys.argv[1]] if sys.argv[1] else []
 if got != want:
     sys.exit("NVSNAP_REPLICATION_POLL_INTERVAL got %r, want %r" % (got, want))
+lease_ns = [e["value"] for e in agent["env"] if e["name"] == "NVSNAP_L2_NAMESPACE"]
+if lease_ns != (["poller-ns"] if want else []):
+    sys.exit("unexpected poller Lease namespace without L2 storage: %r" % lease_ns)
+if any(e["name"] == "NVSNAP_L2_STORAGE_CLASS" for e in agent["env"]):
+    sys.exit("polling must not enable L2 storage")
 ' "$want" || fail "replication poll interval with $*"
 }
 REPLICATION=(--set agent.replication.objectStore.provider=gcs --set agent.replication.objectStore.homeBucket=test)

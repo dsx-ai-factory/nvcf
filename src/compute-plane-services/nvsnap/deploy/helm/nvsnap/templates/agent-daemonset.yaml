@@ -433,12 +433,18 @@ spec:
               value: {{ .Values.agent.l2.storageClass | quote }}
             - name: NVSNAP_L2_SNAPSHOT_CLASS
               value: {{ .Values.agent.l2.snapshotClass | quote }}
+            {{- end }}
+            {{- $replication := and .Values.agent.replication.objectStore.provider .Values.agent.replication.objectStore.homeBucket }}
+            {{- /* The replication poller also takes its Lease in this namespace. */}}
+            {{- if or .Values.agent.l2.storageClass $replication }}
             - name: NVSNAP_L2_NAMESPACE
               value: {{ .Values.agent.l2.namespace | default "nvsnap-system" | quote }}
+            {{- end }}
+            {{- if .Values.agent.l2.storageClass }}
             - name: NVSNAP_L2_WRITER_IMAGE
               value: {{ .Values.agent.l2.writerImage | default (include "nvsnap.agent.image" .) | quote }}
             {{- end }}
-            {{- if and .Values.agent.replication.objectStore.provider .Values.agent.replication.objectStore.homeBucket }}
+            {{- if $replication }}
             # Cross-cluster replication (docs/design/cross-cluster-replication.md).
             # On capture commit the tree+manifest are pushed to homeBucket;
             # POST /v1/replicate/{hash} probes home then peerBuckets and
