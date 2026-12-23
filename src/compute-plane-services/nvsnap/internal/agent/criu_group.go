@@ -3033,7 +3033,7 @@ func (c *criuAutoRestorer) restoreGroup(ctx context.Context, leader *corev1.Pod,
 					log.WithError(cause).Warn("CRIU group restore: another restore of the instance started while this one published; ending it")
 				}
 				c.observeRestore(key, leader, a.podGPU(ctx, leader), gpuRanks(ranks), metrics.RestoreNotRun, cause, 0, log)
-				c.endGroup(ctx, leader, key, false, true, owned, cause, log)
+				c.endGroup(ctx, leader, key, false, true, owned, "", cause, log)
 			},
 			restored: func() {
 				log.WithField("duration", took.Round(time.Millisecond).String()).Info("CRIU group restore: restored")
@@ -3363,7 +3363,7 @@ func (c *criuAutoRestorer) failOwned(ctx context.Context, leader *corev1.Pod, ke
 		outcome = metrics.RestoreFailed
 	}
 	c.observeRestore(key, leader, c.a.podGPU(ctx, leader), c.instanceRanks(ctx, leader), outcome, cause, 0, log)
-	c.endGroup(ctx, leader, key, restoreFailed, false, owned, cause, log)
+	c.endGroup(ctx, leader, key, restoreFailed, false, owned, "", cause, log)
 }
 
 // ownedUIDs is the set of pods' UIDs: the pods a restore itself chose,
@@ -3406,6 +3406,11 @@ func podLive(pods []corev1.Pod, pod *corev1.Pod) bool {
 // Its value is "<namespace>/<driver UID>@<RFC3339 start>", and, once that
 // restore made its ranks, ";<rank UID>,<rank UID>...".
 const groupAttemptPrefix = "attempt."
+
+// One charge per watched restore, even when every rank reports its
+// failure. The value is the exact token, so a later attempt under the
+// same controller gets a fresh charge. Pruned with the attempt entry.
+const failedAttemptPrefix = "failed."
 
 // groupAttemptsMax bounds the attempt entries of a record (instances of
 // one configuration, some 60 bytes each plus their ranks). A new entry
@@ -3574,6 +3579,7 @@ func attemptRoom(d map[string]string, live func() (map[string]bool, error)) (boo
 		}
 		if !used {
 			delete(d, k)
+			delete(d, failedAttemptPrefix+k)
 			n--
 		}
 	}
@@ -3751,13 +3757,15 @@ func recordAttemptRanks(d map[string]string, leader *corev1.Pod, ranks []*corev1
 // listRetryMembers runs in the failure's fenced record update. An older
 // watch without an instance UID list, a foreign claim or an unverified
 // checkpoint cannot waive admission's running-sibling check.
-func listRetryMembers(d, before map[string]string, attempt string, members []*corev1.Pod, owned map[types.UID]bool, ids map[string]bool) {
+func listRetryMembers(d, before map[string]string, attempt string, members []*corev1.Pod, owned map[types.UID]bool, ids map[string]bool) bool {
+	changed := false
 	now := time.Now().UTC()
 	for k, v := range d {
 		if strings.HasPrefix(k, retryLeavingPrefix) {
 			stamp, _, _ := strings.Cut(v, " ")
 			if at, err := time.Parse(time.RFC3339Nano, stamp); err != nil || now.Sub(at) >= leavingWindow() {
 				delete(d, k)
+				changed = true
 			}
 		}
 	}
@@ -3782,24 +3790,28 @@ func listRetryMembers(d, before map[string]string, attempt string, members []*co
 		}
 		if k := retryLeavingPrefix + string(p.UID); d[k] == "" {
 			d[k] = strings.TrimRight(now.Format(time.RFC3339Nano)+" "+by+" "+claim, " ")
+			changed = true
 		}
-		if k := claimKey(p.Namespace, slot); isCompanion(p) && d[k] == before[k] {
+		if k := claimKey(p.Namespace, slot); isCompanion(p) && d[k] != "" && d[k] == before[k] {
 			delete(d, k)
+			changed = true
 		}
 	}
+	return changed
 }
 
 // endGroup is failGroup, also deleting the instance's restored pods when
 // includeRestored (their engine died; leader is then the dead rank).
 // owned, when not nil, is every pod the ending restore may delete
-// (ownedMembers).
+// (ownedMembers). watchedDriver names rank zero from the failed pod's
+// restore watch, when available.
 //
 // Every record write it makes (a failure counted, a capture ended) is one
 // compare-and-swap that also requires the ending restore to still be its
 // instance's current attempt (attemptCurrent): a restore another one has
 // superseded writes nothing, blocks no checkpoint and deletes nothing. The
 // current one always records its failure, its pods there or not.
-func (c *criuAutoRestorer) endGroup(ctx context.Context, leader *corev1.Pod, key string, restoreFailed, includeRestored bool, owned map[types.UID]bool, cause error, log *logrus.Entry) {
+func (c *criuAutoRestorer) endGroup(ctx context.Context, leader *corev1.Pod, key string, restoreFailed, includeRestored bool, owned map[types.UID]bool, watchedDriver types.UID, cause error, log *logrus.Entry) {
 	ctx = context.WithoutCancel(ctx)
 	log = log.WithField("restoreRan", restoreFailed)
 	// Only release a companion's slot claim if it predates observing
@@ -3827,9 +3839,22 @@ func (c *criuAutoRestorer) endGroup(ctx context.Context, leader *corev1.Pod, key
 		c.attempted.Delete("restore/" + string(leader.UID))
 		return
 	}
+	// The failed rank reports the failure, but rank zero claimed the
+	// companions. Use that same driver for selection and delete conflicts.
+	// Never infer ownership from a companion's editable claim.
+	driver := leader
+	if watchedDriver != "" && watchedDriver != leader.UID && owned[watchedDriver] {
+		for i := range pods.Items {
+			p := &pods.Items[i]
+			if p.UID == watchedDriver && p.Annotations[webhook.CRIUGroupAnnotation] == key && groupMember(p, leader) {
+				driver = p
+				break
+			}
+		}
+	}
 	// Pods being deleted are not among them (groupPlaceholders): a
 	// terminating dead rank is left to its delete, and its live ranks end.
-	members := ownedMembers(groupPlaceholders(pods.Items, leader, key, includeRestored), owned)
+	members := ownedMembers(groupPlaceholders(pods.Items, driver, key, includeRestored), owned)
 	// The checkpoints these pods restore from: the record may since name
 	// another capture of the configuration, which this failure says
 	// nothing about.
@@ -3884,10 +3909,28 @@ func (c *criuAutoRestorer) endGroup(ctx context.Context, leader *corev1.Pod, key
 		cancel()
 	}
 	if mayRecord {
-		k := groupAttemptKey(leader)
 		evidence := c.a.podsFailureEvidence(ctx, append([]*corev1.Pod{leader}, members...), log)
 		err := c.updateGroupRecord(ctx, key, withRestoreEvidence(evidence, func(d map[string]string) bool {
 			stale, blocked = false, restoreFailed && fault == nil
+			k := groupAttemptKey(driver)
+			// A companion can report after the driver has gone. Its
+			// own controller does not identify the restore attempt.
+			if watchedDriver != "" && watchedDriver != driver.UID && isCompanion(leader) {
+				k = ""
+				for name, value := range d {
+					if strings.HasPrefix(name, groupAttemptPrefix) && claimDriver(value) == watchedDriver {
+						k = name
+						break
+					}
+				}
+				if k == "" {
+					// The attempt is gone. Finish UID-bound cleanup without
+					// charging a replacement or granting an admission waiver.
+					blocked = blocked && (!recordUsable(d) || !recordOf(d, leaderID))
+					return false
+				}
+			}
+			token := attemptToken(d[k])
 			if !attemptCurrent(d[k], leader.UID, includeRestored) {
 				stale = true
 				return false
@@ -3899,10 +3942,18 @@ func (c *criuAutoRestorer) endGroup(ctx context.Context, leader *corev1.Pod, key
 				}
 			case !restoreFailed:
 				return recordFailure(d, leaderID, false, cause)
+			case includeRestored && token != "" && d[failedAttemptPrefix+k] == token && recordUsable(d) && recordOf(d, leaderID):
+				// A sibling already charged this restore. Finish cleanup
+				// of any members it had to spare under a live claim.
+				blocked = false
+				return listRetryMembers(d, before, d[k], deleting, owned, ids)
 			case !recordFailure(d, leaderID, true, cause):
 				return false // a record of another capture: blocked
 			default:
 				blocked = d["state"] == criuGroupStateRestoreFailed
+				if includeRestored && !blocked && token != "" {
+					d[failedAttemptPrefix+k] = token
+				}
 			}
 			if includeRestored && !blocked {
 				listRetryMembers(d, before, d[k], deleting, owned, ids)
@@ -3986,7 +4037,7 @@ func (c *criuAutoRestorer) endGroup(ctx context.Context, leader *corev1.Pod, key
 	if !includeRestored || !restoreFailed {
 		deleting = toDelete(ctx, members)
 	}
-	c.deleteMembers(ctx, deleting, leader, includeRestored && restoreFailed && !blocked, log)
+	c.deleteMembers(ctx, deleting, driver, includeRestored && restoreFailed && !blocked, log)
 }
 
 // endClaims ends an attempt that is superseded, or whose currency cannot

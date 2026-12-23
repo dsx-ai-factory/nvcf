@@ -239,6 +239,153 @@ func TestFailRestored_RetryCompanion(t *testing.T) {
 	}
 }
 
+func retryCompanionFixture(t *testing.T, foreign bool) (*criuAutoRestorer, *fake.Clientset, []*corev1.Pod) {
+	t.Helper()
+	c, kc, _ := groupFixture(t)
+	ctx := t.Context()
+	vouchCRIU(t, c, "fn", true, "cc")
+	pods := kc.CoreV1().Pods("fn")
+	ranks := namedPods(t, kc, "fn", "kimi-0", "kimi-1")
+	for i, r := range ranks {
+		r.Annotations[webhook.CRIUGroupOrdinalAnnotation] = strconv.Itoa(i)
+		r.Annotations[webhook.CRIUGroupSizeAnnotation] = "3"
+		r.Annotations[webhook.CRIURestoredAnnotation] = "ok"
+		r.Annotations[webhook.CRIURestoreContainerAnnotation] = "engine"
+		if _, err := pods.Update(ctx, r, metav1.UpdateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	comp := companionPlaceholder("frontend", "k1", "2")
+	comp.UID, comp.ResourceVersion = "frontend", "1"
+	comp.OwnerReferences = ranks[0].DeepCopy().OwnerReferences
+	comp.OwnerReferences[0].Kind, comp.OwnerReferences[0].UID = "ReplicaSet", "separate"
+	comp.Annotations[webhook.CRIUGroupSizeAnnotation] = "3"
+	comp.Annotations[webhook.CRIURestoredAnnotation] = "ok"
+	comp.Annotations[webhook.CRIURestoreAnnotation] = "cc"
+	comp.Annotations[webhook.CRIURestoreContainerAnnotation] = "main"
+	if _, err := pods.Create(ctx, comp, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	driver := ranks[0]
+	if foreign {
+		driver = namedPods(t, kc, "fn", "other-0")[0]
+	}
+	members := []*corev1.Pod{ranks[0], ranks[1], comp}
+	if err := claimCompanions(ctx, kc, members, driver); err != nil {
+		t.Fatal(err)
+	}
+	setRecord(t, kc, map[string]string{
+		"size": "3", "checkpoint.2": "cc", "companion.2": "true",
+		groupAttemptKey(ranks[0]): newAttemptHead(ranks[0]) + ";kimi-0,kimi-1,frontend",
+		claimKey("fn", 2):         time.Now().UTC().Format(time.RFC3339Nano),
+	})
+	if err := c.recordRestoredWatches(ctx, "k1", members); err != nil {
+		t.Fatal(err)
+	}
+	return c, kc, namedPods(t, kc, "fn", "kimi-0", "kimi-1", "frontend")
+}
+
+// A single failed restore can notify several agents before any delete
+// lands. Count one failure even if another watcher runs after cleanup.
+func TestFailRestored_OneFailurePerAttempt(t *testing.T) {
+	c, kc, members := retryCompanionFixture(t, false)
+	casConfigMaps(kc)
+	ctx := t.Context()
+	report := func(p *corev1.Pod) {
+		ref, ok, err := c.restoredBy(ctx, p)
+		if !ok || err != nil {
+			t.Errorf("missing watch: %v", err)
+			return
+		}
+		c.failRestored(ctx, p, ref, errors.New("engine died"))
+	}
+	var wg sync.WaitGroup
+	for _, p := range members {
+		wg.Go(func() { report(p) })
+	}
+	wg.Wait()
+	// The companion's own controller key may name an unrelated attempt.
+	setRecord(t, kc, map[string]string{groupAttemptKey(members[2]): "fn/unrelated@later;unrelated"})
+	report(members[2]) // the driver has now gone
+	if d := groupData(t, kc); d["state"] != "complete" || d[groupRestoreFailuresKey] != "1" {
+		t.Fatalf("one attempt left state=%q failures=%q", d["state"], d[groupRestoreFailuresKey])
+	}
+	// A replacement under the same controller has its own budget entry.
+	next := members[0].DeepCopy()
+	next.UID, next.ResourceVersion = "new-leader", ""
+	if _, err := kc.CoreV1().Pods(next.Namespace).Create(ctx, next, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	setRecord(t, kc, map[string]string{
+		groupAttemptKey(next):       newAttemptHead(next) + ";new-leader",
+		groupAttemptKey(members[2]): "",
+	})
+	if err := c.recordRestoredWatches(ctx, "k1", []*corev1.Pod{next}); err != nil {
+		t.Fatal(err)
+	}
+	report(members[2]) // a late report after takeover cannot charge the replacement
+	report(next)
+	report(members[2]) // or after its own failure
+	if d := groupData(t, kc); d[groupRestoreFailuresKey] != "2" {
+		t.Errorf("two attempts left state=%q failures=%q", d["state"], d[groupRestoreFailuresKey])
+	}
+}
+
+// A follower's watch names the same driver as the companion's claim.
+// A different leader can still take the companion between list and delete.
+func TestFailRestored_FollowerEndsOwnCompanion(t *testing.T) {
+	for _, mode := range []string{"own", "foreign", "takeover", "companion reports"} {
+		t.Run(mode, func(t *testing.T) {
+			c, kc, members := retryCompanionFixture(t, mode == "foreign")
+			ctx := t.Context()
+			pods := kc.CoreV1().Pods("fn")
+			comp := members[2]
+			reporter := members[1]
+			if mode == "companion reports" {
+				reporter = comp
+			}
+			ref, ok, err := c.restoredBy(ctx, reporter)
+			if !ok || err != nil {
+				t.Fatalf("missing watch: %v", err)
+			}
+			if mode == "takeover" {
+				withDeletePreconditions(kc)
+				var once sync.Once
+				c.a.kubeClient = retryDeleteClient{kc, func(name string) {
+					if name == comp.Name {
+						once.Do(func() {
+							next := comp.DeepCopy()
+							next.ResourceVersion = "2"
+							next.Annotations[companionClaimAnnotation] = "other-0"
+							if _, updateErr := pods.Update(ctx, next, metav1.UpdateOptions{}); updateErr != nil {
+								t.Error(updateErr)
+							}
+						})
+					}
+				}}
+			}
+			c.failRestored(ctx, reporter, ref, errors.New("restored process died"))
+			d := groupData(t, kc)
+			left, getErr := pods.Get(ctx, comp.Name, metav1.GetOptions{})
+			if d["retryLeaving.kimi-0"] == "" || d["retryLeaving.kimi-1"] == "" {
+				t.Fatal("failed restore left GPU ranks unlisted")
+			}
+			if mode == "own" || mode == "companion reports" {
+				if !apierrors.IsNotFound(getErr) || d["retryLeaving.frontend"] == "" || d[claimKey("fn", 2)] != "" {
+					t.Errorf("own companion was not listed, released and deleted: %v", getErr)
+				}
+				return
+			}
+			if getErr != nil || left.Annotations[companionClaimAnnotation] != "other-0" {
+				t.Fatalf("lost the other leader's companion: %v", getErr)
+			}
+			if g, ok := c.a.lookupCRIUGroup(ctx, "k1"); !ok || c.a.leavingPod(g, left, time.Now()) {
+				t.Error("foreign claim did not protect the companion")
+			}
+		})
+	}
+}
+
 // A follower ends the instance while the driver's restoring claim is
 // still live. A rank spared from deletion cannot be listed as leaving.
 func TestFailRestored_SparesLiveClaimFromRetry(t *testing.T) {
@@ -251,14 +398,26 @@ func TestFailRestored_SparesLiveClaimFromRetry(t *testing.T) {
 	}
 	token := attemptToken(groupData(t, kc)[groupAttemptKey(ranks[0])])
 	ranks[0].Annotations[restoreClaimAnnotation] = claimRestoring + " " + token
-	if _, err := kc.CoreV1().Pods("fn").Update(ctx, ranks[0], metav1.UpdateOptions{}); err != nil {
-		t.Fatal(err)
+	if _, updateErr := kc.CoreV1().Pods("fn").Update(ctx, ranks[0], metav1.UpdateOptions{}); updateErr != nil {
+		t.Fatal(updateErr)
 	}
 	setRecord(t, kc, map[string]string{leaseKey(token): leaseValue()})
 	c.failRestored(ctx, ranks[1], ref, errors.New("engine gone"))
 	namedPods(t, kc, "fn", "kimi-0")
 	if groupData(t, kc)["retryLeaving.kimi-0"] != "" {
 		t.Error("listed a rank spared under its live claim")
+	}
+	// The driver also reports the same failure. Cleanup must continue.
+	own, ok, err := c.restoredBy(ctx, ranks[0])
+	if err != nil || !ok {
+		t.Fatalf("no driver watch: %v", err)
+	}
+	c.failRestored(ctx, ranks[0], own, errors.New("engine gone"))
+	if _, err := kc.CoreV1().Pods("fn").Get(ctx, "kimi-0", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Errorf("duplicate report skipped cleanup: %v", err)
+	}
+	if d := groupData(t, kc); d[groupRestoreFailuresKey] != "1" || d["retryLeaving.kimi-0"] == "" {
+		t.Errorf("second report left count=%q driver=%q", d[groupRestoreFailuresKey], d["retryLeaving.kimi-0"])
 	}
 }
 

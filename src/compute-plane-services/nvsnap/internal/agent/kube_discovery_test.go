@@ -1363,7 +1363,7 @@ func TestEndGroupKeepsAClaimedCompanionsRegistration(t *testing.T) {
 	a := &Agent{kubeClient: kc, dynClient: dyn, log: logrus.New()}
 	a.config.CheckpointDir = t.TempDir()
 
-	a.criuRestorer().endGroup(ctx, r0, "k1", true, true, nil, errors.New("the restored engine is gone"), logrus.NewEntry(logrus.New()))
+	a.criuRestorer().endGroup(ctx, r0, "k1", true, true, nil, "", errors.New("the restored engine is gone"), logrus.NewEntry(logrus.New()))
 
 	if !claimed {
 		t.Fatal("endGroup never listed the pods")

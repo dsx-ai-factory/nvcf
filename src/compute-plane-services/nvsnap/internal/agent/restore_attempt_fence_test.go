@@ -551,6 +551,19 @@ func TestEndGroup_TerminatingRankIsLeftToItsDelete(t *testing.T) {
 	}
 }
 
+func TestSettleAttempt_DropsPreviousFailureMarker(t *testing.T) {
+	c, kc, leader := groupFixture(t)
+	k := groupAttemptKey(leader)
+	token := newAttemptHead(leader)
+	setRecord(t, kc, map[string]string{k: token, failedAttemptPrefix + k: "fn/previous@earlier"})
+	if committed, err := c.settleAttempt(t.Context(), "k1", token); err != nil || committed {
+		t.Fatalf("unexpected settlement: %v, %v", committed, err)
+	}
+	if d := groupData(t, kc); d[k] != "" || d[failedAttemptPrefix+k] != "" {
+		t.Error("settlement left the attempt or its previous failure marker")
+	}
+}
+
 // A record full of attempt entries makes room only from entries none of
 // whose pods (driver or restored ranks) is there; an entry of a live
 // restore is never dropped, and with no room the new restore does not
@@ -581,9 +594,14 @@ func TestBeginAttempt_FullRecordKeepsLiveFences(t *testing.T) {
 					fill[k] = "fn/" + string(other.UID) + "@2000-01-01T00:00:00Z"
 				}
 			}
+			fill[failedAttemptPrefix+groupAttemptPrefix+"0"] = attemptToken(fill[groupAttemptPrefix+"0"])
+			fill[failedAttemptPrefix+groupAttemptPrefix+"live"] = attemptToken(fill[groupAttemptPrefix+"live"])
 			setRecord(t, kc, fill)
 			ok, err := c.beginAttempt(ctx, "k1", leader)
 			d := groupData(t, kc)
+			if (d[failedAttemptPrefix+groupAttemptPrefix+"0"] != "") != live || d[failedAttemptPrefix+groupAttemptPrefix+"live"] == "" {
+				t.Error("failure charges did not follow their attempt entries")
+			}
 			if d[groupAttemptPrefix+"live"] == "" || d[groupAttemptPrefix+"ranks"] == "" {
 				t.Error("the entry of a live restore was dropped")
 			}
