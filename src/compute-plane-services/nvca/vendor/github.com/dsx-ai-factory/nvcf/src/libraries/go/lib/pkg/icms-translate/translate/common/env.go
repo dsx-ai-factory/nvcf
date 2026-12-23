@@ -329,7 +329,8 @@ const WorkerCredentialsSecretPrefix = "nvcf-worker-creds-"
 // without an RBAC check, so a chart that could derive the name from its release
 // name could read the credentials. The digest makes the name unknown to anyone
 // who does not already hold the credentials. It comes before nameBase so that
-// truncating a long name keeps it.
+// truncating a long name keeps it. Truncation can end the name on a separator,
+// which a DNS subdomain name may not, so trailing separators are removed.
 func WorkerCredentialsSecretName(nameBase string, credentials map[string]string) string {
 	keys := make([]string, 0, len(credentials))
 	for k := range credentials {
@@ -347,7 +348,7 @@ func WorkerCredentialsSecretName(nameBase string, credentials map[string]string)
 	if nameBase != "" {
 		name += "-" + nameBase
 	}
-	return fmtImagePullSecretName(name)
+	return strings.TrimRight(fmtImagePullSecretName(name), "-.")
 }
 
 // WorkerEnv builds worker container environments that keep credentials out of

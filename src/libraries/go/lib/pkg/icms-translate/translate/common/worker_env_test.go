@@ -131,6 +131,19 @@ func TestWorkerCredentialsSecretNameIsValid(t *testing.T) {
 	assert.Equal(t, WorkerCredentialsSecretName("", creds), name[:len(WorkerCredentialsSecretName("", creds))],
 		"truncation keeps the credentials digest")
 	assert.Empty(t, validation.IsDNS1123Subdomain(WorkerCredentialsSecretName("", creds)))
+
+	// The prefix, digest and separator take 51 characters, so 202 characters
+	// of the request name fit. Cut points on a separator must not end the name.
+	for _, nameBase := range []string{
+		strings.Repeat("a", 201) + "-b",
+		strings.Repeat("a", 201) + ".b",
+		strings.Repeat("a", 200) + "--b",
+		strings.Repeat("a", 201) + "-",
+	} {
+		name := WorkerCredentialsSecretName(nameBase, creds)
+		assert.Empty(t, validation.IsDNS1123Subdomain(name), "request name of %d characters", len(nameBase))
+		assert.True(t, strings.HasPrefix(name, WorkerCredentialsSecretName("", creds)), "the digest is kept")
+	}
 }
 
 // TestWorkerCredentialsSecretNameNotDerivable checks that the Secret name
