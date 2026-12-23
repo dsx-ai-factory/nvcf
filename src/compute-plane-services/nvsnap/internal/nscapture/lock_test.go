@@ -714,11 +714,11 @@ func TestEdgeWriteThatMayStillLandLeavesTheLockToExpire(t *testing.T) {
 			}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			shape := shapes[0]
+			testShape := shapes[0]
 			if strings.HasPrefix(tc.name, "unmark") {
-				shape = shapes[2]
+				testShape = shapes[2]
 			}
-			b := newCaptureBed(t, shape, "sr-a")
+			b := newCaptureBed(t, testShape, "sr-a")
 			tc.set(b)
 			eng := tc.eng(b.eng)
 			b.cap.Engine = eng

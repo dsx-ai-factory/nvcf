@@ -1454,6 +1454,9 @@ func (e *nsEngine) ReleaseEdge(ctx context.Context, edge []*corev1.Pod, reason, 
 				e.log.WithFields(logrus.Fields{"pod": p.Name, "reason": reason}).Info("namespace capture: edge pod released into service")
 				break
 			}
+			if attempt == 0 {
+				e.log.WithError(err).WithField("pod", p.Name).Warn("namespace capture: edge release status patch failed")
+			}
 			// Kept even if a retry succeeds: a patch that failed
 			// without the API server's answer may still be applied.
 			errs = append(errs, fmt.Errorf("pod %s: %w", p.Name, err))

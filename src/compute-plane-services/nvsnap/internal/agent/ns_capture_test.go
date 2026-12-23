@@ -590,7 +590,7 @@ func TestNSEdgeWritesReturnTheirPatchErrors(t *testing.T) {
 		}, capturehold.CapturingReason},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p := gated("edge", tc.from)
+			p := gated("frontend-a", tc.from)
 			kc := fake.NewSimpleClientset(p)
 			left := tc.fails
 			kc.PrependReactor("patch", "pods", func(act k8stesting.Action) (bool, runtime.Object, error) {
@@ -602,10 +602,25 @@ func TestNSEdgeWritesReturnTheirPatchErrors(t *testing.T) {
 			})
 			a := newTestAgent(t, t.TempDir())
 			a.kubeClient = kc
+			var warnings strings.Builder
+			a.log.SetOutput(&warnings)
+			a.log.SetLevel(logrus.WarnLevel)
 			e := &nsEngine{n: a.namespaceCapture(), log: logrus.NewEntry(a.log)}
 			err := tc.write(e, p)
 			if want := tc.fails > 0; (err != nil) != want || (want && !errors.Is(err, reset)) {
 				t.Fatalf("error %v, want the patch error: %v", err, want)
+			}
+			if tc.fails > 0 && (!strings.Contains(warnings.String(), p.Name) || !strings.Contains(warnings.String(), reset.Error())) {
+				t.Errorf("expected the failed patch and pod in the warning, got %q", warnings.String())
+			}
+			if tc.fails == 1 {
+				cur, getErr := kc.CoreV1().Pods(p.Namespace).Get(t.Context(), p.Name, metav1.GetOptions{})
+				if getErr != nil {
+					t.Fatal(getErr)
+				}
+				if cond := capturehold.Get(cur); cond == nil || cond.Status != corev1.ConditionTrue {
+					t.Errorf("retry did not release the edge pod, condition = %+v", cond)
+				}
 			}
 		})
 	}
