@@ -185,39 +185,39 @@ func (a *Agent) replicaDestination(ctx context.Context, m checkpointstore.Manife
 	return match, nil
 }
 
-// A registry entry survives local eviction. Conversely, a local tree can
-// still be awaiting publication, or belong to an earlier capture of the
-// same workload. Only a published copy on this node satisfies a poll.
-func (a *Agent) hasLocalReplica(ctx context.Context, dest checkpointstore.FilesystemScope, source, imported checkpointstore.Manifest) (bool, error) {
+// Another node can publish to our home bucket. When the registry already
+// knows this generation, every new holder must use its exact provenance.
+func (a *Agent) pollRegistration(ctx context.Context, dest checkpointstore.FilesystemScope, source, imported checkpointstore.Manifest) (peerCaptureGeneration, bool, error) {
+	var none peerCaptureGeneration
 	if a.localCaptures == nil || a.config.NodeName == "" || source.CapturedAt.IsZero() {
-		return false, nil
+		return none, false, nil
 	}
-	dir := filepath.Join(a.localCaptures.Root(), source.Hash)
-	local, err := readPeerTree(dir)
-	if err != nil {
-		return false, nil
-	}
-	if _, markerErr := os.Lstat(filepath.Join(dir, checkpointstore.PendingPublicationFile)); !os.IsNotExist(markerErr) {
-		return false, markerErr
-	}
-	// A native capture uploaded to our own bucket has no import stamp.
-	native := dest.Allows(source.SourcePodMeta) && checkpointstore.SameFilesystemCapture(local, source)
-	if !native && !checkpointstore.SameFilesystemCapture(local, imported) {
-		return false, nil
-	}
-	// This is only a decision to skip one poll. No bytes are served or
-	// published, so retirement can proceed during the API read.
+	// No node-wide retirement lock is needed for a read-only probe.
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	active, err := a.readPeerCapture(ctx, source.Hash)
+	g, err := a.readPeerCapture(ctx, source.Hash)
 	if apierrors.IsNotFound(err) {
-		return false, nil
+		return none, false, nil
 	}
 	if err != nil {
-		return false, err
+		return none, false, err
 	}
-	holders := checkpointstore.CaptureHolders(active.cm, active.manifest)
-	return slices.Contains(holders, a.config.NodeName) && checkpointstore.SameFilesystemCapture(active.manifest, local), nil
+	native := dest.Namespace == source.SourcePodMeta[checkpointstore.SourceNamespaceMetaKey] &&
+		dest.Allows(source.SourcePodMeta) && checkpointstore.SameFilesystemCapture(g.manifest, source)
+	if !native && !checkpointstore.SameFilesystemCapture(g.manifest, imported) {
+		return none, false, nil
+	}
+	// A registry entry survives local eviction. Never skip an unfinished
+	// publication or a tree that belongs to a different generation.
+	dir := filepath.Join(a.localCaptures.Root(), source.Hash)
+	if !slices.Contains(checkpointstore.CaptureHolders(g.cm, g.manifest), a.config.NodeName) || g.checkTree(dir) != nil {
+		return g, false, nil
+	}
+	_, err = os.Lstat(filepath.Join(dir, checkpointstore.PendingPublicationFile))
+	if os.IsNotExist(err) {
+		return g, true, nil
+	}
+	return g, false, err
 }
 
 func (a *Agent) pullReplica(ctx context.Context, hash, namespace string, automatic bool) error {
@@ -290,14 +290,17 @@ func (a *Agent) pullReplica(ctx context.Context, hash, namespace string, automat
 	// Register only this node for L1 fallback and retirement. L2 mounts
 	// do not use L1 node affinity.
 	manifest.CapturedOnNodes = []string{a.config.NodeName}
-	if automatic && a.l2Backend == nil && a.config.L2.StorageClass == "" {
-		present, checkErr := a.hasLocalReplica(ctx, dest, commit.Manifest, manifest)
+	var registration peerCaptureGeneration
+	registry, registeredBackend := a.captureBackend.(*checkpointstore.ConfigMapBackend)
+	if automatic && registeredBackend && a.l2Backend == nil && a.config.L2.StorageClass == "" {
+		g, present, checkErr := a.pollRegistration(ctx, dest, commit.Manifest, manifest)
 		if checkErr != nil {
 			return fmt.Errorf("check local replica: %w", checkErr)
 		}
 		if present {
 			return nil
 		}
+		registration = g
 	}
 	log.Info("ReplicateFromObjectStore: capture found, pulling")
 	start := time.Now()
@@ -346,7 +349,20 @@ func (a *Agent) pullReplica(ctx context.Context, hash, namespace string, automat
 		SrcPath:    treeDir,
 		DstSubpath: "",
 	}}
-	if _, err := a.captureBackend.Put(ctx, hash, sources, manifest); err != nil {
+	if registration.cm != nil {
+		// An observed registration must never be recreated by a slow poll.
+		checkCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		active, checkErr := a.recheckPeerCapture(checkCtx, registration)
+		cancel()
+		if checkErr != nil {
+			return fmt.Errorf("recheck replica registration: %w", checkErr)
+		}
+		active.manifest.CapturedOnNodes = manifest.CapturedOnNodes
+		err = registry.PutRegisteredReplica(ctx, active.cm, sources, active.manifest, manifest)
+	} else {
+		_, err = a.captureBackend.Put(ctx, hash, sources, manifest)
+	}
+	if err != nil {
 		if errors.Is(err, checkpointstore.ErrExists) {
 			log.Info("ReplicateFromObjectStore: hash committed concurrently")
 			return nil

@@ -209,6 +209,97 @@ func (c *ConfigMapBackend) Put(ctx context.Context, hash string, sources []Captu
 	return stored, err
 }
 
+// PutRegisteredReplica adds a local holder to the exact registration seen
+// by the poller. Unlike a new import this is an update only. The registry
+// resourceVersion fences retirement and replacement during the local copy.
+func (c *ConfigMapBackend) PutRegisteredReplica(ctx context.Context, cm *corev1.ConfigMap, sources []CaptureSource, m, imported Manifest) error {
+	local, ok := c.inner.(*Local)
+	if !ok || !IsHash(m.Hash) || m.CapturedAt.IsZero() || cm == nil || cm.UID == "" || cm.ResourceVersion == "" ||
+		cm.Name != CMNameFor(m.Hash) || cm.Namespace != c.namespace || len(m.CapturedOnNodes) != 1 {
+		return errors.New("missing local replica identity")
+	}
+	mu := local.publicationLock(m.Hash)
+	mu.Lock()
+	defer mu.Unlock()
+	checkCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	err := c.checkDeferredRetirement(checkCtx, m.Hash, m)
+	cancel()
+	if err != nil {
+		return err
+	}
+
+	dir := filepath.Join(local.root, m.Hash)
+	stored, err := local.putLocked(ctx, m.Hash, sources, m, true)
+	fresh := err == nil
+	switch {
+	case errors.Is(err, ErrExists):
+		if checkErr := checkReplicaCopy(dir, m, imported); checkErr != nil {
+			return checkErr
+		}
+	case err != nil:
+		return err
+	case !SameFilesystemCapture(stored, m):
+		return errors.New("copied replica differs from its registration")
+	}
+
+	updateCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if err := c.mergeManifestCM(updateCtx, cm, m.Hash, m); err != nil {
+		// A deleted registration cannot have accepted our update. Keep
+		// pre-existing copies and ambiguous writes pinned for a retry.
+		if fresh && apierrors.IsNotFound(err) {
+			return errors.Join(err, local.retireLocked(context.WithoutCancel(ctx), m.Hash, m.CapturedAt))
+		}
+		return err
+	}
+	if err := os.Remove(filepath.Join(dir, PendingPublicationFile)); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
+}
+
+// checkReplicaCopy runs under the hash publication lock. Earlier pollers
+// added an import stamp even to native copies. Only a pending copy with
+// the exact expected import stamp can be repaired in place.
+func checkReplicaCopy(dir string, m, imported Manifest) error {
+	for _, path := range []string{dir, filepath.Join(dir, "tree")} {
+		if info, err := os.Lstat(path); err != nil || !info.IsDir() {
+			return errors.New("missing local replica tree")
+		}
+	}
+	path := filepath.Join(dir, "manifest.json")
+	if info, err := os.Lstat(path); err != nil || !info.Mode().IsRegular() {
+		return errors.New("invalid local replica manifest")
+	}
+	marker, err := os.Lstat(filepath.Join(dir, PendingPublicationFile))
+	if !os.IsNotExist(err) && (err != nil || !marker.Mode().IsRegular()) {
+		return errors.New("invalid local replica publication marker")
+	}
+	stored, err := readManifest(path)
+	if err != nil {
+		return err
+	}
+	if treeErr := verifyTreeMatchesManifest(filepath.Join(dir, "tree"), stored); treeErr != nil {
+		return treeErr
+	}
+	if SameFilesystemCapture(stored, m) {
+		return nil
+	}
+	if marker == nil || !slices.Equal(stored.CapturedOnNodes, m.CapturedOnNodes) || !SameFilesystemCapture(stored, imported) {
+		return errors.New("local replica belongs to a different generation")
+	}
+	tmp, err := os.MkdirTemp(filepath.Dir(dir), m.Hash+".tmp.*")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.RemoveAll(tmp) }()
+	next := filepath.Join(tmp, "manifest.json")
+	if err := writeManifest(next, m); err != nil {
+		return err
+	}
+	return os.Rename(next, path)
+}
+
 // put also tells a fan-out chain where to find the exact bytes of a
 // resumed publication. The workload's sources can have changed on retry.
 func (c *ConfigMapBackend) put(ctx context.Context, hash string, sources []CaptureSource, m Manifest) (Manifest, string, error) {
@@ -254,6 +345,12 @@ func (c *ConfigMapBackend) put(ctx context.Context, hash string, sources []Captu
 		if err == nil {
 			if stored.Hash != hash || stored.CaptureMethod != m.CaptureMethod || !slices.Equal(stored.CapturedOnNodes, m.CapturedOnNodes) {
 				return Manifest{}, "", errors.New("pending capture identity differs")
+			}
+			// A new replica commit must never publish an older pending
+			// tree after its registration disappeared.
+			if m.SourcePodMeta["replica_origin_"+SourceNamespaceUIDMetaKey] != "" &&
+				!SameFilesystemCapture(stored, m) {
+				return Manifest{}, "", errors.New("pending replica generation differs")
 			}
 			for _, key := range []string{SourceNamespaceMetaKey, SourceNamespaceUIDMetaKey, SourceTenantMetaKey, SourceFunctionMetaKey} {
 				if stored.SourcePodMeta[key] != m.SourcePodMeta[key] {

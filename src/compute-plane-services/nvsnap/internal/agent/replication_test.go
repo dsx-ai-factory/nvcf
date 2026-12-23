@@ -27,6 +27,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -349,6 +350,85 @@ func TestReplicationPollLocalCopy(t *testing.T) {
 		poll(0)
 		poll(0)
 	})
+	for _, state := range []string{"different poller", "pending import", "retired during transfer", "retired during update", "symlink"} {
+		t.Run(state, func(t *testing.T) {
+			ctx := t.Context()
+			a, poll := setup(t, true)
+			// The publisher and poller share a registry and bucket, but each
+			// node has its own hostPath and local backend.
+			publisher := a.config.NodeName
+			published := filepath.Join(a.localCaptures.Root(), hash)
+			a.config.NodeName = "poller"
+			a.config.RootfsCapture.CacheDir = t.TempDir()
+			backend, setupErr := buildAgentBackend(a.config.RootfsCapture, a.kubeClient, a)
+			if setupErr != nil {
+				t.Fatal(setupErr)
+			}
+			a.captureBackend = backend
+			marker := filepath.Join(a.localCaptures.Root(), hash, checkpointstore.PendingPublicationFile)
+			switch state {
+			case "symlink":
+				if err := os.Symlink(published, filepath.Dir(marker)); err != nil {
+					t.Fatal(err)
+				}
+				if err := a.pullReplica(ctx, hash, "", true); err == nil {
+					t.Error("registered a symlink instead of a local tree")
+				}
+				return
+			case "retired during update":
+				client := a.kubeClient.(*fake.Clientset)
+				client.PrependReactor("update", "configmaps", func(action ktesting.Action) (bool, runtime.Object, error) {
+					deleteErr := client.Tracker().Delete(action.GetResource(), action.GetNamespace(), checkpointstore.CMNameFor(hash))
+					return deleteErr != nil, nil, deleteErr
+				})
+				if err := a.pullReplica(ctx, hash, "", true); err == nil {
+					t.Fatal("expected update failure")
+				}
+				if _, err := os.Lstat(filepath.Dir(marker)); !os.IsNotExist(err) {
+					t.Fatalf("unregistered pending copy survived retirement: %v", err)
+				}
+				return
+			case "pending import":
+				// The previous poller stamped the same native capture as a
+				// foreign import. Its failed registry merge left a pinned tree.
+				if err := a.ReplicateFromObjectStore(ctx, hash); err == nil {
+					t.Fatal("expected conflicting import stamp")
+				}
+				if _, err := os.Stat(marker); err != nil {
+					t.Fatal(err)
+				}
+			case "retired during transfer":
+				cms := a.kubeClient.CoreV1().ConfigMaps(a.config.RootfsCapture.CMNamespace)
+				a.objectStoreHome.(*fakeBucket).beforeGet = func(ctx context.Context, key string) error {
+					if strings.HasSuffix(key, file) {
+						return cms.Delete(ctx, checkpointstore.CMNameFor(hash), metav1.DeleteOptions{})
+					}
+					return nil
+				}
+				if err := a.pullReplica(ctx, hash, "", true); err == nil {
+					t.Error("accepted a retired capture")
+				}
+				if _, err := backend.Stat(ctx, hash); !errors.Is(err, checkpointstore.ErrNotFound) {
+					t.Fatalf("retired registration recreated: %v", err)
+				}
+				return
+			}
+			poll(1)
+			poll(0)
+			active, err := backend.Stat(ctx, hash)
+			if err != nil {
+				t.Fatal(err)
+			}
+			local, err := a.localCaptures.Stat(ctx, hash)
+			if err != nil || !checkpointstore.SameFilesystemCapture(local, active) ||
+				!slices.Equal(active.CapturedOnNodes, []string{publisher, a.config.NodeName}) {
+				t.Fatalf("copy disagrees with registry, nodes %v, err %v", active.CapturedOnNodes, err)
+			}
+			if _, err := os.Lstat(marker); !os.IsNotExist(err) {
+				t.Fatalf("publication still pending: %v", err)
+			}
+		})
+	}
 	t.Run("evicted", func(t *testing.T) {
 		a, poll := setup(t, false)
 		if err := a.localCaptures.Delete(t.Context(), hash); err != nil {
@@ -383,6 +463,29 @@ func TestReplicationPollLocalCopy(t *testing.T) {
 		poll(1)
 		if _, err := l2.Stat(t.Context(), hash); err != nil {
 			t.Fatalf("L2 promotion was not retried: %v", err)
+		}
+	})
+	t.Run("stale pending", func(t *testing.T) {
+		a, _ := setup(t, false)
+		mustWrite(t, filepath.Join(a.localCaptures.Root(), hash, checkpointstore.PendingPublicationFile), "")
+		cms := a.kubeClient.CoreV1().ConfigMaps(a.config.RootfsCapture.CMNamespace)
+		if err := cms.Delete(t.Context(), checkpointstore.CMNameFor(hash), metav1.DeleteOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		home := a.objectStoreHome.(*fakeBucket)
+		c, err := fetchReplica(t.Context(), home, hash)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, stamp := range []time.Time{c.Manifest.CapturedAt.Add(time.Second), {}} {
+			c.Manifest.CapturedAt = stamp
+			seedReplica(t, home, c.Manifest, file)
+			if err := a.pullReplica(t.Context(), hash, "", true); err == nil {
+				t.Fatalf("published an old pending capture for replica with timestamp %v", stamp)
+			}
+			if _, err := a.captureBackend.Stat(t.Context(), hash); !errors.Is(err, checkpointstore.ErrNotFound) {
+				t.Fatalf("expected no registration, got %v", err)
+			}
 		}
 	})
 	t.Run("recaptured", func(t *testing.T) {
@@ -446,6 +549,9 @@ func TestReplicationPollLocalCopy(t *testing.T) {
 				return
 			}
 			poll(wantFiles)
+			if state == "unregistered" {
+				poll(0)
+			}
 		})
 	}
 }
