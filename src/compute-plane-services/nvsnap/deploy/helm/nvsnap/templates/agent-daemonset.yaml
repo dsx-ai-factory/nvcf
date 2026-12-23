@@ -367,9 +367,9 @@ spec:
           securityContext:
             privileged: true
           env:
-            {{- if include "nvsnap.rails.podNICs" . }}
-            # The agent's own pod: its rails-tools container is found
-            # through the runtime by these, never by a pid file.
+            {{- if or (include "nvsnap.rails.podNICs" .) (and .Values.agent.modelVolume .Values.agent.modelVolume.enabled) }}
+            # Identify the agent pod for cache collection recovery and
+            # locating its rails-tools container through the runtime.
             - name: POD_NAME
               valueFrom:
                 fieldRef:

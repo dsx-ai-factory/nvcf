@@ -25,6 +25,7 @@ import (
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -1511,5 +1512,331 @@ func TestModelVolumeController_RefusesUnsafeRankTrees(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A stale VolumeAttachment must prevent publication even if the holder
+// was deleted and the release function reported success.
+func TestCacheCollectionWaitsForDetach(t *testing.T) {
+	ctx := t.Context()
+	kc, p, c := refreshController(t)
+	ns := p.Cfg.SystemNamespace()
+	claim, _, err := p.ClaimSizedClaim(ctx, testCacheURI, ns, p.Cfg.VolumeSize(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pv := "pv-" + claim
+	va := &storagev1.VolumeAttachment{ObjectMeta: metav1.ObjectMeta{Name: "writer"}}
+	va.Spec.Source.PersistentVolumeName = &pv
+	if _, err := kc.StorageV1().VolumeAttachments().Create(ctx, va, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.collectSet(ctx, testCacheURI, ns, claim, nil, nil, c.log()); err == nil {
+		t.Error("writer attachment was ignored")
+	}
+	if st, err := p.Lookup(ctx, testCacheURI); err != nil || st.Complete {
+		t.Fatalf("still-attached cache became available: %+v, %v", st, err)
+	}
+}
+
+func TestCacheReaderAttachTimeout(t *testing.T) {
+	for _, mode := range []string{"timeout", "standalone", "recent", "running init", "attached", "another node", "another set", "update failed", "status race", "replaced view", "replaced primary", "replaced pod", "replaced claim", "missing init", "fresh model", "attachment race"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := t.Context()
+			kc, cache, c := cacheController(t, "node-a")
+			primary := completeSet(t, c, time.Hour)
+			p := warmFixture(t, c, "node-a", 0, 1)
+			gen := 1
+			claim := cache.Cfg.GenerationReadOnlyClaimName(testCacheURI, gen)
+			view := cache.Cfg.GenerationReadOnlyPVName(testCacheURI, p.Namespace, gen)
+			p.ResourceVersion = "12"
+			old := metav1.NewTime(time.Now().Add(-30 * time.Minute))
+			p.CreationTimestamp = old
+			ctrl := true
+			p.OwnerReferences = []metav1.OwnerReference{{Kind: "StatefulSet", Name: "workers", UID: "controller", Controller: &ctrl}}
+			p.Spec.Volumes = append(p.Spec.Volumes, corev1.Volume{Name: "nvsnap-cache-seed", VolumeSource: corev1.VolumeSource{
+				PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: claim, ReadOnly: true}}})
+			p.Spec.InitContainers = []corev1.Container{{Name: "nvsnap-seed-cache", VolumeMounts: []corev1.VolumeMount{{Name: "nvsnap-cache-seed", ReadOnly: true}}}}
+			p.Status = corev1.PodStatus{Phase: corev1.PodPending, Conditions: []corev1.PodCondition{{Type: corev1.PodScheduled, Status: corev1.ConditionTrue, LastTransitionTime: old}}}
+			v := &corev1.PersistentVolume{ObjectMeta: metav1.ObjectMeta{Name: view, UID: "view", Labels: cache.Cfg.ReadOnlyLabels(testCacheURI)}}
+			v.Labels[modelvolume.SourcePVLabel] = primary.Name
+			v.Labels["app.kubernetes.io/managed-by"] = "nvsnap"
+			v.Labels[modelvolume.ViewRoleLabel] = modelvolume.ViewRoleReader
+			v.CreationTimestamp = metav1.NewTime(time.Now().Add(-40 * time.Minute))
+			pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Namespace: p.Namespace, Name: claim, UID: "pvc", Labels: cache.Cfg.ReadOnlyLabels(testCacheURI)}}
+			pvc.Spec.VolumeName = view
+			pvc.Status.Phase = corev1.ClaimBound
+			if err := kc.Tracker().Add(pvc); err != nil {
+				t.Fatal(err)
+			}
+			v.Spec.CSI = &corev1.CSIPersistentVolumeSource{ReadOnly: true, Driver: primary.Spec.CSI.Driver}
+			v.Spec.ClaimRef = &corev1.ObjectReference{Name: claim, Namespace: p.Namespace, UID: "pvc"}
+			v.Status.Phase = corev1.VolumeBound
+			va := &storagev1.VolumeAttachment{ObjectMeta: metav1.ObjectMeta{Name: "attach", UID: "va", ResourceVersion: "42", CreationTimestamp: old}}
+			va.Spec.Attacher, va.Spec.NodeName, va.Spec.Source.PersistentVolumeName = v.Spec.CSI.Driver, "node-a", &view
+			va.Status.AttachError = &storagev1.VolumeError{Message: "attach timeout", Time: old}
+			switch mode {
+			case "standalone":
+				p.OwnerReferences = nil
+			case "recent":
+				va.CreationTimestamp = metav1.Now()
+			case "running init":
+				p.Status.InitContainerStatuses = []corev1.ContainerStatus{{State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}}}
+			case "attached":
+				va.Status.Attached = true
+			case "attachment race":
+				// The CSI controller finishes after the initial list.
+				kc.PrependReactor("get", "volumeattachments", func(k8stesting.Action) (bool, runtime.Object, error) {
+					changed := va.DeepCopy()
+					changed.ResourceVersion = "43"
+					changed.Status.Attached = true
+					return true, changed, nil
+				})
+			case "another node":
+				va.Spec.NodeName = "node-b"
+			case "another set":
+				v.Labels[modelvolume.CacheLabel] = "other"
+			case "replaced view":
+				v.CreationTimestamp = metav1.Now()
+			case "replaced claim":
+				v.Spec.ClaimRef.UID = "different"
+			case "replaced primary":
+				primary.CreationTimestamp = metav1.Now()
+				if _, err := kc.CoreV1().PersistentVolumes().Update(ctx, primary, metav1.UpdateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			case "fresh model":
+				p.Labels[modelvolume.CaptureLabel] = "true"
+			case "missing init":
+				p.Spec.InitContainers = nil
+			case "update failed":
+				kc.PrependReactor("update", "persistentvolumes", func(k8stesting.Action) (bool, runtime.Object, error) {
+					return true, nil, fmt.Errorf("write denied")
+				})
+			}
+			if _, err := kc.CoreV1().PersistentVolumes().Create(ctx, v, metav1.CreateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := kc.StorageV1().VolumeAttachments().Create(ctx, va, metav1.CreateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			pods := kc.CoreV1().Pods(p.Namespace)
+			if _, err := pods.Update(ctx, p, metav1.UpdateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			kc.PrependReactor("delete", "pods", func(a k8stesting.Action) (bool, runtime.Object, error) {
+				pre := a.(k8stesting.DeleteAction).GetDeleteOptions().Preconditions
+				if pre == nil || pre.UID == nil || *pre.UID != p.UID || pre.ResourceVersion == nil || *pre.ResourceVersion != p.ResourceVersion {
+					t.Error("unfenced reader deletion")
+				}
+				if mode == "status race" {
+					return true, nil, apierrors.NewConflict(corev1.Resource("pods"), p.Name, fmt.Errorf("pod started"))
+				}
+				return false, nil, nil
+			})
+			if mode == "replaced pod" {
+				p.UID = "stale"
+			}
+			events := 0
+			c.podEvent = func(target *corev1.Pod, warning bool, reason report.Code, msg ...report.Safe) {
+				events++
+				if target.UID != p.UID || !warning || reason != eventCacheAttachFailed || len(msg) < 2 || msg[1].String() != modelvolume.Key(testCacheURI) {
+					t.Error("missing cache identity in warning")
+				}
+			}
+			c.Handle(ctx, p)
+			deleteReader := mode == "timeout" || mode == "fresh model"
+			failed := deleteReader || mode == "standalone" || mode == "status race"
+			if (events == 1) != failed {
+				t.Errorf("unexpected event count %d", events)
+			}
+			if st, err := cache.Lookup(ctx, testCacheURI); err != nil || st.Failed != failed || st.Complete == failed {
+				t.Errorf("lookup after timeout: %+v, %v", st, err)
+			}
+			if _, err := pods.Get(ctx, p.Name, metav1.GetOptions{}); apierrors.IsNotFound(err) != deleteReader {
+				t.Errorf("unexpected reader outcome: %v", err)
+			}
+		})
+	}
+}
+
+// Run must recover a writer even if the original rank disappeared while
+// this agent was restarting and no pod event can trigger another election.
+func TestCacheCollectionRestart(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	kc := fake.NewSimpleClientset()
+	p := &modelvolume.Provisioner{Kube: kc, Cfg: modelvolume.Config{Kind: modelvolume.KindCache, Mode: modelvolume.ModeBlock}}
+	c := &ModelVolumeController{Kube: kc, Cache: p, Provisioner: &modelvolume.Provisioner{Kube: kc}, NodeName: "node-a"}
+	ns := p.Cfg.SystemNamespace()
+	claim := p.Cfg.ClaimName(testCacheURI)
+	pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
+		Name: claim, Namespace: ns, UID: "writer", ResourceVersion: "12",
+		Labels:      map[string]string{modelvolume.CacheLabel: modelvolume.Key(testCacheURI), "app.kubernetes.io/managed-by": "nvsnap"},
+		Annotations: map[string]string{modelvolume.IdentityAnnotation: testCacheURI, "nvsnap.io/cache-collector": ns + "/agent-old/old-uid"},
+	}}
+	if err := kc.Tracker().Add(pvc); err != nil {
+		t.Fatal(err)
+	}
+	holder := checkpointstore.NewMountHolder(kc, nil, ns, "nvsnap-cache-collect-"+modelvolume.Key(testCacheURI)+"-node-a", "node-a", claim, pvc.UID, "test", "/host", nil).Spec()
+	holder.UID, holder.ResourceVersion = "old-holder", "23"
+	if err := kc.Tracker().Add(holder); err != nil {
+		t.Fatal(err)
+	}
+	for _, resource := range []string{"pods", "persistentvolumeclaims"} {
+		kc.PrependReactor("delete", resource, func(a k8stesting.Action) (bool, runtime.Object, error) {
+			uid, rv := pvc.UID, pvc.ResourceVersion
+			if resource == "pods" {
+				uid, rv = holder.UID, holder.ResourceVersion
+			}
+			pre := a.(k8stesting.DeleteAction).GetDeleteOptions().Preconditions
+			if pre == nil || pre.UID == nil || *pre.UID != uid || pre.ResourceVersion == nil || *pre.ResourceVersion != rv {
+				t.Errorf("unfenced %s deletion", resource)
+			}
+			return false, nil, nil
+		})
+	}
+	done := make(chan error, 1)
+	go func() { done <- c.Run(ctx) }()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if st, err := p.Lookup(ctx, testCacheURI); err == nil && st.Failed && !st.Exists {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if st, err := p.Lookup(t.Context(), testCacheURI); err != nil || !st.Failed || st.Exists {
+		t.Errorf("abandoned election after restart: %+v, %v", st, err)
+	}
+	if _, err := kc.CoreV1().Pods(ns).Get(t.Context(), holder.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Errorf("abandoned holder remains: %v", err)
+	}
+}
+
+func TestCacheWriterRecoveryOwnership(t *testing.T) {
+	for _, tc := range []struct {
+		mode          string
+		release, fail bool
+	}{
+		{"container restart", true, true}, {"local collection", false, false}, {"local refresh", false, false},
+		{"live peer", false, false}, {"terminating peer", false, false}, {"recreated peer", true, true},
+		{"uncertain owner", false, false}, {"legacy", false, false}, {"stale claim", false, false},
+		{"reused PV", false, false}, {"already complete", true, false}, {"refresh", true, false},
+		{"record failed", false, false}, {"foreign holder", true, true},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			ctx := t.Context()
+			kc, p, c := refreshController(t)
+			c.init()
+			ns := p.Cfg.SystemNamespace()
+			p.Collector = ns + "/agent/uid"
+			claim := p.Cfg.ClaimName(testCacheURI)
+			if tc.mode == "refresh" || tc.mode == "local refresh" {
+				claim = p.Cfg.GenerationClaimName(testCacheURI, 2)
+				completeSet(t, c, time.Hour)
+			}
+			if _, created, err := p.ClaimSizedClaimNamed(ctx, claim, testCacheURI, ns, p.Cfg.VolumeSize(1)); err != nil || !created {
+				t.Fatalf("claim: %t, %v", created, err)
+			}
+			claims := kc.CoreV1().PersistentVolumeClaims(ns)
+			pvc, err := claims.Get(ctx, claim, metav1.GetOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if pvc.Annotations[modelvolume.CacheCollectorAnnotation] != p.Collector {
+				t.Fatal("missing election owner")
+			}
+			pvc.UID, pvc.ResourceVersion = "writer", "11"
+			pvs := kc.CoreV1().PersistentVolumes()
+			pv, err := pvs.Get(ctx, pvc.Spec.VolumeName, metav1.GetOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			pv.Spec.ClaimRef = &corev1.ObjectReference{Name: claim, Namespace: ns, UID: pvc.UID}
+			switch tc.mode {
+			case "local collection":
+				c.inflight["set:"+testCacheURI] = true
+			case "local refresh":
+				c.inflight["refresh:"+testCacheURI] = true
+			case "live peer", "terminating peer", "recreated peer", "uncertain owner":
+				p.Collector = ns + "/other/uid2"
+				owner := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "agent", Namespace: ns, UID: "uid"}}
+				if tc.mode == "recreated peer" {
+					owner.UID = "new"
+				}
+				if tc.mode == "terminating peer" {
+					now := metav1.Now()
+					owner.DeletionTimestamp = &now
+				}
+				if err = kc.Tracker().Add(owner); err != nil {
+					t.Fatal(err)
+				}
+				if tc.mode == "uncertain owner" {
+					kc.PrependReactor("get", "pods", func(k8stesting.Action) (bool, runtime.Object, error) { return true, nil, fmt.Errorf("api down") })
+				}
+			case "legacy":
+				delete(pvc.Annotations, modelvolume.CacheCollectorAnnotation)
+			case "reused PV":
+				pv.Spec.ClaimRef.UID = "someone-else"
+			case "already complete":
+				pv.Spec.PersistentVolumeReclaimPolicy = corev1.PersistentVolumeReclaimRetain
+				pv.Labels = map[string]string{modelvolume.CacheLabel: modelvolume.Key(testCacheURI), modelvolume.CompleteLabel: "true"}
+				pv.Annotations = map[string]string{modelvolume.IdentityAnnotation: testCacheURI}
+			case "record failed":
+				kc.PrependReactor("create", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) { return true, nil, fmt.Errorf("forbidden") })
+			case "foreign holder":
+				holder := checkpointstore.NewMountHolder(kc, nil, ns, "nvsnap-cache-collect-"+modelvolume.Key(testCacheURI)+"-node-a", "node-a", claim, "someone-else", "test", "/host", nil).Spec()
+				holder.UID, holder.ResourceVersion = "foreign", "1"
+				if err = kc.Tracker().Add(holder); err != nil {
+					t.Fatal(err)
+				}
+				kc.PrependReactor("delete", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+					t.Error("deleted foreign holder")
+					return false, nil, nil
+				})
+			}
+			if _, err = claims.Update(ctx, pvc, metav1.UpdateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err = pvs.Update(ctx, pv, metav1.UpdateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			if tc.mode == "stale claim" {
+				cached := pvc.DeepCopy()
+				cached.UID = "old"
+				if err = c.recoverCacheWriter(ctx, cached, testCacheURI); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				c.recoverCacheCollections(ctx)
+			}
+			if _, err = claims.Get(ctx, claim, metav1.GetOptions{}); apierrors.IsNotFound(err) != tc.release {
+				t.Errorf("release = %t, err=%v", tc.release, err)
+			}
+			st, err := p.Lookup(ctx, testCacheURI)
+			if err != nil || st.Failed != tc.fail || st.Complete != (tc.mode == "already complete" || tc.mode == "refresh" || tc.mode == "local refresh") {
+				t.Errorf("lookup: %+v, %v", st, err)
+			}
+			if _, err := pvs.Get(ctx, pv.Name, metav1.GetOptions{}); err != nil {
+				t.Errorf("deleted PV: %v", err)
+			}
+		})
+	}
+}
+
+func TestCacheDetachTimeout(t *testing.T) {
+	kc, p, _ := cacheController(t, "node-a")
+	pv := "still-attached"
+	va := &storagev1.VolumeAttachment{ObjectMeta: metav1.ObjectMeta{Name: "attachment"}}
+	va.Spec.Source.PersistentVolumeName = &pv
+	if err := kc.Tracker().Add(va); err != nil {
+		t.Fatal(err)
+	}
+	if err := waitCacheDetach(t.Context(), p, pv, time.Millisecond); err == nil {
+		t.Fatal("release succeeded while attachment remained")
 	}
 }

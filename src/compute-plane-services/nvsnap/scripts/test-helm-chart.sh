@@ -40,6 +40,18 @@ RENDER=$(helm template "$RELEASE" "$CHART" --namespace "$NS" "${BASE[@]}") \
   || fail "helm template failed"
 pass "helm template renders"
 
+# Restart recovery needs the collector identity even with rails disabled.
+helm template "$RELEASE" "$CHART" --namespace "$NS" "${BASE[@]}" \
+  --set agent.modelVolume.enabled=true --set agent.nodeModelCache.enabled=false | python3 -c '
+import sys, yaml
+spec = next(d["spec"]["template"]["spec"] for d in yaml.safe_load_all(sys.stdin) if d and d["kind"] == "DaemonSet" and d["metadata"]["name"] == "nvsnap-agent")
+env = {e["name"]: e for c in spec["containers"] if c["name"] == "agent" for e in c["env"]}
+for key, field in [("POD_NAME","metadata.name"), ("POD_NAMESPACE","metadata.namespace"), ("POD_UID","metadata.uid")]:
+    if env.get(key, {}).get("valueFrom", {}).get("fieldRef", {}).get("fieldPath") != field:
+        sys.exit("missing cache collector identity " + key)
+' || fail "cache collector identity"
+pass "cache collection records the agent pod identity"
+
 # A deployment can use a separate L2 namespace. Both processes must use
 # it, and only a replication agent needs to discover destination namespaces.
 helm template "$RELEASE" "$CHART" --namespace "$NS" "${BASE[@]}" \

@@ -1823,3 +1823,38 @@ func TestModelVolume_PlaceholderReadsItsTenantsVolume(t *testing.T) {
 		t.Errorf("placeholder identity %q, want %q", got, own)
 	}
 }
+
+func TestCacheVolumeCannotAttachCompilesLocally(t *testing.T) {
+	kc := fake.NewSimpleClientset()
+	completeModelPV(t, kc, scoped("sr-fn", ngcFunctionKey))
+	m := cacheMutator(t, kc)
+	pod := ngcFunctionPod()
+	pod.Name = "mini-service-kimi-k3-0"
+	raw, ok := m.cacheURI(pod)
+	if !ok {
+		t.Fatal("missing cache identity")
+	}
+	uri := scoped(pod.Namespace, raw)
+	pv := &corev1.PersistentVolume{ObjectMeta: metav1.ObjectMeta{Name: "broken",
+		Labels:      map[string]string{modelvolume.CacheLabel: modelvolume.Key(uri), modelvolume.CompleteLabel: "true"},
+		Annotations: map[string]string{"nvsnap.io/cache-attach-failed": "true"}}}
+	pv.Spec.CSI = &corev1.CSIPersistentVolumeSource{Driver: "nvmesh-csi.excelero.com", VolumeHandle: "c:csi-c:v"}
+	pv.Spec.PersistentVolumeReclaimPolicy = corev1.PersistentVolumeReclaimRetain
+	pv.Spec.Capacity = corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Gi")}
+	if err := kc.Tracker().Add(pv); err != nil {
+		t.Fatal(err)
+	}
+	ops, err := m.Mutate(t.Context(), pod)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := viewMV(pod, ops)
+	if _, ok := v.volumes[cacheSeedVolumeName]; ok || v.labels[CacheCaptureLabel] != "" {
+		t.Fatal("admitted a cache writer or reader for the failed generation")
+	}
+	for _, init := range v.newInits {
+		if init.Name == cacheSeedInitName {
+			t.Fatal("injected cache seed init for a failed generation")
+		}
+	}
+}

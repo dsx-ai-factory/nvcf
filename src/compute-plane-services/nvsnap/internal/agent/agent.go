@@ -800,6 +800,7 @@ func (a *Agent) Run(ctx context.Context) error {
 			HolderPullSecrets: l2PullSecrets(a.config.L2),
 			Copier:            NewAgentCopier("/host", a.log.WithField("subsys", "modelvolume.copy")),
 			Cache:             a.cacheVolume,
+			podEvent:          a.podEvent,
 			RefreshDisabled:   a.config.ModelVolume.RefreshDisabled,
 			RefreshCooldown:   a.config.ModelVolume.RefreshCooldown,
 			Log:               a.log.WithField("subsys", "modelvolume"),

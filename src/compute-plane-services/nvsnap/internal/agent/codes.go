@@ -93,6 +93,7 @@ var (
 	eventCaptureRefused     = report.NewCode("NvsnapCaptureRefused")
 	eventRestored           = report.NewCode("NvsnapRestored")
 	eventRestoreFailed      = report.NewCode("NvsnapRestoreFailed")
+	eventCacheAttachFailed  = report.NewCode("NvsnapCacheAttachFailed")
 	eventStarted            = report.NewCode("NvsnapStarted")
 	eventTeardownDeadline   = report.NewCode("NvsnapTeardownDeadline")
 	eventNotAdmitted        = report.NewCode("NvsnapNotAdmitted")
