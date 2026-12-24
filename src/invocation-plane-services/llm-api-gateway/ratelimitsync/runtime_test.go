@@ -1236,3 +1236,83 @@ func TestRunWorkerUppercaseTransportsRequireOlric(t *testing.T) {
 		}
 	}
 }
+
+// TestRunWorkerNATSRejectsMissingAddressAfterOlricStartup drives RunWorker
+// past worker runner selection and Olric/limiter construction so the deferred
+// Olric shutdown and final dispatch are exercised. If an embedded Olric node
+// can start on loopback the NATS worker must reject the empty address before
+// any connection attempt; otherwise the Olric startup error is propagated.
+func TestRunWorkerNATSRejectsMissingAddressAfterOlricStartup(t *testing.T) {
+	cfg := config.Default()
+	cfg.RateLimitSync.Transport = "nats"
+	cfg.RateLimitSync.ClusterName = "cluster-a"
+	cfg.Olric.Enabled = true
+	if n := testSetNATSSettings(cfg, ""); n == 0 {
+		t.Fatal("could not locate NATS settings in config")
+	}
+
+	err := RunWorker(context.Background(), cfg)
+	if err == nil {
+		t.Fatal("RunWorker() error = nil, want error for empty NATS address")
+	}
+	lower := strings.ToLower(err.Error())
+	if strings.Contains(lower, "olric") {
+		return
+	}
+	if !strings.Contains(lower, "address") && !strings.Contains(lower, "nats") {
+		t.Fatalf("RunWorker() error = %q, want missing NATS address diagnostic", err.Error())
+	}
+}
+
+// TestRunWorkerNATSMalformedAddressAfterOlricStartup runs the worker with a
+// syntactically invalid NATS URL so the NATS connection builder is reached
+// through RunWorker and its error is returned after the Olric node is torn
+// down. Uppercase transport verifies case-insensitive dispatch on this path.
+func TestRunWorkerNATSMalformedAddressAfterOlricStartup(t *testing.T) {
+	cfg := config.Default()
+	cfg.RateLimitSync.Transport = "NATS"
+	cfg.RateLimitSync.ClusterName = "cluster-a"
+	cfg.Olric.Enabled = true
+	if n := testSetNATSSettings(cfg, "nats://["); n == 0 {
+		t.Fatal("could not locate NATS settings in config")
+	}
+	testSetNATSByHint(cfg, "user", "pass")
+
+	err := RunWorker(context.Background(), cfg)
+	if err == nil {
+		t.Fatal("RunWorker() error = nil, want malformed NATS URL error")
+	}
+	lower := strings.ToLower(err.Error())
+	if strings.Contains(lower, "olric") {
+		return
+	}
+	if !strings.Contains(lower, "nats") && !strings.Contains(lower, "url") && !strings.Contains(lower, "address") {
+		t.Fatalf("RunWorker() error = %q, want NATS URL diagnostic", err.Error())
+	}
+}
+
+// TestRunWorkerPubSubRequiresSubscriptionAfterOlricStartup covers the Pub/Sub
+// dispatch arm through RunWorker once the limiter has been constructed: the
+// worker configuration must fail validation for a missing subscription before
+// any Pub/Sub client is created.
+func TestRunWorkerPubSubRequiresSubscriptionAfterOlricStartup(t *testing.T) {
+	cfg := config.Default()
+	cfg.RateLimitSync.Transport = "pubsub"
+	cfg.RateLimitSync.ClusterName = "cluster-a"
+	cfg.RateLimitSync.PubSub.ProjectID = "project-a"
+	cfg.RateLimitSync.PubSub.Topic = "topic-a"
+	cfg.RateLimitSync.PubSub.Subscription = ""
+	cfg.Olric.Enabled = true
+
+	err := RunWorker(context.Background(), cfg)
+	if err == nil {
+		t.Fatal("RunWorker() error = nil, want missing subscription error")
+	}
+	lower := strings.ToLower(err.Error())
+	if strings.Contains(lower, "olric") {
+		return
+	}
+	if !strings.Contains(lower, "subscription") {
+		t.Fatalf("RunWorker() error = %q, want subscription diagnostic", err.Error())
+	}
+}

@@ -910,3 +910,124 @@ func TestEmbeddingInputFieldMalformedArrayReturnsErrorAndKeepsPreviousValue(t *t
 		})
 	}
 }
+
+func TestDecodeContentPartReturnsRawWhenTypedDecodeFails(t *testing.T) {
+	input := json.RawMessage(`{"type":"text","text":123}`)
+	got := decodeContentPart(input)
+	raw, ok := got.(ContentPartRaw)
+	if !ok {
+		t.Fatalf("decodeContentPart() = %#v, want ContentPartRaw", got)
+	}
+	if string(raw) != string(input) {
+		t.Fatalf("decodeContentPart() = %s, want %s", raw, input)
+	}
+
+	copy(input, `{"type":"text","text":456}`)
+	if string(raw) != `{"type":"text","text":123}` {
+		t.Fatalf("returned raw aliases decoder input: got %s", raw)
+	}
+}
+
+func TestChatCompletionChoiceFieldsMarshalJSONDefaultAndString(t *testing.T) {
+	toolNull, err := (ChatCompletionToolChoiceField{}).MarshalJSON()
+	if err != nil {
+		t.Fatalf("ChatCompletionToolChoiceField zero MarshalJSON returned error: %v", err)
+	}
+	if string(toolNull) != "null" {
+		t.Fatalf("ChatCompletionToolChoiceField zero MarshalJSON = %s, want null", toolNull)
+	}
+
+	selection := ChatToolSelectionRequired
+	toolString, err := (ChatCompletionToolChoiceField{String: &selection}).MarshalJSON()
+	if err != nil {
+		t.Fatalf("ChatCompletionToolChoiceField string MarshalJSON returned error: %v", err)
+	}
+	if string(toolString) != `"required"` {
+		t.Fatalf("ChatCompletionToolChoiceField string MarshalJSON = %s, want %q", toolString, "required")
+	}
+
+	functionNull, err := (ChatCompletionFunctionChoiceField{}).MarshalJSON()
+	if err != nil {
+		t.Fatalf("ChatCompletionFunctionChoiceField zero MarshalJSON returned error: %v", err)
+	}
+	if string(functionNull) != "null" {
+		t.Fatalf("ChatCompletionFunctionChoiceField zero MarshalJSON = %s, want null", functionNull)
+	}
+
+	functionSelection := "auto"
+	functionString, err := (ChatCompletionFunctionChoiceField{String: &functionSelection}).MarshalJSON()
+	if err != nil {
+		t.Fatalf("ChatCompletionFunctionChoiceField string MarshalJSON returned error: %v", err)
+	}
+	if string(functionString) != `"auto"` {
+		t.Fatalf("ChatCompletionFunctionChoiceField string MarshalJSON = %s, want %q", functionString, "auto")
+	}
+}
+
+func TestChatCompletionChoiceFieldsUnmarshalJSONStringSelection(t *testing.T) {
+	var toolField ChatCompletionToolChoiceField
+	if err := toolField.UnmarshalJSON([]byte(`"required"`)); err != nil {
+		t.Fatalf("ChatCompletionToolChoiceField.UnmarshalJSON returned error: %v", err)
+	}
+	if toolField.String == nil || *toolField.String != ChatToolSelectionRequired {
+		t.Fatalf("ChatCompletionToolChoiceField.String = %#v, want %q", toolField.String, ChatToolSelectionRequired)
+	}
+	if toolField.ToolChoice != nil {
+		t.Fatalf("ChatCompletionToolChoiceField.ToolChoice = %#v, want nil", toolField.ToolChoice)
+	}
+
+	var functionField ChatCompletionFunctionChoiceField
+	if err := functionField.UnmarshalJSON([]byte(`"auto"`)); err != nil {
+		t.Fatalf("ChatCompletionFunctionChoiceField.UnmarshalJSON returned error: %v", err)
+	}
+	if functionField.String == nil || *functionField.String != "auto" {
+		t.Fatalf("ChatCompletionFunctionChoiceField.String = %#v, want %q", functionField.String, "auto")
+	}
+	if functionField.FunctionCall != nil {
+		t.Fatalf("ChatCompletionFunctionChoiceField.FunctionCall = %#v, want nil", functionField.FunctionCall)
+	}
+}
+
+func TestChatCompletionToolChoiceFieldUnmarshalJSONRejectsInvalidShapes(t *testing.T) {
+	for _, body := range []string{`123`, `[]`, `true`} {
+		t.Run(body, func(t *testing.T) {
+			var field ChatCompletionToolChoiceField
+			err := field.UnmarshalJSON([]byte(body))
+			if err == nil {
+				t.Fatalf("UnmarshalJSON(%s) succeeded, want error", body)
+			}
+			unmarshalErr, ok := err.(*UnmarshalError)
+			if !ok {
+				t.Fatalf("UnmarshalJSON(%s) error = %#v, want *UnmarshalError", body, err)
+			}
+			if unmarshalErr.Field != "tool_choice" {
+				t.Fatalf("UnmarshalError.Field = %q, want %q", unmarshalErr.Field, "tool_choice")
+			}
+			if want := "Must be either a string or a tool_choice object"; unmarshalErr.Msg != want {
+				t.Fatalf("UnmarshalError.Msg = %q, want %q", unmarshalErr.Msg, want)
+			}
+		})
+	}
+}
+
+func TestChatCompletionFunctionChoiceFieldUnmarshalJSONRejectsInvalidShapes(t *testing.T) {
+	for _, body := range []string{`123`, `[]`, `false`} {
+		t.Run(body, func(t *testing.T) {
+			var field ChatCompletionFunctionChoiceField
+			err := field.UnmarshalJSON([]byte(body))
+			if err == nil {
+				t.Fatalf("UnmarshalJSON(%s) succeeded, want error", body)
+			}
+			unmarshalErr, ok := err.(*UnmarshalError)
+			if !ok {
+				t.Fatalf("UnmarshalJSON(%s) error = %#v, want *UnmarshalError", body, err)
+			}
+			if unmarshalErr.Field != "function_choice" {
+				t.Fatalf("UnmarshalError.Field = %q, want %q", unmarshalErr.Field, "function_choice")
+			}
+			if want := "Must be either a string or a function_choice object"; unmarshalErr.Msg != want {
+				t.Fatalf("UnmarshalError.Msg = %q, want %q", unmarshalErr.Msg, want)
+			}
+		})
+	}
+}

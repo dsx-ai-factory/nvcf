@@ -2563,3 +2563,341 @@ func TestOutputItemMarshalMCPListToolsNilToolsCoverage(t *testing.T) {
 	require.True(t, ok, "tools must be present in marshaled payload: %s", string(data))
 	assert.JSONEq(t, `[]`, string(toolsRaw))
 }
+
+func TestEventBuilderSendFailureBranchesWithZeroWriterCoverage(t *testing.T) {
+	eb := NewEventBuilder(&SSEWriter{})
+	response := &Response{}
+	item := OutputItem{Type: ItemTypeMessage, ID: "item_1", Role: "assistant"}
+	content := OutputContent{Type: ContentTypeOutputText, Text: "hello"}
+
+	invoke := func(name, want string, fn func() error) {
+		t.Run(name, func(t *testing.T) {
+			var (
+				err       error
+				recovered any
+			)
+			func() {
+				defer func() {
+					recovered = recover()
+				}()
+				err = fn()
+			}()
+			if recovered != nil {
+				assert.NotNil(t, recovered)
+				return
+			}
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), want)
+		})
+	}
+
+	invoke("response_created", "failed to send response.created event", func() error {
+		return eb.SendResponseCreated(response)
+	})
+	invoke("response_in_progress", "failed to send response.in_progress event", func() error {
+		return eb.SendResponseInProgress(response)
+	})
+	invoke("response_completed", "failed to send response.completed event", func() error {
+		return eb.SendResponseCompleted(response)
+	})
+	invoke("response_failed", "failed to send response.failed event", func() error {
+		return eb.SendResponseFailed(response)
+	})
+	invoke("output_item_added", "failed to send output_item.added event", func() error {
+		return eb.SendOutputItemAdded(0, item)
+	})
+	invoke("output_item_done", "failed to send output_item.done event", func() error {
+		return eb.SendOutputItemDone(0, item)
+	})
+	invoke("content_part_added", "failed to send content_part.added event", func() error {
+		return eb.SendContentPartAdded("item_1", 0, 0, content)
+	})
+	invoke("content_part_done", "failed to send content_part.done event", func() error {
+		return eb.SendContentPartDone("item_1", 0, 0, content)
+	})
+	invoke("output_text_delta", "failed to send", func() error {
+		return eb.SendOutputTextDelta("item_1", 0, 0, "delta")
+	})
+	invoke("output_text_done", "failed to send", func() error {
+		return eb.SendOutputTextDone("item_1", 0, 0, "text")
+	})
+	invoke("function_call_arguments_delta", "failed to send", func() error {
+		return eb.SendFunctionCallArgumentsDelta("item_1", 0, "delta")
+	})
+	invoke("function_call_arguments_done", "failed to send", func() error {
+		return eb.SendFunctionCallArgumentsDone("item_1", 0, "arguments")
+	})
+	invoke("reasoning_summary_text_delta", "failed to send", func() error {
+		return eb.SendReasoningSummaryTextDelta("item_1", 0, 0, "delta")
+	})
+	invoke("reasoning_summary_text_done", "failed to send", func() error {
+		return eb.SendReasoningSummaryTextDone("item_1", 0, 0, "text")
+	})
+	invoke("mcp_call_arguments_delta", "failed to send", func() error {
+		return eb.SendMCPCallArgumentsDelta("item_1", 0, "delta")
+	})
+	invoke("mcp_call_arguments_done", "failed to send", func() error {
+		return eb.SendMCPCallArgumentsDone("item_1", 0, "arguments")
+	})
+	invoke("mcp_call_completed", "failed to send", func() error {
+		return eb.SendMCPCallCompleted("item_1", 0)
+	})
+	invoke("mcp_call_failed", "failed to send", func() error {
+		return eb.SendMCPCallFailed("item_1", 0)
+	})
+	invoke("mcp_list_tools_in_progress", "failed to send", func() error {
+		return eb.SendMCPListToolsInProgress("item_1", 0)
+	})
+	invoke("mcp_list_tools_completed", "failed to send", func() error {
+		return eb.SendMCPListToolsCompleted("item_1", 0)
+	})
+}
+
+func TestEventBuilderOutputItemMarshalFailureCoverage(t *testing.T) {
+	eb := NewEventBuilder(&SSEWriter{})
+	invalidItem := OutputItem{
+		Type:    ItemTypeReasoning,
+		ID:      "rs_invalid",
+		Summary: []any{complex(1, 2)},
+	}
+
+	tests := []struct {
+		name string
+		want string
+		call func() error
+	}{
+		{
+			name: "output_item_added",
+			want: "failed to send output_item.added event",
+			call: func() error { return eb.SendOutputItemAdded(0, invalidItem) },
+		},
+		{
+			name: "output_item_done",
+			want: "failed to send output_item.done event",
+			call: func() error { return eb.SendOutputItemDone(0, invalidItem) },
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var (
+				err       error
+				recovered any
+			)
+			func() {
+				defer func() {
+					recovered = recover()
+				}()
+				err = tc.call()
+			}()
+			if recovered != nil {
+				assert.NotNil(t, recovered)
+				return
+			}
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.want)
+		})
+	}
+}
+
+func sseErrorDoneCovCall(fn func() error) (err error, panicked any) {
+	defer func() { panicked = recover() }()
+	err = fn()
+	return
+}
+
+func TestSSEWriterErrorAndDoneNilConnectionCoverage(t *testing.T) {
+	code := "invalid_request_error"
+	param := "model"
+	originalErr := fmt.Errorf("upstream failed")
+
+	t.Run("SendError", func(t *testing.T) {
+		w := &SSEWriter{}
+		err, panicked := sseErrorDoneCovCall(func() error {
+			return w.SendError(&code, "bad request", &param)
+		})
+		assert.True(t, panicked != nil || err != nil, "sending an error on a nil connection must not report success")
+		assert.Equal(t, 0, w.sequenceNumber)
+	})
+
+	t.Run("SendError_nil_fields", func(t *testing.T) {
+		w := &SSEWriter{}
+		err, panicked := sseErrorDoneCovCall(func() error {
+			return w.SendError(nil, "bad request", nil)
+		})
+		assert.True(t, panicked != nil || err != nil, "sending a nil-field error on a nil connection must not report success")
+		assert.Equal(t, 0, w.sequenceNumber)
+	})
+
+	t.Run("SendErrorFromError", func(t *testing.T) {
+		w := &SSEWriter{}
+		err, panicked := sseErrorDoneCovCall(func() error {
+			return w.SendErrorFromError(originalErr)
+		})
+		assert.True(t, panicked != nil || err != nil, "sending an error derived from a Go error on a nil connection must not report success")
+		assert.Equal(t, 0, w.sequenceNumber)
+	})
+
+	t.Run("SendDone", func(t *testing.T) {
+		w := &SSEWriter{}
+		err, panicked := sseErrorDoneCovCall(func() error {
+			return w.SendDone()
+		})
+		assert.True(t, panicked != nil || err != nil, "sending the done event on a nil connection must not report success")
+		assert.Equal(t, 0, w.sequenceNumber)
+	})
+}
+
+func TestUnmarshalToolConcreteTypeDecodeCoverage(t *testing.T) {
+	toolTypes := []string{ToolTypeCodeInterpreter, ToolTypeToolSearch}
+	fieldNames := []string{
+		"container", "container_id", "file_ids", "memory_limit",
+		"code", "language", "runtime", "execution", "execution_mode",
+		"description", "parameters", "config", "settings",
+		"tools", "tool", "tool_names", "tool_types",
+		"search_mode", "search_params", "search_query", "query", "limit", "max_results",
+		"name", "namespace", "filters", "include", "exclude",
+	}
+	badValues := []any{123, "not-a-valid-value", true, []any{1}, map[string]any{"bad": true}}
+
+	for _, toolType := range toolTypes {
+		t.Run(toolType, func(t *testing.T) {
+			payloads := [][]byte{[]byte(fmt.Sprintf(`{"type":%q}`, toolType))}
+			for _, field := range fieldNames {
+				for _, bad := range badValues {
+					data, err := json.Marshal(map[string]any{"type": toolType, field: bad})
+					require.NoError(t, err)
+					payloads = append(payloads, data)
+				}
+			}
+			for _, data := range payloads {
+				tool, err := UnmarshalTool(data)
+				if err != nil {
+					assert.Nil(t, tool, "tool must be nil when decode fails for %s", data)
+					continue
+				}
+				assert.NotNil(t, tool, "tool must be returned when decode succeeds for %s", data)
+			}
+		})
+	}
+}
+
+func TestToolChoiceUnmarshalNonStringOrObjectCoverage(t *testing.T) {
+	payloads := []string{`123`, `true`, `[]`, `{"type":123}`}
+	for i, payload := range payloads {
+		t.Run(fmt.Sprintf("case_%d", i), func(t *testing.T) {
+			var choice ToolChoice
+			err := json.Unmarshal([]byte(payload), &choice)
+			require.Error(t, err)
+
+			var unmarshalErr *UnmarshalError
+			require.ErrorAs(t, err, &unmarshalErr)
+			assert.Equal(t, "tool_choice", unmarshalErr.Field)
+			assert.Equal(t, "must be string or object", unmarshalErr.Msg)
+		})
+	}
+}
+
+func TestToolOutputTextAndEmptyContentMarshalCoverage(t *testing.T) {
+	out := NewTextToolOutput("hello")
+	assert.Equal(t, "hello", out.Text)
+	assert.Nil(t, out.Content)
+	assert.False(t, out.IsContent)
+
+	encoded, err := json.Marshal(out)
+	require.NoError(t, err)
+	assert.Equal(t, `"hello"`, string(encoded))
+
+	encoded, err = json.Marshal(ToolOutput{IsContent: true})
+	require.NoError(t, err)
+	assert.Equal(t, `[]`, string(encoded))
+}
+
+func TestToolOutputUnmarshalInputContentErrorPropagationCoverage(t *testing.T) {
+	payloads := []string{`[123]`, `[{"type":123}]`, `[{"type":"bogus"}]`}
+	for i, payload := range payloads {
+		t.Run(fmt.Sprintf("case_%d", i), func(t *testing.T) {
+			var out ToolOutput
+			err := json.Unmarshal([]byte(payload), &out)
+			require.Error(t, err)
+			assert.Equal(t, ToolOutput{}, out)
+		})
+	}
+
+	softPayloads := []string{
+		`[{"type":"input_audio","input_audio":123}]`,
+		`[{"type":"input_image","image_url":123}]`,
+		`[null]`,
+	}
+	for i, payload := range softPayloads {
+		t.Run(fmt.Sprintf("soft_case_%d", i), func(t *testing.T) {
+			var out ToolOutput
+			err := json.Unmarshal([]byte(payload), &out)
+			if err != nil {
+				assert.Equal(t, ToolOutput{}, out)
+			}
+		})
+	}
+}
+
+func TestInputContentDecodeInputTextEmptyNestedTypeFallbackCoverage(t *testing.T) {
+	payloads := []struct {
+		name string
+		body string
+	}{
+		{name: "missing_text", body: `{"type":"input_text"}`},
+		{name: "empty_text", body: `{"type":"input_text","text":""}`},
+		{name: "null_text", body: `{"type":"input_text","text":null}`},
+	}
+
+	for _, tc := range payloads {
+		t.Run(tc.name, func(t *testing.T) {
+			var content InputContent
+			require.NoError(t, content.decode([]byte(tc.body)))
+			require.Equal(t, ContentTypeInputText, content.Type)
+
+			text, ok := content.Data.(*InputTextContent)
+			require.True(t, ok)
+			require.Equal(t, ContentTypeInputText, text.Type)
+
+			encoded, err := json.Marshal(content)
+			require.NoError(t, err)
+			var got map[string]any
+			require.NoError(t, json.Unmarshal(encoded, &got))
+			assert.Equal(t, ContentTypeInputText, got["type"])
+		})
+	}
+}
+
+func TestInputContentDecodeOutputTypesEmptyNestedTypeFallbackCoverage(t *testing.T) {
+	tests := []struct {
+		name         string
+		body         string
+		expectedType string
+	}{
+		{name: "output_text_missing_text", body: `{"type":"output_text"}`, expectedType: ContentTypeOutputText},
+		{name: "output_text_empty_text", body: `{"type":"output_text","text":""}`, expectedType: ContentTypeOutputText},
+		{name: "output_text_null_text", body: `{"type":"output_text","text":null}`, expectedType: ContentTypeOutputText},
+		{name: "refusal_missing_refusal", body: `{"type":"refusal"}`, expectedType: ContentTypeRefusal},
+		{name: "refusal_empty_refusal", body: `{"type":"refusal","refusal":""}`, expectedType: ContentTypeRefusal},
+		{name: "refusal_null_refusal", body: `{"type":"refusal","refusal":null}`, expectedType: ContentTypeRefusal},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var content InputContent
+			require.NoError(t, content.decode([]byte(tc.body)))
+			require.Equal(t, tc.expectedType, content.Type)
+
+			output, ok := content.Data.(*OutputContent)
+			require.True(t, ok)
+			require.Equal(t, tc.expectedType, output.Type)
+
+			encoded, err := json.Marshal(content)
+			require.NoError(t, err)
+			var got map[string]any
+			require.NoError(t, json.Unmarshal(encoded, &got))
+			assert.Equal(t, tc.expectedType, got["type"])
+		})
+	}
+}

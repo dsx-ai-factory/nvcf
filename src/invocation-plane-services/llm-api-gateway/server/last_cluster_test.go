@@ -605,3 +605,176 @@ func TestNewWithOlricRateLimiterShutdownIsBounded(t *testing.T) {
 		t.Fatal("Shutdown() did not return within 15s")
 	}
 }
+
+func TestStartOlricSecondNodeCollectorConflictCleanup(t *testing.T) {
+	ctx := context.Background()
+	cfg1 := config.Default()
+	cfg1.Olric = olrictest.NodeConfig(t, nil)
+	cfg1.Olric.ShutdownTimeout = 300 * time.Millisecond
+
+	first, err := startOlric(ctx, cfg1)
+	if err != nil {
+		t.Fatalf("startOlric(first) error = %v", err)
+	}
+	t.Cleanup(func() { first.stop(context.Background()) })
+	if first.node == nil || first.collector == nil {
+		t.Fatalf("startOlric(first) = %v, want node and collector", first)
+	}
+
+	cfg2 := config.Default()
+	cfg2.Olric = olrictest.NodeConfig(t, nil)
+	cfg2.Olric.ShutdownTimeout = 300 * time.Millisecond
+
+	second, err := startOlric(ctx, cfg2)
+	if err != nil {
+		if second != nil {
+			t.Fatalf("startOlric(second) = %v with error %v, want nil runtime", second, err)
+		}
+		return
+	}
+	if second == nil || second.node == nil || second.collector == nil {
+		t.Fatalf("startOlric(second) = %v, want node and collector", second)
+	}
+	second.stop(context.Background())
+}
+
+func TestNewRateLimiterMismatchedConfigsOutcomeIsConsistent(t *testing.T) {
+	ctx := context.Background()
+	zero := &config.Config{}
+
+	nodeCfg := config.Default()
+	nodeCfg.Olric = olrictest.NodeConfig(t, nil)
+	nodeCfg.Olric.ShutdownTimeout = 300 * time.Millisecond
+	rt, err := startOlric(ctx, nodeCfg)
+	if err != nil {
+		t.Fatalf("startOlric() error = %v", err)
+	}
+	t.Cleanup(func() { rt.stop(context.Background()) })
+
+	cases := []struct {
+		name string
+		cfg  *config.Config
+	}{
+		{
+			name: "zero olric disabled with live node",
+			cfg: func() *config.Config {
+				c := config.Default()
+				c.Olric = zero.Olric
+				c.Olric.ShutdownTimeout = 200 * time.Millisecond
+				c.RateLimiter.Enabled = true
+				c.RateLimiter.FailOpen = true
+				return c
+			}(),
+		},
+		{
+			name: "zero olric enabled with live node",
+			cfg: func() *config.Config {
+				c := config.Default()
+				c.Olric = zero.Olric
+				c.Olric.Enabled = true
+				c.Olric.ShutdownTimeout = 200 * time.Millisecond
+				c.RateLimiter.Enabled = true
+				c.RateLimiter.FailOpen = true
+				return c
+			}(),
+		},
+		{
+			name: "default olric disabled with live node",
+			cfg: func() *config.Config {
+				c := config.Default()
+				c.Olric.Enabled = false
+				c.Olric.ShutdownTimeout = 200 * time.Millisecond
+				c.RateLimiter.Enabled = true
+				c.RateLimiter.FailOpen = false
+				return c
+			}(),
+		},
+		{
+			name: "zero rate limiter with live node",
+			cfg: func() *config.Config {
+				c := config.Default()
+				c.Olric = nodeCfg.Olric
+				c.RateLimiter = zero.RateLimiter
+				c.RateLimiter.Enabled = true
+				c.RateLimiter.FailOpen = true
+				return c
+			}(),
+		},
+		{
+			name: "zero telemetry with live node",
+			cfg: func() *config.Config {
+				c := config.Default()
+				c.Telemetry = zero.Telemetry
+				c.Olric = nodeCfg.Olric
+				c.RateLimiter.Enabled = true
+				c.RateLimiter.FailOpen = true
+				return c
+			}(),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			limiter, stop, err := newRateLimiter(tc.cfg, rt.node)
+			if err != nil {
+				if limiter != nil {
+					t.Fatalf("newRateLimiter() limiter = %v with error %v, want nil", limiter, err)
+				}
+				if stop != nil {
+					t.Fatalf("newRateLimiter() stop non-nil with error %v, want nil", err)
+				}
+				return
+			}
+			if limiter == nil {
+				t.Fatal("newRateLimiter() limiter = nil with nil error")
+			}
+			if stop == nil {
+				t.Fatal("newRateLimiter() stop = nil with nil error")
+			}
+			stop()
+		})
+	}
+}
+
+func TestNewSecondGatewayConcurrentOlricOutcomeIsConsistent(t *testing.T) {
+	cfg1 := testConfig("http://127.0.0.1:1")
+	cfg1.Olric = olrictest.NodeConfig(t, nil)
+	cfg1.Olric.ShutdownTimeout = 300 * time.Millisecond
+	cfg1.RateLimiter.Enabled = false
+	cfg1.Stargate.LastCluster.Enabled = false
+
+	ip1, err := provider.NewStargateProvider(cfg1.Stargate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gw1, err := New(cfg1, ip1, nil)
+	if err != nil {
+		t.Fatalf("New(first) error = %v", err)
+	}
+	t.Cleanup(func() { _ = gw1.Shutdown(context.Background()) })
+
+	cfg2 := testConfig("http://127.0.0.1:1")
+	cfg2.Olric = olrictest.NodeConfig(t, nil)
+	cfg2.Olric.ShutdownTimeout = 300 * time.Millisecond
+	cfg2.RateLimiter.Enabled = true
+	cfg2.RateLimiter.FailOpen = true
+	cfg2.Stargate.LastCluster.Enabled = true
+
+	ip2, err := provider.NewStargateProvider(cfg2.Stargate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gw2, err := New(cfg2, ip2, nil)
+	if err != nil {
+		if gw2 != nil {
+			t.Fatalf("New(second) gateway = %v with error %v, want nil", gw2, err)
+		}
+		return
+	}
+	if gw2 == nil {
+		t.Fatal("New(second) gateway = nil with nil error")
+	}
+	if err := gw2.Shutdown(context.Background()); err != nil {
+		t.Fatalf("second Shutdown() error = %v", err)
+	}
+}

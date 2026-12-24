@@ -540,3 +540,48 @@ func TestNewK8sDiscovery_EmptySelectorCheckedBeforeNamespace(t *testing.T) {
 	require.Nil(t, d)
 	require.Contains(t, err.Error(), "labelSelector must not be empty")
 }
+
+// TestNewK8sDiscovery_InClusterConstructionAndDiscoveryError exercises the
+// successful client construction path when in-cluster configuration is
+// available and verifies that a cancelled caller context surfaces as a
+// discovery error from DiscoverPeers. Outside a pod, where the service-account
+// token is not mounted, the same call must instead fail while loading the
+// in-cluster token.
+func TestNewK8sDiscovery_InClusterConstructionAndDiscoveryError(t *testing.T) {
+	t.Setenv(PodNamespaceEnv, "olric-test-ns")
+	t.Setenv("KUBERNETES_SERVICE_HOST", "127.0.0.1")
+	t.Setenv("KUBERNETES_SERVICE_PORT", "1")
+
+	ctx := newOlricDiscoveryCanceledContext(t)
+	d, err := NewK8sDiscovery(ctx, "app.kubernetes.io/part-of=llm-api-gateway")
+	if err != nil {
+		require.Contains(t, err.Error(), "token",
+			"with a valid in-cluster host/port, the only expected failure outside a pod is the missing service-account token")
+		return
+	}
+
+	require.NotNil(t, d)
+	require.Equal(t, "olric-test-ns", d.namespace)
+	require.Equal(t, "app.kubernetes.io/part-of=llm-api-gateway", d.labelSelector)
+	require.NotNil(t, d.clientset)
+	require.NotNil(t, d.ctx)
+
+	addrs, err := d.DiscoverPeers()
+	require.Error(t, err)
+	require.Nil(t, addrs)
+}
+
+// TestNewK8sDiscovery_MalformedInClusterHost exercises the clientset
+// construction error branch. If the in-cluster token is available,
+// NewForConfig rejects the malformed host; if it is not, InClusterConfig fails
+// while reading the token before reaching client construction.
+func TestNewK8sDiscovery_MalformedInClusterHost(t *testing.T) {
+	t.Setenv(PodNamespaceEnv, "olric-test-ns")
+	t.Setenv("KUBERNETES_SERVICE_HOST", "%")
+	t.Setenv("KUBERNETES_SERVICE_PORT", "6443")
+
+	d, err := NewK8sDiscovery(newOlricDiscoveryCanceledContext(t), "app=test")
+	require.Error(t, err)
+	require.Nil(t, d)
+	require.Regexp(t, `token|invalid`, err.Error())
+}

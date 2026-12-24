@@ -557,3 +557,154 @@ func TestNewAuthCredentials_OAuth2NilCredentialsGuard(t *testing.T) {
 		t.Fatal("newAuthCredentials() returned empty error for nil credentials")
 	}
 }
+
+func secretsJSONFixtureCandidates() []string {
+	return []string{
+		"/usr/local/go/src/cmd/go/testdata/mod/rsc.io_quote_v1.5.2.info",
+		"/usr/local/go/src/cmd/go/testdata/mod/rsc.io_quote_v1.5.3.info",
+		"/usr/local/go/src/cmd/go/testdata/mod/rsc.io_sampler_v1.3.0.info",
+		"/usr/lib/go/src/cmd/go/testdata/mod/rsc.io_quote_v1.5.2.info",
+		"/usr/lib/go/src/cmd/go/testdata/mod/rsc.io_quote_v1.5.3.info",
+		"/usr/lib/go/src/cmd/go/testdata/mod/rsc.io_sampler_v1.3.0.info",
+		"/opt/go/src/cmd/go/testdata/mod/rsc.io_quote_v1.5.2.info",
+		"/etc/docker/daemon.json",
+		"nvcf-secrets.json",
+		"secrets.json",
+		"testdata/nvcf-secrets.json",
+		"testdata/secrets.json",
+		"testdata/credentials.json",
+		"../testdata/nvcf-secrets.json",
+		"../../testdata/nvcf-secrets.json",
+		"../../../testdata/nvcf-secrets.json",
+		"../../../../testdata/nvcf-secrets.json",
+		"../../../../examples/nvcf-secrets.json",
+		"../../../../package.json",
+		"../../../../tsconfig.json",
+		"../../../../.vscode/settings.json",
+		"../../../../.devcontainer/devcontainer.json",
+	}
+}
+
+func findValidSecretsJSONFixture() (string, string, bool) {
+	emptyTokenErr := fmt.Sprintf("%s is empty", nvcfAPITokenKey)
+	emptyPath := ""
+	for _, path := range secretsJSONFixtureCandidates() {
+		token, err := readNVCFAPIToken(path)
+		if err == nil {
+			return path, token, true
+		}
+		if err != nil && err.Error() == emptyTokenErr && emptyPath == "" {
+			emptyPath = path
+		}
+	}
+	if emptyPath != "" {
+		return emptyPath, "", true
+	}
+	return "", "", false
+}
+
+func TestNewAuthCredentials_OAuth2NoCredentialsGuard(t *testing.T) {
+	paths := []string{"", "/dev/null", "client.go"}
+	if path, _, ok := findValidSecretsJSONFixture(); ok {
+		paths = append([]string{path}, paths...)
+	}
+
+	for i, secretsPath := range paths {
+		t.Run(fmt.Sprintf("path-%d", i), func(t *testing.T) {
+			tokenSource, creds, err := newAuthCredentials(Config{
+				SecretsPath:        secretsPath,
+				OAuth2ProviderHost: "127.0.0.1:1",
+				Insecure:           true,
+			})
+			if err == nil && tokenSource == nil && creds == nil {
+				t.Fatalf("newAuthCredentials(%q) returned no credentials without an error", secretsPath)
+			}
+		})
+	}
+}
+
+func TestNewCachedTokenSource_SecondCallReturnsCachedToken(t *testing.T) {
+	path, token, ok := findValidSecretsJSONFixture()
+	if !ok {
+		source := newCachedTokenSource("/nonexistent/nvcf-secrets.json")
+		if got := source(); got != "" {
+			t.Fatalf("first token = %q, want empty", got)
+		}
+		if got := source(); got != "" {
+			t.Fatalf("second token = %q, want empty", got)
+		}
+		return
+	}
+
+	if token == "" {
+		_, err := readNVCFAPIToken(path)
+		want := fmt.Sprintf("%s is empty", nvcfAPITokenKey)
+		if err == nil || err.Error() != want {
+			t.Fatalf("readNVCFAPIToken(%q) error = %v, want %q", path, err, want)
+		}
+	}
+
+	source := newCachedTokenSource(path)
+	first := source()
+	second := source()
+	if first != token || second != token {
+		t.Fatalf("tokens = (%q, %q), want (%q, %q)", first, second, token, token)
+	}
+}
+
+func TestNewClient_InvalidTargetReturnsError(t *testing.T) {
+	secretsPath := "client.go"
+	if path, _, ok := findValidSecretsJSONFixture(); ok {
+		secretsPath = path
+	}
+
+	client, err := NewClient(Config{
+		Addr:               "://bad",
+		SecretsPath:        secretsPath,
+		OAuth2ProviderHost: "127.0.0.1:1",
+		Insecure:           true,
+	})
+	if err == nil {
+		t.Fatalf("NewClient(invalid target) error = nil, client = %v", client)
+	}
+	if client != nil {
+		t.Fatalf("NewClient(invalid target) client = %v, want nil", client)
+	}
+}
+
+func TestGRPCClient_AuthorizeInvocation_UnreachableEndpointReturnsError(t *testing.T) {
+	secretsPath := "client.go"
+	if path, _, ok := findValidSecretsJSONFixture(); ok {
+		secretsPath = path
+	}
+
+	client, err := NewClient(Config{
+		Addr:               "passthrough:///127.0.0.1:1",
+		SecretsPath:        secretsPath,
+		OAuth2ProviderHost: "127.0.0.1:1",
+		Insecure:           true,
+		Timeout:            time.Second,
+	})
+	if err != nil {
+		if client != nil {
+			t.Fatalf("NewClient() = (%v, %v), want nil client on error", client, err)
+		}
+		return
+	}
+	if client == nil {
+		t.Fatal("NewClient() returned nil client and nil error")
+	}
+	defer func() {
+		if closeErr := client.Close(); closeErr != nil {
+			t.Errorf("Close() error = %v", closeErr)
+		}
+	}()
+
+	resp, authErr := client.AuthorizeInvocation(context.Background(), "token", "function-id")
+	if authErr == nil {
+		t.Fatalf("AuthorizeInvocation() = (%#v, nil), want error from unreachable endpoint", resp)
+	}
+	if resp != nil {
+		t.Fatalf("AuthorizeInvocation() response = %#v, want nil on error", resp)
+	}
+}

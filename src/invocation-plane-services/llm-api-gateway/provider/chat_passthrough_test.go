@@ -1481,3 +1481,99 @@ func TestEchoProviderStreamHandlesEmptyResponseText(t *testing.T) {
 	require.Equal(t, uint32(2), finish.Usage.PromptTokens)
 	require.Equal(t, uint32(len(expectedText)/4), finish.Usage.CompletionTokens)
 }
+
+type contextCanceledReadCloser struct{}
+
+func (contextCanceledReadCloser) Read([]byte) (int, error) {
+	return 0, context.Canceled
+}
+
+func (contextCanceledReadCloser) Close() error {
+	return nil
+}
+
+func TestUpstreamStreamErrorRejectsInvalidNullAndMissingErrorMembers(t *testing.T) {
+	t.Parallel()
+
+	require.Nil(t, upstreamStreamError(`{"error":`))
+	require.Nil(t, upstreamStreamError(`{"error":null}`))
+	require.Nil(t, upstreamStreamError(`{}`))
+
+	err := upstreamStreamError(`{"error":{"message":"overloaded","type":"server_error","param":"queue","code":"503"}}`)
+	require.NotNil(t, err)
+	require.Equal(t, "overloaded", err.Message)
+	require.NotNil(t, err.Type)
+	require.Equal(t, "server_error", *err.Type)
+	require.NotNil(t, err.Param)
+	require.Equal(t, "queue", *err.Param)
+	require.NotNil(t, err.Code)
+	require.Equal(t, "503", *err.Code)
+	require.Equal(t, 503, err.Status)
+}
+
+func TestReadStreamIgnoresEmptySSEBlocksAndEmitsChunk(t *testing.T) {
+	t.Parallel()
+
+	provider := &StargateProvider{}
+	ctx, cancel := context.WithCancel(context.Background())
+	events := make(chan StreamEvent, 4)
+	body := io.NopCloser(strings.NewReader(`
+: keepalive
+
+data: {"id":"c","choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}
+
+data: [DONE]
+
+`))
+
+	provider.readStream(ctx, cancel, body, events)
+
+	var got []StreamEvent
+	for event := range events {
+		got = append(got, event)
+	}
+	require.Len(t, got, 1)
+	require.NoError(t, got[0].Err)
+	require.NotNil(t, got[0].Chunk)
+}
+
+func TestReadStreamStopsAtDoneWithoutTrailingBlankLine(t *testing.T) {
+	t.Parallel()
+
+	provider := &StargateProvider{}
+	ctx, cancel := context.WithCancel(context.Background())
+	events := make(chan StreamEvent, 2)
+
+	provider.readStream(ctx, cancel, io.NopCloser(strings.NewReader("data: [DONE]")), events)
+
+	var got []StreamEvent
+	for event := range events {
+		got = append(got, event)
+	}
+	require.Empty(t, got)
+}
+
+func TestReadStreamReturnsQuietlyOnContextCanceledRead(t *testing.T) {
+	t.Parallel()
+
+	provider := &StargateProvider{}
+	ctx, cancel := context.WithCancel(context.Background())
+	events := make(chan StreamEvent, 2)
+
+	provider.readStream(ctx, cancel, contextCanceledReadCloser{}, events)
+
+	var got []StreamEvent
+	for event := range events {
+		got = append(got, event)
+	}
+	require.Empty(t, got)
+}
+
+func TestEchoProviderProxyReturnsProxyNotSupported(t *testing.T) {
+	t.Parallel()
+
+	provider := NewEchoProvider()
+	response, err := provider.Proxy(context.Background(), nil, nil)
+	require.Nil(t, response)
+	require.ErrorIs(t, err, ErrProxyNotSupported)
+}

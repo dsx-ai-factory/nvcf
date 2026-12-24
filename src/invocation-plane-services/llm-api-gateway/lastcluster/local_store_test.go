@@ -267,3 +267,43 @@ func TestNewOlricStoreReturnsDistinctInstances(t *testing.T) {
 		t.Fatal("NewOlricStore(nil) stored a non-nil DMap")
 	}
 }
+
+func TestOlricStoreZeroValueDMapSetPanicsAppended(t *testing.T) {
+	var store OlricStore
+
+	defer func() {
+		if recover() == nil {
+			t.Fatal("Set on zero-value OlricStore did not panic")
+		}
+	}()
+
+	if err := store.Set(context.Background(), "zero-value-key", "cluster-a", time.Minute); err != nil {
+		t.Fatalf("Set() error = %v before panic, want nil", err)
+	}
+}
+
+func TestOlricStoreNilDMapGetPanicValueNonNilAppended(t *testing.T) {
+	store := NewOlricStore(nil)
+	ctx := context.Background()
+
+	defer func() {
+		if got := recover(); got == nil {
+			t.Fatal("Get on a nil DMap did not panic")
+		}
+	}()
+
+	_, _, _ = store.Get(ctx, "nil-panic-key")
+}
+
+func TestOlricStoreNilDMapSetPanicValueNonNilAppended(t *testing.T) {
+	store := NewOlricStore(nil)
+	ctx := context.Background()
+
+	defer func() {
+		if got := recover(); got == nil {
+			t.Fatal("Set on a nil DMap did not panic")
+		}
+	}()
+
+	_ = store.Set(ctx, "nil-panic-key", "cluster-a", time.Second)
+}
