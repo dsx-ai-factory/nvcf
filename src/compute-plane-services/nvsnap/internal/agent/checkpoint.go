@@ -622,13 +622,6 @@ type ReplayMount struct {
 	Bytes int64 `json:"bytes,omitempty"`
 }
 
-// CheckpointIntegrity holds SHA-256 checksums for checkpoint files.
-type CheckpointIntegrity struct {
-	Algorithm  string            `json:"algorithm"`  // "sha256"
-	FileHashes map[string]string `json:"fileHashes"` // relative path -> hex hash
-	TotalHash  string            `json:"totalHash"`  // hash of sorted concatenated hashes
-}
-
 // Two pods may have the same ID in one second. Do not write into, or
 // install failure cleanup for, a directory already owned by another dump.
 func reserveCaptureDir(dir string) error {
@@ -654,6 +647,13 @@ func writeCaptureNonce(dir string, nonce []byte) error {
 	}
 	defer func() { _ = d.Close() }()
 	return d.writeFileAtomic(captureNonceFile, []byte(hex.EncodeToString(nonce)))
+}
+
+// CheckpointIntegrity holds SHA-256 checksums for checkpoint files.
+type CheckpointIntegrity struct {
+	Algorithm  string            `json:"algorithm"`  // "sha256"
+	FileHashes map[string]string `json:"fileHashes"` // relative path -> hex hash
+	TotalHash  string            `json:"totalHash"`  // hash of sorted concatenated hashes
 }
 
 // Checkpoint creates a GPU-aware checkpoint of a container
