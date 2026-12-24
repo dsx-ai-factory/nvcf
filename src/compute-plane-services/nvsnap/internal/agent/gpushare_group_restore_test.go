@@ -444,8 +444,8 @@ func TestGroupRestore_OneClockBudgetForTheRanks(t *testing.T) {
 	}{
 		{"every rank restored before", map[string]string{"c0": "40000\n", "c1": "41500\n", "e": "900\n"}, spanBudget(41500)},
 		// The new rank's estimate is past the other's span.
-		{"a rank new to its node", map[string]string{"c0": "10000\n", "e": "900\n"}, emptyCkptEstimate},
-		{"a span that does not parse", map[string]string{"c0": "10000\n", "c1": "soon\n"}, emptyCkptEstimate},
+		{"a rank new to its node", map[string]string{"c0": "40000\n", "e": "900\n"}, emptyCkptEstimate},
+		{"a span that does not parse", map[string]string{"c0": "40000\n", "c1": "soon\n"}, emptyCkptEstimate},
 		// A rank's own span past the other's estimate.
 		{"a long known span", map[string]string{"c0": "90000\n"}, spanBudget(90000)},
 	} {
@@ -487,7 +487,7 @@ func TestGroupRestore_OneClockBudgetForTheRanks(t *testing.T) {
 }
 
 // Model #2940's 54.2–54.6 s work spans, two known and two ranks new
-// to their nodes. The synthetic image sizes reproduce the old 108 s
+// to their nodes. The synthetic image sizes reproduce the current 108 s
 // estimate. Exercise the driver's actual request and rank-side budget.
 func TestGroupRestore_MixedKimiClockBudgets(t *testing.T) {
 	ckpts := make(map[string]*CheckpointMetadata)
@@ -506,8 +506,8 @@ func TestGroupRestore_MixedKimiClockBudgets(t *testing.T) {
 		dir := filepath.Join(h.a.config.CheckpointDir, id)
 		writeSized(t, filepath.Join(dir, "pages-1.img"), 30<<30)
 		writeSized(t, filepath.Join(dir, "gpushare", "chunks", "a"), 528<<30)
-		if got := restoreSpanEstimate(dir); got != 57*time.Second {
-			t.Errorf("first estimate %s, want 57s", got)
+		if got := restoreSpanEstimate(dir); got != 108*time.Second {
+			t.Errorf("first estimate %s, want 108s", got)
 		}
 	}
 	groupRestoreCluster(t, h, pods)
@@ -525,21 +525,18 @@ func TestGroupRestore_MixedKimiClockBudgets(t *testing.T) {
 		group := restoreV2Group{Session: "sx", ClockBudget: time.Duration(r.GroupRestoreClockBudgetMS) * time.Millisecond}
 		dir := filepath.Join(h.a.config.CheckpointDir, r.CheckpointID)
 		budget, err := h.a.rankClockBudget(ctx, dir, ckpts[r.CheckpointID], group, true, quietFabricLog())
-		if err != nil || budget != 58330*time.Millisecond {
-			t.Errorf("%s budget %v, %v, want 58.33s", r.CheckpointID, budget, err)
-		}
-		if wait := budget - 54200*time.Millisecond; wait >= 10*time.Second {
-			t.Errorf("%s projected wait for fastest rank %v, want under 10s", r.CheckpointID, wait)
+		if err != nil || budget != 108*time.Second {
+			t.Errorf("%s budget %v, %v, want 108s", r.CheckpointID, budget, err)
 		}
 	}
 }
 
 // The SGLang GLM disaggregated instance whose decodes exited before the
-// unlock: 4 decodes (estimate 64 s each) and a prefill (estimate 276 s),
+// unlock: 4 decodes (estimate 115 s each) and a prefill (estimate 327 s),
 // on nodes new to their checkpoints. Driven through groupRestore, every
 // rank's restore request carries the same budget, and each rank takes it
 // as given (rankClockBudget), so all resume together: the learned span's
-// 159 s when the cluster has one, else the prefill's estimate. Before, the
+// 2m55s when the cluster has one, else the prefill's estimate. Before, the
 // decodes took 1m55s, the prefill 2m55s (or its 5m27s estimate).
 func TestGroupRestore_RanksOfDifferentSizesGetOneBudget(t *testing.T) {
 	gpu := &CatalogInfo{GPUType: "NVIDIA-GB200"}
@@ -667,7 +664,6 @@ func learnedSpanForANewRank(t *testing.T, c0Span string, want time.Duration) {
 		"e":  {SourcePodIP: "10.0.0.5", GPUShareGroup: &GPUShareGroupInfo{Session: "sx", Index: 2, Size: 3, Companion: true}},
 	}
 	h := newGroupRestoreHarness(t, ckpts)
-	writeSized(t, filepath.Join(h.a.config.CheckpointDir, "c1", "gpushare", "chunks", "a"), 200<<30)
 	h.spans = map[string]string{"c0": c0Span, "e": "900\n"}
 	kc := groupRestoreCluster(t, h, map[string]string{"new-0": "10.1.0.10", "new-1": "10.1.0.11", "etcd": "10.1.0.15"})
 	if _, err := kc.CoreV1().ConfigMaps(h.a.agentNamespace()).Create(context.Background(), &corev1.ConfigMap{

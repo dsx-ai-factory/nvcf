@@ -57,13 +57,8 @@ follower's health server, for one), not only the GPU processes.
 
 **Budget.** The budget covers the whole restore up to the resume: CRIU, the GPU memory load, remap and
 resume. The agent records that span after each restore (from CRIU's start to `resume hold`), not only
-CRIU's. For GPU restores, `spanBudget` in `internal/agent/restore_clock_gpu.go` adds 5% of that span
-plus 1 s, capping the extra wait at 5 s. Without a sample, `restoreSpanEstimate` uses CRIU's existing
-budget plus the GPU bytes at 16 GiB/s and 9 s for remap and resume. Host-buffer prefault reduced
-remaps to [3–9 s](https://github.com/dsx-ai-factory/nvcf/issues/2940), so the old 60 s allowance
-made even fast restores wait. The load rate stays conservative relative to 22 GiB/s observed for
-the 2-node Kimi-K3 rank. Neither estimate changes the 15-minute ceiling, the wait until the dumped
-clocks or the budget for CRIU alone. A slow remap or a slower node can still overrun the budget.
+CRIU's, and uses it with the same margin next time. Before a checkpoint's first restore it estimates the
+span from the CRIU images and the GPU memory to load.
 
 **The wait moves to the resume.** CRIU starts the clocks behind by the budget but does not wait itself. If
 it did, a budget of about 100 s would hold back the GPU load, which needs the tasks restored, and add those
@@ -75,12 +70,13 @@ from the `timens` image).
 A restore faster than its budget waits the difference at the resume, before the tasks run. A slower one
 leaves the overrun counted, as CRIU's budget does today. The recorded span makes the next one right.
 
-**Learned span.** The original estimate's rates and slack were set on the slowest cluster seen, where a 2-node
+**Learned span.** The estimate's rates and slack were set on the slowest cluster seen, where a 2-node
 Kimi-K3 rank's GPU load and resume took about 97 s after CRIU (the 2026-10-24 restore above, its record
 section 1). Another cluster restored a 2-node Kimi-K3.1 rank (826 GB of GPU memory; 2 nodes with 4x GB300
 each, driver 610, 2026-11-14, nvsnap agent v0.2.91-rc8) in 33 s, then waited out the estimate's 130 s at
 the resume: its instance took 153 s, about 95 s of it waiting (the agent's restore phase histograms and the
-two rank nodes' `restore-span-ms` files; [the record](https://github.com/dsx-ai-factory/nvcf/issues/3490)).
+two rank nodes' `restore-span-ms` files; [the record](https://github.com/dsx-ai-factory/nvcf/issues/3490)). Every
+first restore of a capture, and every restore on a node new to it, pays that.
 
 So a first restore of a checkpoint on a node also adds its span, with its checkpoint's size, to the
 ConfigMap `nvsnap-restore-spans` in the agent's namespace, keeping the 8 newest of its shape: its GPU
@@ -90,7 +86,7 @@ the largest of its shape's spans, each scaled up to its checkpoint's size when t
 down), plus a fifth for being another checkpoint's, then the usual margin. That budget is never more than
 the checkpoint's estimate: a learned span only shortens the wait, and a cluster with no restore of that
 shape keeps the estimate. For the rank above, on a node new to it after its first restore elsewhere,
-that is about 44 s, computed from its numbers by `TestLearnedSpanBudgetKimi`. Measured
+that is about 50 s instead of 130 s, computed from its numbers by `TestLearnedSpanBudgetKimi`. Measured
 on a 4-node Kimi-K3 instance (4 nodes with 4x GB300 each, 2026-11-15, nvsnap agent v0.2.91-rc15; [the
 record](https://github.com/dsx-ai-factory/nvcf/pull/3491), its Verification section): a first restore with no
 sample waited about 68 s for its clocks under the estimate's 1m53s budget; the next, on a node new to the
@@ -111,7 +107,7 @@ once by the driver: the largest of the ranks' own budgets, never past 15 minutes
 
 | Rank's own budget | When |
 |---|---|
-| its node's last restore of its checkpoint, plus 5% and 1 s, at most 5 s extra | the node has restored it before |
+| its node's last restore of its checkpoint, a tenth more and 5 s | the node has restored it before |
 | the cluster's learned span, bounded by the rank's own estimate | no restore on the node; the cluster has one of its shape |
 | its estimate, from its CRIU images and GPU memory | otherwise |
 
@@ -125,15 +121,15 @@ in two ways: one may be on a node new to its checkpoint, and they need not be th
 | Kimi-K3, 4 nodes, one rank new to its node | 41 s span; the new rank's estimate, 1m52s | 61 s | leader exited before the unlock |
 | SGLang GLM disaggregated: 4 decodes, 1 prefill, all new to their nodes | decodes 1m55s, prefill 2m55s (learned span bounded by each rank's estimate) | 60 s | decodes exited before the unlock (`restored tree exited after resume`), past the engines' 60 s etcd lease |
 
-The GLM decodes hold 44 GB of CRIU images and 629 GB of GPU memory, the prefill 755 GB
-and 479 GB. The old estimates were 115 s and 327 s. The current estimates of 64 s and 276 s
-still differ enough to need one budget. They are computed from those sizes by `TestGroupClockBudget_OneBudgetForRanksOfDifferentSizes`.
+The GLM decodes hold 44 GB of CRIU images and 629 GB of GPU memory (estimate 115 s), the prefill 755 GB
+and 479 GB (estimate 327 s). With no learned span, the estimates split them further, 1m55s against
+5m27s. Each figure is reproduced from those sizes by `TestGroupClockBudget_OneBudgetForRanksOfDifferentSizes`.
 
 So the driver reads each GPU rank's input from its node's agent (`GET /v1/checkpoints/{id}/restore-clock`:
 the node's last span of the checkpoint, if any, and the checkpoint's estimate, which only that node can
 work out), reads the learned span when a rank has no span of its own, and hands every rank the same
 budget in its restore request (`groupRestoreClockBudgetMs`). A rank takes it as given. For the GLM
-instance with a learned span of 154.292 s that is about 159 s for all five ranks, or 276 s without it. A rank whose input cannot be
+instance that is 2m55s for all five ranks, or 5m27s without a learned span. A rank whose input cannot be
 read fails the group restore before any member restores, and a GPU rank whose request carries no budget
 refuses to restore: a budget of its own could resume it apart from the others. Companions keep their own
 budget, which covers CRIU only.

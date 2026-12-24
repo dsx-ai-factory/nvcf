@@ -36,18 +36,18 @@ func writeSized(t *testing.T, path string, size int64) {
 
 // Before its first restore, a checkpoint's budget is its CRIU estimate, its
 // GPU memory at the reload rate, and the reload's fixed part; after, its
-// last whole restore's work plus a small margin; never past the bound.
+// last whole restore's work with a tenth more; never past the bound.
 func TestRestoreSpanBudget(t *testing.T) {
 	dir := t.TempDir()
 	writeSized(t, filepath.Join(dir, "pages-1.img"), 3<<30)              // 1 s of CRIU at 3 GiB/s
 	writeSized(t, filepath.Join(dir, "gpushare", "chunks", "a"), 32<<30) // 2 s of reload at 16 GiB/s
-	if got, want := restoreSpanBudget(dir), 17*time.Second; got != want {
+	if got, want := restoreSpanBudget(dir), time.Second+restoreClockSlack+2*time.Second+restoreGPUSlack; got != want {
 		t.Errorf("estimate = %s, want %s", got, want)
 	}
 	if err := recordRestoreSpan(dir, 100*time.Second); err != nil {
 		t.Fatal(err)
 	}
-	if got, want := restoreSpanBudget(dir), 105*time.Second; got != want {
+	if got, want := restoreSpanBudget(dir), 110*time.Second+restoreClockSlack; got != want {
 		t.Errorf("recorded = %s, want %s", got, want)
 	}
 	if err := recordRestoreSpan(dir, time.Hour); err != nil {
@@ -77,7 +77,7 @@ func TestRestoreClockArgs(t *testing.T) {
 	}
 	args, b = restoreClockArgs(dir, true, true, restoreSpanBudget(dir))
 	want := "--timens-budget " + strconv.FormatInt(b.Milliseconds(), 10) + " --leave-stopped --timens-no-wait"
-	if b != 85*time.Second || strings.Join(args, " ") != want {
+	if b != 88*time.Second+restoreClockSlack || strings.Join(args, " ") != want {
 		t.Errorf("through the GPU reload: %v %s, want %q", args, b, want)
 	}
 }
@@ -264,7 +264,7 @@ func TestRankClockInputBudget(t *testing.T) {
 	if got := in.budget(100_000); got != estimate {
 		t.Errorf("learned span past the estimate: %s, want the estimate %s", got, estimate)
 	}
-	if got, want := in.budget(10_000), 11500*time.Millisecond; got != want {
+	if got, want := in.budget(10_000), 11*time.Second+restoreClockSlack; got != want {
 		t.Errorf("learned span under the estimate: %s, want %s", got, want)
 	}
 	if err := recordRestoreSpan(dir, 40*time.Second); err != nil {
@@ -274,7 +274,7 @@ func TestRankClockInputBudget(t *testing.T) {
 	if !in.SpanKnown || in.SpanMS != 40_000 {
 		t.Fatalf("after a restore: %+v", in)
 	}
-	if got, want := in.budget(10_000), 43*time.Second; got != want {
+	if got, want := in.budget(10_000), 44*time.Second+restoreClockSlack; got != want {
 		t.Errorf("own span: %s, want %s (a learned span does not replace it)", got, want)
 	}
 	if got := (rankClockInput{SpanMS: int64(10 * time.Hour / time.Millisecond), SpanKnown: true, EstimateMS: 1}).budget(noLearnedSpan); got != restoreClockMax {
@@ -287,8 +287,8 @@ func TestRankClockInputBudget(t *testing.T) {
 
 // glmDisaggRanks are the GPU ranks of an SGLang GLM disaggregated
 // instance restored on nodes new to their checkpoints: a decode (CRIU 44
-// GB, GPU 629 GB, estimate 64 s) and the prefill (CRIU 755 GB, GPU 479 GB,
-// estimate 276 s).
+// GB, GPU 629 GB, estimate 115 s) and the prefill (CRIU 755 GB, GPU 479 GB,
+// estimate 327 s).
 func glmDisaggRanks(t *testing.T) (decode, prefill string) {
 	decode, prefill = t.TempDir(), t.TempDir()
 	writeSized(t, filepath.Join(decode, "pages-1.img"), 44e9)
@@ -308,11 +308,11 @@ func glmDisaggRanks(t *testing.T) (decode, prefill string) {
 func TestGroupClockBudget_OneBudgetForRanksOfDifferentSizes(t *testing.T) {
 	decode, prefill := glmDisaggRanks(t)
 	dec, pre := restoreClockInputOf(decode), restoreClockInputOf(prefill)
-	if got := dec.budget(noLearnedSpan).Round(time.Second); got != 64*time.Second {
-		t.Fatalf("decode estimate %s, want 64s", got)
+	if got := dec.budget(noLearnedSpan).Round(time.Second); got != 115*time.Second {
+		t.Fatalf("decode estimate %s, want the logged 1m55s", got)
 	}
-	if got := pre.budget(noLearnedSpan).Round(time.Second); got != 276*time.Second {
-		t.Fatalf("prefill estimate %s, want 276s", got)
+	if got := pre.budget(noLearnedSpan).Round(time.Second); got != 327*time.Second {
+		t.Fatalf("prefill estimate %s, want the logged 5m27s", got)
 	}
 	ranks := []rankClockInput{dec, dec, dec, dec, pre}
 	for _, c := range []struct {
@@ -320,7 +320,7 @@ func TestGroupClockBudget_OneBudgetForRanksOfDifferentSizes(t *testing.T) {
 		learned int64
 		want    time.Duration
 	}{
-		// The learned span's budget, about 159 s, under the prefill's estimate.
+		// The learned span's budget, 2m55s, under the prefill's estimate.
 		{"learned span", 154292, spanBudget(154292)},
 		// The prefill's estimate.
 		{"no learned span", noLearnedSpan, pre.budget(noLearnedSpan)},

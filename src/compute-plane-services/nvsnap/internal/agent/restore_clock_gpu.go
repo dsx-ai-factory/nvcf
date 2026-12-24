@@ -58,14 +58,15 @@ const (
 	// restoreGPULoadRate is a conservative rate for a node's GPU memory
 	// reload: a Kimi-K3 rank's node loaded 4 x 200 GiB in 36 s, 22 GiB/s.
 	restoreGPULoadRate = 16 << 30
-	// With host buffers prefaulted the fabric remap took 3–9 s (#2940).
-	// Allow its high end in addition to the conservative load estimate.
-	restoreGPUSlack = 9 * time.Second
+	// restoreGPUSlack covers what a GPU resume does besides the load: the
+	// driver restore, the fabric remap (45-60 s for 2,152 handles across 2
+	// nodes) and the resume.
+	restoreGPUSlack = 60 * time.Second
 )
 
 // restoreSpanBudget is the --timens-budget for a restore of the checkpoint
 // in dir that reloads GPU memory: its last whole restore's work (without
-// its wait for the clocks) plus a margin, else an estimate. Restores of
+// its wait for the clocks) with a tenth more, else an estimate. Restores of
 // a checkpoint take about the same time (97-98 s for a 2-node Kimi-K3
 // rank); a budget too large is waited out at every resume, a restore
 // slower than its budget sees only its overrun.
@@ -75,11 +76,7 @@ func restoreSpanBudget(dir string) time.Duration {
 
 // spanBudget is the budget for a restore whose last one took ms.
 func spanBudget(ms int64) time.Duration {
-	// Allow 5% plus a second for variation, but never add more than
-	// five seconds of waiting to an otherwise repeatable restore.
-	span := clampMS(ms)
-	margin := min(span/20+time.Second, 5*time.Second)
-	return min(span+margin, restoreClockMax)
+	return min(clampMS(ms)*11/10+restoreClockSlack, restoreClockMax)
 }
 
 // clampMS is ms as a duration, within [0, restoreClockMax]: a value read
