@@ -69,6 +69,11 @@ func NewRootCommand(ctx context.Context) *cobra.Command {
 			cmd.Flags().VisitAll(func(flag *pflag.Flag) {
 				v.MustBindEnv(flag.Name)
 			})
+			// Settings such as worker credentials can come from files named by
+			// NAME_FILE, which keeps them out of the process environment.
+			if err := config.ApplyFileEnvs(v, cmd.Flags()); err != nil {
+				return types.NewInternalError(err)
+			}
 
 			cfg := configs.Config{}
 			err = v.Unmarshal(&cfg)
