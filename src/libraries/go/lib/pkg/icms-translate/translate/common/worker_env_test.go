@@ -180,10 +180,12 @@ func TestWorkerEnvKeepsNKeySeedForUtilsOnly(t *testing.T) {
 		return m
 	}
 	assert.True(t, names(WorkerUtilsContainer)[NKeySeedEnv])
-	for _, c := range []WorkerContainer{WorkerInitContainer, WorkerRouterContainer} {
-		got := names(c)
-		assert.False(t, got[NKeySeedEnv], "%s must not get %s", c, NKeySeedEnv)
-		assert.True(t, got["NVCF_WORKER_TOKEN"], "%s keeps the other credentials", c)
+	init := names(WorkerInitContainer)
+	assert.False(t, init[NKeySeedEnv], "init must not get %s", NKeySeedEnv)
+	assert.True(t, init["NVCF_WORKER_TOKEN"], "init keeps the other credentials")
+	router := names(WorkerRouterContainer)
+	for k := range router {
+		assert.False(t, IsWorkerSecretEnv(k), "the router client reads no credential, so it must not get %s", k)
 	}
 }
 
@@ -414,9 +416,9 @@ func TestWorkerEnvCredentialFiles(t *testing.T) {
 	router, err := w.EnvVars(WorkerRouterContainer, all)
 	require.NoError(t, err)
 	r := byName(router)
-	require.NotNil(t, r["NVCF_WORKER_TOKEN"].ValueFrom, "the router client cannot read files and keeps the Secret reference")
-	assert.Equal(t, w.SecretName(), r["NVCF_WORKER_TOKEN"].ValueFrom.SecretKeyRef.Name)
-	assert.NotContains(t, r, "NVCF_WORKER_TOKEN_FILE")
+	assert.NotContains(t, r, "NVCF_WORKER_TOKEN", "the router client reads no credential")
+	assert.NotContains(t, r, "NVCF_WORKER_TOKEN_FILE", "the router client reads no credential")
+	assert.Equal(t, "fn-123", r["FUNCTION_ID"].Value, "the router client keeps plain settings")
 
 	off, err := NewWorkerEnv("request", all).EnvVars(WorkerUtilsContainer, all)
 	require.NoError(t, err)

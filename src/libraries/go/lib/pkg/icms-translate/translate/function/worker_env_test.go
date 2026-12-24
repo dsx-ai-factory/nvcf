@@ -185,14 +185,19 @@ func TestTranslateKeepsWorkerCredentialsOutOfPodSpecs(t *testing.T) {
 				specs := podSpecs(objs)
 				require.NotEmpty(t, specs)
 				worker := findContainerInSpecs(t, specs, workerContainer, false)
-				for k, v := range testWorkerSecretEnv {
-					if k == common.NKeySeedEnv && p.llm {
-						continue
-					}
-					assertEnvFromWorkerSecret(t, objs, worker.Env, k, v)
-				}
 				if p.llm {
-					assertNoEnv(t, worker, common.NKeySeedEnv)
+					// The router client reads no credential. The credential
+					// manager gets the worker token and writes it to the file
+					// the router client reads.
+					for k := range testWorkerSecretEnv {
+						assertNoEnv(t, worker, k)
+					}
+					_, manager := workerContainerInObjs(t, objs, llmCredentialManagerContainerName)
+					assertEnvFromWorkerSecret(t, objs, manager.Env, "NVCF_WORKER_TOKEN", testWorkerSecretEnv["NVCF_WORKER_TOKEN"])
+				} else {
+					for k, v := range testWorkerSecretEnv {
+						assertEnvFromWorkerSecret(t, objs, worker.Env, k, v)
+					}
 				}
 				assert.Equal(t, "true", envSliceToMap(worker.Env)["FUNCTION_SECRETS_PRESENT"],
 					"plain settings keep their literal value")
@@ -477,8 +482,9 @@ func assertCredentialFiles(t *testing.T, spec corev1.PodSpec, c corev1.Container
 // TestTranslateWorkerCredentialFiles checks every function translation path
 // with credential files on: worker containers read their credentials from
 // files and from nowhere else, a v2 collector reads only the tracing token
-// from a file, the LLM router client and a v1 collector, which cannot read
-// files, keep reading the Secret, and no credential value is in any object.
+// from a file, a v1 collector, which cannot read files, keeps reading the
+// Secret, the LLM router client gets no credential at all, and no credential
+// value is in any object.
 func TestTranslateWorkerCredentialFiles(t *testing.T) {
 	llmEnv := map[string]string{
 		"LLM_REQUEST_ROUTER_ADDRESS":        "llm-router.example.com:443",
@@ -544,7 +550,13 @@ func TestTranslateWorkerCredentialFiles(t *testing.T) {
 				spec, c := workerContainerInObjs(t, objs, llmCredentialManagerContainerName)
 				assertCredentialFiles(t, spec, c, secret.Name, []string{"NVCF_WORKER_TOKEN"})
 				_, router := workerContainerInObjs(t, objs, LLMWorkerContainerName)
-				assertEnvRefsWorkerSecret(t, router.Env, "NVCF_WORKER_TOKEN", secret.Name)
+				for k := range testWorkerSecretEnv {
+					assertNoEnv(t, router, k)
+					assertNoEnv(t, router, k+"_FILE")
+				}
+				for _, m := range router.VolumeMounts {
+					assert.NotEqual(t, common.WorkerCredentialsDir, m.MountPath, "the router client mounts no credential files")
+				}
 			} else {
 				spec, c := workerContainerInObjs(t, objs, common.UtilsContainerName)
 				assertCredentialFiles(t, spec, c, secret.Name, utilsKeys)

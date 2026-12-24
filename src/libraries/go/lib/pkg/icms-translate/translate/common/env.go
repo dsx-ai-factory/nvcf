@@ -286,8 +286,8 @@ const WorkerCredentialsDir = "/var/run/nvcf/credentials"
 const workerCredentialFileMode int32 = 0o440
 
 // workerFileReaders are the containers whose images read a credential from
-// the file named by NAME_FILE. The others, such as the LLM router client,
-// keep reading credentials from the Secret through env vars.
+// the file named by NAME_FILE. A v1 collector cannot, so it keeps reading its
+// tracing token from the Secret through an env var.
 var workerFileReaders = map[WorkerContainer]bool{
 	WorkerInitContainer:              true,
 	WorkerUtilsContainer:             true,
@@ -310,8 +310,18 @@ const (
 	TracingAccessTokenEnv = "TRACING_ACCESS_TOKEN" //nolint:gosec // env var name, not a credential
 )
 
+// workerCredentialFreeContainers read no worker credential, so they get none.
+// The LLM router client authenticates with the token file that the credential
+// manager writes, and reads no credential from its environment.
+var workerCredentialFreeContainers = map[WorkerContainer]bool{
+	WorkerRouterContainer: true,
+}
+
 // workerCredentialAllowed reports whether container c may get credential key.
 func workerCredentialAllowed(c WorkerContainer, key string) bool {
+	if workerCredentialFreeContainers[c] {
+		return false
+	}
 	readers, restricted := workerCredentialReaders[key]
 	if !restricted {
 		return true
