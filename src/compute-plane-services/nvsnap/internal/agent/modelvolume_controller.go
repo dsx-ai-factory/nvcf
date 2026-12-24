@@ -1140,14 +1140,17 @@ func (c *ModelVolumeController) tryCollect(ctx context.Context, uri string, log 
 			meta = map[string]string{modelvolume.GenerationAnnotation: strconv.Itoa(gen), modelvolume.RefreshedFromAnnotation: st.PrimaryPV}
 		}
 		if err := c.collectSet(ctx, uri, sysNS, claim, ranks, meta, log); err != nil {
+			if derr := c.releaseCacheWriter(ctx, uri, claim); derr != nil {
+				log.WithError(derr).Warn("cache volume: delete claim after failure failed")
+			}
+			if errors.Is(err, errUnconfirmedRank) {
+				return // reselect ranks without spending a collection retry
+			}
 			c.mu.Lock()
 			c.attempts[key]++
 			n := c.attempts[key]
 			c.mu.Unlock()
 			log.WithError(err).WithField("attempt", n).Warn("cache volume: collection failed")
-			if derr := c.releaseCacheWriter(ctx, uri, claim); derr != nil {
-				log.WithError(derr).Warn("cache volume: delete claim after failure failed")
-			}
 			if n >= c.StagingAttempts {
 				rerr := c.Cache.RecordFailure(ctx, uri, modelFailureReason(ctx, uri, codeCacheCollectFailed, err.Error()))
 				// Lookup enforces the shared cooldown. If recording
@@ -1360,8 +1363,8 @@ func (c *ModelVolumeController) fetchRank(ctx context.Context, uri string, r ran
 	}
 	var err error
 	for attempt := 1; attempt <= 3; attempt++ {
-		if err = fetch(ctx, uri, r, dst); err == nil {
-			return nil
+		if err = fetch(ctx, uri, r, dst); err == nil || errors.Is(err, errUnconfirmedRank) {
+			return err
 		}
 		select {
 		case <-time.After(time.Duration(attempt) * 5 * time.Second):
@@ -1406,6 +1409,11 @@ func (c *ModelVolumeController) requestRank(ctx context.Context, uri string, r r
 	}
 	if resp.StatusCode != http.StatusOK {
 		defer func() { _ = resp.Body.Close() }()
+		// The selected pod may disappear before stat or between stat
+		// and fetch. Retrying its UID cannot find its replacement.
+		if r.requiredUID != "" && (resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusGone) {
+			return nil, errUnconfirmedRank
+		}
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 		return nil, fmt.Errorf("peer returned %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
@@ -2167,13 +2175,16 @@ func (c *ModelVolumeController) tryRefresh(ctx context.Context, uri string, log 
 		meta := map[string]string{modelvolume.GenerationAnnotation: strconv.Itoa(gen), modelvolume.RefreshedFromAnnotation: st.PrimaryPV, modelvolume.DeltaFingerprintAnnotation: fp}
 		start := time.Now()
 		if err := c.collectSet(ctx, uri, sysNS, claim, ranks, meta, log); err != nil {
+			if derr := c.releaseCacheWriter(ctx, uri, claim); derr != nil {
+				log.WithError(derr).Warn("cache volume: delete refresh claim after failure failed")
+			}
+			if errors.Is(err, errUnconfirmedRank) {
+				return // the next refresh can select the replacement pod
+			}
 			c.mu.Lock()
 			c.attempts[key]++
 			c.mu.Unlock()
 			log.WithError(err).Warn("cache volume: refresh collection failed")
-			if derr := c.releaseCacheWriter(ctx, uri, claim); derr != nil {
-				log.WithError(derr).Warn("cache volume: delete refresh claim after failure failed")
-			}
 			return
 		}
 		log.WithFields(logrus.Fields{"generation": gen, "ranks": len(ranks), "bytes": total, "claim": sysNS + "/" + claim, "fingerprint": fp, "elapsed": time.Since(start).Round(time.Second).String()}).Info("cache volume: set refreshed; later pods of this configuration seed from the new generation")
@@ -2200,8 +2211,8 @@ func refreshFingerprint(deltas map[int]string) string {
 // set claim was sized at 1Gi for 1.27 GB of content). Local ranks are
 // measured directly, remote ranks through the peer agent; a measurement
 // that fails or comes back smaller than the stamp keeps the stamp.
-// A peer unable to confirm rank identity must upgrade before a copy
-// can succeed. Defer the election without spending a collection retry.
+// A missing pod or older peer cannot confirm the selected UID.
+// Defer the election without spending a collection retry.
 func (c *ModelVolumeController) measureRanks(ctx context.Context, uri string, ranks []rankSource, log logrus.FieldLogger) (int64, bool) {
 	var total int64
 	for _, r := range ranks {

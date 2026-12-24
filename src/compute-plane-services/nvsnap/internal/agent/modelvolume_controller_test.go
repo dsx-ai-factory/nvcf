@@ -1788,6 +1788,88 @@ func TestCacheRecollectLegacyPeer(t *testing.T) {
 	}
 }
 
+func TestCacheRecollectSelectedRankGone(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		refresh bool
+		atStat  bool
+		status  int
+	}{
+		{"recovery stat", false, true, http.StatusNotFound},
+		{"refresh stat", true, true, http.StatusGone},
+		{"recovery fetch", false, false, http.StatusGone},
+		{"refresh fetch", true, false, http.StatusNotFound},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
+			kc, cache, c := refreshController(t)
+			c.StagingAttempts = 1
+			c.fetchRankFn = nil
+			pv := completeSet(t, c, 7*time.Hour)
+			key := "refresh:" + testCacheURI
+			var p *corev1.Pod
+			if tc.refresh {
+				p = warmFixture(t, c, "node-b", 0, 1)
+				p.Annotations[modelvolume.CacheRankDeltaAnnotation] = "true"
+			} else {
+				key = "set:" + testCacheURI
+				pv.Annotations[modelvolume.CacheAttachFailedAnnotation] = "true"
+				if _, err := kc.CoreV1().PersistentVolumes().Update(ctx, pv, metav1.UpdateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+				p = cacheFixture(t, kc, cache, "node-b", 0, 1, true)
+				p.CreationTimestamp = metav1.Now()
+			}
+			p.Annotations[modelvolume.CacheRankReadyAnnotation] = "true"
+			p.Annotations[modelvolume.CacheRankBytesAnnotation] = "100"
+			if _, err := kc.CoreV1().Pods(p.Namespace).Update(ctx, p, metav1.UpdateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			var stats, fetches atomic.Int32
+			peer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get(cacheRankUIDHeader) != string(p.UID) {
+					t.Error("rank request missing the selected UID")
+				}
+				if r.URL.Query().Get("stat") == "1" {
+					stats.Add(1)
+					if !tc.atStat {
+						w.Header().Set(cacheRankUIDHeader, string(p.UID))
+						_, _ = w.Write([]byte(`{"bytes":100}`))
+						return
+					}
+				} else {
+					fetches.Add(1)
+				}
+				w.WriteHeader(tc.status)
+			}))
+			defer peer.Close()
+			c.peerURL = func(context.Context, string) (string, error) { return peer.URL, nil }
+			c.Handle(ctx, p)
+			waitUntil(t, "collection deferred", func() bool {
+				c.mu.Lock()
+				defer c.mu.Unlock()
+				return !c.inflight[key]
+			})
+			if stats.Load() != 1 || tc.atStat && fetches.Load() != 0 || !tc.atStat && fetches.Load() != 1 {
+				t.Errorf("unexpected requests after replacement: stat=%d fetch=%d", stats.Load(), fetches.Load())
+			}
+			if st, err := cache.Lookup(t.Context(), testCacheURI); err != nil || st.Failed || st.Generation != 1 || c.attempts[key] != 0 || ctx.Err() != nil {
+				t.Fatalf("missing UID consumed a retry: %+v attempts=%d err=%v", st, c.attempts[key], err)
+			}
+			for _, a := range kc.Actions() {
+				if tc.atStat && a.Matches("create", "persistentvolumeclaims") {
+					t.Fatal("created a claim from the missing pod's stale size")
+				}
+			}
+			claims, err := kc.CoreV1().PersistentVolumeClaims(cache.Cfg.SystemNamespace()).List(ctx, metav1.ListOptions{})
+			if err != nil || len(claims.Items) != 0 {
+				t.Fatalf("stale writer was not released: %v", err)
+			}
+		})
+	}
+}
+
 func TestCacheRecollectRetryBudget(t *testing.T) {
 	t.Run("persisted", func(t *testing.T) { checkRecollectRetryBudget(t, false) })
 	t.Run("write failed", func(t *testing.T) { checkRecollectRetryBudget(t, true) })
