@@ -1393,6 +1393,15 @@ func (a *Agent) checkpointManifestHandler(w http.ResponseWriter, r *http.Request
 	}
 	private := a.config.privateIDs()
 
+	var nonce string
+	if !cachedir {
+		var err error
+		if nonce, err = readCaptureNonce(checkpointDir); err != nil {
+			fail(w, http.StatusConflict, codeConflict, report.Msg("capture nonce unavailable"))
+			return
+		}
+	}
+
 	type manifestFile struct {
 		Path  string `json:"path"`
 		Size  int64  `json:"size"`
@@ -1443,6 +1452,9 @@ func (a *Agent) checkpointManifestHandler(w http.ResponseWriter, r *http.Request
 			fail(w, http.StatusConflict, codeConflict, report.Msg("the capture changed while it was listed"))
 			return
 		}
+	} else if after, err := readCaptureNonce(checkpointDir); err != nil || after != nonce {
+		fail(w, http.StatusConflict, codeConflict, report.Msg("the capture changed while it was listed"))
+		return
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -1454,6 +1466,8 @@ func (a *Agent) checkpointManifestHandler(w http.ResponseWriter, r *http.Request
 	}
 	if cachedir {
 		out["generation"] = generation
+	} else if nonce != "" {
+		out["capture_nonce"] = nonce
 	}
 	_ = json.NewEncoder(w).Encode(out)
 }
@@ -1607,6 +1621,17 @@ func (a *Agent) readCheckpointFileHandler(w http.ResponseWriter, r *http.Request
 		fail(w, http.StatusNotFound, codeNotFound, report.Msg("file not found"))
 		return
 	}
+	// Older clients do not pin the request. Always identify this
+	// capture in the response so new clients can reject an ID reuse.
+	var nonce string
+	if generation == "" {
+		want := r.Header.Get(captureNonceHeader)
+		nonce, err = readCaptureNonce(checkpointDir)
+		if err != nil || (want != "" && nonce != want) {
+			fail(w, http.StatusConflict, codeConflict, report.Msg("not the capture asked for"))
+			return
+		}
+	}
 	info, err := os.Stat(targetFile)
 	if err != nil {
 		fail(w, http.StatusNotFound, codeNotFound, report.Msg("file not found"))
@@ -1638,11 +1663,17 @@ func (a *Agent) readCheckpointFileHandler(w http.ResponseWriter, r *http.Request
 			fail(w, http.StatusConflict, codeConflict, report.Msg("the capture changed while the file was opened"))
 			return
 		}
-		// What is served is what was opened.
-		if info, err = f.Stat(); err != nil {
-			fail(w, http.StatusNotFound, codeNotFound, report.Msg("file not found"))
-			return
-		}
+	} else if after, nonceErr := readCaptureNonce(checkpointDir); nonceErr != nil || after != nonce {
+		fail(w, http.StatusConflict, codeConflict, report.Msg("the capture changed while the file was opened"))
+		return
+	}
+	// What is served is what was opened.
+	if info, err = f.Stat(); err != nil {
+		fail(w, http.StatusNotFound, codeNotFound, report.Msg("file not found"))
+		return
+	}
+	if nonce != "" {
+		w.Header().Set(captureNonceHeader, nonce)
 	}
 	// Content type based on extension. Most CRIU images are
 	// application/octet-stream; small textual files get text/plain so

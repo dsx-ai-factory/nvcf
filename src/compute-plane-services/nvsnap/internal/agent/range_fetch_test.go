@@ -334,7 +334,7 @@ func TestRangeFetchRejectsWrongRange(t *testing.T) {
 			if _, err = f.WriteString("prev____next"); err != nil {
 				t.Fatal(err)
 			}
-			if err = fetchOneRange(t.Context(), srv.Client(), srv.URL, 4, 4, rangeFetchThreshold, f); err == nil {
+			if err = fetchOneRange(t.Context(), srv.Client(), srv.URL, "", 4, 4, rangeFetchThreshold, f); err == nil {
 				t.Error("accepted invalid range")
 			}
 			got, err := os.ReadFile(f.Name())

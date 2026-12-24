@@ -87,11 +87,12 @@ type rangeSource struct {
 }
 
 type rangePool struct {
-	client  *http.Client
-	slots   chan struct{} // one limit across files AND ranges, not 8 x 8
-	mu      sync.Mutex
-	sources []rangeSource
-	next    int
+	client       *http.Client
+	captureNonce string
+	slots        chan struct{} // one limit across files AND ranges, not 8 x 8
+	mu           sync.Mutex
+	sources      []rangeSource
+	next         int
 }
 
 func newRangePool(ctx context.Context, client *http.Client, peers []peerInfo) *rangePool {
@@ -165,7 +166,13 @@ func (p *rangePool) downloadToFile(ctx context.Context, suffix string, size int6
 	if err != nil {
 		return err
 	}
-	defer func() { _ = f.Close(); _ = os.Remove(f.Name()) }()
+	published := false
+	defer func() {
+		if !published {
+			_ = f.Close()
+			_ = os.Remove(f.Name())
+		}
+	}()
 	if truncateErr := f.Truncate(size); truncateErr != nil {
 		return truncateErr
 	}
@@ -193,7 +200,11 @@ func (p *rangePool) downloadToFile(ctx context.Context, suffix string, size int6
 	if err := f.Close(); err != nil {
 		return err
 	}
-	return os.Rename(f.Name(), dst)
+	if err := os.Rename(f.Name(), dst); err != nil {
+		return err
+	}
+	published = true
+	return nil
 }
 
 // A failed request retries the same interval from its first byte. A
@@ -216,7 +227,7 @@ func (p *rangePool) fetchRange(ctx context.Context, f *os.File, suffix string, s
 		}
 		attempt, cancel := peerAttemptContext(ctx, alternate)
 		stop := context.AfterFunc(s.ctx, cancel)
-		err := fetchOneRange(attempt, p.client, s.AgentURL+suffix, start, n, total, f)
+		err := fetchOneRange(attempt, p.client, s.AgentURL+suffix, p.captureNonce, start, n, total, f)
 		stop()
 		shortTimeout := alternate && attempt.Err() == context.DeadlineExceeded &&
 			ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded)
@@ -247,12 +258,15 @@ var rangeBuffers = sync.Pool{New: func() any { return new([4 << 20]byte) }}
 // fetchOneRange writes exactly [start,start+n). A 200 response is valid
 // only when we requested the whole file. Check offsets and total length,
 // then limit the body BEFORE writing to avoid overwriting a sibling range.
-func fetchOneRange(ctx context.Context, client *http.Client, url string, start, n, total int64, f *os.File) error {
+func fetchOneRange(ctx context.Context, client *http.Client, url, captureNonce string, start, n, total int64, f *os.File) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, http.NoBody)
 	if err != nil {
 		return err
 	}
 	end := start + n - 1
+	if captureNonce != "" {
+		req.Header.Set(captureNonceHeader, captureNonce)
+	}
 	if total >= rangeFetchThreshold {
 		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
 	}
@@ -261,6 +275,9 @@ func fetchOneRange(ctx context.Context, client *http.Client, url string, start, 
 		return err
 	}
 	defer func() { _ = resp.Body.Close() }()
+	if resp.Header.Get(captureNonceHeader) != captureNonce || len(resp.Header.Values(captureNonceHeader)) > 1 {
+		return errors.New("file response does not match the listed capture nonce")
+	}
 	switch {
 	case resp.StatusCode == http.StatusOK && n == total:
 	case resp.StatusCode == http.StatusPartialContent && total >= rangeFetchThreshold:

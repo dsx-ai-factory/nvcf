@@ -450,21 +450,42 @@ func TestNodeLocalCheckpointFile(t *testing.T) {
 }
 
 const rangeID = "ckpt-range"
+const testNonce = "aaaabbbbccccdddd1111222233334444"
+const otherNonce = "1111222233334444aaaabbbbccccdddd"
+const nonceHeader = "X-Nvsnap-Capture-Nonce"
 
 // Each peer lists the same inventory. A fault can intercept individual
 // range requests without changing how the manifest and small file are served.
 type rangePeer struct {
 	manifest, inventories, ranges atomic.Int64
+	nonce, marker                 string
 	fault                         func(http.ResponseWriter, *http.Request, int64) bool
 }
 
+func taggedPeer() *rangePeer { return &rangePeer{nonce: testNonce} }
+
 func (p *rangePeer) serve(tb testing.TB, data []byte) string {
 	tb.Helper()
+	marker := p.marker
+	if marker == "" {
+		marker = p.nonce
+	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if p.nonce != "" {
+			w.Header().Set(nonceHeader, p.nonce)
+		}
 		switch {
 		case strings.HasSuffix(r.URL.Path, "/manifest"):
 			p.manifest.Add(1)
-			_, _ = fmt.Fprintf(w, `{"checkpoint_id":%q,"file_count":2,"total_size":%d,"files":[{"path":"inventory.img","size":3},{"path":"pages.img","size":%d}]}`, rangeID, len(data)+3, len(data))
+			files := []map[string]any{{"path": "inventory.img", "size": 3}, {"path": "pages.img", "size": len(data)}}
+			if marker != "" {
+				files = append(files, map[string]any{"path": "snapshot.nonce", "size": len(marker)})
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"checkpoint_id": rangeID, "capture_nonce": p.nonce, "file_count": len(files), "total_size": len(data) + 3 + len(marker), "files": files,
+			})
+		case r.URL.Query().Get("path") == "snapshot.nonce" && marker != "":
+			_, _ = io.WriteString(w, marker)
 		case r.URL.Query().Get("path") == "inventory.img":
 			p.inventories.Add(1)
 			_, _ = io.WriteString(w, "inv")
@@ -486,6 +507,187 @@ func (p *rangePeer) catalogPeer(t *testing.T, node string, data []byte) map[stri
 	return map[string]string{"node_name": node, "agent_url": p.serve(t, data)}
 }
 
+func TestEnsureLocal_PeerCaptureCollision(t *testing.T) {
+	size := int(rangeFetchThreshold) + 37
+	left, right := bytes.Repeat([]byte("a"), size), bytes.Repeat([]byte("b"), size)
+	for _, tc := range []struct{ name, a, b string }{
+		{"unmarked", "", ""},
+		{"distinct", testNonce, otherNonce},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			first, second := &rangePeer{nonce: tc.a}, &rangePeer{nonce: tc.b}
+			catalog, _ := fakeCatalog(t, []map[string]string{first.catalogPeer(t, "one", left), second.catalogPeer(t, "two", right)})
+			a, dir := receiverAgent(t, catalog)
+			if err := a.EnsureLocal(t.Context(), rangeID); err != nil {
+				t.Fatal(err)
+			}
+			got, err := os.ReadFile(filepath.Join(dir, rangeID, "pages.img"))
+			if err != nil || (!bytes.Equal(got, left) && !bytes.Equal(got, right)) {
+				t.Fatalf("mixed bytes from same-size captures (requests %d + %d): %v", first.ranges.Load(), second.ranges.Load(), err)
+			}
+			if first.ranges.Load()+second.ranges.Load() != 1 || first.ranges.Load() != first.inventories.Load() || second.ranges.Load() != second.inventories.Load() {
+				t.Fatal("mixed files from separate captures")
+			}
+		})
+	}
+}
+
+func TestEnsureLocal_PeerCaptureNonceResponse(t *testing.T) {
+	for _, tc := range []struct{ name, header, marker string }{
+		{"downgrade", "", testNonce},
+		{"changed", otherNonce, testNonce},
+		{"wrong-marker", testNonce, otherNonce},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			peer := taggedPeer()
+			peer.marker = tc.marker
+			peer.fault = func(w http.ResponseWriter, r *http.Request, _ int64) bool {
+				if r.Header.Get(nonceHeader) != testNonce {
+					t.Error("request not pinned to the listed capture")
+				}
+				w.Header().Del(nonceHeader)
+				if tc.header != "" {
+					w.Header().Set(nonceHeader, tc.header)
+				}
+				return false
+			}
+			catalog, adds := fakeCatalog(t, []map[string]string{peer.catalogPeer(t, "changed", []byte("wrong"))})
+			a, dir := receiverAgent(t, catalog)
+			if err := a.EnsureLocal(t.Context(), rangeID); err == nil || peer.ranges.Load() == 0 || atomic.LoadInt32(adds) != 0 || localCheckpointComplete(dir, rangeID) {
+				t.Fatalf("published an unverified file: %v", err)
+			}
+		})
+	}
+}
+
+func TestEnsureLocal_PeerLegacyBackup(t *testing.T) {
+	// The extra nonce file must not make a complete older copy a
+	// strict subset of the first listing when that source disappears.
+	first, old := taggedPeer(), &rangePeer{marker: otherNonce}
+	first.fault = func(w http.ResponseWriter, r *http.Request, _ int64) bool {
+		http.NotFound(w, r)
+		return true
+	}
+	catalog, adds := fakeCatalog(t, []map[string]string{
+		first.catalogPeer(t, "new", []byte("bad")), old.catalogPeer(t, "old", []byte("old")),
+	})
+	a, dir := receiverAgent(t, catalog)
+	if err := a.EnsureLocal(t.Context(), rangeID); err != nil {
+		t.Fatal(err)
+	}
+	if first.ranges.Load() != 1 || old.inventories.Load() != 1 || atomic.LoadInt32(adds) != 1 {
+		t.Error("did not retry from scratch with the older copy")
+	}
+	if b, err := os.ReadFile(filepath.Join(dir, rangeID, "pages.img")); err != nil || string(b) != "old" {
+		t.Errorf("wrong payload from older peer: %q %v", b, err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, rangeID, "snapshot.nonce")); !os.IsNotExist(err) {
+		t.Error("kept the nonce of the failed copy")
+	}
+}
+
+func TestEnsureLocal_FailedCleanupCannotPromoteStaleNonce(t *testing.T) {
+	old := new(rangePeer)
+	catalog, adds := fakeCatalog(t, []map[string]string{old.catalogPeer(t, "old", []byte("old"))})
+	a, dir := receiverAgent(t, catalog)
+	a.fsStore = &fsStore{basePath: t.TempDir()}
+	mustWrite(t, filepath.Join(a.fsStore.basePath, rangeID, "inventory.img"), "inv")
+	mustWrite(t, filepath.Join(a.fsStore.basePath, rangeID, "snapshot.nonce"), testNonce)
+	checks := 0
+	ctx := withFetchCheck(t.Context(), func(local string) error {
+		checks++
+		if checks != 1 {
+			return nil
+		}
+		// Stop the cleanup walk before it can remove the first copy's nonce.
+		blocked := filepath.Join(local, "blocked")
+		if err := os.Mkdir(blocked, 0); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(blocked, 0o700) })
+		if _, err := os.ReadDir(blocked); err == nil {
+			t.Skip("test requires permission checks on directories")
+		}
+		return errors.New("reject first copy")
+	})
+	if err := a.EnsureLocal(ctx, rangeID); err == nil || checks != 1 || old.manifest.Load() != 0 || atomic.LoadInt32(adds) != 0 || localCheckpointComplete(dir, rangeID) {
+		t.Fatalf("retried with the first copy's nonce still present: checks=%d err=%v", checks, err)
+	}
+}
+
+func TestPeerCaptureNonce(t *testing.T) {
+	root := t.TempDir()
+	const id = "same-id"
+	dir := filepath.Join(root, id)
+	if err := reserveCaptureDir(dir); err != nil {
+		t.Fatal(err)
+	}
+	mustWrite(t, filepath.Join(dir, "inventory.img"), "inv")
+	marker := filepath.Join(dir, "snapshot.nonce")
+	a := newTestAgent(t, root)
+	router := mux.NewRouter()
+	router.HandleFunc("/v1/checkpoints/{id}/manifest", a.checkpointManifestHandler)
+	router.HandleFunc("/v1/checkpoints/{id}/file", a.readCheckpointFileHandler)
+	srv := httptest.NewServer(router)
+	defer srv.Close()
+	read := func(want string) *httptest.ResponseRecorder {
+		r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/v1/checkpoints/"+id+"/file?path=inventory.img", http.NoBody)
+		r.Header.Set(nonceHeader, want)
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, r)
+		return w
+	}
+	if _, err := getPeerManifest(t.Context(), srv.URL, id); err == nil {
+		t.Error("listed a partial capture")
+	}
+	if localCheckpointComplete(root, id) {
+		t.Error("an interrupted local dump with an inventory looks complete")
+	}
+	nonce, err := hex.DecodeString(testNonce)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeCaptureNonce(dir, nonce); err != nil {
+		t.Fatal(err)
+	}
+	if err := reserveCaptureDir(dir); !os.IsExist(err) {
+		t.Fatal("same-ID capture reused another capture's directory")
+	}
+	if !localCheckpointComplete(root, id) {
+		t.Error("a validated local dump looks incomplete")
+	}
+	catalog, _ := fakeCatalog(t, []map[string]string{{"node_name": "peer", "agent_url": srv.URL}})
+	dst, out := receiverAgent(t, catalog)
+	if err := dst.EnsureLocal(t.Context(), id); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := os.ReadFile(filepath.Join(out, id, "snapshot.nonce")); err != nil || string(b) != testNonce {
+		t.Fatalf("lost capture identity: %q %v", b, err)
+	}
+	if w := read(testNonce); w.Code != http.StatusOK || w.Header().Get(nonceHeader) != testNonce {
+		t.Error("matching file response didn't identify its capture")
+	}
+	if w := read(""); w.Code != http.StatusOK {
+		t.Error("old client cannot read a new capture")
+	}
+	mustWrite(t, marker, otherNonce)
+	if w := read(testNonce); w.Code != http.StatusConflict {
+		t.Error("served a different capture after listing")
+	}
+	for _, bad := range []string{"", "truncated", strings.Repeat("!", len(testNonce)), testNonce + "extra"} {
+		mustWrite(t, marker, bad)
+		if _, err := getPeerManifest(t.Context(), srv.URL, id); err == nil {
+			t.Errorf("served invalid capture nonce %q as a legacy checkpoint", bad)
+		}
+	}
+	if err := os.Remove(marker); err != nil {
+		t.Fatal(err)
+	}
+	if w := read(testNonce); w.Code != http.StatusConflict {
+		t.Error("served an older unmarked capture after listing")
+	}
+}
+
 // A source dies during a range. With enough workers the source also
 // holds a sibling request that must be canceled. With one worker the
 // partial response must be retried serially. The 404 case loses an
@@ -494,12 +696,15 @@ func TestEnsureLocal_PeerRangeRecovery(t *testing.T) {
 	data := randomBytes(t, int(rangeFetchThreshold)+37)
 	for _, death := range []bool{false, true} {
 		t.Run(fmt.Sprintf("death=%v", death), func(t *testing.T) {
-			bad, good, fast := new(rangePeer), new(rangePeer), new(rangePeer)
+			bad, good, fast := taggedPeer(), taggedPeer(), taggedPeer()
 			overlap := death && peerFetchConcurrency >= 8
 			blocked, canceled := make(chan struct{}), make(chan struct{})
 			var failed sync.Map
 			var retried atomic.Bool
 			good.fault = func(_ http.ResponseWriter, r *http.Request, _ int64) bool {
+				if r.Header.Get(nonceHeader) != testNonce || !strings.HasPrefix(r.Header.Get("Range"), "bytes=") || r.Header.Get("Range") == fmt.Sprintf("bytes=0-%d", len(data)-1) {
+					t.Error("expected a partial range pinned to the listed capture")
+				}
 				if _, ok := failed.Load(r.Header.Get("Range")); ok {
 					retried.Store(true)
 				}
@@ -609,6 +814,8 @@ func TestEnsureLocal_InvalidPeerManifests(t *testing.T) {
 		{"duplicate", rangeID, inv + "," + inv, 2, 6},
 		{"unsafe alias", rangeID, inv + `,{"path":"../inventory.img","size":3}`, 2, 6},
 		{"absent inventory", rangeID, `{"path":"pages.img","size":3}`, 1, 3},
+		{"old server partial dump", rangeID, inv + `,{"path":"snapshot.nonce","size":0}`, 2, 3},
+		{"reserved nonce directory", rangeID, inv + `,{"path":"snapshot.nonce/data","size":3}`, 2, 6},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var reads atomic.Int64
@@ -645,7 +852,7 @@ func TestEnsureLocal_PeerRangeFailure(t *testing.T) {
 				}
 				return true
 			}
-			first, second := &rangePeer{fault: fault}, &rangePeer{fault: fault}
+			first, second := &rangePeer{nonce: testNonce, fault: fault}, &rangePeer{nonce: testNonce, fault: fault}
 			catalog, adds := fakeCatalog(t, []map[string]string{first.catalogPeer(t, "first", data), second.catalogPeer(t, "second", data)})
 			a, root := receiverAgent(t, catalog)
 			if err := a.EnsureLocal(ctx, rangeID); err == nil || atomic.LoadInt32(adds) != 0 || localCheckpointComplete(root, rangeID) {
@@ -696,7 +903,7 @@ func TestPeerReadRefusesActiveFetch(t *testing.T) {
 }
 
 func TestEnsureLocal_PeerManifestMismatch(t *testing.T) {
-	wrong, left, right := new(rangePeer), new(rangePeer), new(rangePeer)
+	wrong, left, right := taggedPeer(), taggedPeer(), taggedPeer()
 	want := []byte("good")
 	bad := wrong.catalogPeer(t, "wrong", []byte("other"))
 	catalog, _ := fakeCatalog(t, []map[string]string{bad, bad, left.catalogPeer(t, "left", want), right.catalogPeer(t, "right", want)})
@@ -760,7 +967,7 @@ func BenchmarkPeerHTTPFetch(b *testing.B) {
 				a := &Agent{log: quietLog()}
 				sources := &catalogSources{CheckpointID: rangeID}
 				for i := range count {
-					p := new(rangePeer)
+					p := taggedPeer()
 					if limit {
 						link := new(peerBandwidth)
 						p.fault = func(w http.ResponseWriter, r *http.Request, _ int64) bool {
@@ -841,7 +1048,7 @@ func TestEnsureLocal_OnlyPeerKeepsManifestBudget(t *testing.T) {
 func TestEnsureLocal_PeerDeadlineLeavesRoomForRetry(t *testing.T) {
 	for _, blocked := range []string{"manifest", "files"} {
 		t.Run(blocked, func(t *testing.T) {
-			bad, good := new(rangePeer), new(rangePeer)
+			bad, good := taggedPeer(), taggedPeer()
 			stalled := bad.catalogPeer(t, "bad", []byte("good"))
 			catalog, adds := fakeCatalog(t, []map[string]string{stalled, good.catalogPeer(t, "good", []byte("good"))})
 			a, dir := receiverAgent(t, catalog)
@@ -880,7 +1087,7 @@ func TestPeerFetchConcurrentTimeouts(t *testing.T) {
 				var mu sync.Mutex
 				short, full := map[string]int{}, map[string]int{}
 				peerHTTPClient = &http.Client{Transport: peerRoundTrip(func(r *http.Request) (*http.Response, error) {
-					body := `{"checkpoint_id":"ckpt-range","file_count":2,"files":[{"path":"inventory.img","size":3},{"path":"pages.img","size":3}]}`
+					body := fmt.Sprintf(`{"checkpoint_id":"ckpt-range","capture_nonce":%q,"file_count":2,"files":[{"path":"inventory.img","size":3},{"path":"snapshot.nonce","size":32}]}`, testNonce)
 					if !strings.HasSuffix(r.URL.Path, "/manifest") {
 						end, _ := r.Context().Deadline()
 						mu.Lock()
@@ -895,8 +1102,11 @@ func TestPeerFetchConcurrentTimeouts(t *testing.T) {
 							return nil, r.Context().Err()
 						}
 						body = "abc"
+						if r.URL.Query().Get("path") == "snapshot.nonce" {
+							body = testNonce
+						}
 					}
-					return &http.Response{StatusCode: http.StatusOK, ContentLength: int64(len(body)), Body: io.NopCloser(strings.NewReader(body))}, nil
+					return &http.Response{StatusCode: http.StatusOK, Header: http.Header{nonceHeader: {testNonce}}, ContentLength: int64(len(body)), Body: io.NopCloser(strings.NewReader(body))}, nil
 				})}
 				sources := &catalogSources{Peers: []peerInfo{{AgentURL: "http://a"}, {AgentURL: "http://b"}}}
 				dst := t.TempDir()
@@ -911,8 +1121,8 @@ func TestPeerFetchConcurrentTimeouts(t *testing.T) {
 					}
 					return
 				}
-				for _, name := range []string{"inventory.img", "pages.img"} {
-					if got, err := os.ReadFile(filepath.Join(dst, name)); err != nil || string(got) != "abc" {
+				for name, want := range map[string]string{"inventory.img": "abc", "snapshot.nonce": testNonce} {
+					if got, err := os.ReadFile(filepath.Join(dst, name)); err != nil || string(got) != want {
 						t.Fatalf("%s = %q, %v", name, got, err)
 					}
 				}

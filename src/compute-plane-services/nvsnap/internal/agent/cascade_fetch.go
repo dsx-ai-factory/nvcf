@@ -19,6 +19,7 @@ package agent
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -36,6 +37,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
@@ -71,8 +73,8 @@ func fetchSource(tier string) string {
 //	   Then, when configured: the rails (nvstor-peer over the nodes'
 //	   RDMA NICs, rails_fetch.go), a shared filesystem, the L2 volume.
 //	2. Peer agent HTTP — any node in the catalog's peer list serves
-//	   it; matching manifests share the work. Each successful fetch
-//	   registers THIS agent as a new peer for future fanouts.
+//	   it. Matching manifests with the same nonce share the work.
+//	   Each successful fetch registers this agent for future fanouts.
 //	3. (Stage 5d.2) Blob store — last-resort fallback; not wired in
 //	   this stage. EnsureLocal returns an error after all peers fail.
 //
@@ -300,7 +302,9 @@ func (a *Agent) ensureLocalIn(ctx context.Context, root, checkpointID string, in
 			} else {
 				entry.Warn("EnsureLocal: rails fetch failed; trying the next tier")
 			}
-			_ = clearFiles(localDir)
+			if clearErr := clearFiles(localDir); clearErr != nil {
+				return clearErr
+			}
 		}
 	}
 	if small {
@@ -309,6 +313,11 @@ func (a *Agent) ensureLocalIn(ctx context.Context, root, checkpointID string, in
 			fetched = true
 			setTier("L2-peer")
 			return nil
+		}
+		if errors.Is(err, errClearPartial) {
+			// A leftover nonce could identify the next tier's bytes
+			// as another copy of the failed capture.
+			return err
 		}
 		if !inPlace {
 			// A cachedir capture is fetched of one generation, which only
@@ -330,7 +339,9 @@ func (a *Agent) ensureLocalIn(ctx context.Context, root, checkpointID string, in
 			fsSpan.End()
 			a.log.WithError(err).WithField("checkpoint_id", checkpointID).
 				Warn("FSStore copy failed; falling through to peer cascade")
-			_ = clearFiles(localDir)
+			if clearErr := clearFiles(localDir); clearErr != nil {
+				return clearErr
+			}
 		} else {
 			fsSpan.End()
 			setTier("L2-fsstore")
@@ -363,7 +374,9 @@ func (a *Agent) ensureLocalIn(ctx context.Context, root, checkpointID string, in
 		a.log.WithError(err).WithField("checkpoint_id", checkpointID).Info("EnsureLocal: no L2 copy to read; trying the peers")
 	} else {
 		a.log.WithError(err).WithField("checkpoint_id", checkpointID).Warn("EnsureLocal: L2 read failed; trying the peers")
-		_ = clearFiles(localDir)
+		if clearErr := clearFiles(localDir); clearErr != nil {
+			return clearErr
+		}
 	}
 
 	if a.config.CatalogURL == "" {
@@ -384,6 +397,8 @@ func (a *Agent) ensureLocalIn(ctx context.Context, root, checkpointID string, in
 	setTier("L2-peer")
 	return nil
 }
+
+var errClearPartial = errors.New("cannot clear partial checkpoint")
 
 // fetchFromPeers copies checkpointID into localDir from the agents that
 // hold it (sources, from the catalog), and registers this node as a source
@@ -463,7 +478,7 @@ func (a *Agent) fetchPeerGroups(ctx context.Context, checkpointID, localDir stri
 			log.WithError(peerErr).Warn("peer fetch failed")
 			// Retry a different complete copy only from an empty tree.
 			if err := clearFiles(localDir); err != nil {
-				return false, fmt.Errorf("clear partial checkpoint: %w", err)
+				return false, fmt.Errorf("%w: %w", errClearPartial, err)
 			}
 			if ctx.Err() != nil {
 				return false, ctx.Err()
@@ -536,6 +551,48 @@ func (a *Agent) fetchCheckpointSources(ctx context.Context, checkpointID string)
 	return &s, nil
 }
 
+// The ID has second precision. Two independent dumps can have that ID
+// and the same file sizes. Only copies of a single validated dump carry
+// the same nonce. Empty files denote a capture still being written.
+const (
+	captureNonceFile   = "snapshot.nonce"
+	captureNonceHeader = "X-Nvsnap-Capture-Nonce"
+	captureNonceBytes  = 16
+)
+
+func validCaptureNonce(nonce string) bool {
+	if len(nonce) != 2*captureNonceBytes {
+		return false
+	}
+	_, err := hex.DecodeString(nonce)
+	return err == nil
+}
+
+func readCaptureNonce(dir string) (string, error) {
+	d, err := openConfinedDir(dir)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = d.Close() }()
+	f, err := d.root.OpenFile(captureNonceFile, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_NOCTTY, 0)
+	if errors.Is(err, fs.ErrNotExist) {
+		return "", nil // A legacy checkpoint is usable from one source.
+	}
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return "", errors.New("cannot read capture nonce")
+	}
+	data, err := io.ReadAll(io.LimitReader(f, 2*captureNonceBytes+1))
+	if err != nil || !validCaptureNonce(string(data)) {
+		return "", errors.New("invalid capture nonce")
+	}
+	return string(data), nil
+}
+
 // peerManifest mirrors the agent peer-server's /manifest response.
 type peerManifest struct {
 	CheckpointID string `json:"checkpoint_id"`
@@ -543,11 +600,15 @@ type peerManifest struct {
 	FileCount    int    `json:"file_count"`
 	// Generation: of a cachedir capture, the one listed
 	// (cachedirGeneration); every file is asked of it.
-	Generation string `json:"generation,omitempty"`
-	Files      []struct {
-		Path string `json:"path"`
-		Size int64  `json:"size"`
-	} `json:"files"`
+	Generation   string             `json:"generation,omitempty"`
+	CaptureNonce string             `json:"capture_nonce,omitempty"`
+	Files        []peerManifestFile `json:"files"`
+	nonceListed  bool               // An old agent may list a nonce it cannot pin.
+}
+
+type peerManifestFile struct {
+	Path string `json:"path"`
+	Size int64  `json:"size"`
 }
 
 // validate rejects a stale or ambiguous listing before any file request.
@@ -560,7 +621,7 @@ func (m *peerManifest) validate(ctx context.Context, id string) error {
 	required := "inventory.img"
 	if strings.HasPrefix(id, webhook.FallbackCapturePrefix) {
 		required = cachedirManifestFile
-		if m.Generation == "" || m.Generation != wantedCachedirGeneration(ctx) {
+		if m.Generation == "" || m.Generation != wantedCachedirGeneration(ctx) || m.CaptureNonce != "" {
 			return errors.New("wrong cachedir generation")
 		}
 	} else if m.Generation != "" {
@@ -573,6 +634,9 @@ func (m *peerManifest) validate(ctx context.Context, id string) error {
 			f.Size < 0 || (f.Path == required && f.Size == 0) || f.Size > math.MaxInt64-total {
 			return errors.New("invalid or duplicate manifest entry")
 		}
+		if m.Generation == "" && (strings.HasPrefix(f.Path, captureNonceFile+"/") || (f.Path == captureNonceFile && f.Size != 2*captureNonceBytes)) {
+			return errors.New("invalid capture nonce entry")
+		}
 		seen[f.Path] = true
 		total += f.Size
 	}
@@ -580,12 +644,21 @@ func (m *peerManifest) validate(ctx context.Context, id string) error {
 	if !seen[required] || (m.TotalSize != 0 && total != m.TotalSize) {
 		return errors.New("missing inventory or incorrect total size")
 	}
+	m.nonceListed = m.Generation == "" && seen[captureNonceFile]
+	if m.CaptureNonce != "" && (!validCaptureNonce(m.CaptureNonce) || !m.nonceListed) {
+		return errors.New("invalid or missing capture nonce")
+	}
 	files := m.Files[:0]
 	for _, f := range m.Files {
 		for dir := filepath.Dir(f.Path); dir != "."; dir = filepath.Dir(dir) {
 			if seen[dir] {
 				return errors.New("manifest lists a file as a directory")
 			}
+		}
+		// Compare payloads without the marker. An otherwise complete
+		// legacy backup must not look like a strict subset.
+		if f.Path == captureNonceFile && m.Generation == "" {
+			continue
 		}
 		if !nodeLocalCheckpointFile(f.Path) {
 			files = append(files, f)
@@ -722,7 +795,9 @@ func (a *Agent) probePeers(ctx context.Context, id string, q *manifestQueue, ret
 			if slices.ContainsFunc(q.listings, m.missingFilesOf) {
 				continue
 			}
-			if j := slices.IndexFunc(groups, func(g peerGroup) bool { return slices.Equal(m.Files, g.manifest.Files) }); j >= 0 {
+			if j := slices.IndexFunc(groups, func(g peerGroup) bool {
+				return m.CaptureNonce != "" && m.CaptureNonce == g.manifest.CaptureNonce && slices.Equal(m.Files, g.manifest.Files)
+			}); j >= 0 {
 				groups[j].peers = append(groups[j].peers, q.peers[i])
 				continue
 			}
@@ -738,8 +813,13 @@ func (a *Agent) probePeers(ctx context.Context, id string, q *manifestQueue, ret
 
 func (g peerGroup) fetchPeerFiles(ctx context.Context, pool *rangePool, dir string) error {
 	m := g.manifest
-	err := runPeerTasks(ctx, len(m.Files), func(ctx context.Context, i int) error {
-		f := m.Files[i]
+	pool.captureNonce = m.CaptureNonce
+	files := m.Files
+	if m.nonceListed {
+		files = append(files, peerManifestFile{Path: captureNonceFile, Size: 2 * captureNonceBytes})
+	}
+	err := runPeerTasks(ctx, len(files), func(ctx context.Context, i int) error {
+		f := files[i]
 		dst, err := joinWithinRoot(dir, f.Path)
 		if err != nil {
 			return fmt.Errorf("manifest entry %q: %w", f.Path, err)
@@ -757,6 +837,17 @@ func (g peerGroup) fetchPeerFiles(ctx context.Context, pool *rangePool, dir stri
 	})
 	if err != nil {
 		return err
+	}
+	if m.nonceListed {
+		nonce, nonceErr := readCaptureNonce(dir)
+		if nonceErr != nil || nonce == "" || (m.CaptureNonce != "" && nonce != m.CaptureNonce) {
+			return errors.New("fetched capture nonce does not match listing")
+		}
+		if m.CaptureNonce == "" {
+			// A legacy source cannot pin responses. Never offer this
+			// copy as a source of ranges for a tagged checkpoint.
+			return os.Remove(filepath.Join(dir, captureNonceFile))
+		}
 	}
 	if m.Generation != "" {
 		generation, gerr := cachedirGeneration(dir)

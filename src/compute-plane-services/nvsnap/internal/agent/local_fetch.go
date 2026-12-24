@@ -71,14 +71,18 @@ func fetchMarker(checkpointDir, id string) string {
 }
 
 // localCheckpointComplete reports whether checkpoint id is whole on this
-// node: a CRIU dump's inventory.img, or a cachedir capture's manifest
-// (criu_fallback.go), each written last.
+// node: a CRIU dump's inventory.img and, for new dumps, its validated
+// nonce, or a cachedir capture's manifest (criu_fallback.go).
 func localCheckpointComplete(checkpointDir, id string) bool {
 	if _, err := os.Stat(fetchMarker(checkpointDir, id)); err == nil {
 		return false
 	}
-	fi, err := os.Stat(filepath.Join(checkpointDir, id, "inventory.img"))
-	return (err == nil && fi.Size() > 0) || cachedirCaptureComplete(filepath.Join(checkpointDir, id))
+	dir := filepath.Join(checkpointDir, id)
+	if fi, err := os.Stat(filepath.Join(dir, "inventory.img")); err == nil && fi.Size() > 0 {
+		_, nonceErr := readCaptureNonce(dir)
+		return nonceErr == nil
+	}
+	return cachedirCaptureComplete(dir)
 }
 
 // beginLocalFetch marks a fetch of id and empties what an earlier fetch

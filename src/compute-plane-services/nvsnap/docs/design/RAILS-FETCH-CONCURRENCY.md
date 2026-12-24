@@ -291,11 +291,23 @@ Without a usable inventory the last wave can use that reserve to finish a slow l
 With fewer workers than peers, an earlier probe can still be interrupted to give another
 peer a turn. A short caller deadline can expire before all sources have answered.
 
-For an immutable checkpoint, only peers listing the same
-checkpoint ID, paths and sizes can share work. A listing that omits paths from a more complete
-copy is discarded even if the latter fails during the transfer. This relies on the existing immutable-ID contract
-and trusted peer agents. The manifest lacks per-range hashes and cannot detect a corrupt copy of
-the same length. A cachedir capture stays with the peer that listed its requested generation.
+Two captures can have the same configuration hash and timestamp down to the second.
+The agent reserves a new directory for each CRIU dump. It leaves an empty
+`snapshot.nonce` there until validation succeeds, then writes a random 128-bit nonce.
+The agent refuses a listing with an empty or invalid nonce.
+
+Only peers listing the same checkpoint ID, nonce, paths and sizes can share work.
+Each file or range request names the listed nonce in `X-Nvsnap-Capture-Nonce`.
+The serving agent checks it on both sides of the file open and returns it in the
+response. The receiver checks each response and the copied nonce before advertising
+the copy. Older peers and checkpoints without a nonce supply whole copies alone.
+If an older agent lists the nonce file but cannot pin its replies, the receiver
+discards the nonce after checking it. That copy can only supply whole checkpoints.
+The nonce distinguishes separate dumps. It cannot detect corruption of the same
+length within a dump. A listing that omits paths from a more complete copy is
+discarded even if the latter fails during the transfer. If cleanup fails, the
+receiver stops before another source can inherit a partial copy's nonce.
+A cachedir capture stays with the peer that listed its requested generation.
 A caller that verifies the copy as a whole also tries one peer at a time.
 
 `internal/agent/range_fetch.go` shares the existing stream limit across files and ranges. With
