@@ -350,6 +350,12 @@ func NewOTelContainer(
 	if err != nil {
 		return corev1.Container{}, err
 	}
+	if collectorReadsCredentialFiles(workerEnv, allEnvSet) {
+		tracingTokenEnv = corev1.EnvVar{
+			Name:  "OTEL_TRACING_ACCESS_TOKEN_FILE",
+			Value: WorkerCredentialsDir + "/" + TracingAccessTokenEnv,
+		}
+	}
 	otelContainerImage := allEnvSet[OTelContainerEnv]
 	byoOtelConfig := OTelVersion(otelContainerImage)
 	otelContainerVolumeMounts := []corev1.VolumeMount{
@@ -728,6 +734,16 @@ func NewFluentbitVolumes(fluentbitConfigCMName string) []corev1.Volume {
 	}
 }
 
+// collectorReadsCredentialFiles reports whether the collector reads its
+// tracing token from a file: credential files are on, the collector uses the
+// v2 configuration (older collectors predate OTEL_TRACING_ACCESS_TOKEN_FILE),
+// and there is a token to read.
+func collectorReadsCredentialFiles(w WorkerEnv, allEnvSet map[string]string) bool {
+	return w.usesFiles(WorkerCollectorContainer) &&
+		OTelVersion(allEnvSet[OTelContainerEnv]) == "v2" &&
+		allEnvSet[TracingAccessTokenEnv] != ""
+}
+
 // SetupPodTelemetry configures BYOO telemetry for a pod with OTEL collector.
 // Use SetupFluentBit separately to add Fluent Bit log collection.
 func SetupPodTelemetry(
@@ -768,6 +784,12 @@ func SetupPodTelemetry(
 		return err
 	}
 	pod.Spec.Containers = append(pod.Spec.Containers, otelContainer)
+	if collectorReadsCredentialFiles(workerEnv, allEnvSet) {
+		if err := workerEnv.MountCredentials(&pod.Spec, ByooOTelCollectorPodNameBase, WorkerCollectorContainer,
+			map[string]string{TracingAccessTokenEnv: allEnvSet[TracingAccessTokenEnv]}); err != nil {
+			return err
+		}
+	}
 	byoOtelConfig := OTelVersion(allEnvSet[OTelContainerEnv])
 	if byoOtelConfig == "v2" {
 		pod.Spec.Volumes = append(pod.Spec.Volumes, NewOTelVolumes(otelConfigCMName)...)

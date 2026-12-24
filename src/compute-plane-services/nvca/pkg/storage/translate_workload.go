@@ -43,6 +43,7 @@ func (r *Reconciler) translateWorkload(
 		Namespace:                    namespace,
 		ObjectNameBase:               icmsReq.Name,
 		InstanceTypeLabelSelectorKey: nodefeatures.UniformInstanceTypeLabelKey,
+		WorkerCredentialFiles:        icmsReq.UsesWorkerCredentialFiles(),
 		// These don't matter but make the translator happy.
 		WorkloadResources: corev1.ResourceRequirements{
 			Limits: corev1.ResourceList{
@@ -143,26 +144,46 @@ func writerCredentialsSecretName(jobName string) string {
 // from a Secret in objs into a new Secret for ModelCacheInitNamespace, and
 // points the Job at the copy. A pod can only read Secrets in its own namespace,
 // and the writer runs in ModelCacheInitNamespace rather than the workload's
-// namespace. The copy holds only the keys the Job reads. It returns nil when
-// the Job reads no Secret. A Job that reads more than one Secret, or a key that
-// is not in objs, is an error.
+// namespace. The Job reads the Secret through env var references or, with
+// worker credential files, through a Secret volume that lists its keys. The
+// copy holds only the keys the Job reads. It returns nil when the Job reads no
+// Secret. A Job that reads more than one Secret, a Secret volume that does not
+// list its keys, or a key that is not in objs is an error.
 func newWriterCredentialsSecret(job *batchv1.Job, objs []client.Object) (*corev1.Secret, error) {
 	spec := &job.Spec.Template.Spec
-	var refs []*corev1.SecretKeySelector
+	type secretUse struct {
+		name *string
+		keys []string
+	}
+	var uses []secretUse
 	for _, containers := range [][]corev1.Container{spec.InitContainers, spec.Containers} {
 		for i := range containers {
 			for j := range containers[i].Env {
 				if vf := containers[i].Env[j].ValueFrom; vf != nil && vf.SecretKeyRef != nil {
-					refs = append(refs, vf.SecretKeyRef)
+					uses = append(uses, secretUse{name: &vf.SecretKeyRef.Name, keys: []string{vf.SecretKeyRef.Key}})
 				}
 			}
 		}
 	}
-	if len(refs) == 0 {
+	for i := range spec.Volumes {
+		sv := spec.Volumes[i].Secret
+		if sv == nil {
+			continue
+		}
+		if len(sv.Items) == 0 {
+			return nil, fmt.Errorf("writer job %s mounts Secret %s without listing its keys", job.Name, sv.SecretName)
+		}
+		use := secretUse{name: &sv.SecretName}
+		for _, it := range sv.Items {
+			use.keys = append(use.keys, it.Key)
+		}
+		uses = append(uses, use)
+	}
+	if len(uses) == 0 {
 		return nil, nil
 	}
 
-	srcName := refs[0].Name
+	srcName := *uses[0].name
 	var src *corev1.Secret
 	for _, obj := range objs {
 		if s, ok := obj.(*corev1.Secret); ok && s.Name == srcName {
@@ -178,20 +199,22 @@ func newWriterCredentialsSecret(job *batchv1.Job, objs []client.Object) (*corev1
 		Type:       corev1.SecretTypeOpaque,
 		Data:       map[string][]byte{},
 	}
-	for _, ref := range refs {
-		if ref.Name != srcName {
-			return nil, fmt.Errorf("writer job %s reads Secrets %s and %s, want one", job.Name, srcName, ref.Name)
+	for _, use := range uses {
+		if *use.name != srcName {
+			return nil, fmt.Errorf("writer job %s reads Secrets %s and %s, want one", job.Name, srcName, *use.name)
 		}
-		value, ok := src.StringData[ref.Key]
-		if !ok {
-			data, inData := src.Data[ref.Key]
-			if !inData {
-				return nil, fmt.Errorf("writer job %s reads key %s, which Secret %s does not hold", job.Name, ref.Key, srcName)
+		for _, key := range use.keys {
+			value, ok := src.StringData[key]
+			if !ok {
+				data, inData := src.Data[key]
+				if !inData {
+					return nil, fmt.Errorf("writer job %s reads key %s, which Secret %s does not hold", job.Name, key, srcName)
+				}
+				value = string(data)
 			}
-			value = string(data)
+			creds.Data[key] = []byte(value)
 		}
-		creds.Data[ref.Key] = []byte(value)
-		ref.Name = creds.Name
+		*use.name = creds.Name
 	}
 	return creds, nil
 }

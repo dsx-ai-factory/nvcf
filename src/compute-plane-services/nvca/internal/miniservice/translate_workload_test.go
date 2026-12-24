@@ -19,6 +19,8 @@ package mscontroller
 
 import (
 	"encoding/base64"
+	"fmt"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/featureflag"
 	"strings"
 	"testing"
 
@@ -156,4 +158,106 @@ func TestMergeBYOOResources(t *testing.T) {
 		assert.Equal(t, "4Gi", got.Requests.Memory().String())
 		assert.Equal(t, "4Gi", got.Limits.Memory().String())
 	})
+}
+
+// TestTranslateWorkloadWorkerCredentialFiles checks that Helm translation
+// follows the credential mode recorded on the request, whatever the
+// WorkerCredentialFiles feature flag says now: with files recorded,
+// worker-utils reads its token from a mounted file; without, from the Secret
+// through env. A flag flip so never changes the pods of an existing request.
+func TestTranslateWorkloadWorkerCredentialFiles(t *testing.T) {
+	for _, tc := range []struct{ recorded, flag bool }{
+		{recorded: false, flag: false},
+		{recorded: false, flag: true},
+		{recorded: true, flag: true},
+		{recorded: true, flag: false},
+	} {
+		on := tc.recorded
+		t.Run(fmt.Sprintf("recorded=%t flag=%t", tc.recorded, tc.flag), func(t *testing.T) {
+			fff := &featureflagmock.Fetcher{}
+			if tc.flag {
+				fff.SetFeatureFlags(featureflag.WorkerCredentialFiles)
+			}
+			reconciler := &Reconciler{ControllerOptions: ControllerOptions{FeatureFlagFetcher: fff}}
+			miniService := &nvcav1alpha1.MiniService{
+				ObjectMeta: metav1.ObjectMeta{Name: "mini-service"},
+				Spec:       nvcav1alpha1.MiniServiceSpec{Namespace: "mini-service-workload"},
+			}
+			icmsRequest := &nvcav2beta1.ICMSRequest{
+				ObjectMeta: metav1.ObjectMeta{Name: "mini-service-request", Annotations: map[string]string{}},
+				Spec: nvcav2beta1.ICMSRequestSpec{
+					Action: common.FunctionCreationAction,
+					FunctionDetails: function.Details{
+						FunctionID:        "function-id",
+						FunctionVersionID: "function-version-id",
+						FunctionType:      "DEFAULT",
+					},
+					CreationMsgInfo: nvcav2beta1.ICMSCreationMessageInfo{
+						CreationQueueMessageMetadata: common.CreationQueueMessageMetadata{
+							Action:            common.FunctionCreationAction,
+							RequestID:         "request-id",
+							MessageBatchID:    "batch-id",
+							NCAID:             "nca-id",
+							InstanceTypeName:  "H100_1x",
+							InstanceTypeValue: "H100",
+							GPUType:           "H100",
+							RequestedGPUCount: 1,
+							InstanceCount:     1,
+						},
+						FunctionLaunchSpecification: &function.LaunchSpecification{
+							EnvironmentB64: base64.StdEncoding.EncodeToString([]byte(strings.Join([]string{
+								common.UtilsImageEnv + "=example.test/utils:latest",
+								common.InitImageEnv + "=example.test/init:latest",
+								"INFERENCE_PORT=8000",
+								"HELM_CHART_INFERENCE_SERVICE_NAME=inference-service",
+								"NVCF_WORKER_TOKEN=worker-token-value-0123456789",
+							}, "\n"))),
+							ICMSEnvironment: "test",
+							CloudProvider:   "ON_PREM",
+							HelmChartLaunchSpecification: &common.HelmChartLaunchSpecification{
+								HelmChartURL: "https://charts.example.test/sample.tgz",
+							},
+						},
+					},
+				},
+			}
+
+			if tc.recorded {
+				icmsRequest.Annotations[nvcav2beta1.WorkerCredentialFilesAnnotationKey] = "true"
+			}
+			objects, err := reconciler.translateWorkload(miniService, icmsRequest)
+			require.NoError(t, err)
+
+			var pod *corev1.Pod
+			for _, object := range objects {
+				if candidate, ok := object.(*corev1.Pod); ok {
+					pod = candidate
+				}
+			}
+			require.NotNil(t, pod)
+			var utils *corev1.Container
+			for i := range pod.Spec.Containers {
+				if pod.Spec.Containers[i].Name == common.UtilsContainerName {
+					utils = &pod.Spec.Containers[i]
+				}
+			}
+			require.NotNil(t, utils)
+			envs := map[string]corev1.EnvVar{}
+			for _, e := range utils.Env {
+				envs[e.Name] = e
+			}
+			hasVolume := false
+			for _, v := range pod.Spec.Volumes {
+				hasVolume = hasVolume || v.Name == "worker-creds-utils"
+			}
+			if on {
+				require.Equal(t, common.WorkerCredentialsDir+"/NVCF_WORKER_TOKEN", envs["NVCF_WORKER_TOKEN_FILE"].Value)
+				require.NotContains(t, envs, "NVCF_WORKER_TOKEN")
+				require.True(t, hasVolume, "worker-utils mounts its credential files")
+				return
+			}
+			require.NotNil(t, envs["NVCF_WORKER_TOKEN"].ValueFrom, "without files recorded the token comes from the Secret through env")
+			require.False(t, hasVolume)
+		})
+	}
 }

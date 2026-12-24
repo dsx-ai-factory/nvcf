@@ -574,3 +574,51 @@ func TestReconcileInitWriterCredentialsCreateTransient(t *testing.T) {
 	err = c.Get(ctx, client.ObjectKey{Namespace: ModelCacheInitNamespace, Name: job.Name}, &batchv1.Job{})
 	assert.True(t, apierrors.IsNotFound(err), "the writer Job must not be created, got %v", err)
 }
+
+func writerJobWithCredentialVolume(source string, keys ...string) *batchv1.Job {
+	job := newTestWriterJob(corev1.EnvVar{Name: "NVCF_WORKER_TOKEN_FILE", Value: "/var/run/nvcf/credentials/NVCF_WORKER_TOKEN"})
+	items := make([]corev1.KeyToPath, len(keys))
+	for i, k := range keys {
+		items[i] = corev1.KeyToPath{Key: k, Path: k}
+	}
+	job.Spec.Template.Spec.Volumes = []corev1.Volume{
+		{Name: "config-data", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
+		{Name: "worker-creds-cache-writer", VolumeSource: corev1.VolumeSource{
+			Secret: &corev1.SecretVolumeSource{SecretName: source, Items: items},
+		}},
+	}
+	return job
+}
+
+// TestNewWriterCredentialsSecretFromVolume checks the copy for a writer Job
+// that reads its credentials from files: only the keys its Secret volume lists
+// are copied, and the volume is pointed at the copy.
+func TestNewWriterCredentialsSecretFromVolume(t *testing.T) {
+	job := writerJobWithCredentialVolume(testWorkerCredsSecret, "NVCF_WORKER_TOKEN", "TRACING_ACCESS_TOKEN")
+	creds, err := newWriterCredentialsSecret(job, []client.Object{newTestWorkloadCredentials()})
+	require.NoError(t, err)
+	require.NotNil(t, creds)
+	assert.Equal(t, map[string][]byte{
+		"NVCF_WORKER_TOKEN":    []byte("worker-token-value"),
+		"TRACING_ACCESS_TOKEN": []byte("tracing-token-value"),
+	}, creds.Data, "only the keys the volume lists are copied")
+	assert.Equal(t, creds.Name, job.Spec.Template.Spec.Volumes[1].Secret.SecretName, "the volume reads the copy")
+}
+
+func TestNewWriterCredentialsSecretFromVolumeErrors(t *testing.T) {
+	noItems := writerJobWithCredentialVolume(testWorkerCredsSecret)
+	_, err := newWriterCredentialsSecret(noItems, []client.Object{newTestWorkloadCredentials()})
+	require.ErrorContains(t, err, "without listing its keys", "a whole-Secret mount would copy every credential")
+
+	other := newTestWorkloadCredentials()
+	other.Name = "other"
+	mixed := writerJobWithCredentialVolume("other", "NVCF_WORKER_TOKEN")
+	mixed.Spec.Template.Spec.Containers[0].Env = append(mixed.Spec.Template.Spec.Containers[0].Env,
+		secretKeyEnv("TRACING_ACCESS_TOKEN", testWorkerCredsSecret, "TRACING_ACCESS_TOKEN"))
+	_, err = newWriterCredentialsSecret(mixed, []client.Object{newTestWorkloadCredentials(), other})
+	require.ErrorContains(t, err, "want one")
+
+	missing := writerJobWithCredentialVolume(testWorkerCredsSecret, "NVCT_WORKER_TOKEN")
+	_, err = newWriterCredentialsSecret(missing, []client.Object{newTestWorkloadCredentials()})
+	require.ErrorContains(t, err, "does not hold")
+}

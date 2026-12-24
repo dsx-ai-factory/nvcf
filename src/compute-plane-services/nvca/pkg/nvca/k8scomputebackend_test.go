@@ -990,6 +990,86 @@ func Test_translateFunctionLaunchSpecification(t *testing.T) {
 	for _, pod := range pods.Items {
 		assert.NotContains(t, pod.Name, failReq.Name, "no pod may be created without its credentials Secret")
 	}
+
+	// With files recorded on the request, the stored pod artifact gives
+	// worker-init its credentials as files instead of env references. The
+	// flag is off: translation follows the recorded mode.
+	filesReq := reqContainer.DeepCopy()
+	filesReq.Name = "sr-credential-files"
+	filesReq.ResourceVersion = ""
+	filesReq.Spec.CreationMsgInfo.LaunchArtifacts = nil
+	if filesReq.Annotations == nil {
+		filesReq.Annotations = map[string]string{}
+	}
+	filesReq.Annotations[nvcav2beta1.WorkerCredentialFilesAnnotationKey] = "true"
+	require.False(t, fff.IsFeatureFlagEnabled(featureflag.WorkerCredentialFiles))
+	filesArts, err := kc.translateFunctionLaunchSpecification(ctx, filesReq)
+	require.NoError(t, err)
+	var filesPod *corev1.Pod
+	for _, a := range filesArts {
+		if a.Type != function.LaunchArtifactTypePod {
+			continue
+		}
+		podBytes, err := base64.StdEncoding.DecodeString(a.Specification)
+		require.NoError(t, err)
+		filesPod = &corev1.Pod{}
+		require.NoError(t, json.Unmarshal(podBytes, filesPod))
+	}
+	require.NotNil(t, filesPod, "pod artifact")
+	var initContainer *corev1.Container
+	for i := range filesPod.Spec.InitContainers {
+		if filesPod.Spec.InitContainers[i].Name == common.InitContainerName {
+			initContainer = &filesPod.Spec.InitContainers[i]
+		}
+	}
+	require.NotNil(t, initContainer)
+	initEnvs := map[string]corev1.EnvVar{}
+	for _, e := range initContainer.Env {
+		initEnvs[e.Name] = e
+	}
+	assert.Equal(t, common.WorkerCredentialsDir+"/NVCF_WORKER_TOKEN", initEnvs["NVCF_WORKER_TOKEN_FILE"].Value)
+	assert.NotContains(t, initEnvs, "NVCF_WORKER_TOKEN", "the token is not in the environment")
+	var credsVolume *corev1.Volume
+	for i := range filesPod.Spec.Volumes {
+		if filesPod.Spec.Volumes[i].Name == "worker-creds-init" {
+			credsVolume = &filesPod.Spec.Volumes[i]
+		}
+	}
+	require.NotNil(t, credsVolume, "worker-init's credentials volume")
+	require.NotNil(t, credsVolume.Secret)
+	assert.True(t, strings.HasPrefix(credsVolume.Secret.SecretName, common.WorkerCredentialsSecretPrefix))
+
+	// A request accepted before the flag was turned on keeps its env
+	// references after the flag is on: its worker images may not read files.
+	fff.SetFeatureFlags(append(append([]*featureflag.FeatureFlag{}, fff.EnabledFFs...), featureflag.WorkerCredentialFiles)...)
+	envReq := reqContainer.DeepCopy()
+	envReq.Name = "sr-accepted-before-flag"
+	envReq.ResourceVersion = ""
+	envReq.Spec.CreationMsgInfo.LaunchArtifacts = nil
+	delete(envReq.Annotations, nvcav2beta1.WorkerCredentialFilesAnnotationKey)
+	envArts, err := kc.translateFunctionLaunchSpecification(ctx, envReq)
+	require.NoError(t, err)
+	var envPod *corev1.Pod
+	for _, a := range envArts {
+		if a.Type != function.LaunchArtifactTypePod {
+			continue
+		}
+		podBytes, err := base64.StdEncoding.DecodeString(a.Specification)
+		require.NoError(t, err)
+		envPod = &corev1.Pod{}
+		require.NoError(t, json.Unmarshal(podBytes, envPod))
+	}
+	require.NotNil(t, envPod, "pod artifact")
+	envInit := map[string]corev1.EnvVar{}
+	for _, c := range envPod.Spec.InitContainers {
+		if c.Name == common.InitContainerName {
+			for _, e := range c.Env {
+				envInit[e.Name] = e
+			}
+		}
+	}
+	require.NotNil(t, envInit["NVCF_WORKER_TOKEN"].ValueFrom, "the token still comes from the Secret through env")
+	assert.NotContains(t, envInit, "NVCF_WORKER_TOKEN_FILE")
 }
 
 func Test_parseHelmChartURL(t *testing.T) {

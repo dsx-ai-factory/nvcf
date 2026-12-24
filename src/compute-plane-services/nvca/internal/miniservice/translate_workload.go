@@ -50,16 +50,17 @@ func (r *Reconciler) translateWorkload(
 		ObjectNameBase:               icmsReq.Name,
 		HelmInstanceID:               ms.Name,
 		InstanceTypeLabelSelectorKey: nodefeatures.UniformInstanceTypeLabelKey,
+		WorkerCredentialFiles:        icmsReq.UsesWorkerCredentialFiles(),
 		WorkloadResources:            corev1.ResourceRequirements{},
 		Tolerations:                  append([]corev1.Toleration(nil), r.cfg.Workload.Tolerations...),
 		OTelResources: mergeBYOOResources(
 			k8sutil.GetContainerResourcesBYOO(r.cfg),
 			ms.Spec.WorkloadConfig.GetBYOOResources(),
 		),
-		FluentbitResources:           k8sutil.GetContainerResourcesFluentBit(r.cfg),
-		FluentbitEnabled:             r.FeatureFlagFetcher.IsFeatureFlagEnabled(featureflag.BYOOFluentBit),
-		ClusterRegion:                r.ClusterRegion,
-		ClusterName:                  r.ClusterName,
+		FluentbitResources: k8sutil.GetContainerResourcesFluentBit(r.cfg),
+		FluentbitEnabled:   r.FeatureFlagFetcher.IsFeatureFlagEnabled(featureflag.BYOOFluentBit),
+		ClusterRegion:      r.ClusterRegion,
+		ClusterName:        r.ClusterName,
 	}
 
 	switch icmsReq.Spec.Action {

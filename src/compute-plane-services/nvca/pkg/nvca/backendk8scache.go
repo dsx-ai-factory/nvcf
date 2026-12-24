@@ -2545,8 +2545,16 @@ func (c *BackendK8sCache) CreateICMSCreationMessageRequest(ctx context.Context,
 			o.Annotations = map[string]string{}
 		}
 		o.Annotations[ICMSRequestCreationRejectedAnnotation] = rejectReason
-	} else if err := c.persistModelCacheStorageSelection(ctx, &o); err != nil {
-		return nil, err
+	} else {
+		if c.featureFlagFetcher.IsFeatureFlagEnabled(featureflag.WorkerCredentialFiles) {
+			if o.Annotations == nil {
+				o.Annotations = map[string]string{}
+			}
+			o.Annotations[nvcav2beta1new.WorkerCredentialFilesAnnotationKey] = "true"
+		}
+		if err := c.persistModelCacheStorageSelection(ctx, &o); err != nil {
+			return nil, err
+		}
 	}
 	obj, err := c.clients.BART.NvcaV2beta1().ICMSRequests(c.requestsNamespace).Create(ctx, &o, metav1.CreateOptions{})
 	if err != nil {

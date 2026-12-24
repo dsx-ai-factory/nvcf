@@ -221,5 +221,9 @@ func newInitJob(
 			},
 		},
 	}
+	if err := workerEnv.MountCredentials(&job.Spec.Template.Spec, common.InitContainerName,
+		common.WorkerCacheWriterContainer, common.WorkerCacheWriterEnv(allEnvSet)); err != nil {
+		return nil, fmt.Errorf("model cache writer credentials: %w", err)
+	}
 	return job, nil
 }

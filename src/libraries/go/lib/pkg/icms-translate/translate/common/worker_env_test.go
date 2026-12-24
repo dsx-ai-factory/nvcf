@@ -180,10 +180,12 @@ func TestWorkerEnvKeepsNKeySeedForUtilsOnly(t *testing.T) {
 		return m
 	}
 	assert.True(t, names(WorkerUtilsContainer)[NKeySeedEnv])
-	for _, c := range []WorkerContainer{WorkerInitContainer, WorkerRouterContainer} {
-		got := names(c)
-		assert.False(t, got[NKeySeedEnv], "%s must not get %s", c, NKeySeedEnv)
-		assert.True(t, got["NVCF_WORKER_TOKEN"], "%s keeps the other credentials", c)
+	init := names(WorkerInitContainer)
+	assert.False(t, init[NKeySeedEnv], "init must not get %s", NKeySeedEnv)
+	assert.True(t, init["NVCF_WORKER_TOKEN"], "init keeps the other credentials")
+	router := names(WorkerRouterContainer)
+	for k := range router {
+		assert.False(t, IsWorkerSecretEnv(k), "the router client reads no credential, so it must not get %s", k)
 	}
 }
 
@@ -377,4 +379,99 @@ func TestCheckNoWorkerCredentialValuesShortValues(t *testing.T) {
 			require.NoError(t, err)
 		})
 	}
+}
+
+func TestWorkerEnvCredentialFiles(t *testing.T) {
+	all := map[string]string{
+		"FUNCTION_ID":                     "fn-123",
+		"NVCF_WORKER_TOKEN":               "wt-123",
+		NKeySeedEnv:                       "seed-123",
+		SecretsAssertionTokenEnv:          "",
+		ContainerRegistriesCredentialsEnv: "registry-cred",
+	}
+	w := NewWorkerEnv("request", all).WithCredentialFiles(true)
+
+	byName := func(envs []corev1.EnvVar) map[string]corev1.EnvVar {
+		m := map[string]corev1.EnvVar{}
+		for _, e := range envs {
+			m[e.Name] = e
+		}
+		return m
+	}
+	utils, err := w.EnvVars(WorkerUtilsContainer, all)
+	require.NoError(t, err)
+	u := byName(utils)
+	assert.Equal(t, WorkerCredentialsDir+"/NVCF_WORKER_TOKEN", u["NVCF_WORKER_TOKEN_FILE"].Value)
+	assert.Equal(t, WorkerCredentialsDir+"/"+NKeySeedEnv, u[NKeySeedEnv+"_FILE"].Value)
+	assert.NotContains(t, u, "NVCF_WORKER_TOKEN", "the credential itself is not in the environment")
+	assert.NotContains(t, u, NKeySeedEnv)
+	assert.NotContains(t, u, ContainerRegistriesCredentialsEnv)
+	assert.Equal(t, "fn-123", u["FUNCTION_ID"].Value, "plain settings keep their values")
+	assert.Equal(t, corev1.EnvVar{Name: SecretsAssertionTokenEnv}, u[SecretsAssertionTokenEnv], "empty credentials stay empty env vars")
+
+	init, err := w.EnvVars(WorkerInitContainer, all)
+	require.NoError(t, err)
+	assert.NotContains(t, byName(init), NKeySeedEnv+"_FILE", "init does not read the NKey seed")
+
+	router, err := w.EnvVars(WorkerRouterContainer, all)
+	require.NoError(t, err)
+	r := byName(router)
+	assert.NotContains(t, r, "NVCF_WORKER_TOKEN", "the router client reads no credential")
+	assert.NotContains(t, r, "NVCF_WORKER_TOKEN_FILE", "the router client reads no credential")
+	assert.Equal(t, "fn-123", r["FUNCTION_ID"].Value, "the router client keeps plain settings")
+
+	off, err := NewWorkerEnv("request", all).EnvVars(WorkerUtilsContainer, all)
+	require.NoError(t, err)
+	assert.NotNil(t, byName(off)["NVCF_WORKER_TOKEN"].ValueFrom, "without credential files nothing changes")
+}
+
+func TestWorkerEnvMountCredentials(t *testing.T) {
+	all := map[string]string{"NVCF_WORKER_TOKEN": "wt-123", NKeySeedEnv: "seed-123", "FUNCTION_ID": "fn-123"}
+	w := NewWorkerEnv("request", all).WithCredentialFiles(true)
+	spec := corev1.PodSpec{
+		InitContainers: []corev1.Container{{Name: InitContainerName}},
+		Containers:     []corev1.Container{{Name: UtilsContainerName}},
+	}
+	require.NoError(t, w.MountCredentials(&spec, InitContainerName, WorkerInitContainer, all))
+	require.NoError(t, w.MountCredentials(&spec, UtilsContainerName, WorkerUtilsContainer, all))
+
+	require.Len(t, spec.Volumes, 2)
+	items := func(c WorkerContainer) []string {
+		for _, v := range spec.Volumes {
+			if v.Name == "worker-creds-"+string(c) {
+				require.NotNil(t, v.Secret)
+				assert.Equal(t, w.SecretName(), v.Secret.SecretName)
+				require.NotNil(t, v.Secret.DefaultMode)
+				assert.Equal(t, int32(0o440), *v.Secret.DefaultMode)
+				var keys []string
+				for _, it := range v.Secret.Items {
+					assert.Equal(t, it.Key, it.Path)
+					keys = append(keys, it.Key)
+				}
+				return keys
+			}
+		}
+		t.Fatalf("no credentials volume for %s", c)
+		return nil
+	}
+	assert.Equal(t, []string{"NVCF_WORKER_TOKEN"}, items(WorkerInitContainer), "init gets only the credentials it reads")
+	assert.Equal(t, []string{NKeySeedEnv, "NVCF_WORKER_TOKEN"}, items(WorkerUtilsContainer))
+	for _, c := range append(append([]corev1.Container{}, spec.InitContainers...), spec.Containers...) {
+		require.Len(t, c.VolumeMounts, 1, c.Name)
+		assert.Equal(t, WorkerCredentialsDir, c.VolumeMounts[0].MountPath)
+		assert.True(t, c.VolumeMounts[0].ReadOnly, "credential files are mounted read only")
+	}
+	require.NotNil(t, spec.SecurityContext)
+	require.NotNil(t, spec.SecurityContext.FSGroup, "the pod gets an fsGroup so the files are readable")
+
+	require.ErrorContains(t, w.MountCredentials(&spec, "absent", WorkerUtilsContainer, all), `container "absent" not found`)
+	require.ErrorContains(t, w.MountCredentials(&spec, UtilsContainerName, WorkerUtilsContainer, all), "already exists")
+
+	empty := corev1.PodSpec{Containers: []corev1.Container{{Name: UtilsContainerName}}}
+	require.NoError(t, w.MountCredentials(&empty, UtilsContainerName, WorkerRouterContainer, all))
+	assert.Empty(t, empty.Volumes, "a container that cannot read files gets none")
+	require.NoError(t, NewWorkerEnv("request", all).MountCredentials(&empty, UtilsContainerName, WorkerUtilsContainer, all))
+	assert.Empty(t, empty.Volumes, "without credential files nothing is mounted")
+	require.NoError(t, w.MountCredentials(&empty, UtilsContainerName, WorkerUtilsContainer, map[string]string{"FUNCTION_ID": "fn"}))
+	assert.Empty(t, empty.Volumes, "no credentials, no volume")
 }

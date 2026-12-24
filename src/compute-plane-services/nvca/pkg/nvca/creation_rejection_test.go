@@ -21,6 +21,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
@@ -512,4 +513,61 @@ func (s staticStatusGetter) GetStatus() types.AgentHealth { return s.status }
 
 func (s staticStatusGetter) RefreshStatus(context.Context) (types.AgentHealth, error) {
 	return s.status, nil
+}
+
+// TestCreationRecordsWorkerCredentialMode checks that NVCA records on each
+// accepted request whether its workers read credentials from files, from the
+// WorkerCredentialFiles flag at the time it accepts the request, and records
+// nothing on a rejected request, which is never translated.
+func TestCreationRecordsWorkerCredentialMode(t *testing.T) {
+	byoo := []*featureflag.FeatureFlag{featureflag.BYOObservability, featureflag.UseFunctionTranslator}
+	for _, files := range []bool{false, true} {
+		t.Run(fmt.Sprintf("flag=%t", files), func(t *testing.T) {
+			ctx, cancel := context.WithCancel(newTestContext())
+			t.Cleanup(cancel)
+			enabled := append([]*featureflag.FeatureFlag{}, byoo...)
+			if files {
+				enabled = append(enabled, featureflag.WorkerCredentialFiles)
+			}
+			fff := &featureflagmock.Fetcher{EnabledFFs: enabled}
+			bc, _, err := NewBackendk8sCacheBuilder().
+				WithNamespaceLabels(labels.Set{"foo": "bar"}).
+				WithClients(mockKubeClients()).
+				WithFeatureFlagFetcher(fff).
+				Start(ctx)
+			require.NoError(t, err)
+
+			fn, err := bc.CreateICMSCreationMessageRequest(ctx,
+				decodeCM(t, creationgMsgFunctionContainerLaunchSpecBYOO), "mrecpt1", "msgid1", "")
+			require.NoError(t, err)
+			tsk, err := bc.CreateICMSCreationMessageRequest(ctx,
+				decodeCMTask(t, cmsgTaskContainerBYOO), "mrecpt2", "msgid2", "")
+			require.NoError(t, err)
+			for _, sr := range []*nvcav2beta1.ICMSRequest{fn, tsk} {
+				assert.Empty(t, GetCreationRejectionReason(sr))
+				assert.Equal(t, files, sr.UsesWorkerCredentialFiles(), sr.Name)
+			}
+
+			// Turning the flag off later does not change what was recorded.
+			fff.SetFeatureFlags(byoo...)
+			stored, err := bc.clients.BART.NvcaV2beta1().ICMSRequests(fn.Namespace).Get(ctx, fn.Name, metav1.GetOptions{})
+			require.NoError(t, err)
+			assert.Equal(t, files, stored.UsesWorkerCredentialFiles())
+		})
+	}
+
+	// A rejected request records nothing, even with the flag on.
+	ctx, cancel := context.WithCancel(newTestContext())
+	t.Cleanup(cancel)
+	bc, _, err := NewBackendk8sCacheBuilder().
+		WithNamespaceLabels(labels.Set{"foo": "bar"}).
+		WithClients(mockKubeClients()).
+		WithFeatureFlagFetcher(&featureflagmock.Fetcher{EnabledFFs: []*featureflag.FeatureFlag{featureflag.WorkerCredentialFiles}}).
+		Start(ctx)
+	require.NoError(t, err)
+	rejected, err := bc.CreateICMSCreationMessageRequest(ctx,
+		decodeCM(t, creationgMsgFunctionContainerLaunchSpecBYOO), "mrecpt3", "msgid3", "")
+	require.NoError(t, err)
+	require.NotEmpty(t, GetCreationRejectionReason(rejected))
+	assert.NotContains(t, rejected.Annotations, nvcav2beta1.WorkerCredentialFilesAnnotationKey)
 }

@@ -319,7 +319,7 @@ func newLLMRouterClientContainer(
 	setPylonReadinessGateDefault(llmEnvSet, llmRouterClientImage)
 
 	// The calling translator creates the worker credentials Secret.
-	envs, err := common.NewWorkerEnv(tcfg.ObjectNameBase, allEnvSet).EnvVars(common.WorkerRouterContainer, llmEnvSet)
+	envs, err := common.NewWorkerEnv(tcfg.ObjectNameBase, allEnvSet).WithCredentialFiles(tcfg.WorkerCredentialFiles).EnvVars(common.WorkerRouterContainer, llmEnvSet)
 	if err != nil {
 		return corev1.Container{}, err
 	}
@@ -425,6 +425,30 @@ func newLLMRouterClientContainer(
 	return c, nil
 }
 
+// llmCredentialManagerContainerName is the name of the LLM credential manager
+// container.
+const llmCredentialManagerContainerName = "llm-credential-manager"
+
+// llmCredentialManagerEnvSet is the worker environment the LLM credential
+// manager gets credentials from.
+func llmCredentialManagerEnvSet(allEnvSet map[string]string) map[string]string {
+	return map[string]string{"NVCF_WORKER_TOKEN": allEnvSet["NVCF_WORKER_TOKEN"]}
+}
+
+// mountWorkerCredentials mounts the credential files of the worker containers
+// in spec: worker-init, and worker-utils or, in an LLM function, the LLM
+// credential manager. The LLM router client reads none from files.
+func mountWorkerCredentials(w common.WorkerEnv, spec *corev1.PodSpec, allEnvSet map[string]string, isLLM bool) error {
+	if err := w.MountCredentials(spec, common.InitContainerName, common.WorkerInitContainer, allEnvSet); err != nil {
+		return err
+	}
+	if isLLM {
+		return w.MountCredentials(spec, llmCredentialManagerContainerName, common.WorkerCredentialManagerContainer,
+			llmCredentialManagerEnvSet(allEnvSet))
+	}
+	return w.MountCredentials(spec, common.UtilsContainerName, common.WorkerUtilsContainer, allEnvSet)
+}
+
 func newLLMCredentialManagerContainer(allEnvSet map[string]string, tcfg TranslateConfig) (corev1.Container, error) {
 	llmCredentialManagerImage := allEnvSet[llmCredentialManagerImageEnv]
 	if llmCredentialManagerImage == "" {
@@ -432,15 +456,16 @@ func newLLMCredentialManagerContainer(allEnvSet map[string]string, tcfg Translat
 		// return corev1.Container{}, fmt.Errorf("LLM credential manager image is not set")
 	}
 
-	// The calling translator creates the worker credentials Secret.
-	workerTokenEnv, err := common.NewWorkerEnv(tcfg.ObjectNameBase, allEnvSet).
-		EnvVar("NVCF_WORKER_TOKEN", allEnvSet["NVCF_WORKER_TOKEN"])
+	// The calling translator creates the worker credentials Secret and mounts
+	// the credential files, when they are on.
+	workerTokenEnvs, err := common.NewWorkerEnv(tcfg.ObjectNameBase, allEnvSet).WithCredentialFiles(tcfg.WorkerCredentialFiles).
+		EnvVars(common.WorkerCredentialManagerContainer, llmCredentialManagerEnvSet(allEnvSet))
 	if err != nil {
 		return corev1.Container{}, err
 	}
 	envs := common.MakeWorkloadEnvVars(common.FunctionCreationAction)
+	envs = append(envs, workerTokenEnvs...)
 	envs = append(envs,
-		workerTokenEnv,
 		corev1.EnvVar{
 			Name:  "NVCF_FQDN_GRPC",
 			Value: allEnvSet["NVCF_FQDN_GRPC"],
@@ -490,7 +515,7 @@ func newLLMCredentialManagerContainer(allEnvSet map[string]string, tcfg Translat
 	}
 
 	c := corev1.Container{
-		Name:            "llm-credential-manager",
+		Name:            llmCredentialManagerContainerName,
 		Image:           llmCredentialManagerImage,
 		ImagePullPolicy: corev1.PullIfNotPresent,
 		Env:             common.SortEnvs(envs),

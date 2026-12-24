@@ -35,6 +35,21 @@ type ICMSRequest struct {
 	Status            ICMSRequestStatus `json:"status,omitempty"`
 }
 
+// WorkerCredentialFilesAnnotationKey records that the worker containers of a
+// request read their credentials from files. NVCA decides it once, from the
+// WorkerCredentialFiles feature flag, when it accepts the request, and every
+// later translation of the request reads it. Turning the flag on or off so
+// changes only requests that arrive afterwards, whose worker images the
+// control plane picked with the flag in mind. A request without it gives its
+// worker containers their credentials through env vars.
+const WorkerCredentialFilesAnnotationKey = "nvca.nvcf.nvidia.io/worker-credential-files"
+
+// UsesWorkerCredentialFiles reports whether the worker containers of r read
+// their credentials from files.
+func (r *ICMSRequest) UsesWorkerCredentialFiles() bool {
+	return r != nil && r.Annotations[WorkerCredentialFilesAnnotationKey] == "true"
+}
+
 // +k8s:openapi-gen=true
 // ICMSRequestSpec defines the desired request to be handled by NVCA
 type ICMSRequestSpec struct {

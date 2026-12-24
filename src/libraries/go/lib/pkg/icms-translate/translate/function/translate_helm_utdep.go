@@ -169,7 +169,7 @@ func translateHelmChartUtilsDeploy(t CreationQueueMessage, tcfg TranslateConfig)
 		imagePullSecrets = append(imagePullSecrets, corev1.LocalObjectReference{Name: pullSecret.Name})
 	}
 
-	workerEnv := common.NewWorkerEnv(tcfg.ObjectNameBase, allEnvSet)
+	workerEnv := common.NewWorkerEnv(tcfg.ObjectNameBase, allEnvSet).WithCredentialFiles(tcfg.WorkerCredentialFiles)
 	if s := workerEnv.Secret(); s != nil {
 		objs = append(objs, s)
 	}
@@ -373,6 +373,10 @@ func translateHelmChartUtilsDeploy(t CreationQueueMessage, tcfg TranslateConfig)
 		utilsPod.Spec.Tolerations...,
 	)
 
+	if err := workerEnv.MountCredentials(&utilsDeployment.Spec.Template.Spec, common.UtilsContainerName,
+		common.WorkerUtilsContainer, allEnvSet); err != nil {
+		return nil, err
+	}
 	objs = append(objs, utilsDeployment)
 
 	for _, obj := range objs {

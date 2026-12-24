@@ -199,7 +199,7 @@ func translateHelmChart(t CreationQueueMessage, tcfg TranslateConfig) (objs []me
 		imagePullSecrets = append(imagePullSecrets, corev1.LocalObjectReference{Name: pullSecret.Name})
 	}
 
-	workerEnv := common.NewWorkerEnv(tcfg.ObjectNameBase, allEnvSet)
+	workerEnv := common.NewWorkerEnv(tcfg.ObjectNameBase, allEnvSet).WithCredentialFiles(tcfg.WorkerCredentialFiles)
 	if s := workerEnv.Secret(); s != nil {
 		objs = append(objs, s)
 	}
@@ -429,6 +429,9 @@ func translateHelmChart(t CreationQueueMessage, tcfg TranslateConfig) (objs []me
 		shutdown.holdTelemetrySidecars(utilsPod)
 	}
 
+	if err := mountWorkerCredentials(workerEnv, &utilsPod.Spec, allEnvSet, isLLM); err != nil {
+		return nil, err
+	}
 	objs = append(objs, utilsPod)
 
 	for _, obj := range objs {

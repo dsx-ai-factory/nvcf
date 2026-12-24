@@ -20,6 +20,7 @@ package function
 import (
 	"encoding/base64"
 	"fmt"
+	"sort"
 	"strings"
 	"testing"
 
@@ -184,14 +185,19 @@ func TestTranslateKeepsWorkerCredentialsOutOfPodSpecs(t *testing.T) {
 				specs := podSpecs(objs)
 				require.NotEmpty(t, specs)
 				worker := findContainerInSpecs(t, specs, workerContainer, false)
-				for k, v := range testWorkerSecretEnv {
-					if k == common.NKeySeedEnv && p.llm {
-						continue
-					}
-					assertEnvFromWorkerSecret(t, objs, worker.Env, k, v)
-				}
 				if p.llm {
-					assertNoEnv(t, worker, common.NKeySeedEnv)
+					// The router client reads no credential. The credential
+					// manager gets the worker token and writes it to the file
+					// the router client reads.
+					for k := range testWorkerSecretEnv {
+						assertNoEnv(t, worker, k)
+					}
+					_, manager := workerContainerInObjs(t, objs, llmCredentialManagerContainerName)
+					assertEnvFromWorkerSecret(t, objs, manager.Env, "NVCF_WORKER_TOKEN", testWorkerSecretEnv["NVCF_WORKER_TOKEN"])
+				} else {
+					for k, v := range testWorkerSecretEnv {
+						assertEnvFromWorkerSecret(t, objs, worker.Env, k, v)
+					}
 				}
 				assert.Equal(t, "true", envSliceToMap(worker.Env)["FUNCTION_SECRETS_PRESENT"],
 					"plain settings keep their literal value")
@@ -410,4 +416,192 @@ func assertEnvRefsWorkerSecretKey(t *testing.T, envs []corev1.EnvVar, name, secr
 		return
 	}
 	t.Errorf("env %s not found", name)
+}
+
+// workerContainerInObjs returns the pod spec and container named name in objs,
+// from the pod spec that holds it: a Pod, a Deployment or a Job.
+func workerContainerInObjs(t *testing.T, objs []metav1.Object, name string) (corev1.PodSpec, corev1.Container) {
+	t.Helper()
+	for _, spec := range podSpecs(objs) {
+		for _, c := range append(append([]corev1.Container{}, spec.InitContainers...), spec.Containers...) {
+			if c.Name == name {
+				return spec, c
+			}
+		}
+	}
+	t.Fatalf("container %q not found", name)
+	return corev1.PodSpec{}, corev1.Container{}
+}
+
+// assertCredentialFiles checks that container c in spec reads exactly
+// wantKeys from files: NAME_FILE points at each, the credential itself is not
+// in its environment, and its only credentials volume holds just those keys
+// from secretName, read only.
+func assertCredentialFiles(t *testing.T, spec corev1.PodSpec, c corev1.Container, secretName string, wantKeys []string) {
+	t.Helper()
+	env := envSliceToMap(c.Env)
+	for _, k := range wantKeys {
+		assert.Equal(t, common.WorkerCredentialsDir+"/"+k, env[k+"_FILE"], "%s: %s_FILE", c.Name, k)
+		assert.NotContains(t, env, k, "%s: %s must not be in the environment", c.Name, k)
+	}
+	for _, e := range c.Env {
+		if e.ValueFrom != nil && e.ValueFrom.SecretKeyRef != nil {
+			assert.NotEqual(t, secretName, e.ValueFrom.SecretKeyRef.Name, "%s: %s still reads the Secret", c.Name, e.Name)
+		}
+	}
+	var mountName string
+	for _, m := range c.VolumeMounts {
+		if m.MountPath == common.WorkerCredentialsDir {
+			require.Empty(t, mountName, "%s: two credential mounts", c.Name)
+			mountName = m.Name
+			assert.True(t, m.ReadOnly, "%s: credential files are read only", c.Name)
+		}
+	}
+	require.NotEmpty(t, mountName, "%s: no credential mount", c.Name)
+	for _, v := range spec.Volumes {
+		if v.Name != mountName {
+			continue
+		}
+		require.NotNil(t, v.Secret, "%s: credential volume is a Secret", c.Name)
+		assert.Equal(t, secretName, v.Secret.SecretName)
+		var keys []string
+		for _, it := range v.Secret.Items {
+			keys = append(keys, it.Key)
+		}
+		sort.Strings(keys)
+		want := append([]string{}, wantKeys...)
+		sort.Strings(want)
+		assert.Equal(t, want, keys, "%s: the volume holds only the container's credentials", c.Name)
+		require.NotNil(t, spec.SecurityContext)
+		require.NotNil(t, spec.SecurityContext.FSGroup, "%s: the pod needs an fsGroup to read the files", c.Name)
+		return
+	}
+	t.Fatalf("%s: volume %q not in the pod spec", c.Name, mountName)
+}
+
+// TestTranslateWorkerCredentialFiles checks every function translation path
+// with credential files on: worker containers read their credentials from
+// files and from nowhere else, a v2 collector reads only the tracing token
+// from a file, a v1 collector, which cannot read files, keeps reading the
+// Secret, the LLM router client gets no credential at all, and no credential
+// value is in any object.
+func TestTranslateWorkerCredentialFiles(t *testing.T) {
+	llmEnv := map[string]string{
+		"LLM_REQUEST_ROUTER_ADDRESS":        "llm-router.example.com:443",
+		"INFERENCE_PORT":                    "8080",
+		"HELM_CHART_INFERENCE_SERVICE_NAME": "inference-svc",
+		"NVCF_FQDN_GRPC":                    "grpc.example.com",
+		"FUNCTION_ID":                       "function-id",
+	}
+	initKeys := []string{"NVCF_WORKER_TOKEN", common.SecretsAssertionTokenEnv, common.TracingAccessTokenEnv, "FUTURE_DEBUG_TOKEN"}
+	utilsKeys := append([]string{common.NKeySeedEnv}, initKeys...)
+	paths := []struct {
+		name              string
+		msg               func() CreationQueueMessage
+		sidecarDeployment bool
+		llm               bool
+		noInitContainer   bool
+		cacheWriter       bool
+		// collector is the collector config version, or empty for no telemetry.
+		collector string
+	}{
+		{name: "container", msg: newContainerFunctionMessage, cacheWriter: true, collector: "v2"},
+		{name: "helm", msg: newHelmFunctionMessage, cacheWriter: true, collector: "v2"},
+		{name: "container with v1 collector", msg: newContainerFunctionMessage, collector: "v1"},
+		{name: "container with sidecar deployment", msg: newContainerFunctionMessage, sidecarDeployment: true},
+		{name: "helm with sidecar deployment", msg: newHelmFunctionMessage, sidecarDeployment: true, noInitContainer: true, cacheWriter: true},
+		{name: "container LLM", msg: newContainerFunctionMessage, llm: true},
+		{name: "helm LLM", msg: newHelmFunctionMessage, llm: true},
+	}
+	for _, p := range paths {
+		t.Run(p.name, func(t *testing.T) {
+			msg := p.msg()
+			base, err := common.DecodeEnvironmentB64(msg.LaunchSpecification.EnvironmentB64, common.EnvDecoderText)
+			require.NoError(t, err)
+			if p.llm {
+				msg.Details.FunctionType = FunctionTypeLLM
+				for k, v := range llmEnv {
+					base[k] = v
+				}
+			}
+			env := withWorkerCredentials(base)
+			if p.collector != "" {
+				withTelemetry(&msg, env, p.collector)
+			}
+			msg.LaunchSpecification.EnvironmentB64 = encodeTextEnv(env)
+			msg.LaunchSpecification.CacheLaunchSpecification = &common.CacheLaunchSpecification{
+				CacheArtifacts: true, CacheHandle: "handle", CacheSize: 1,
+			}
+			tcfg := TranslateConfig{TranslateConfig: newFunctionTranslateConfig(nil), SidecarAsDeployment: p.sidecarDeployment}
+			tcfg.WorkerCredentialFiles = true
+			tcfg.FluentbitEnabled = p.collector != ""
+			objs, err := Translate(msg, tcfg)
+			require.NoError(t, err)
+
+			assertNoCredentialValues(t, objs)
+			secret := findWorkerCredentialsSecret(t, objs)
+
+			if !p.noInitContainer {
+				// The cache writer Job also runs a container named init.
+				spec, c := initContainerOutsideJobs(t, objs)
+				assertCredentialFiles(t, spec, c, secret.Name, initKeys)
+			}
+			if p.llm {
+				spec, c := workerContainerInObjs(t, objs, llmCredentialManagerContainerName)
+				assertCredentialFiles(t, spec, c, secret.Name, []string{"NVCF_WORKER_TOKEN"})
+				_, router := workerContainerInObjs(t, objs, LLMWorkerContainerName)
+				for k := range testWorkerSecretEnv {
+					assertNoEnv(t, router, k)
+					assertNoEnv(t, router, k+"_FILE")
+				}
+				for _, m := range router.VolumeMounts {
+					assert.NotEqual(t, common.WorkerCredentialsDir, m.MountPath, "the router client mounts no credential files")
+				}
+			} else {
+				spec, c := workerContainerInObjs(t, objs, common.UtilsContainerName)
+				assertCredentialFiles(t, spec, c, secret.Name, utilsKeys)
+			}
+			switch p.collector {
+			case "v2":
+				// The collector reads only the tracing token, from its own file.
+				spec, collector := workerContainerInObjs(t, objs, common.ByooOTelCollectorPodNameBase)
+				env := envSliceToMap(collector.Env)
+				assert.Equal(t, common.WorkerCredentialsDir+"/"+common.TracingAccessTokenEnv, env["OTEL_TRACING_ACCESS_TOKEN_FILE"])
+				assert.NotContains(t, env, "OTEL_TRACING_ACCESS_TOKEN")
+				assertCredentialFiles(t, spec, corev1.Container{
+					Name:         collector.Name,
+					Env:          []corev1.EnvVar{{Name: common.TracingAccessTokenEnv + "_FILE", Value: env["OTEL_TRACING_ACCESS_TOKEN_FILE"]}},
+					VolumeMounts: collector.VolumeMounts,
+				}, secret.Name, []string{common.TracingAccessTokenEnv})
+			case "v1":
+				// A v1 collector predates OTEL_TRACING_ACCESS_TOKEN_FILE.
+				_, collector := workerContainerInObjs(t, objs, common.ByooOTelCollectorPodNameBase)
+				assertEnvRefsWorkerSecretKey(t, collector.Env, "OTEL_TRACING_ACCESS_TOKEN", secret.Name, common.TracingAccessTokenEnv)
+				for _, m := range collector.VolumeMounts {
+					assert.NotEqual(t, common.WorkerCredentialsDir, m.MountPath, "a v1 collector gets no credential files")
+				}
+			}
+			if p.cacheWriter {
+				for _, obj := range objs {
+					if job, ok := obj.(*batchv1.Job); ok {
+						assertCredentialFiles(t, job.Spec.Template.Spec, job.Spec.Template.Spec.Containers[0], secret.Name,
+							[]string{"NVCF_WORKER_TOKEN", common.TracingAccessTokenEnv})
+					}
+				}
+			}
+		})
+	}
+}
+
+// initContainerOutsideJobs returns the worker-init init container of the
+// workload, not the cache writer Job's container.
+func initContainerOutsideJobs(t *testing.T, objs []metav1.Object) (corev1.PodSpec, corev1.Container) {
+	t.Helper()
+	var rest []metav1.Object
+	for _, obj := range objs {
+		if _, ok := obj.(*batchv1.Job); !ok {
+			rest = append(rest, obj)
+		}
+	}
+	return workerContainerInObjs(t, rest, common.InitContainerName)
 }
