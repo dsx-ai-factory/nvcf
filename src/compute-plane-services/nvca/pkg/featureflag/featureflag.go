@@ -75,10 +75,17 @@ var (
 	CordonMaintenance     = newFeatureFlag("CordonMaintenance", newBool(false))
 	// WorkerCredentialFiles gives worker containers their credentials as files
 	// named by NAME_FILE instead of env vars, and a v2 BYOO collector its
-	// tracing token as OTEL_TRACING_ACCESS_TOKEN_FILE. Turn it on only once the
+	// tracing token as OTEL_TRACING_ACCESS_TOKEN_FILE. A v1 collector cannot
+	// read files and keeps its token in an env var. Turn it on only once the
 	// images the control plane sends (worker-init, worker-utils, worker-task,
 	// the LLM credential manager and the BYOO collector) read them: an older
 	// image starts without its credentials and the instance fails.
+	//
+	// NVCA reads the flag once per request, when it accepts the request, and
+	// records the result on the ICMSRequest. Changing the flag changes only
+	// requests accepted afterwards. Turning it off does not move existing
+	// instances back to env vars: to recover an instance whose images cannot
+	// read files, turn the flag off and redeploy the function or task.
 	WorkerCredentialFiles     = newFeatureFlag("WorkerCredentialFiles", newBool(false))
 	CordonAndDrainMaintenance = newFeatureFlag("CordonAndDrainMaintenance", newBool(false))
 	// AckTaskRequestAfterPodsScheduled instructs the agent to only acknowledge ICMS requests with ICMS

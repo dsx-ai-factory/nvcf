@@ -32,7 +32,6 @@ import (
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/util/k8sutil"
 	nvcav2beta1 "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/apis/nvca/v2beta1"
-	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/featureflag"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/nodefeatures"
 )
 
@@ -44,7 +43,7 @@ func (r *Reconciler) translateWorkload(
 		Namespace:                    namespace,
 		ObjectNameBase:               icmsReq.Name,
 		InstanceTypeLabelSelectorKey: nodefeatures.UniformInstanceTypeLabelKey,
-		WorkerCredentialFiles:        r.fff != nil && r.fff.IsFeatureFlagEnabled(featureflag.WorkerCredentialFiles),
+		WorkerCredentialFiles:        icmsReq.UsesWorkerCredentialFiles(),
 		// These don't matter but make the translator happy.
 		WorkloadResources: corev1.ResourceRequirements{
 			Limits: corev1.ResourceList{

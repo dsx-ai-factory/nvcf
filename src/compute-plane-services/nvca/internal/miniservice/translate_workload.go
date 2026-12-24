@@ -50,7 +50,7 @@ func (r *Reconciler) translateWorkload(
 		ObjectNameBase:               icmsReq.Name,
 		HelmInstanceID:               ms.Name,
 		InstanceTypeLabelSelectorKey: nodefeatures.UniformInstanceTypeLabelKey,
-		WorkerCredentialFiles:        r.FeatureFlagFetcher.IsFeatureFlagEnabled(featureflag.WorkerCredentialFiles),
+		WorkerCredentialFiles:        icmsReq.UsesWorkerCredentialFiles(),
 		WorkloadResources:            corev1.ResourceRequirements{},
 		Tolerations:                  append([]corev1.Toleration(nil), r.cfg.Workload.Tolerations...),
 		OTelResources: mergeBYOOResources(

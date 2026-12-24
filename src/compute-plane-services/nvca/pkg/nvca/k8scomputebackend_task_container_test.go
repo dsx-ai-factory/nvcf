@@ -1175,15 +1175,24 @@ func Test_taskContainerCache(t *testing.T) {
 	assert.Equal(t, roPVC.Name, req.Status.CacheReferenceName)
 }
 
+// Test_containerTaskTranslateConfigWorkerCredentialFiles checks that a
+// container task follows the credential mode recorded on its request, not the
+// feature flag's current value.
 func Test_containerTaskTranslateConfigWorkerCredentialFiles(t *testing.T) {
-	for _, on := range []bool{false, true} {
+	for _, tc := range []struct{ recorded, flag bool }{
+		{false, false}, {false, true}, {true, true}, {true, false},
+	} {
 		fff := &featureflagmock.Fetcher{}
-		if on {
+		if tc.flag {
 			fff.SetFeatureFlags(featureflag.WorkerCredentialFiles)
 		}
+		req := &nvcav2beta1.ICMSRequest{ObjectMeta: metav1.ObjectMeta{Name: "sr-task"}}
+		if tc.recorded {
+			req.Annotations = map[string]string{nvcav2beta1.WorkerCredentialFilesAnnotationKey: "true"}
+		}
 		kb := K8sComputeBackend{bk8s: &BackendK8sCache{featureFlagFetcher: fff, clusterName: "c", clusterRegion: "r"}}
-		tcfg := kb.containerTaskTranslateConfig("ns", nil, nil, "sr-task", corev1.ResourceList{}, corev1.ResourceList{})
-		assert.Equal(t, on, tcfg.WorkerCredentialFiles, "flag=%t", on)
+		tcfg := kb.containerTaskTranslateConfig("ns", nil, nil, req, corev1.ResourceList{}, corev1.ResourceList{})
+		assert.Equal(t, tc.recorded, tcfg.WorkerCredentialFiles, "recorded=%t flag=%t", tc.recorded, tc.flag)
 		assert.Equal(t, "sr-task", tcfg.ObjectNameBase)
 		assert.Equal(t, "ns", tcfg.Namespace)
 	}

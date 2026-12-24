@@ -797,13 +797,18 @@ func Test_findAndDecodeCacheArtifacts(t *testing.T) {
 }
 
 func testFindAndDecodeCacheArtifacts(t *testing.T, r *Reconciler, icmsReqSpec nvcav2beta1.ICMSRequestSpec, expError error, files bool) {
-	r.fff = &featureflagmock.Fetcher{}
+	// The flag is the opposite of the recorded mode: translation follows the
+	// mode recorded on the request.
+	r.fff = &featureflagmock.Fetcher{EnabledFFs: []*featureflag.FeatureFlag{featureflag.WorkerCredentialFiles}}
 	if files {
-		r.fff = &featureflagmock.Fetcher{EnabledFFs: []*featureflag.FeatureFlag{featureflag.WorkerCredentialFiles}}
+		r.fff = &featureflagmock.Fetcher{}
 	}
 	sr := &nvcav2beta1.ICMSRequest{}
 	sr.Name = "sr-foo"
 	sr.Spec = icmsReqSpec
+	if files {
+		sr.Annotations = map[string]string{nvcav2beta1.WorkerCredentialFilesAnnotationKey: "true"}
+	}
 
 	gotPVC, gotJob, pullSecret, writerCreds, err := r.findAndDecodeCacheArtifacts(sr, "foo")
 	if expError != nil {

@@ -160,15 +160,22 @@ func TestMergeBYOOResources(t *testing.T) {
 	})
 }
 
-// TestTranslateWorkloadWorkerCredentialFiles checks that the
-// WorkerCredentialFiles feature flag reaches Helm translation: with it on,
-// worker-utils reads its token from a mounted file; with it off, from the
-// Secret through env.
+// TestTranslateWorkloadWorkerCredentialFiles checks that Helm translation
+// follows the credential mode recorded on the request, whatever the
+// WorkerCredentialFiles feature flag says now: with files recorded,
+// worker-utils reads its token from a mounted file; without, from the Secret
+// through env. A flag flip so never changes the pods of an existing request.
 func TestTranslateWorkloadWorkerCredentialFiles(t *testing.T) {
-	for _, on := range []bool{false, true} {
-		t.Run(fmt.Sprintf("flag=%t", on), func(t *testing.T) {
+	for _, tc := range []struct{ recorded, flag bool }{
+		{recorded: false, flag: false},
+		{recorded: false, flag: true},
+		{recorded: true, flag: true},
+		{recorded: true, flag: false},
+	} {
+		on := tc.recorded
+		t.Run(fmt.Sprintf("recorded=%t flag=%t", tc.recorded, tc.flag), func(t *testing.T) {
 			fff := &featureflagmock.Fetcher{}
-			if on {
+			if tc.flag {
 				fff.SetFeatureFlags(featureflag.WorkerCredentialFiles)
 			}
 			reconciler := &Reconciler{ControllerOptions: ControllerOptions{FeatureFlagFetcher: fff}}
@@ -177,7 +184,7 @@ func TestTranslateWorkloadWorkerCredentialFiles(t *testing.T) {
 				Spec:       nvcav1alpha1.MiniServiceSpec{Namespace: "mini-service-workload"},
 			}
 			icmsRequest := &nvcav2beta1.ICMSRequest{
-				ObjectMeta: metav1.ObjectMeta{Name: "mini-service-request"},
+				ObjectMeta: metav1.ObjectMeta{Name: "mini-service-request", Annotations: map[string]string{}},
 				Spec: nvcav2beta1.ICMSRequestSpec{
 					Action: common.FunctionCreationAction,
 					FunctionDetails: function.Details{
@@ -215,6 +222,9 @@ func TestTranslateWorkloadWorkerCredentialFiles(t *testing.T) {
 				},
 			}
 
+			if tc.recorded {
+				icmsRequest.Annotations[nvcav2beta1.WorkerCredentialFilesAnnotationKey] = "true"
+			}
 			objects, err := reconciler.translateWorkload(miniService, icmsRequest)
 			require.NoError(t, err)
 
@@ -246,7 +256,7 @@ func TestTranslateWorkloadWorkerCredentialFiles(t *testing.T) {
 				require.True(t, hasVolume, "worker-utils mounts its credential files")
 				return
 			}
-			require.NotNil(t, envs["NVCF_WORKER_TOKEN"].ValueFrom, "without the flag the token comes from the Secret through env")
+			require.NotNil(t, envs["NVCF_WORKER_TOKEN"].ValueFrom, "without files recorded the token comes from the Secret through env")
 			require.False(t, hasVolume)
 		})
 	}
