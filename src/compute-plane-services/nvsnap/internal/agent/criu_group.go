@@ -3819,8 +3819,17 @@ func (c *criuAutoRestorer) endGroup(ctx context.Context, leader *corev1.Pod, key
 	var before map[string]string
 	if restoreFailed && includeRestored && owned != nil {
 		read, cancel := context.WithTimeout(ctx, groupRecordWriteTimeout)
-		before, _ = c.a.groupRecordData(read, key)
+		// Keep all attempts before the list and under one deadline.
+		// A later read could mistake a replacement's claim for the old one.
+		var readErr error
+		_ = retryUntil(read, groupRecordRetry.first, groupRecordRetry.most, groupRecordWriteTimeout, func() (bool, error) {
+			before, readErr = c.a.groupRecordData(read, key)
+			return readErr == nil || !retriableAPIError(readErr), readErr
+		})
 		cancel()
+		if readErr != nil && !apierrors.IsNotFound(readErr) {
+			log.WithError(readErr).Warn("CRIU group restore: cannot read companion slot claims before listing pods, leaving claims in place")
+		}
 	}
 	// Listed again within a bound: a superseded leader is never driven
 	// again, so its end may be the only one.

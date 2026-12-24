@@ -133,12 +133,18 @@ writes them in this order:
    attempt or been released, and the pod has neither restarted nor become
    ready since the listing (`leavingAt`, `leaving`).
 
+   Before listing pods, the agent reads the companion slot claims.
+   It retries transient read failures within the same ten-second budget.
+   It releases only claims it observed before the list and that still
+   match at the record update. If the read fails, the claims stay put.
+
    The agent starts retry deletes in parallel within that window
    (`deleteMembers`). Each delete checks the UID and resource version.
    After a conflict the agent checks the rank's restore claim or the
    companion's leader claim again. It spares a pod if another live
    attempt holds it or the agent cannot establish whether that attempt
-   is still live.
+   is still live. Even when a restore never ran, cleanup spares a rank
+   that started cold in place between the list and the delete.
 
 ## Cost
 

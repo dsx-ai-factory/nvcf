@@ -176,6 +176,13 @@ func TestFailRestored_ReplacementBeforeSiblingDelete(t *testing.T) {
 // A companion in the rank's instance can hold up admission too. Its
 // recent slot reservation must not force its own replacement cold.
 func TestFailRestored_RetryCompanion(t *testing.T) {
+	for _, mode := range []string{"first read", "transient", "missing", "out of time"} {
+		t.Run(mode, func(t *testing.T) { retryCompanionClaims(t, mode) })
+	}
+}
+
+func retryCompanionClaims(t *testing.T, mode string) {
+	t.Helper()
 	c, kc, leader := groupFixture(t)
 	vouchCRIU(t, c, "fn", true, "cc", "dd")
 	ctx := t.Context()
@@ -207,9 +214,32 @@ func TestFailRestored_RetryCompanion(t *testing.T) {
 	})
 	// The second slot is claimed again after the old members are read.
 	newer := time.Now().Add(time.Second).UTC().Format(time.RFC3339Nano)
+	saved := groupRecordRetry
+	t.Cleanup(func() { groupRecordRetry = saved })
+	groupRecordRetry.first = time.Millisecond
+	if mode == "out of time" {
+		groupRecordRetry.first = groupRecordWriteTimeout + time.Second
+	}
+	reads, listed := 0, false
+	kc.PrependReactor("get", "configmaps", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		if listed || a.(k8stesting.GetAction).GetName() != criuGroupConfigMapName("k1") {
+			return false, nil, nil
+		}
+		reads++
+		if reads == 1 {
+			switch mode {
+			case "transient", "out of time":
+				return true, nil, apierrors.NewServiceUnavailable("temporary read failure")
+			case "missing":
+				return true, nil, apierrors.NewNotFound(corev1.Resource("configmaps"), criuGroupConfigMapName("k1"))
+			}
+		}
+		return false, nil, nil
+	})
 	var once sync.Once
 	kc.PrependReactor("list", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
 		once.Do(func() {
+			listed = true
 			resource := corev1.SchemeGroupVersion.WithResource("configmaps")
 			obj, err := kc.Tracker().Get(resource, "nvsnap-system", criuGroupConfigMapName("k1"))
 			if err != nil {
@@ -231,11 +261,25 @@ func TestFailRestored_RetryCompanion(t *testing.T) {
 	if leavingNow, _ := leaving(g, other, time.Now()); !leavingNow {
 		t.Error("separate-controller companion lost its listing under its own restore claim")
 	}
+	wantReads := 1
+	if mode == "transient" {
+		wantReads++
+	}
+	if reads != wantReads {
+		t.Errorf("record reads before listing = %d, want %d", reads, wantReads)
+	}
+	d := groupData(t, kc)
+	if d[claimKey("fn", 3)] != newer || d[claimKey("other", 2)] != recent {
+		t.Error("released another companion's claim")
+	}
+	if mode == "missing" || mode == "out of time" {
+		if d[claimKey("fn", 2)] != recent {
+			t.Error("released a slot without observing its claim before listing")
+		}
+		return
+	}
 	if slot, err := c.a.claimCompanionSlot(ctx, comp, g, []int{2, 3}); err != nil || slot != 2 {
 		t.Errorf("companion slot = %d, want 2: %v", slot, err)
-	}
-	if d := groupData(t, kc); d[claimKey("fn", 3)] != newer || d[claimKey("other", 2)] != recent {
-		t.Error("released another companion's claim")
 	}
 }
 
@@ -418,6 +462,59 @@ func TestFailRestored_SparesLiveClaimFromRetry(t *testing.T) {
 	}
 	if d := groupData(t, kc); d[groupRestoreFailuresKey] != "1" || d["retryLeaving.kimi-0"] == "" {
 		t.Errorf("second report left count=%q driver=%q", d[groupRestoreFailuresKey], d["retryLeaving.kimi-0"])
+	}
+}
+
+// Cleanup of a restore that never ran must also spare a placeholder
+// that started cold in place after the list, even under the same UID.
+func TestFailGroup_SparesRankStartedColdDuringDelete(t *testing.T) {
+	for _, path := range []string{"failGroup", "failRanks"} {
+		t.Run(path, func(t *testing.T) {
+			c, kc, leader := groupFixture(t)
+			ctx := t.Context()
+			setDeleteRetry(t, time.Millisecond, 5*time.Millisecond, time.Second)
+			pods := kc.CoreV1().Pods("fn")
+			rank := namedPods(t, kc, "fn", "kimi-1")[0]
+			rank.ResourceVersion = "11"
+			if _, err := pods.Update(ctx, rank, metav1.UpdateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			deletes := 0
+			kc.PrependReactor("delete", "pods", func(a k8stesting.Action) (bool, runtime.Object, error) {
+				d := a.(k8stesting.DeleteAction)
+				if d.GetName() != rank.Name {
+					return false, nil, nil
+				}
+				deletes++
+				if deletes > 1 {
+					return false, nil, nil
+				}
+				pre := d.GetDeleteOptions().Preconditions
+				if pre == nil || pre.UID == nil || *pre.UID != rank.UID || pre.ResourceVersion == nil || *pre.ResourceVersion != rank.ResourceVersion {
+					t.Error("delete did not require the listed UID and version")
+				}
+				cold := rank.DeepCopy()
+				cold.ResourceVersion = "12"
+				cold.Annotations[webhook.ColdStartedAnnotation] = "true"
+				if err := kc.Tracker().Update(a.GetResource(), cold, cold.Namespace); err != nil {
+					t.Fatal(err)
+				}
+				return true, nil, apierrors.NewConflict(corev1.Resource("pods"), rank.Name, errors.New("pod changed"))
+			})
+			cause, log := errors.New("placeholders not running"), logrus.NewEntry(c.a.log)
+			if path == "failGroup" {
+				c.failGroup(ctx, leader, "k1", false, cause, log)
+			} else {
+				c.failRanks(ctx, leader, "k1", []*corev1.Pod{leader, rank}, false, cause, log)
+			}
+			got, err := pods.Get(ctx, rank.Name, metav1.GetOptions{})
+			if deletes != 1 || err != nil || got.UID != rank.UID || !coldStarted(got) {
+				t.Fatalf("lost the cold-started rank: delete attempts=%d err=%v", deletes, err)
+			}
+			if _, err := pods.Get(ctx, leader.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+				t.Errorf("unchanged leader was not deleted: %v", err)
+			}
+		})
 	}
 }
 
