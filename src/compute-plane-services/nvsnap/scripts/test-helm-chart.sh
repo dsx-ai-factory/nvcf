@@ -84,11 +84,21 @@ if any(e["name"] == "NVSNAP_L2_STORAGE_CLASS" for e in agent["env"]):
 }
 REPLICATION=(--set agent.replication.objectStore.provider=gcs --set agent.replication.objectStore.homeBucket=test)
 check_poll_interval "" --set agent.replication.objectStore.pollInterval=5s
-check_poll_interval 30s "${REPLICATION[@]}"
-check_poll_interval 45s "${REPLICATION[@]}" --set agent.replication.objectStore.pollInterval=45s
-check_poll_interval 0 "${REPLICATION[@]}" --set agent.replication.objectStore.pollInterval=0
+check_poll_interval 0 "${REPLICATION[@]}"
+# --reuse-values carries the old, previously ignored, 30s setting.
+check_poll_interval 0 "${REPLICATION[@]}" --set agent.replication.objectStore.pollInterval=30s
+check_poll_interval 0 "${REPLICATION[@]}" --set agent.replication.objectStore.pollInterval=45s
+POLLING=("${REPLICATION[@]}" --set agent.replication.objectStore.autoPull=true)
+check_poll_interval 30s "${POLLING[@]}"
+check_poll_interval 45s "${POLLING[@]}" --set agent.replication.objectStore.pollInterval=45s
+check_poll_interval 0 "${POLLING[@]}" --set agent.replication.objectStore.pollInterval=0
 check_poll_interval 1m "${REPLICATION[@]}" --set agent.replication.pollInterval=1m
-check_poll_interval 0 "${REPLICATION[@]}" --set agent.replication.pollInterval=0
+check_poll_interval 0 "${POLLING[@]}" --set agent.replication.pollInterval=0
+for invalid in --set-string=agent.replication.objectStore.autoPull=false --set=agent.replication.pollInterval=30 --set=agent.replication.objectStore.pollInterval=30; do
+  if helm template "$RELEASE" "$CHART" --namespace "$NS" "${BASE[@]}" "${POLLING[@]}" "$invalid" >/dev/null 2>&1; then
+    fail "accepted invalid replication polling value $invalid"
+  fi
+done
 pass "replication poll interval honors the chart default and current and legacy overrides"
 
 # Every rendered object has an apiVersion and a kind: a template comment

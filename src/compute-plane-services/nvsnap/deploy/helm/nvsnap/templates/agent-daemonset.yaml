@@ -459,12 +459,21 @@ spec:
             - name: NVSNAP_REPLICATION_PEER_BUCKETS
               value: {{ join "," . | quote }}
             {{- end }}
-            {{- /* The legacy flat override wins even when set to numeric zero. */}}
-            {{- $pollInterval := dig "pollInterval" .Values.agent.replication.objectStore.pollInterval .Values.agent.replication }}
-            {{- if ne $pollInterval nil }}
+            {{- /* Older values already contained a nested 30s. Never treat that as consent to poll. */}}
+            {{- $store := .Values.agent.replication.objectStore }}
+            {{- $auto := dig "autoPull" false $store }}
+            {{- if not (kindIs "bool" $auto) }}
+            {{- fail "agent.replication.objectStore.autoPull must be a boolean" }}
+            {{- end }}
+            {{- $pollInterval := dig "pollInterval" (ternary $store.pollInterval 0 $auto) .Values.agent.replication }}
+            {{- if or (eq $pollInterval nil) (eq (toString $pollInterval) "") }}
+            {{- fail "set the replication poll interval to 0 to disable it" }}
+            {{- end }}
+            {{- if regexMatch "^[+-]?[0-9]+([.][0-9]+)?$" (toString $pollInterval) | and (ne (toString $pollInterval) "0") }}
+            {{- fail "the replication poll interval needs a unit, e.g. 30s, or 0 to disable it" }}
+            {{- end }}
             - name: NVSNAP_REPLICATION_POLL_INTERVAL
               value: {{ $pollInterval | quote }}
-            {{- end }}
             {{- end }}
             # Host path of the checkpoint directory, where the cuda-checkpoint
             # wrapper is dropped for nsenter (internal/cuda/checkpoint.go);

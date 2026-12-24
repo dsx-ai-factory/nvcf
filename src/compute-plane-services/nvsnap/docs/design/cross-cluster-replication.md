@@ -33,10 +33,16 @@ The importer keeps the source
 identity for audit and re-export, binds the local copy to the live namespace
 UID, and registers the importing node for cleanup.
 
-**Automatic pulls.** With a provider and home bucket configured, the Helm
-chart defaults to polling every 30 seconds. Set
-`agent.replication.objectStore.pollInterval` to zero to disable polling.
-The legacy `agent.replication.pollInterval` takes precedence, including zero.
+**Automatic pulls are off by default.** Use manual pulls for production.
+Polling can republish deleted captures that remain in the bucket and fill a
+new leader's disk with compatible captures. The lease is checked once per
+tick, so a slow pull can overlap the next leader's work.
+
+For an isolated test, set `agent.replication.objectStore.autoPull=true`
+with a provider and home bucket. The nested `pollInterval` then defaults
+to 30 seconds. A prior release's nested interval alone never enables polling.
+The legacy `agent.replication.pollInterval` takes precedence over both
+settings. Set that legacy key to zero to stop an existing poller.
 See `deploy/helm/nvsnap/templates/agent-daemonset.yaml` and
 `internal/agent/replication_poll.go` (`replicationPollTick`).
 

@@ -218,8 +218,8 @@ func (a *Agent) acquireReplicationPollerLease(ctx context.Context) (bool, error)
 	if holder == "" {
 		holder = "nvsnap-agent"
 	}
-	// The lease must outlive a tick so a slow leader keeps the lease
-	// across a long pull; tie it to the poll interval (2x, min 60s).
+	// This lease is checked once per tick. A pull that lasts longer
+	// than the lease can overlap a tick on a new leader.
 	leaseSeconds := int32(a.config.Replication.PollInterval.Seconds() * 2)
 	if leaseSeconds < 60 {
 		leaseSeconds = 60
