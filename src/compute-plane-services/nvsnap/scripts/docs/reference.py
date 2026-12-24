@@ -160,11 +160,30 @@ ENV_ROLES = {
 }
 
 
+def agent_go_files(files: list[pathlib.Path]) -> list[pathlib.Path]:
+    """Follow local imports in gofmt source without installing Go for the docs job."""
+    module = next(line.split()[1] for line in (NVSNAP / "go.mod").read_text(encoding="utf-8").splitlines()
+                  if line.startswith("module "))
+    packages: dict[str, list[pathlib.Path]] = {}
+    for f in files:
+        packages.setdefault(module + "/" + rel(f.parent), []).append(f)
+    # Include files for all build targets. Both single and grouped imports
+    # can have aliases, including blank imports for package initialization.
+    imports = re.compile(r"^import[ \t]+(\(.*?^\)|[^\n]+)", re.MULTILINE | re.DOTALL)
+    path = re.compile(r'^[ \t]*(?:[\w.]+[ \t]+)?["`]([^"`\s]+)["`]', re.MULTILINE)
+    pending = [module + "/cmd/agent"]
+    readers = []
+    while pending:
+        for f in packages.pop(pending.pop(), []):
+            readers.append(f)
+            for block in imports.findall(f.read_text(encoding="utf-8")):
+                pending.extend(path.findall(block))
+    return sorted(readers)
+
+
 def agent_env_source() -> str:
     """Keep daemon validation in sync with the same reads listed in the reference."""
-    readers = ("cmd/agent/", "internal/agent/", "internal/cuda/", "internal/tracing/", "internal/treecopy/")
-    names = sorted(name for name, paths in collect_env(go_files()).items()
-                   if name.startswith("NVSNAP_") and any(p.startswith(readers) for p in paths))
+    names = sorted(name for name in collect_env(agent_go_files(go_files())) if name.startswith("NVSNAP_"))
     return "\n".join([
         "// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.",
         "// SPDX-License-Identifier: Apache-2.0",
@@ -240,10 +259,10 @@ def render() -> str:
         "",
         "The following groups cover the environment reads found in Go source.",
         "The chart column marks names set in the agent DaemonSet template.",
-        "Use the [agent settings](../cmd/agent/README.md) for flag precedence.",
-        "Set helper inputs in the consuming pod. The daemon rejects unknown",
-        "`NVSNAP_*` names in its own environment. Native libraries and shell",
-        "scripts can read additional variables.",
+        "See [agent settings](../cmd/agent/README.md#configuration) for flag",
+        "precedence, retired names and the CUDA wrapper's `NVSNAP_CUDA_LIB_DIR`",
+        "fallback. Set helper and native library inputs in the consuming pod.",
+        "The daemon rejects unknown `NVSNAP_*` names in its own environment.",
         "",
     ]
     for role, names in ENV_ROLES.items():

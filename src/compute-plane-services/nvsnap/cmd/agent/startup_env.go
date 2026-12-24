@@ -38,12 +38,17 @@ func checkAgentEnvironment(environ []string, log logrus.FieldLogger) error {
 	}
 	var unknown []string
 	for name := range names {
-		switch {
-		case slices.Contains(agentEnvNames, name):
+		if slices.Contains(agentEnvNames, name) {
 			continue
-		case name == "NVSNAP_BLOB_STORE_URL":
-			// Still set by both raw DaemonSets and previous Helm charts.
-			log.Warn("ignoring removed NVSNAP_BLOB_STORE_URL")
+		}
+		switch name {
+		case "NVSNAP_BLOB_STORE_URL", "NVSNAP_CUDA_PARALLELISM", "NVSNAP_SKIP_SHM_CLEANUP",
+			"NVSNAP_COMPRESS_CHECKPOINT", "NVSNAP_CRIU_V2_COMPRESS", "NVSNAP_PIDNS_STDIO":
+			// An image-only upgrade can keep the previous daemon's settings.
+			log.Warn("ignoring removed " + name)
+		case "NVSNAP_CUDA_LIB_DIR":
+			// Driver discovery may replace the wrapper's inherited fallback.
+			log.Warn("NVSNAP_CUDA_LIB_DIR is a CUDA wrapper fallback and may be overridden by driver discovery")
 		default:
 			if !slices.ContainsFunc(services, func(service string) bool {
 				suffix, ok := strings.CutPrefix(name, service)

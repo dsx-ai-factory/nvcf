@@ -42,19 +42,30 @@ default or take it from an environment variable the chart sets (for example
 `--node-name` from `NODE_NAME`). Run `nvsnap-agent -h` for the list. Environment variables and routes are
 listed in [docs/REFERENCE.md](../../docs/REFERENCE.md).
 
-The daemon rejects unknown `NVSNAP_*` variables at startup. Check
-`agent.extraEnv` when upgrading. Kubernetes service links are recognized
-by their matching service host and port variables. Older manifests can
-still set `NVSNAP_BLOB_STORE_URL`. The agent warns and ignores it.
+The daemon rejects unknown `NVSNAP_*` variables at startup. Before an
+upgrade, check `agent.extraEnv` for typos and move workload settings such
+as `NVSNAP_GPUSHARE_DEBUG` to the workload pod. Kubernetes service links
+are recognized by their matching service host and port variables.
 Subcommands keep their own environment rules.
+
+You can remove these retired settings from older manifests. The daemon
+warns once per name and ignores the value.
+
+- `NVSNAP_BLOB_STORE_URL`, `NVSNAP_CUDA_PARALLELISM`, `NVSNAP_SKIP_SHM_CLEANUP`
+- `NVSNAP_COMPRESS_CHECKPOINT`, `NVSNAP_CRIU_V2_COMPRESS`, `NVSNAP_PIDNS_STDIO`
+
+The agent also warns when `NVSNAP_CUDA_LIB_DIR` is set. The CUDA checkpoint
+wrapper can use that directory until the agent discovers the workload's
+driver library directory and replaces the setting.
 
 Look for `nvsnap-agent configuration` in the startup log for the active
 capture, restore and authentication settings. It reports booleans and
 counts. Paths, credentials and workload settings stay out of that log.
 
 When adding a daemon setting, run `python3 scripts/docs/reference.py`
-from the nvsnap directory. It updates the reference and the list of
-environment variables the daemon accepts from the same Go readers.
+from the nvsnap directory. The generator follows local Go imports from
+`cmd/agent`. Use a literal or a named constant with a getter listed in
+`ENV_GETTERS`, then check the new name in `startup_env_names.go`.
 
 ### Copy and replay settings
 

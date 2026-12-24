@@ -35,16 +35,43 @@ func runAgentForTest(t *testing.T, env []string, args ...string) string {
 }
 
 func TestAgentStartupRejectsUnknownNames(t *testing.T) {
-	for _, name := range []string{"NVSNAP_PREWRAM", "NVSNAP_MISC_PORT", "NVSNAP_BAD_SERVICE_PORT_HTTPS", "NVSNAP_ABC_PORT_80_TCP_OTHER"} {
+	for _, name := range []string{
+		"NVSNAP_PREWRAM", "NVSNAP_MISC_PORT", "NVSNAP_BAD_SERVICE_PORT_HTTPS", "NVSNAP_ABC_PORT_80_TCP_OTHER",
+		"NVSNAP_PIDNS_STDO", "NVSNAP_CUDA_LIB_DIRS", "NVSNAP_GPUSHARE_DEBUG",
+	} {
 		t.Run(name, func(t *testing.T) {
 			out := startAgentForTest(t, []string{
 				"NVSNAP_ABC_SERVICE_HOST=10.0.0.8", "NVSNAP_ABC_SERVICE_PORT=80",
-				name + "=private-canary",
+				"NVSNAP_PIDNS_STDIO=private-canary", name + "=private-canary",
 			})
 			if !strings.Contains(out, name) || !strings.Contains(out, "unknown") || strings.Contains(out, "invalid tool log directory") {
 				t.Errorf("unknown name passed startup validation: %s", out)
 			}
 		})
+	}
+}
+
+func TestAgentStartupLegacyEnvironment(t *testing.T) {
+	removed := []string{
+		"NVSNAP_BLOB_STORE_URL", "NVSNAP_CUDA_PARALLELISM", "NVSNAP_SKIP_SHM_CLEANUP",
+		"NVSNAP_COMPRESS_CHECKPOINT", "NVSNAP_CRIU_V2_COMPRESS", "NVSNAP_PIDNS_STDIO",
+	}
+	env := make([]string, 1+len(removed))
+	env[0] = "NVSNAP_CUDA_LIB_DIR=private-canary"
+	for i, name := range removed {
+		env[i+1] = name + "=private-canary"
+	}
+	out := startAgentForTest(t, env)
+	if !strings.Contains(out, "invalid tool log directory") {
+		t.Fatalf("legacy settings stopped startup: %s", out)
+	}
+	for _, name := range removed {
+		if strings.Count(out, "ignoring removed "+name) != 1 {
+			t.Errorf("expected one removal warning for %s: %s", name, out)
+		}
+	}
+	if !strings.Contains(out, "NVSNAP_CUDA_LIB_DIR") || strings.Contains(out, "ignoring removed NVSNAP_CUDA_LIB_DIR") {
+		t.Errorf("expected a CUDA wrapper warning: %s", out)
 	}
 }
 

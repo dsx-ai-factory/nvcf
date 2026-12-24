@@ -152,10 +152,10 @@ where the files column says.
 
 The following groups cover the environment reads found in Go source.
 The chart column marks names set in the agent DaemonSet template.
-Use the [agent settings](../cmd/agent/README.md) for flag precedence.
-Set helper inputs in the consuming pod. The daemon rejects unknown
-`NVSNAP_*` names in its own environment. Native libraries and shell
-scripts can read additional variables.
+See [agent settings](../cmd/agent/README.md#configuration) for flag
+precedence, retired names and the CUDA wrapper's `NVSNAP_CUDA_LIB_DIR`
+fallback. Set helper and native library inputs in the consuming pod.
+The daemon rejects unknown `NVSNAP_*` names in its own environment.
 
 - **Process and pod wiring** includes `HOST_IP`, `KUBERNETES_SERVICE_HOST`, `NODE_NAME`,
   `NVSNAP_AGENT_TOKEN`, `NVSNAP_AGENT_URL`, `NVSNAP_CAPTURED_DIR`,

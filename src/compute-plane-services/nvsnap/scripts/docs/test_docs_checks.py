@@ -10,6 +10,7 @@ import re
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 HERE = pathlib.Path(__file__).resolve().parent
 
@@ -126,6 +127,25 @@ class ReferenceTest(unittest.TestCase):
     def test_every_go_environment_read_has_one_role(self):
         roles = [key for names in ref.ENV_ROLES.values() for key in names.split()]
         self.assertCountEqual(roles, list(ref.collect_env(ref.go_files())))
+
+    def test_agent_includes_transitive_readers_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            (root / "go.mod").write_text("module example.org/nvsnap\n", encoding="utf-8")
+            sources = {
+                "cmd/agent/main.go": 'package main\nimport _ "example.org/nvsnap/internal/platform"\n',
+                "internal/platform/init.go": 'package platform\nimport (\n\t_ "example.org/nvsnap/pkg/tuning"\n)\n',
+                "pkg/tuning/read.go": 'package tuning\nimport "os"\nvar size = os.Getenv("NVSNAP_NEW_SETTING")\n',
+                "internal/other/run.go": 'package other\nimport "os"\nvar debug = os.Getenv("NVSNAP_OTHER")\n',
+            }
+            for rel, source in sources.items():
+                path = root / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(source, encoding="utf-8")
+            with patch.object(ref, "NVSNAP", root), patch.object(ref, "go_files", return_value=list(root.rglob("*.go"))):
+                generated = ref.agent_env_source()
+            self.assertIn('"NVSNAP_NEW_SETTING"', generated)
+            self.assertNotIn('"NVSNAP_OTHER"', generated)
 
     def test_shipped_agent_environments_are_recognized(self):
         names = set(re.findall(r'"(NVSNAP_[A-Z0-9_]+)"', ref.agent_env_source()))
