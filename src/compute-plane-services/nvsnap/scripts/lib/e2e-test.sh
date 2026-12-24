@@ -74,6 +74,30 @@ grep -Fq 'nvsnap.io/restore-from: "a1b2"' "$tmp/gemma"
 grep -Fxq '    - name: nim' "$tmp/gemma"
 reject grep -Eq '^[[:space:]]*nodeName:|name: NIM_CACHE_PATH|restore-entrypoint' "$tmp/gemma"
 expect "$gemma-restore.yaml" "$(restore_template_for_workload criu "$gemma-restore.yaml")"
+render_restore_manifest criu "$id" worker-1 "$gemma-restore.yaml" > "$tmp/gemma-criu"
+assert_no_placeholders "$tmp/gemma-criu" || exit 1
+grep -Fq 'nodeName: worker-1' "$tmp/gemma-criu"
+reject grep -Eq 'name: NIM_CACHE_PATH|name: nim-cache|/opt/nim/\.cache' "$gemma.yaml" "$tmp/gemma" "$tmp/gemma-criu"
+
+# Exercise the script through its first cleanup, stopping before any
+# benchmark work. Neither Gemma variant may remove the other's restore.
+cat > "$tmp/bench-env" <<'EOF'
+kubectl() {
+    case "$*" in
+        "get nodes "*|"get ds "*) return 0 ;;
+        "-n nvsnap-system delete pod "*) printf '%s %s\n' "$5" "$6" > "$BENCH_NAMES"; exit 0 ;;
+        *) exit 1 ;;
+    esac
+}
+EOF
+for variant in gemma-4-31b gemma-4-31b-nim; do
+    names="$tmp/$variant-names"
+    BASH_ENV="$tmp/bench-env" KUBECONFIG=/dev/null BENCH_NAMES="$names" \
+        bash "$here/../test-bench.sh" "$variant" >/dev/null
+    expect "bench-$variant bench-$variant-restored" "$(<"$names")"
+    grep -Fxq "  name: bench-$variant-restored" "$benchmarks/$variant-restore.yaml"
+done
+grep -Fxq '  name: bench-gemma-4-31b-nim-restored' "$tmp/gemma"
 
 echo '- { name: CHECKPOINT_ID, value: "__CHECKPOINT_ID__" }' > "$tmp/inline"
 expect "- { name: CHECKPOINT_ID, value: \"$id\" }" "$(render_restore_manifest criu "$id" worker-1 "$tmp/inline")"

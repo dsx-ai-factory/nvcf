@@ -6,10 +6,10 @@
 apiVersion: v1
 kind: Pod
 metadata:
-  name: bench-gemma-4-31b-restored
+  name: bench-gemma-4-31b-nim-restored
   namespace: nvsnap-system
   labels:
-    app: bench-gemma-4-31b-restored
+    app: bench-gemma-4-31b-nim-restored
     nvsnap.io/bench: "pdf-matrix"
   annotations:
     nvsnap.io/restore-from: "__CAPTURE_HASH__"

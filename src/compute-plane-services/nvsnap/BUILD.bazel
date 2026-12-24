@@ -68,7 +68,7 @@ pkg_tar(
 
 # nvsnap-agent: packages the Go binary.
 # Today's image is binary-only on distroless/static; criu integration
-# (the criu-builder stage in docker/Dockerfile.agent) is a follow-up.
+# (the criu-builder stage in docker/agent/Dockerfile) is a follow-up.
 go_oci_image(
     name = "nvsnap_agent_image",
     base = "@distroless_static",

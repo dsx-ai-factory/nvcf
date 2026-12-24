@@ -6,11 +6,9 @@ SPDX-License-Identifier: Apache-2.0
 # docker/
 
 Dockerfiles for the nvsnap images. [`ci/build-image.sh`](../ci/build-image.sh)
-builds them by component (`base`, `agent`, `server`, `l2-wait`; its
-`blobstore` component names `docker/nvsnap-blobstore/Dockerfile`, which does
-not exist), and
+builds them by component (`base`, `agent`, `server`, `l2-wait`).
 [`scripts/build-agent.sh`](../scripts/build-agent.sh) builds the agent's base
-and app images; tags come from [`scripts/versions.sh`](../scripts/versions.sh).
+and app images. Tags come from [`scripts/versions.sh`](../scripts/versions.sh).
 
 ## Image map
 

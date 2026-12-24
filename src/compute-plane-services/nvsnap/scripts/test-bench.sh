@@ -44,7 +44,9 @@ TMP_FILES=()
 cleanup_tmp_files() {
     local f
     for f in "${TMP_FILES[@]:-}"; do
-        [ -n "$f" ] && rm -f "$f"
+        if [[ -n $f ]]; then
+            rm -f "$f"
+        fi
     done
 }
 trap cleanup_tmp_files EXIT
@@ -153,7 +155,7 @@ case "$WORKLOAD" in
         # docs/results/PDF-BENCH-RESULTS.md whisper footnote — same class of bug).
         POD_NAME="bench-gemma-4-31b-nim"
         CONTAINER_NAME="nim"
-        RESTORE_POD_NAME="bench-gemma-4-31b-restored"
+        RESTORE_POD_NAME="bench-gemma-4-31b-nim-restored"
         RESTORE_CONTAINER_NAME="restore"
         PORT=8000
         MODEL="google/gemma-4-31b-it"
