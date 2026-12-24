@@ -2812,7 +2812,9 @@ func (c *criuAutoRestorer) restoreGroup(ctx context.Context, leader *corev1.Pod,
 				break
 			}
 			if waiting := c.ranksWaitingOnOptOut(ctx, pods.Items, leader, key, size); len(waiting) != 0 {
-				c.failRanks(ctx, leader, key, waiting, false, errRankOptedOut, log)
+				// A controller can replace the whole group, leader first.
+				// Hold this instance cold before deleting its placeholders.
+				c.failRanks(ctx, leader, key, waiting, false, errRankOptedOut.Wrap(errCheckpointUnavailable), log)
 				return
 			}
 			// A placeholder on a node no agent will run on is never
@@ -3838,9 +3840,9 @@ func (c *criuAutoRestorer) endGroup(ctx context.Context, leader *corev1.Pod, key
 				stale = true
 				return false
 			}
-			// A refusal from the restore itself can recur on every
-			// replacement. Fence the next admission before deleting any
-			// rank, only for the current attempt and capture.
+			// A GPU rank's opt-out can recur on every replacement.
+			// Fence the next admission before deleting any rank,
+			// only for the current attempt and capture.
 			if !restoreFailed && errors.Is(cause, errRankOptedOut) && errors.Is(cause, errCheckpointUnavailable) &&
 				recordUsable(d) && d["checkpoint.0"] == leaderID {
 				holdInstanceCold(d, optOutHoldKey(leader))

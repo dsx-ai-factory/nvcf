@@ -372,24 +372,31 @@ criu-v2 capture and restore.
 
 An explicit `nvsnap.io/gpushare: "false"` also applies to restores. The
 pod starts cold if a checkpoint used gpushare or an older manifest lacks
-the information to rule it out. A checkpoint recorded without gpushare
-remains eligible. If a GPU rank opts out of a gpushare restore, the
-instance starts cold together.
+the mode. Either store can return a manifest without a mode. A checkpoint
+explicitly recorded without gpushare remains eligible.
+
+If a GPU rank opts out of a gpushare restore, the instance starts cold
+together. A leader already waiting for that rank records a 10-minute
+hold for the instance before deleting the waiting placeholders. A
+controller can then recreate the leader first, even after the opted-out
+rank has gone.
 
 A later webhook can opt out a v1 pod after nvsnap made it a restore
 placeholder. The agent verifies the placeholder and tries to start a
 lone pod cold in place. If a controller must replace it, the agent
 records a 10-minute hold on that namespace, controller UID and checkpoint
 before deletion. For a worker with an identity pool the hold also covers
-the pool, even while its old pod owns the last slot. A multi-pod restore
-records the hold for the affected instance in its group record.
-Other controllers can still restore the checkpoint.
+the pool, even while its old pod owns the last slot. This can include
+scale-up replicas of the same controller. Other controllers can still
+restore the checkpoint. A multi-pod restore records the hold for the
+affected instance in its group record.
 
 During the hold the replacement starts cold without a new gpushare
 preload or capture hold. If the agent cannot confirm the lone pod's hold,
-it keeps the placeholder and retries on the next pod event or resync.
-A missing opt-out list means no holds. If admission cannot read the list,
-it starts the affected pod cold. See `holdLoneOptOut` and
+it keeps the placeholder, emits a warning event and retries on the next
+pod event or resync. A missing opt-out list means no holds. If admission
+cannot read the list, the pod also starts cold without gpushare. That pod
+cannot use gpushare for a later capture. See `holdLoneOptOut` and
 `criuGPUShareOptedOut` in `internal/agent/criu_auto_restore.go` and
 `holdInstanceCold` in `internal/agent/criu_group.go`.
 

@@ -137,6 +137,7 @@ func (a *Agent) disposeFailedPlaceholderIn(ctx context.Context, ns, name string,
 	if optedOutID != "" && podRecreatedOnDelete(pod) {
 		if err := a.holdLoneOptOut(ctx, pod, optedOutID); err != nil {
 			log.WithError(err).Error("CRIU auto-restore: cannot confirm a cold replacement; keeping the placeholder for retry on the next pod event")
+			a.podEvent(pod, true, eventRestoreFailed, report.Msg("cannot confirm a cold replacement for this gpushare opt-out. Keeping the placeholder for retry."))
 			return false
 		}
 	}

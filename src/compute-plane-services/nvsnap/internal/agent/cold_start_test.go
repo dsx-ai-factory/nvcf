@@ -25,6 +25,7 @@ import (
 	kruntime "k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
+	k8sevents "k8s.io/client-go/tools/record"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/rootfsonly"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/runtime"
@@ -479,6 +480,8 @@ func TestLateOptOutReplacement(t *testing.T) {
 	ctx := t.Context()
 	t.Setenv("NVSNAP_DEFAULT_CAPTURE_PATH", "criu")
 	c, kc := trustFixture(t)
+	rec := k8sevents.NewFakeRecorder(16)
+	c.a.events = rec
 	p := placeholderPod(ownedBy("ReplicaSet", true))
 	p.Namespace = "victim"
 	p.OwnerReferences[0].UID = "rs-a"
@@ -522,6 +525,13 @@ func TestLateOptOutReplacement(t *testing.T) {
 	c.restore(ctx, p.Namespace, p.Name, p.UID, "v0", "inference", "", false)
 	if _, err := pods.Get(ctx, p.Name, metav1.GetOptions{}); err != nil {
 		t.Fatalf("deleted before confirming replacement admission: %v", err)
+	}
+	var warnings []string
+	for msg := event(rec); msg != ""; msg = event(rec) {
+		warnings = append(warnings, msg)
+	}
+	if !strings.Contains(strings.Join(warnings, "\n"), "Warning "+eventRestoreFailed.String()+" cannot confirm a cold replacement") {
+		t.Errorf("missing warning about the retained placeholder: %v", warnings)
 	}
 	c.podEvents(ctx).UpdateFunc(p, p)
 	for deadline := time.Now().Add(3 * time.Second); ; {

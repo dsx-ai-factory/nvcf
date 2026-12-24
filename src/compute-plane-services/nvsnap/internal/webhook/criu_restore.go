@@ -197,7 +197,8 @@ func (m *Mutator) criuRestorePatches(pod *corev1.Pod, checkpointID string, man c
 func (m *Mutator) criuPlaceholderPatches(pod *corev1.Pod, checkpointID string, man checkpointstore.Manifest, group bool) ([]PatchOp, error) {
 	// A restore revives the captured process, bypassing the admission
 	// decision that skips library injection. An explicit opt-out therefore
-	// needs a known plain checkpoint. Older L2 records omitted the mode.
+	// needs a known plain checkpoint. An older record with no mode
+	// can come from L2 even through the primary backend chain.
 	if pod.Annotations[GPUShareAnnotation] == "false" && man.SourcePodMeta["gpushare"] != "false" {
 		return nil, fmt.Errorf("the pod opts out of gpushare and the checkpoint cannot be verified as plain")
 	}

@@ -939,6 +939,31 @@ func TestRestoreGroupColdGPUShareRank(t *testing.T) {
 				if left := namedPods(t, kc, "fn", "kimi-1", "other-0", "frontend"); mode == "replacement" && left[0].UID != "new" {
 					t.Fatal("replacement was not exercised")
 				}
+				if mode != "opt-out" {
+					return
+				}
+
+				// A whole-group restart can admit the next leader before
+				// the new opted-out rank exists. The old one is gone too.
+				if err := pods.Delete(t.Context(), follower.Name, metav1.DeleteOptions{}); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := kc.AppsV1().StatefulSets("fn").Create(t.Context(), parallelSTS(), metav1.CreateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+				next := stsRank(leader.Name, "0", "2", "sts-a", false)
+				next.UID = "next-leader"
+				g, ok := c.a.lookupCRIUGroup(t.Context(), "k1")
+				if !ok {
+					t.Fatal("opt-out retired a usable checkpoint")
+				}
+				if admit, why := c.a.criuGroupAdmits(t.Context(), &next, g); admit || !strings.Contains(why, "opted out") {
+					t.Errorf("replacement leader must start cold: admit=%v reason=%q", admit, why)
+				}
+				time.Sleep(criuGroupPlaceholderWait + time.Second)
+				if admit, why := c.a.criuGroupAdmits(t.Context(), &next, g); !admit {
+					t.Errorf("hold outlived its deadline: %s", why)
+				}
 			})
 		})
 	}
