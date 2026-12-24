@@ -27,6 +27,24 @@ import (
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
 
+func TestSecretEnvironmentStartupWarning(t *testing.T) {
+	for _, tc := range []struct {
+		criu, keyed, warn bool
+	}{{true, false, true}, {true, true, false}, {false, false, false}} {
+		var logs bytes.Buffer
+		logger := logrus.New()
+		logger.SetOutput(&logs)
+		a := &Agent{kubeClient: fake.NewSimpleClientset(), log: logger}
+		if tc.keyed {
+			a.config.SecretEnvKey = bytes.Repeat([]byte("z"), 32)
+		}
+		a.wireCRIUAdmission(&webhook.Mutator{CRIUCapture: tc.criu})
+		if strings.Contains(logs.String(), "Secret rotations") != tc.warn || strings.Contains(logs.String(), "zzzz") {
+			t.Errorf("wrong Secret verification warning, CRIU %t keyed %t", tc.criu, tc.keyed)
+		}
+	}
+}
+
 func TestSecretEnvironmentRecheckedAtCapture(t *testing.T) {
 	ctx := t.Context()
 	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "sr-one", UID: "ns-1", Labels: map[string]string{"function-version-id": "version"}}}

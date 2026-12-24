@@ -712,8 +712,15 @@ func TestSecretRotationAtAdmission(t *testing.T) {
 			version.Store(0)
 			recorded = admit(false)
 			admit(false)
-			if !strings.Contains(logs.String(), "forbidden") || strings.Contains(logs.String(), "canary") {
-				t.Error("expected a safe warning about the denied Secret read")
+			var found bool
+			for _, line := range strings.Split(logs.String(), "\n") {
+				if strings.Contains(line, "CRIU cannot verify referenced environment inputs") &&
+					strings.Contains(line, "reason=forbidden") && strings.Contains(line, "pod=sr-bbb/kimi-0-0") {
+					found = true
+				}
+			}
+			if !found || strings.Contains(logs.String(), "canary") {
+				t.Error("expected workload and reason without credentials in the warning")
 			}
 			recorded = ProcessConfigOf(ProcessConfig(p), c.Name)
 			for _, state := range []int32{0, 1} {

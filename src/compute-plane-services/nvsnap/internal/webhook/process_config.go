@@ -244,8 +244,14 @@ func (m *Mutator) resolvedProcessConfig(ctx context.Context, pod *corev1.Pod) st
 		if reason == "" {
 			reason = "missing-input"
 		}
-		// API errors can carry credential material. Emit a fixed reason only.
-		m.logger().WithField("reason", reason).Warn("CRIU cannot verify referenced environment inputs")
+		// API errors can carry credential material. Emit only the affected
+		// workload and a fixed reason, never the raw error or source values.
+		name := pod.Name
+		if name == "" {
+			name = pod.GenerateName
+		}
+		m.logger().WithField("pod", pod.Namespace+"/"+name).WithField("reason", reason).
+			Warn("CRIU cannot verify referenced environment inputs")
 	}
 	return pc
 }

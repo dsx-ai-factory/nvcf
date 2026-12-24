@@ -306,6 +306,9 @@ func (a *Agent) wireCRIUAdmission(mut *webhook.Mutator) {
 		// An explicit CRIU restore admits only captures of the pod's scope.
 		mut.CRIUScope = a.criuGroupScopeFresh
 		mut.SecretEnvKey = a.config.SecretEnvKey
+		if mut.CRIUCapture && len(mut.SecretEnvKey) == 0 && a.log != nil {
+			a.log.Warn("CRIU compares Secret references only. Secret rotations under the same name and key require invalidating captures or enabling --secret-env-key-file")
+		}
 		// A rootfs or cachedir restore admits only captures of the pod's
 		// tenant.
 		mut.RestoreScope = a.filesystemScope
