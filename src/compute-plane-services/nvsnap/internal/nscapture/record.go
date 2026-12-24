@@ -565,6 +565,10 @@ func envSourceItem(field string) (name, value string, ok bool) {
 	return
 }
 
+// KeyedEnvPrefix marks containers requiring Secret verification. An older
+// capture with reference names alone cannot establish their original values.
+const KeyedEnvPrefix = "keyed-"
+
 // HasEnvSources distinguishes current process stamps from legacy records.
 func HasEnvSources(pc string) bool {
 	if !strings.Contains(pc, EnvSourceField) {
@@ -583,6 +587,14 @@ func HasEnvSources(pc string) bool {
 // cannot stand in for a member captured with a source digest.
 func EnvSourceDrift(recorded, current, container string) bool {
 	if !HasEnvSources(recorded) {
+		if strings.Contains(current, EnvSourceField+KeyedEnvPrefix) {
+			for _, field := range ProcessStampFields(current) {
+				name, v, ok := envSourceItem(field)
+				if ok && (container == "" || name == container) && strings.HasPrefix(v, KeyedEnvPrefix) {
+					return true
+				}
+			}
+		}
 		return false
 	}
 	// Pod-only checkpoint requests name no container and record all of
@@ -594,7 +606,7 @@ func EnvSourceDrift(recorded, current, container string) bool {
 			if !ok || container != "" && name != container {
 				continue
 			}
-			if _, dup := out[name]; dup || len(v) != sha256.Size*2 || name == "" {
+			if _, dup := out[name]; dup || len(strings.TrimPrefix(v, KeyedEnvPrefix)) != sha256.Size*2 || name == "" {
 				return nil
 			}
 			out[name] = v

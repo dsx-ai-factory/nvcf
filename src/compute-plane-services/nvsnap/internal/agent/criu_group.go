@@ -2404,7 +2404,7 @@ func (c *criuAutoRestorer) checkpointInstance(ctx context.Context, ranks, compan
 		} else {
 			pod = companions[0]
 		}
-		if !(&webhook.Mutator{Kube: c.a.kubeClient}).EnvironmentMatches(ctx, pod, reqs[0].ContainerName) {
+		if !c.a.captureEnvironmentMatches(ctx, pod, reqs[0].ContainerName) {
 			return nil, false, fmt.Errorf("capture environment changed or cannot be verified")
 		}
 		// A failed dump puts the pod back as it was.

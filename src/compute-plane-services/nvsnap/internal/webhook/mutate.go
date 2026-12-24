@@ -545,6 +545,9 @@ type Mutator struct {
 	// capture records under checkpointstore.CRIUScopeMetaKey. Nil: the
 	// scope is the namespace itself.
 	CRIUScope func(ctx context.Context, namespace string) (string, error)
+	// SecretEnvKey enables scoped checks of Secret-backed environment values.
+	// An unset key keeps the existing reference-only comparison.
+	SecretEnvKey []byte
 	// RestoreScope reads the destination namespace's live identity for
 	// rootfs and cachedir admission. Without it a pod starts cold.
 	RestoreScope func(ctx context.Context, namespace string) (checkpointstore.FilesystemScope, error)

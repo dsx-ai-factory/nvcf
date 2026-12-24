@@ -361,8 +361,12 @@ not.
    both wait five minutes, the node agent records
    `nvsnap.io/cache-attach-failed` on that generation's retained PV.
    The warning event `NvsnapCacheAttachFailed` names the cache key.
-   Later pods compile locally until a new generation is available or
-   retention removes the failed set. The agent checks the CSI handle
+   Later pods compile locally. After one hour from the failure time in
+   `nvsnap.io/cache-attach-failed-at`, eligible cold ranks can populate
+   the next generation. Older fences use the PV creation time. The
+   failed generation remains ineligible for seeding. Replacement copies
+   pin the source pod UID, so refresh and recovery wait when an older
+   peer cannot confirm it. The agent checks the CSI handle
    against the primary and replaces only a pod whose containers have
    never started and whose live StatefulSet, ReplicaSet or active Job
    still selects it. A Job can count a deleted Pending pod as a failure.

@@ -34,6 +34,26 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
+func TestSecretEnvKeyRejectsInvalidLength(t *testing.T) {
+	binary, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := t.TempDir() + "/key"
+	for _, length := range []int{0, 31, 33} {
+		if err := os.WriteFile(path, []byte(strings.Repeat("Z", length)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		// #nosec G204 -- rerun this test binary with a file from t.TempDir.
+		cmd := exec.CommandContext(t.Context(), binary, "-test.run=^$", "--", "--secret-env-key-file="+path)
+		cmd.Env = append(os.Environ(), runMainEnv+"=1")
+		out, err := cmd.CombinedOutput()
+		if err == nil || !strings.Contains(string(out), "--secret-env-key-file requires") || strings.Contains(string(out), "ZZZZ") {
+			t.Errorf("expected a safe startup failure for %d key bytes", length)
+		}
+	}
+}
+
 // An image-only upgrade keeps the previous chart's DaemonSet args: the agent
 // must still start when they carry a flag this release removed, in every
 // form the chart or an operator could pass it. -h stops main right after

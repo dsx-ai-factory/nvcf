@@ -19,6 +19,7 @@ package webhook
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -31,7 +32,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/client-go/rest"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/nscapture"
 )
@@ -95,7 +95,7 @@ func placementEnv(name string) bool {
 // digest, not the value, so the annotation and the record hold no secret
 // a pod passes as a literal. "" for a pod without containers.
 func ProcessConfig(pod *corev1.Pod) string {
-	return processConfig(pod, nil)
+	return processConfig(pod, nil, false)
 }
 
 type admissionProcessKey struct{}
@@ -125,79 +125,136 @@ func inputDigest(data []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// secretVersion requests metadata alone. Kubernetes still authorizes this
-// as get on the named Secret. Installations may grant that permission for
-// specific objects in workload namespaces. Never request a fallback format.
-func (m *Mutator) secretVersion(ctx context.Context, namespace, name string) envSource {
-	client, ok := m.Kube.CoreV1().RESTClient().(*rest.RESTClient)
-	if !ok || client == nil {
-		return envSource{err: errors.New("no Kubernetes metadata client")}
-	}
-	data, err := client.Get().Namespace(namespace).Resource("secrets").Name(name).
-		SetHeader("Accept", "application/json;as=PartialObjectMetadata;g=meta.k8s.io;v=v1").Do(ctx).Raw()
+// Only an explicitly configured agent reads Secret values. Bind each keyed
+// digest to the trusted workload scope, Secret and selector. The pod stamp
+// must not provide an offline dictionary of low-entropy credential hashes.
+func (m *Mutator) secretSource(ctx context.Context, pod *corev1.Pod, name, scope string) envSource {
+	obj, err := m.Kube.CoreV1().Secrets(pod.Namespace).Get(ctx, name, metav1.GetOptions{})
 	if err != nil {
 		return envSource{err: err}
 	}
-	var obj metav1.PartialObjectMetadata
-	if json.Unmarshal(data, &obj) != nil || obj.Kind != "PartialObjectMetadata" || obj.UID == "" || obj.ResourceVersion == "" {
-		return envSource{err: errors.New("no Secret version")}
+	stamp := func(key string, value any) string {
+		mac := hmac.New(sha256.New, m.SecretEnvKey)
+		// JSON frames the fields, sorts map keys and preserves arbitrary bytes.
+		_ = json.NewEncoder(mac).Encode([]any{"nvsnap-env-v1", scope, name, key, value})
+		return hex.EncodeToString(mac.Sum(nil))
 	}
-	return envSource{whole: inputDigest([]byte(string(obj.UID) + "@" + obj.ResourceVersion))}
+	r := envSource{keys: make(map[string]string)}
+	for i := range pod.Spec.Containers {
+		c := &pod.Spec.Containers[i]
+		for _, from := range c.EnvFrom {
+			if from.SecretRef != nil && from.SecretRef.Name == name && r.whole == "" {
+				r.whole = stamp("", obj.Data)
+			}
+		}
+		for _, e := range c.Env {
+			if e.ValueFrom == nil {
+				continue
+			}
+			if ref := e.ValueFrom.SecretKeyRef; ref != nil && ref.Name == name {
+				if v, ok := obj.Data[ref.Key]; ok && r.keys[ref.Key] == "" {
+					r.keys[ref.Key] = stamp(ref.Key, v)
+				}
+			}
+		}
+	}
+	return r
 }
 
-// One read per source per admission. Keep the source digest separate so
-// older records can still compare the references alone.
+func (m *Mutator) configMapSource(ctx context.Context, pod *corev1.Pod, name string) envSource {
+	cm, err := m.Kube.CoreV1().ConfigMaps(pod.Namespace).Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		return envSource{err: err}
+	}
+	// A restored process keeps the old endpoint or application setting.
+	// No namespace substitution can be assumed for referenced values.
+	data, _ := json.Marshal(cm.Data)
+	r := envSource{whole: inputDigest(data), keys: make(map[string]string)}
+	for i := range pod.Spec.Containers {
+		for _, e := range pod.Spec.Containers[i].Env {
+			if e.ValueFrom == nil {
+				continue
+			}
+			if ref := e.ValueFrom.ConfigMapKeyRef; ref != nil && ref.Name == name {
+				if v, ok := cm.Data[ref.Key]; ok && r.keys[ref.Key] == "" {
+					r.keys[ref.Key] = inputDigest([]byte(v))
+				}
+			}
+		}
+	}
+	return r
+}
+
+// One read per source per check. Capture checks again because the process
+// may have started some time after admission.
 func (m *Mutator) resolvedProcessConfig(ctx context.Context, pod *corev1.Pod) string {
 	ctx, cancel := context.WithTimeout(ctx, time.Second)
 	defer cancel()
 	cache := make(map[sourceKey]envSource)
-	return processConfig(pod, func(k sourceKey) envSource {
+	var scope, reason string
+	pc := processConfig(pod, func(k sourceKey) envSource {
+		if k.secret && len(m.SecretEnvKey) == 0 {
+			// Without Secret read grants, compare the reference as before.
+			return envSource{whole: "reference-only"}
+		}
 		if r, found := cache[k]; found {
 			return r
 		}
+		if reason != "" {
+			return envSource{err: errors.New("source resolution stopped")}
+		}
 		if err := ctx.Err(); err != nil {
+			reason = "deadline"
 			return envSource{err: err}
 		}
 		if len(cache) >= 32 {
+			reason = "source-limit"
 			return envSource{err: errors.New("too many environment sources")}
 		}
 		var r envSource
 		if k.secret {
-			r = m.secretVersion(ctx, pod.Namespace, k.name)
-		} else {
-			cm, err := m.Kube.CoreV1().ConfigMaps(pod.Namespace).Get(ctx, k.name, metav1.GetOptions{})
-			r.err = err
-			if err == nil {
-				// A pod can import a large map many times under different prefixes.
-				// Retain fixed-size digests only for the selected inputs.
-				data, _ := json.Marshal(cm.Data)
-				r.whole = inputDigest(data)
-				r.keys = make(map[string]string)
-				for i := range pod.Spec.Containers {
-					for _, e := range pod.Spec.Containers[i].Env {
-						if e.ValueFrom == nil {
-							continue
-						}
-						if ref := e.ValueFrom.ConfigMapKeyRef; ref != nil && ref.Name == k.name {
-							if v, ok := cm.Data[ref.Key]; ok && r.keys[ref.Key] == "" {
-								r.keys[ref.Key] = inputDigest([]byte(v))
-							}
-						}
-					}
+			if scope == "" {
+				var err error
+				if m.CRIUScope == nil {
+					reason = "scope"
+					return envSource{err: errors.New("missing Secret scope lookup")}
+				}
+				scope, err = m.CRIUScope(ctx, pod.Namespace)
+				if err != nil || scope == "" {
+					reason = "scope"
+					return envSource{err: errors.New("unknown Secret scope")}
 				}
 			}
+			r = m.secretSource(ctx, pod, k.name, scope)
+		} else {
+			r = m.configMapSource(ctx, pod, k.name)
+		}
+		switch {
+		case apierrors.IsForbidden(r.err):
+			reason = "forbidden"
+		case ctx.Err() != nil:
+			reason = "deadline"
+		case r.err != nil && !apierrors.IsNotFound(r.err):
+			reason = "read"
 		}
 		cache[k] = r
 		return r
-	})
+	}, len(m.SecretEnvKey) != 0)
+	if EnvSourcesUnresolved(pc) {
+		if reason == "" {
+			reason = "missing-input"
+		}
+		// API errors can carry credential material. Emit a fixed reason only.
+		m.logger().WithField("reason", reason).Warn("CRIU cannot verify referenced environment inputs")
+	}
+	return pc
 }
 
 const envSourceField = nscapture.EnvSourceField
 const unknownEnvSource = "unknown"
 
 // Kubelet uses ConfigMap Data, not BinaryData. Missing optional inputs
-// differ from empty values. Secret versions cover the entire object so an
-// unrelated edit can cause a cold start too.
+// differ from empty values.
 func resolvedEnv(c *corev1.Container, read func(sourceKey) envSource) string {
 	var inputs [][5]string
 	add := func(k sourceKey, field, selector, key string, optional *bool) bool {
@@ -206,7 +263,7 @@ func resolvedEnv(c *corev1.Container, read func(sourceKey) envSource) string {
 			return false
 		}
 		v, ok := r.whole, r.err == nil
-		if key != "" && !k.secret {
+		if key != "" && r.keys != nil {
 			v, ok = r.keys[key]
 		}
 		if !ok && (optional == nil || !*optional) {
@@ -224,7 +281,7 @@ func resolvedEnv(c *corev1.Container, read func(sourceKey) envSource) string {
 		}
 	}
 	for _, e := range c.Env {
-		if e.ValueFrom == nil || placementEnv(e.Name) {
+		if e.ValueFrom == nil {
 			continue
 		}
 		if ref := e.ValueFrom.ConfigMapKeyRef; ref != nil && !add(sourceKey{name: ref.Name}, "env", e.Name, ref.Key, ref.Optional) {
@@ -247,6 +304,14 @@ func resolvedEnv(c *corev1.Container, read func(sourceKey) envSource) string {
 func (m *Mutator) EnvironmentMatches(ctx context.Context, pod *corev1.Pod, container string) bool {
 	recorded := pod.Annotations[ProcessConfigAnnotation]
 	if !nscapture.HasEnvSources(recorded) {
+		if len(m.SecretEnvKey) != 0 {
+			for i := range pod.Spec.Containers {
+				c := &pod.Spec.Containers[i]
+				if (container == "" || c.Name == container) && usesSecretEnv(c) {
+					return false
+				}
+			}
+		}
 		return true
 	}
 	if m.Kube == nil || EnvSourcesUnresolved(recorded) {
@@ -255,7 +320,21 @@ func (m *Mutator) EnvironmentMatches(ctx context.Context, pod *corev1.Pod, conta
 	return !nscapture.EnvSourceDrift(recorded, m.resolvedProcessConfig(ctx, pod), container)
 }
 
-func processConfig(pod *corev1.Pod, read func(sourceKey) envSource) string {
+func usesSecretEnv(c *corev1.Container) bool {
+	for _, from := range c.EnvFrom {
+		if from.SecretRef != nil {
+			return true
+		}
+	}
+	for _, e := range c.Env {
+		if e.ValueFrom != nil && e.ValueFrom.SecretKeyRef != nil {
+			return true
+		}
+	}
+	return false
+}
+
+func processConfig(pod *corev1.Pod, read func(sourceKey) envSource, keyed bool) string {
 	// A Dynamo worker that registers through Kubernetes runs under
 	// "<DYN_NAMESPACE>-<DYN_NAMESPACE_WORKER_SUFFIX>", the suffix being the
 	// operator's hash of its graph, which differs between instances of one
@@ -316,9 +395,11 @@ func processConfig(pod *corev1.Pod, read func(sourceKey) envSource) string {
 			add(processConfigEnvOrder, strings.Join(order, ","))
 		}
 		if read != nil {
-			if stamp := resolvedEnv(c, read); stamp != "" {
-				items = append(items, c.Name+envSourceField+stamp)
+			stamp := resolvedEnv(c, read)
+			if keyed && usesSecretEnv(c) {
+				stamp = nscapture.KeyedEnvPrefix + stamp
 			}
+			items = append(items, c.Name+envSourceField+stamp)
 		}
 		byContainer[c.Name] = items
 	}
@@ -386,8 +467,11 @@ func splitEnvSources(name string, items []string) (base []string, stamp string) 
 			if base == nil {
 				base = append(make([]string, 0, len(items)), items[:i]...)
 			}
-			if stamp != "" || len(value) != sha256.Size*2 {
+			if stamp != "" || len(strings.TrimPrefix(value, nscapture.KeyedEnvPrefix)) != sha256.Size*2 {
 				stamp = unknownEnvSource
+				if strings.HasPrefix(value, nscapture.KeyedEnvPrefix) {
+					stamp = nscapture.KeyedEnvPrefix + stamp
+				}
 			} else {
 				stamp = value
 			}
@@ -404,11 +488,15 @@ func splitEnvSources(name string, items []string) (base []string, stamp string) 
 // EnvSourcesUnresolved distinguishes an admission read failure from
 // evidence that the instance's configuration has actually changed.
 func EnvSourcesUnresolved(pc string) bool {
-	return strings.Contains(pc, envSourceField+unknownEnvSource)
+	return strings.Contains(pc, envSourceField+unknownEnvSource) ||
+		strings.Contains(pc, envSourceField+nscapture.KeyedEnvPrefix+unknownEnvSource)
 }
 
 func envSourcesMismatch(want, got string) bool {
-	return want != "" && (want == unknownEnvSource || want != got)
+	if want == "" {
+		return strings.HasPrefix(got, nscapture.KeyedEnvPrefix)
+	}
+	return strings.TrimPrefix(want, nscapture.KeyedEnvPrefix) == unknownEnvSource || want != got
 }
 
 // ProcessConfigOf returns the part of a configuration that is about
@@ -443,7 +531,10 @@ func CompactProcessConfig(pc string) string {
 // before it was recorded) or the two agree. A container recorded as one
 // digest is compared as one.
 func ProcessConfigChanges(recorded, current string) []string {
-	if recorded == "" || (recorded == current && !strings.Contains(recorded, envSourceField+unknownEnvSource)) {
+	if recorded == "" && strings.Contains(current, envSourceField+nscapture.KeyedEnvPrefix) {
+		return []string{"missing required Secret environment check"}
+	}
+	if recorded == "" || (recorded == current && !EnvSourcesUnresolved(recorded)) {
 		return nil
 	}
 	rv, r := splitProcessConfig(recorded)

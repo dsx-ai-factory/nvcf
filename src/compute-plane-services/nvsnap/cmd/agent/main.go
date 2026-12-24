@@ -358,7 +358,15 @@ func main() {
 	allowDataOnImageFS := flag.Bool("allow-data-on-image-fs", fsEnv.allow,
 		"Run even if nvsnap data is on the container runtime's image filesystem; env NVSNAP_ALLOW_DATA_ON_IMAGE_FS=true. For dev setups only: filling that filesystem puts the node in DiskPressure, which evicts the agent.")
 
+	secretEnvKeyFile := flag.String("secret-env-key-file", "", "File containing a 32-byte random key for comparing Secret-backed environment values. Unset compares only references.")
 	flag.Parse()
+	if *secretEnvKeyFile != "" {
+		key, err := os.ReadFile(*secretEnvKeyFile)
+		if err != nil || len(key) != 32 {
+			logrus.Fatal("--secret-env-key-file requires a readable 32-byte key")
+		}
+		config.SecretEnvKey = key
+	}
 	config.NamespaceCapture.IndexLabelKeys = nscapture.SplitList(*nsIndexLabels)
 	for _, s := range strings.Split(*railsPullSecrets, ",") {
 		if s = strings.TrimSpace(s); s != "" {

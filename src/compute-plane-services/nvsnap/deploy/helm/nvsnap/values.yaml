@@ -624,6 +624,15 @@ agent:
       pollInterval: 30s   # auto-pull poller cadence; 0 disables the poller
       serviceAccount: ""  # GCP Workload-Identity SA email (gcs provider)
 
+  # Optional keyed checks of Secret-backed environment values for CRIU.
+  # An existing Secret in the release namespace with a 32-byte random
+  # "key" shared only by the agents. Unset compares references only.
+  secretEnvKeySecret: ""
+  # Optional workload namespaces mapped to the Secret names the agent
+  # may read. Example: {serving: [engine-settings]}. External controllers
+  # may instead grant get on those names as they create each namespace.
+  secretEnvGrants: {}
+
   # The capture and restore history (docs/operate/METRICS.md): the agents'
   # /metrics, scraped by the cluster's Prometheus so it outlives the agents.
   metrics:

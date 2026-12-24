@@ -4,7 +4,9 @@
 package webhook
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +15,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/sirupsen/logrus"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -545,8 +548,66 @@ func TestCRIUGroupRestore_CompanionSlotMatchesItsConfig(t *testing.T) {
 	}
 }
 
-// A real REST client must ask for metadata alone. The agent has no
-// cluster-wide permission to read Secrets.
+func TestEnvironmentAcrossDeployments(t *testing.T) {
+	for _, whole := range []bool{false, true} {
+		t.Run(fmt.Sprint(whole), func(t *testing.T) {
+			kc := fake.NewSimpleClientset()
+			m, _ := groupMutator(t, CRIUGroup{}, "")
+			m.Kube, m.CRIUCapture = kc, true
+			var saved string
+			m.CRIUGroups = func(_ context.Context, _, _, _ string) (CRIUGroup, bool) {
+				return CRIUGroup{Key: "group", Checkpoints: []string{"old", "worker"}, ProcessConfigs: []string{saved}}, saved != ""
+			}
+			admit := func(ns, server string, secret bool, restore bool) string {
+				t.Helper()
+				p := lwsRank("0")
+				p.Namespace = ns
+				c := &p.Spec.Containers[0]
+				ref := corev1.LocalObjectReference{Name: "settings"}
+				var src corev1.EnvFromSource
+				var value corev1.EnvVarSource
+				if secret {
+					src.SecretRef = &corev1.SecretEnvSource{LocalObjectReference: ref}
+					value.SecretKeyRef = &corev1.SecretKeySelector{LocalObjectReference: ref, Key: "NATS_SERVER"}
+				} else {
+					cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: ref.Name}, Data: map[string]string{"NATS_SERVER": server}}
+					if _, err := kc.CoreV1().ConfigMaps(ns).Create(t.Context(), cm, metav1.CreateOptions{}); err != nil {
+						t.Fatal(err)
+					}
+					src.ConfigMapRef = &corev1.ConfigMapEnvSource{LocalObjectReference: ref}
+					value.ConfigMapKeyRef = &corev1.ConfigMapKeySelector{LocalObjectReference: ref, Key: "NATS_SERVER"}
+				}
+				if whole {
+					c.EnvFrom = []corev1.EnvFromSource{src}
+				} else {
+					c.Env = []corev1.EnvVar{{Name: "NATS_SERVER", ValueFrom: &value}}
+				}
+				ops, err := m.Mutate(t.Context(), p.DeepCopy())
+				if err != nil {
+					t.Fatal(err)
+				}
+				a := applyPatches(t, p, ops).Annotations
+				if got := a[CRIURestoreAnnotation] == "old"; got != restore || EnvSourcesUnresolved(a[ProcessConfigAnnotation]) {
+					t.Errorf("%s secret=%v restore=%v, want %v with resolved inputs", ns, secret, got, restore)
+				}
+				return ProcessConfigOf(a[ProcessConfigAnnotation], c.Name)
+			}
+			saved = admit("sr-aaa", "nats://nats.sr-aaa.svc:4222", false, false)
+			// A restored process still sees the old ConfigMap endpoint.
+			admit("sr-bbb", "nats://nats.sr-bbb.svc:4222", false, false)
+			admit("sr-ddd", "nats://nats.sr-aaa.svc:4222", false, true)
+			admit("sr-ccc", "nats://other.sr-ccc.svc:4222", false, false)
+			saved = admit("sr-aaa", "", true, false)
+			admit("sr-bbb", "", true, true)
+			for _, a := range kc.Actions() {
+				if a.GetResource().Resource == "secrets" {
+					t.Error("default admission read a Secret")
+				}
+			}
+		})
+	}
+}
+
 func TestSecretRotationAtAdmission(t *testing.T) {
 	for _, whole := range []bool{false, true} {
 		t.Run(fmt.Sprint(whole), func(t *testing.T) {
@@ -561,20 +622,25 @@ func TestSecretRotationAtAdmission(t *testing.T) {
 			var version, reads atomic.Int32
 			version.Store(1)
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path != "/api/v1/namespaces/"+p.Namespace+"/secrets/identity" {
+				if r.URL.Path != "/api/v1/namespaces/sr-aaa/secrets/identity" && r.URL.Path != "/api/v1/namespaces/sr-bbb/secrets/identity" {
 					http.NotFound(w, r)
 					return
 				}
 				reads.Add(1)
-				if r.Method != "GET" || !strings.Contains(r.Header.Get("Accept"), "as=PartialObjectMetadata") {
-					t.Error("requested secret contents")
+				if r.Method != "GET" {
+					t.Error("unexpected Secret request")
 				}
 				w.Header().Set("Content-Type", "application/json")
 				if version.Load() == 0 {
 					w.WriteHeader(http.StatusForbidden)
 					return
 				}
-				_, _ = fmt.Fprintf(w, `{"apiVersion":"meta.k8s.io/v1","kind":"PartialObjectMetadata","metadata":{"uid":"canary-owner","resourceVersion":"canary-%d"}}`, version.Load())
+				obj := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "identity", ResourceVersion: r.URL.Path},
+					Data: map[string][]byte{"token": []byte(fmt.Sprintf("canary-%d", version.Load())), "another": []byte("canary-1")}}
+				obj.APIVersion, obj.Kind = "v1", "Secret"
+				if err := json.NewEncoder(w).Encode(obj); err != nil {
+					t.Error(err)
+				}
 			}))
 			defer server.Close()
 			kc, err := kubernetes.NewForConfig(&rest.Config{Host: server.URL, QPS: -1})
@@ -583,6 +649,14 @@ func TestSecretRotationAtAdmission(t *testing.T) {
 			}
 			m, _ := groupMutator(t, CRIUGroup{}, "")
 			m.Kube, m.CRIUCapture = kc, true
+			p.Namespace = "sr-aaa"
+			var logs bytes.Buffer
+			logger := logrus.New()
+			logger.Out = &logs
+			m.Log = logger
+			m.SecretEnvKey = bytes.Repeat([]byte{1}, 32)
+			scope := "function-version/f1"
+			m.CRIUScope = func(context.Context, string) (string, error) { return scope, nil }
 			var recorded string
 			m.CRIUGroups = func(_ context.Context, _, _, _ string) (CRIUGroup, bool) {
 				return CRIUGroup{Key: "group", Checkpoints: []string{"old", "worker"}, ProcessConfigs: []string{recorded}}, recorded != ""
@@ -599,7 +673,7 @@ func TestSecretRotationAtAdmission(t *testing.T) {
 					t.Errorf("restore=%t, want %t", got, want)
 				}
 				if reads.Load()-before != 1 {
-					t.Error("expected one Secret metadata read")
+					t.Error("expected one named Secret read")
 				}
 				stamp := a[ProcessConfigAnnotation]
 				if stamp == "" || strings.Contains(stamp, "canary") {
@@ -608,7 +682,14 @@ func TestSecretRotationAtAdmission(t *testing.T) {
 				return ProcessConfigOf(stamp, c.Name)
 			}
 			recorded = admit(false)
+			p.Namespace = "sr-bbb"
 			admit(true)
+			scope = "function-version/f2"
+			admit(false)
+			scope = "function-version/f1"
+			m.SecretEnvKey[0]++
+			admit(false)
+			m.SecretEnvKey[0]--
 			if !whole {
 				c.Env[0].ValueFrom.SecretKeyRef.Key = "another"
 				if !strings.Contains(m.resolvedProcessConfig(t.Context(), p), "/envSources=") {
@@ -631,8 +712,31 @@ func TestSecretRotationAtAdmission(t *testing.T) {
 			version.Store(0)
 			recorded = admit(false)
 			admit(false)
+			if !strings.Contains(logs.String(), "forbidden") || strings.Contains(logs.String(), "canary") {
+				t.Error("expected a safe warning about the denied Secret read")
+			}
 			recorded = ProcessConfigOf(ProcessConfig(p), c.Name)
-			admit(true)
+			for _, state := range []int32{0, 1} {
+				version.Store(state)
+				current := admit(false)
+				p.Annotations = map[string]string{ProcessConfigAnnotation: recorded}
+				if m.EnvironmentMatches(t.Context(), p, c.Name) ||
+					!nscapture.EnvSourceDrift(recorded, current, c.Name) ||
+					!nscapture.EnvSourceDrift("", CompactProcessConfig(current), c.Name) ||
+					len(ProcessConfigChanges("", current)) == 0 {
+					t.Error("legacy record bypassed an explicitly required Secret check")
+				}
+				if matches, _ := matchingSlots([]int{0}, nil, current); len(matches) != 0 {
+					t.Error("slot without a process record accepted")
+				}
+			}
+			if !whole {
+				c.Env[0].Name = "GROVE_APP_TOKEN"
+				recorded = ""
+				recorded = admit(false)
+				version.Store(2)
+				admit(false)
+			}
 		})
 	}
 }

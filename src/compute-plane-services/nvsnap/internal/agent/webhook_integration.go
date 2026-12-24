@@ -305,6 +305,7 @@ func (a *Agent) wireCRIUAdmission(mut *webhook.Mutator) {
 		mut.AdmissionContext = a.withAdmissionNamespace
 		// An explicit CRIU restore admits only captures of the pod's scope.
 		mut.CRIUScope = a.criuGroupScopeFresh
+		mut.SecretEnvKey = a.config.SecretEnvKey
 		// A rootfs or cachedir restore admits only captures of the pod's
 		// tenant.
 		mut.RestoreScope = a.filesystemScope

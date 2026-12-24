@@ -18,6 +18,7 @@ is described in [ARCHITECTURE.md](../ARCHITECTURE.md#1-what-nvsnap-is-and-what-a
   - [Helm install](#helm-install)
   - [Verify](#verify)
 - [Choose how nvsnap behaves](#choose-how-nvsnap-behaves)
+  - [Verifying environment inputs for CRIU](#verifying-environment-inputs-for-criu)
 - [Turning nvsnap off for some or all pods](#turning-nvsnap-off-for-some-or-all-pods)
 - [Node data paths](#node-data-paths)
   - [Before choosing agent.dataRoot (required, per cluster)](#before-choosing-agentdataroot-required-per-cluster)
@@ -110,15 +111,48 @@ pod is prepared for capture or restore, and every pod starts cold.
 | `agent.l2.storageClass` | | The StorageClass of the per-checkpoint volume pair; empty keeps checkpoints on their nodes |
 | `agent.auth.enabled`, `agent.auth.mode` | `false`, `permissive` | Bearer-token checks on the agent API. Turn on, run `permissive` until no unauthenticated calls are counted, then `required` |
 
-For CRIU captures that use Secrets through `env` or `envFrom`, the
-`nvsnap-agent` service account needs `get` on those Secrets in the workload
-namespace. The chart grants no Secret access. If policy permits, use a
-namespaced Role with `resourceNames` limited to the referenced objects.
-Kubernetes authorizes a metadata request with the same permission as a
-read of the value. Without access, a new pod starts cold and cannot
-produce a reusable CRIU capture. The agent requests only metadata, once
-per referenced Secret during admission, with a one-second budget across
-up to 32 distinct ConfigMap and Secret sources.
+### Verifying environment inputs for CRIU
+
+NVSnap compares the exact ConfigMap values used by the container. A
+namespace-specific URL that changes across deployments requires a cold
+start. The captured process would keep using its previous endpoint.
+
+By default the agent compares Secret references only. It never reads
+workload Secrets in this mode. **A rotation under the same name and
+key goes undetected.** Invalidate affected captures on rotation or
+enable value checks before capturing those workloads.
+
+For value checks, supply a Secret in the release namespace with exactly
+32 random bytes in its `key` entry. Use a dedicated key, identical on
+every agent that shares captures. For example, these Helm values grant
+the agent `get` on one named Secret in each of two existing namespaces.
+
+```yaml
+agent:
+  secretEnvKeySecret: nvsnap-env-key
+  secretEnvGrants:
+    serving-a: [app-settings]
+    serving-b: [app-settings]
+```
+
+The agent can read **all keys** in each granted Secret. You can instead
+provision namespaced Roles and RoleBindings separately for dynamic
+namespaces. The chart adds no cluster-wide Secret grant. When enabled,
+the agent verifies every referenced Secret. It checks selected keys for
+`secretKeyRef` and the whole data map for `envFrom`. Only a keyed digest
+bound to the workload scope goes into the environment fingerprint.
+A changed UID alone does not invalidate equivalent inputs. Roll all
+agents after replacing the verification key. Recapture affected
+workloads after a key change or when enabling checks for older records.
+
+Admission and capture each read a given source once per check, with a
+one-second budget and a limit of 32 distinct sources. A required input
+that is missing or unverifiable forces a cold start and prevents reuse
+of that capture. Look for `CRIU cannot verify referenced environment
+inputs` in the agent logs. The reason identifies permission errors
+(`forbidden`), timeouts (`deadline`) and the source limit (`source-limit`)
+without logging credentials. Complete the rollout before relying on
+checks or cache fences. Older agents cannot enforce them.
 
 ## Turning nvsnap off for some or all pods
 

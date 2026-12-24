@@ -143,6 +143,9 @@ spec:
             # nvsnap_agent_auth_total{result="missing"} is zero.
             - --auth-mode={{ include "nvsnap.agent.authMode" . }}
             {{- end }}
+            {{- if .Values.agent.secretEnvKeySecret }}
+            - --secret-env-key-file=/etc/nvsnap/secret-env/key
+            {{- end }}
             {{- if not .Values.agent.hostNetwork }}
             # Pod networking: the init container reaches its node-local agent
             # through the internalTrafficPolicy:Local Service instead of the
@@ -522,6 +525,11 @@ spec:
               name: webhook
             {{- end }}
           volumeMounts:
+            {{- if .Values.agent.secretEnvKeySecret }}
+            - name: secret-env-key
+              mountPath: /etc/nvsnap/secret-env
+              readOnly: true
+            {{- end }}
             {{- if include "nvsnap.rails.podNICs" . }}
             - name: rails-tools
               mountPath: /run/nvsnap-rails
@@ -688,6 +696,15 @@ spec:
               readOnly: true
         {{- end }}
       volumes:
+        {{- with .Values.agent.secretEnvKeySecret }}
+        - name: secret-env-key
+          secret:
+            secretName: {{ . | quote }}
+            defaultMode: 0400
+            items:
+              - key: key
+                path: key
+        {{- end }}
         {{- if include "nvsnap.rails.podNICs" . }}
         - name: rails-tools
           emptyDir:

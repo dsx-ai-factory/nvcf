@@ -1209,7 +1209,7 @@ func (a *Agent) groupCheckpoint(ctx context.Context, req GroupCheckpointRequest,
 		if pod.DeletionTimestamp != nil || pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
 			return nil, fmt.Errorf("member %s/%s: source pod is ending", m.Namespace, m.PodName)
 		}
-		if !(&webhook.Mutator{Kube: a.kubeClient}).EnvironmentMatches(ctx, pod, m.ContainerName) {
+		if !a.captureEnvironmentMatches(ctx, pod, m.ContainerName) {
 			return nil, fmt.Errorf("member %s/%s: environment sources changed or cannot be verified", m.Namespace, m.PodName)
 		}
 		uids[i] = pod.UID

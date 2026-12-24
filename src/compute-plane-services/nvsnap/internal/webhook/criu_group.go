@@ -130,10 +130,11 @@ func (g CRIUGroup) CompanionSlots() []int {
 // what differs from the first.
 func matchingSlots(slots []int, recorded []string, pc string) (match []int, changed []string) {
 	for _, s := range slots {
-		var c []string
+		var saved string
 		if s < len(recorded) {
-			c = ProcessConfigChanges(recorded[s], pc)
+			saved = recorded[s]
 		}
+		c := ProcessConfigChanges(saved, pc)
 		if len(c) == 0 {
 			match = append(match, s)
 		} else if changed == nil {
@@ -237,13 +238,15 @@ func (m *Mutator) criuGroupRestorePatches(ctx context.Context, pod *corev1.Pod) 
 		}
 		// The restored process keeps the configuration it was captured
 		// with (process_config.go).
+		var saved string
 		if ordinal < len(g.ProcessConfigs) {
-			if changed := ProcessConfigChanges(g.ProcessConfigs[ordinal], admissionProcess(ctx, pod)); len(changed) > 0 {
-				log.WithFields(logrus.Fields{"ordinal": ordinal, "changed": strings.Join(changed, ", ")}).
-					Info("CRIU group restore: the pod's process configuration differs from its checkpoint's, which the restored process would keep; cold start")
-				admit(metrics.AdmitCold, "config-changed")
-				return nil
-			}
+			saved = g.ProcessConfigs[ordinal]
+		}
+		if changed := ProcessConfigChanges(saved, admissionProcess(ctx, pod)); len(changed) > 0 {
+			log.WithFields(logrus.Fields{"ordinal": ordinal, "changed": strings.Join(changed, ", ")}).
+				Info("CRIU group restore: the pod's process configuration differs from its checkpoint's, which the restored process would keep; cold start")
+			admit(metrics.AdmitCold, "config-changed")
+			return nil
 		}
 		// Only an instance of several ranks waits for all of them; one
 		// pod restores alone whatever its controller, unless it restores
