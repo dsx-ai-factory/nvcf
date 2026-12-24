@@ -74,10 +74,11 @@ var (
 	MaxSQSBatchPull       = newFeatureFlag("MaxSQSBatchPull", newBool(true))
 	CordonMaintenance     = newFeatureFlag("CordonMaintenance", newBool(false))
 	// WorkerCredentialFiles gives worker containers their credentials as files
-	// named by NAME_FILE instead of env vars. Turn it on only once the worker
-	// images the control plane sends (worker-init, worker-utils, worker-task and
-	// the LLM credential manager) read NAME_FILE: an older image starts without
-	// its credentials and the instance fails.
+	// named by NAME_FILE instead of env vars, and a v2 BYOO collector its
+	// tracing token as OTEL_TRACING_ACCESS_TOKEN_FILE. Turn it on only once the
+	// images the control plane sends (worker-init, worker-utils, worker-task,
+	// the LLM credential manager and the BYOO collector) read them: an older
+	// image starts without its credentials and the instance fails.
 	WorkerCredentialFiles     = newFeatureFlag("WorkerCredentialFiles", newBool(false))
 	CordonAndDrainMaintenance = newFeatureFlag("CordonAndDrainMaintenance", newBool(false))
 	// AckTaskRequestAfterPodsScheduled instructs the agent to only acknowledge ICMS requests with ICMS

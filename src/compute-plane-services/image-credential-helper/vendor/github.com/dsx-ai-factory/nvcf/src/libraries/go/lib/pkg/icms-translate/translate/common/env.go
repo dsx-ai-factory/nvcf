@@ -271,6 +271,9 @@ const (
 	WorkerCacheWriterContainer WorkerContainer = "cache-writer"
 	// WorkerCredentialManagerContainer is the LLM credential manager.
 	WorkerCredentialManagerContainer WorkerContainer = "llm-credentials"
+	// WorkerCollectorContainer is the BYOO telemetry collector, which reads
+	// only the tracing token.
+	WorkerCollectorContainer WorkerContainer = "collector"
 )
 
 // WorkerCredentialsDir is where a container that reads its credentials from
@@ -290,6 +293,7 @@ var workerFileReaders = map[WorkerContainer]bool{
 	WorkerUtilsContainer:             true,
 	WorkerCacheWriterContainer:       true,
 	WorkerCredentialManagerContainer: true,
+	WorkerCollectorContainer:         true,
 }
 
 // workerCredentialReaders lists the only containers that may get a credential.

@@ -476,9 +476,9 @@ func assertCredentialFiles(t *testing.T, spec corev1.PodSpec, c corev1.Container
 
 // TestTranslateWorkerCredentialFiles checks every function translation path
 // with credential files on: worker containers read their credentials from
-// files and from nowhere else, the LLM router client and the collector, which
-// cannot read files, keep reading the Secret, and no credential value is in
-// any object.
+// files and from nowhere else, a v2 collector reads only the tracing token
+// from a file, the LLM router client and a v1 collector, which cannot read
+// files, keep reading the Secret, and no credential value is in any object.
 func TestTranslateWorkerCredentialFiles(t *testing.T) {
 	llmEnv := map[string]string{
 		"LLM_REQUEST_ROUTER_ADDRESS":        "llm-router.example.com:443",
@@ -496,10 +496,12 @@ func TestTranslateWorkerCredentialFiles(t *testing.T) {
 		llm               bool
 		noInitContainer   bool
 		cacheWriter       bool
-		telemetry         bool
+		// collector is the collector config version, or empty for no telemetry.
+		collector string
 	}{
-		{name: "container", msg: newContainerFunctionMessage, cacheWriter: true, telemetry: true},
-		{name: "helm", msg: newHelmFunctionMessage, cacheWriter: true, telemetry: true},
+		{name: "container", msg: newContainerFunctionMessage, cacheWriter: true, collector: "v2"},
+		{name: "helm", msg: newHelmFunctionMessage, cacheWriter: true, collector: "v2"},
+		{name: "container with v1 collector", msg: newContainerFunctionMessage, collector: "v1"},
 		{name: "container with sidecar deployment", msg: newContainerFunctionMessage, sidecarDeployment: true},
 		{name: "helm with sidecar deployment", msg: newHelmFunctionMessage, sidecarDeployment: true, noInitContainer: true, cacheWriter: true},
 		{name: "container LLM", msg: newContainerFunctionMessage, llm: true},
@@ -517,8 +519,8 @@ func TestTranslateWorkerCredentialFiles(t *testing.T) {
 				}
 			}
 			env := withWorkerCredentials(base)
-			if p.telemetry {
-				withTelemetry(&msg, env, "v2")
+			if p.collector != "" {
+				withTelemetry(&msg, env, p.collector)
 			}
 			msg.LaunchSpecification.EnvironmentB64 = encodeTextEnv(env)
 			msg.LaunchSpecification.CacheLaunchSpecification = &common.CacheLaunchSpecification{
@@ -526,7 +528,7 @@ func TestTranslateWorkerCredentialFiles(t *testing.T) {
 			}
 			tcfg := TranslateConfig{TranslateConfig: newFunctionTranslateConfig(nil), SidecarAsDeployment: p.sidecarDeployment}
 			tcfg.WorkerCredentialFiles = true
-			tcfg.FluentbitEnabled = p.telemetry
+			tcfg.FluentbitEnabled = p.collector != ""
 			objs, err := Translate(msg, tcfg)
 			require.NoError(t, err)
 
@@ -547,9 +549,25 @@ func TestTranslateWorkerCredentialFiles(t *testing.T) {
 				spec, c := workerContainerInObjs(t, objs, common.UtilsContainerName)
 				assertCredentialFiles(t, spec, c, secret.Name, utilsKeys)
 			}
-			if p.telemetry {
+			switch p.collector {
+			case "v2":
+				// The collector reads only the tracing token, from its own file.
+				spec, collector := workerContainerInObjs(t, objs, common.ByooOTelCollectorPodNameBase)
+				env := envSliceToMap(collector.Env)
+				assert.Equal(t, common.WorkerCredentialsDir+"/"+common.TracingAccessTokenEnv, env["OTEL_TRACING_ACCESS_TOKEN_FILE"])
+				assert.NotContains(t, env, "OTEL_TRACING_ACCESS_TOKEN")
+				assertCredentialFiles(t, spec, corev1.Container{
+					Name:         collector.Name,
+					Env:          []corev1.EnvVar{{Name: common.TracingAccessTokenEnv + "_FILE", Value: env["OTEL_TRACING_ACCESS_TOKEN_FILE"]}},
+					VolumeMounts: collector.VolumeMounts,
+				}, secret.Name, []string{common.TracingAccessTokenEnv})
+			case "v1":
+				// A v1 collector predates OTEL_TRACING_ACCESS_TOKEN_FILE.
 				_, collector := workerContainerInObjs(t, objs, common.ByooOTelCollectorPodNameBase)
 				assertEnvRefsWorkerSecretKey(t, collector.Env, "OTEL_TRACING_ACCESS_TOKEN", secret.Name, common.TracingAccessTokenEnv)
+				for _, m := range collector.VolumeMounts {
+					assert.NotEqual(t, common.WorkerCredentialsDir, m.MountPath, "a v1 collector gets no credential files")
+				}
 			}
 			if p.cacheWriter {
 				for _, obj := range objs {
