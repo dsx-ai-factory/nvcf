@@ -269,7 +269,28 @@ const (
 	WorkerRouterContainer WorkerContainer = "llm-router"
 	// WorkerCacheWriterContainer is worker-init in a model cache writer Job.
 	WorkerCacheWriterContainer WorkerContainer = "cache-writer"
+	// WorkerCredentialManagerContainer is the LLM credential manager.
+	WorkerCredentialManagerContainer WorkerContainer = "llm-credentials"
 )
+
+// WorkerCredentialsDir is where a container that reads its credentials from
+// files finds them, one file per credential named after it.
+const WorkerCredentialsDir = "/var/run/nvcf/credentials"
+
+// workerCredentialFileMode lets the container read its credential files
+// through the pod's fsGroup, whichever user its image runs as. The files are
+// visible only in the containers that mount them.
+const workerCredentialFileMode int32 = 0o440
+
+// workerFileReaders are the containers whose images read a credential from
+// the file named by NAME_FILE. The others, such as the LLM router client,
+// keep reading credentials from the Secret through env vars.
+var workerFileReaders = map[WorkerContainer]bool{
+	WorkerInitContainer:              true,
+	WorkerUtilsContainer:             true,
+	WorkerCacheWriterContainer:       true,
+	WorkerCredentialManagerContainer: true,
+}
 
 // workerCredentialReaders lists the only containers that may get a credential.
 // A credential that is not listed goes to every worker container.
@@ -362,6 +383,9 @@ func WorkerCredentialsSecretName(nameBase string, credentials map[string]string)
 type WorkerEnv struct {
 	secretName string
 	secret     map[string]string
+	// files gives containers that can read them their credentials as files,
+	// so the credentials stay out of the process environment.
+	files bool
 }
 
 // NewWorkerEnv collects the credentials in allEnvSet. Registry credentials are
@@ -375,6 +399,19 @@ func NewWorkerEnv(nameBase string, allEnvSet map[string]string) WorkerEnv {
 	}
 	w.secretName = WorkerCredentialsSecretName(nameBase, w.secret)
 	return w
+}
+
+// WithCredentialFiles returns w set to give credentials as files, when on, to
+// the containers whose images read them that way: EnvVars then sets NAME_FILE
+// to the path of the credential's file, and MountCredentials mounts the
+// files. Other containers keep reading credentials from the Secret.
+func (w WorkerEnv) WithCredentialFiles(on bool) WorkerEnv {
+	w.files = on
+	return w
+}
+
+func (w WorkerEnv) usesFiles(c WorkerContainer) bool {
+	return w.files && workerFileReaders[c]
 }
 
 // SecretName returns the name of the Secret that EnvVars references.
@@ -401,10 +438,12 @@ func (w WorkerEnv) Secret() *corev1.Secret {
 
 // EnvVars converts envSet into the env vars of worker container c. Registry
 // credentials are dropped, and so are credentials that c does not read.
-// Other credentials become references to the worker credentials Secret, and
-// everything else keeps its literal value. envSet may extend the environment
-// NewWorkerEnv was built from with keys that are not credentials. A credential
-// that is not in the Secret with the same value is an error.
+// Other credentials become references to the worker credentials Secret, or,
+// with credential files on and a container that reads them, NAME_FILE set to
+// the credential's file. Everything else keeps its literal value. envSet may
+// extend the environment NewWorkerEnv was built from with keys that are not
+// credentials. A credential that is not in the Secret with the same value is
+// an error.
 func (w WorkerEnv) EnvVars(c WorkerContainer, envSet map[string]string) ([]corev1.EnvVar, error) {
 	envs := make([]corev1.EnvVar, 0, len(envSet))
 	for k, v := range envSet {
@@ -422,9 +461,85 @@ func (w WorkerEnv) EnvVars(c WorkerContainer, envSet map[string]string) ([]corev
 		if err != nil {
 			return nil, err
 		}
+		if w.usesFiles(c) {
+			env = corev1.EnvVar{Name: k + nvkitFileEnvSuffix, Value: WorkerCredentialsDir + "/" + k}
+		}
 		envs = append(envs, env)
 	}
 	return envs, nil
+}
+
+// nvkitFileEnvSuffix matches the suffix the workers' configuration reads a
+// setting's file path from.
+const nvkitFileEnvSuffix = "_FILE"
+
+// credentialFileKeys returns the credentials that container c reads from files
+// for envSet: the ones EnvVars points at files.
+func (w WorkerEnv) credentialFileKeys(c WorkerContainer, envSet map[string]string) []string {
+	if !w.usesFiles(c) {
+		return nil
+	}
+	var keys []string
+	for k, v := range envSet {
+		if v == "" || IsWorkerRegistryCredentialEnv(k) || !IsWorkerSecretEnv(k) || !workerCredentialAllowed(c, k) {
+			continue
+		}
+		if _, ok := w.secret[k]; ok {
+			keys = append(keys, k)
+		}
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+// MountCredentials mounts the credential files of the container named
+// containerName in spec, which runs as worker container c with the env vars
+// EnvVars(c, envSet) gave it. The volume holds only those credentials, read
+// only, at WorkerCredentialsDir. It does nothing when c reads no credentials
+// from files. The pod gets an fsGroup if it has none, so that the container
+// can read the files whichever user it runs as.
+func (w WorkerEnv) MountCredentials(spec *corev1.PodSpec, containerName string, c WorkerContainer, envSet map[string]string) error {
+	keys := w.credentialFileKeys(c, envSet)
+	if len(keys) == 0 {
+		return nil
+	}
+	var container *corev1.Container
+	for _, list := range [][]corev1.Container{spec.InitContainers, spec.Containers} {
+		for i := range list {
+			if list[i].Name == containerName {
+				container = &list[i]
+			}
+		}
+	}
+	if container == nil {
+		return fmt.Errorf("mount worker credentials: container %q not found", containerName)
+	}
+	items := make([]corev1.KeyToPath, len(keys))
+	for i, k := range keys {
+		items[i] = corev1.KeyToPath{Key: k, Path: k}
+	}
+	mode := workerCredentialFileMode
+	volumeName := "worker-creds-" + string(c)
+	for _, v := range spec.Volumes {
+		if v.Name == volumeName {
+			return fmt.Errorf("mount worker credentials: volume %q already exists", volumeName)
+		}
+	}
+	spec.Volumes = append(spec.Volumes, corev1.Volume{
+		Name: volumeName,
+		VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{
+			SecretName:  w.secretName,
+			Items:       items,
+			DefaultMode: &mode,
+		}},
+	})
+	container.VolumeMounts = append(container.VolumeMounts, corev1.VolumeMount{
+		Name:      volumeName,
+		MountPath: WorkerCredentialsDir,
+		ReadOnly:  true,
+	})
+	EnsureWorkerInitFSGroup(spec)
+	return nil
 }
 
 // EnvVar returns an env var named name that reads credential name from the

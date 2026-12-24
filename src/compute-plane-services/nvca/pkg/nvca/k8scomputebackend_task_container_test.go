@@ -1174,3 +1174,17 @@ func Test_taskContainerCache(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, roPVC.Name, req.Status.CacheReferenceName)
 }
+
+func Test_containerTaskTranslateConfigWorkerCredentialFiles(t *testing.T) {
+	for _, on := range []bool{false, true} {
+		fff := &featureflagmock.Fetcher{}
+		if on {
+			fff.SetFeatureFlags(featureflag.WorkerCredentialFiles)
+		}
+		kb := K8sComputeBackend{bk8s: &BackendK8sCache{featureFlagFetcher: fff, clusterName: "c", clusterRegion: "r"}}
+		tcfg := kb.containerTaskTranslateConfig("ns", nil, nil, "sr-task", corev1.ResourceList{}, corev1.ResourceList{})
+		assert.Equal(t, on, tcfg.WorkerCredentialFiles, "flag=%t", on)
+		assert.Equal(t, "sr-task", tcfg.ObjectNameBase)
+		assert.Equal(t, "ns", tcfg.Namespace)
+	}
+}

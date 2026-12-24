@@ -80,6 +80,11 @@ type TranslateConfig struct {
 
 	ClusterRegion string `json:"clusterRegion"`
 	ClusterName   string `json:"clusterName"`
+
+	// WorkerCredentialFiles gives worker containers whose images read them
+	// their credentials as files instead of env vars. See
+	// WorkerEnv.WithCredentialFiles.
+	WorkerCredentialFiles bool `json:"workerCredentialFiles,omitempty"`
 }
 
 func (c *TranslateConfig) Default() {

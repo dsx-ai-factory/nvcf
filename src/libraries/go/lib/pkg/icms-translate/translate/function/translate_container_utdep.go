@@ -212,7 +212,7 @@ func translateContainerUtilsDeploy(t CreationQueueMessage, tcfg TranslateConfig)
 			Value: instanceID,
 		}
 		// The utils objects below include the worker credentials Secret.
-		initEnvs, err := common.NewWorkerEnv(tcfg.ObjectNameBase, allEnvSet).EnvVars(common.WorkerInitContainer, allEnvSet)
+		initEnvs, err := common.NewWorkerEnv(tcfg.ObjectNameBase, allEnvSet).WithCredentialFiles(tcfg.WorkerCredentialFiles).EnvVars(common.WorkerInitContainer, allEnvSet)
 		if err != nil {
 			return nil, err
 		}
@@ -242,6 +242,10 @@ func translateContainerUtilsDeploy(t CreationQueueMessage, tcfg TranslateConfig)
 		}
 		inferencePod.Spec.InitContainers = append(inferencePod.Spec.InitContainers, initContainer)
 		common.EnsureWorkerInitFSGroup(&inferencePod.Spec)
+		if err := common.NewWorkerEnv(tcfg.ObjectNameBase, allEnvSet).WithCredentialFiles(tcfg.WorkerCredentialFiles).
+			MountCredentials(&inferencePod.Spec, common.InitContainerName, common.WorkerInitContainer, allEnvSet); err != nil {
+			return nil, err
+		}
 
 		objs = append(objs, inferencePod)
 	}
@@ -401,7 +405,7 @@ func getUtilsDeploymentAndSecrets(t CreationQueueMessage, tcfg TranslateConfig) 
 		imagePullSecrets = append(imagePullSecrets, corev1.LocalObjectReference{Name: pullSecret.Name})
 	}
 
-	workerEnv := common.NewWorkerEnv(tcfg.ObjectNameBase, allEnvSet)
+	workerEnv := common.NewWorkerEnv(tcfg.ObjectNameBase, allEnvSet).WithCredentialFiles(tcfg.WorkerCredentialFiles)
 	if s := workerEnv.Secret(); s != nil {
 		objs = append(objs, s)
 	}
@@ -609,6 +613,10 @@ func getUtilsDeploymentAndSecrets(t CreationQueueMessage, tcfg TranslateConfig) 
 		utilsPod.Spec.Tolerations...,
 	)
 
+	if err := workerEnv.MountCredentials(&utilsDeployment.Spec.Template.Spec, common.UtilsContainerName,
+		common.WorkerUtilsContainer, allEnvSet); err != nil {
+		return nil, err
+	}
 	objs = append(objs, utilsDeployment)
 
 	return objs, nil

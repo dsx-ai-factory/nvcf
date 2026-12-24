@@ -302,6 +302,7 @@ func (c K8sComputeBackend) translateFunctionLaunchSpecification(
 			FluentbitEnabled:             c.bk8s.featureFlagFetcher.IsFeatureFlagEnabled(featureflag.BYOOFluentBit),
 			ClusterRegion:                c.bk8s.clusterRegion,
 			ClusterName:                  c.bk8s.clusterName,
+			WorkerCredentialFiles:        c.bk8s.featureFlagFetcher.IsFeatureFlagEnabled(featureflag.WorkerCredentialFiles),
 		},
 		DefaultStargateAddress: c.bk8s.cfg.Workload.DefaultStargateAddress,
 		StargateQUICInsecure:   c.bk8s.cfg.Workload.StargateQUICInsecure,

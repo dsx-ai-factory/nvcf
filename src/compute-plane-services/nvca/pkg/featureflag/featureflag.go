@@ -68,11 +68,17 @@ var (
 	BYOOFluentBit                 = newFeatureFlag("BYOOFluentBit", newBool(false))
 	// ClientMetrics gates OpenTelemetry semantic-convention metrics for NVCA's
 	// outbound dependency clients.
-	ClientMetrics             = newFeatureFlag("ClientMetrics", newBool(false))
-	KAIScheduler              = newFeatureFlag("KAIScheduler", newBool(false))
-	HelmCustomAnnotations     = newFeatureFlag("HelmCustomAnnotations", newBool(false))
-	MaxSQSBatchPull           = newFeatureFlag("MaxSQSBatchPull", newBool(true))
-	CordonMaintenance         = newFeatureFlag("CordonMaintenance", newBool(false))
+	ClientMetrics         = newFeatureFlag("ClientMetrics", newBool(false))
+	KAIScheduler          = newFeatureFlag("KAIScheduler", newBool(false))
+	HelmCustomAnnotations = newFeatureFlag("HelmCustomAnnotations", newBool(false))
+	MaxSQSBatchPull       = newFeatureFlag("MaxSQSBatchPull", newBool(true))
+	CordonMaintenance     = newFeatureFlag("CordonMaintenance", newBool(false))
+	// WorkerCredentialFiles gives worker containers their credentials as files
+	// named by NAME_FILE instead of env vars. Turn it on only once the worker
+	// images the control plane sends (worker-init, worker-utils, worker-task and
+	// the LLM credential manager) read NAME_FILE: an older image starts without
+	// its credentials and the instance fails.
+	WorkerCredentialFiles     = newFeatureFlag("WorkerCredentialFiles", newBool(false))
 	CordonAndDrainMaintenance = newFeatureFlag("CordonAndDrainMaintenance", newBool(false))
 	// AckTaskRequestAfterPodsScheduled instructs the agent to only acknowledge ICMS requests with ICMS
 	// and delete queue messages after all NVCT task pods have been accepted by the cluster's scheduler.

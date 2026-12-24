@@ -102,25 +102,7 @@ func (c K8sComputeBackend) applyContainerTaskCreationMessage(ctx context.Context
 		}
 	}
 
-	tcfg := task.TranslateConfig{
-		TranslateConfig: common.TranslateConfig{
-			Namespace:                    instanceNamespace,
-			CommonLabels:                 labelsForReq,
-			CommonAnnotations:            annosForReq,
-			ObjectNameBase:               req.Name,
-			InstanceTypeLabelSelectorKey: nodefeatures.UniformInstanceTypeLabelKey,
-			WorkloadResources: corev1.ResourceRequirements{
-				Requests: reqs,
-				Limits:   lims,
-			},
-			Tolerations:        append([]corev1.Toleration(nil), c.bk8s.cfg.Workload.Tolerations...),
-			OTelResources:      k8sutil.GetContainerResourcesBYOO(c.bk8s.cfg),
-			FluentbitResources: k8sutil.GetContainerResourcesFluentBit(c.bk8s.cfg),
-			FluentbitEnabled:   c.bk8s.featureFlagFetcher.IsFeatureFlagEnabled(featureflag.BYOOFluentBit),
-			ClusterRegion:      c.bk8s.clusterRegion,
-			ClusterName:        c.bk8s.clusterName,
-		},
-	}
+	tcfg := c.containerTaskTranslateConfig(instanceNamespace, labelsForReq, annosForReq, req.Name, reqs, lims)
 
 	msg := task.CreationQueueMessage{
 		Details:                      req.Spec.TaskDetails,
@@ -487,4 +469,31 @@ func isTaskUtilsContainerExited(pod *corev1.Pod) (exitCode int32, terminated boo
 		}
 	}
 	return 0, false
+}
+
+// containerTaskTranslateConfig returns the translation settings for a
+// container task named nameBase in namespace.
+func (c K8sComputeBackend) containerTaskTranslateConfig(namespace string, labels, annotations map[string]string,
+	nameBase string, reqs, lims corev1.ResourceList,
+) task.TranslateConfig {
+	return task.TranslateConfig{
+		TranslateConfig: common.TranslateConfig{
+			Namespace:                    namespace,
+			CommonLabels:                 labels,
+			CommonAnnotations:            annotations,
+			ObjectNameBase:               nameBase,
+			InstanceTypeLabelSelectorKey: nodefeatures.UniformInstanceTypeLabelKey,
+			WorkloadResources: corev1.ResourceRequirements{
+				Requests: reqs,
+				Limits:   lims,
+			},
+			Tolerations:           append([]corev1.Toleration(nil), c.bk8s.cfg.Workload.Tolerations...),
+			OTelResources:         k8sutil.GetContainerResourcesBYOO(c.bk8s.cfg),
+			FluentbitResources:    k8sutil.GetContainerResourcesFluentBit(c.bk8s.cfg),
+			FluentbitEnabled:      c.bk8s.featureFlagFetcher.IsFeatureFlagEnabled(featureflag.BYOOFluentBit),
+			ClusterRegion:         c.bk8s.clusterRegion,
+			ClusterName:           c.bk8s.clusterName,
+			WorkerCredentialFiles: c.bk8s.featureFlagFetcher.IsFeatureFlagEnabled(featureflag.WorkerCredentialFiles),
+		},
+	}
 }

@@ -560,3 +560,98 @@ func TestTranslateKeepsWorkerCredentialsOutOfTaskPodSpecs(t *testing.T) {
 		}
 	}
 }
+
+// TestTranslateTaskWorkerCredentialFiles checks container and Helm tasks with
+// credential files on: init and utils read their credentials from files and
+// from nowhere else, the model cache writer too, and no credential value is in
+// any object.
+func TestTranslateTaskWorkerCredentialFiles(t *testing.T) {
+	enc := base64.RawURLEncoding.EncodeToString
+	assertionToken := enc([]byte(`{"alg":"none","typ":"JWT"}`)) + "." +
+		enc([]byte(`{"assertion":{"namespace":"nvct","secretPaths":["accounts/nca-id/secrets","tasks/task-id/secrets"]}}`)) + "."
+	secretEnv := map[string]string{
+		"NVCT_WORKER_TOKEN":             "task-token-value-0123456789",
+		common.SecretsAssertionTokenEnv: assertionToken,
+		common.TracingAccessTokenEnv:    "tracing-token-value-0123456789",
+	}
+	for _, helm := range []bool{false, true} {
+		t.Run(fmt.Sprintf("helm=%t", helm), func(t *testing.T) {
+			msg := newTaskMessage(helm)
+			env, err := common.DecodeEnvironmentB64(msg.LaunchSpecification.EnvironmentB64, common.EnvDecoderText)
+			require.NoError(t, err)
+			for k, v := range secretEnv {
+				env[k] = v
+			}
+			msg.LaunchSpecification.EnvironmentB64 = encodeTaskTextEnv(env)
+			msg.LaunchSpecification.CacheLaunchSpecification = &common.CacheLaunchSpecification{
+				CacheArtifacts: true, CacheHandle: "handle", CacheSize: 1,
+			}
+			tcfg := newTaskTranslateConfig()
+			tcfg.WorkerCredentialFiles = true
+			objs, err := Translate(msg, tcfg)
+			require.NoError(t, err)
+			secretName := common.NewWorkerEnv("request", env).SecretName()
+
+			checked := map[string]bool{}
+			for _, obj := range objs {
+				var spec corev1.PodSpec
+				switch o := obj.(type) {
+				case *corev1.Pod:
+					spec = o.Spec
+				case *batchv1.Job:
+					spec = o.Spec.Template.Spec
+				default:
+					continue
+				}
+				volumes := map[string]corev1.Volume{}
+				for _, v := range spec.Volumes {
+					volumes[v.Name] = v
+				}
+				for _, c := range append(append([]corev1.Container{}, spec.InitContainers...), spec.Containers...) {
+					for _, e := range c.Env {
+						for k, v := range secretEnv {
+							assert.NotContains(t, e.Value, v, "%s: env %s holds %s", c.Name, e.Name, k)
+						}
+						if e.ValueFrom != nil && e.ValueFrom.SecretKeyRef != nil {
+							assert.NotEqual(t, secretName, e.ValueFrom.SecretKeyRef.Name, "%s: %s still reads the Secret", c.Name, e.Name)
+						}
+					}
+					if c.Name != common.InitContainerName && c.Name != common.UtilsContainerName {
+						continue
+					}
+					want := []string{"NVCT_WORKER_TOKEN", common.SecretsAssertionTokenEnv, common.TracingAccessTokenEnv}
+					if _, isJob := obj.(*batchv1.Job); isJob {
+						want = []string{"NVCT_WORKER_TOKEN", common.TracingAccessTokenEnv}
+					}
+					envs := map[string]string{}
+					for _, e := range c.Env {
+						envs[e.Name] = e.Value
+					}
+					for _, k := range want {
+						assert.Equal(t, common.WorkerCredentialsDir+"/"+k, envs[k+"_FILE"], "%s: %s_FILE", c.Name, k)
+					}
+					var vol corev1.Volume
+					for _, m := range c.VolumeMounts {
+						if m.MountPath == common.WorkerCredentialsDir {
+							assert.True(t, m.ReadOnly)
+							vol = volumes[m.Name]
+						}
+					}
+					require.NotNil(t, vol.Secret, "%s: credential volume", c.Name)
+					assert.Equal(t, secretName, vol.Secret.SecretName)
+					var keys []string
+					for _, it := range vol.Secret.Items {
+						keys = append(keys, it.Key)
+					}
+					sort.Strings(keys)
+					sort.Strings(want)
+					assert.Equal(t, want, keys, "%s: the volume holds only the container's credentials", c.Name)
+					checked[fmt.Sprintf("%T/%s", obj, c.Name)] = true
+				}
+			}
+			assert.True(t, checked["*v1.Pod/"+common.InitContainerName], "init checked")
+			assert.True(t, checked["*v1.Pod/"+common.UtilsContainerName], "utils checked")
+			assert.True(t, checked["*v1.Job/"+common.InitContainerName], "cache writer checked")
+		})
+	}
+}

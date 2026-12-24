@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/featureflag"
 	"reflect"
 	"strings"
 	"testing"
@@ -787,37 +788,64 @@ func Test_findAndDecodeCacheArtifacts(t *testing.T) {
 	}
 
 	for _, tt := range cases {
-		t.Run(tt.name, func(t *testing.T) {
-			sr := &nvcav2beta1.ICMSRequest{}
-			sr.Name = "sr-foo"
-			sr.Spec = tt.icmsReqSpec
+		for _, files := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s credential files=%t", tt.name, files), func(t *testing.T) {
+				testFindAndDecodeCacheArtifacts(t, r, tt.icmsReqSpec, tt.expError, files)
+			})
+		}
+	}
+}
 
-			gotPVC, gotJob, pullSecret, writerCreds, err := r.findAndDecodeCacheArtifacts(sr, "foo")
-			if tt.expError != nil {
-				assert.EqualError(t, err, tt.expError.Error())
-			} else {
-				require.NoError(t, err)
-				assert.NotNil(t, gotPVC)
-				assert.NotNil(t, gotJob)
-				assert.NotNil(t, pullSecret)
+func testFindAndDecodeCacheArtifacts(t *testing.T, r *Reconciler, icmsReqSpec nvcav2beta1.ICMSRequestSpec, expError error, files bool) {
+	r.fff = &featureflagmock.Fetcher{}
+	if files {
+		r.fff = &featureflagmock.Fetcher{EnabledFFs: []*featureflag.FeatureFlag{featureflag.WorkerCredentialFiles}}
+	}
+	sr := &nvcav2beta1.ICMSRequest{}
+	sr.Name = "sr-foo"
+	sr.Spec = icmsReqSpec
 
-				// The writer reads only the credentials worker-init uses, from a
-				// copy for the cache namespace.
-				require.NotNil(t, writerCreds)
-				assert.Equal(t, "writer-job-abc123handle-worker-creds", writerCreds.Name)
-				assert.Equal(t, map[string][]byte{
-					"NVCF_WORKER_TOKEN":    []byte("tok"),
-					"TRACING_ACCESS_TOKEN": []byte("trace-tok-1"),
-				}, writerCreds.Data)
-				for _, e := range gotJob.Spec.Template.Spec.Containers[0].Env {
-					if e.ValueFrom != nil {
-						assert.Equal(t, writerCreds.Name, e.ValueFrom.SecretKeyRef.Name, e.Name)
-					}
-					assert.NotEqual(t, "tok", e.Value, "%s holds the worker token", e.Name)
-					assert.NotEqual(t, "trace-tok-1", e.Value, "%s holds the tracing token", e.Name)
-				}
+	gotPVC, gotJob, pullSecret, writerCreds, err := r.findAndDecodeCacheArtifacts(sr, "foo")
+	if expError != nil {
+		assert.EqualError(t, err, expError.Error())
+	} else {
+		require.NoError(t, err)
+		assert.NotNil(t, gotPVC)
+		assert.NotNil(t, gotJob)
+		assert.NotNil(t, pullSecret)
+
+		// The writer reads only the credentials worker-init uses, from a
+		// copy for the cache namespace.
+		require.NotNil(t, writerCreds)
+		assert.Equal(t, "writer-job-abc123handle-worker-creds", writerCreds.Name)
+		assert.Equal(t, map[string][]byte{
+			"NVCF_WORKER_TOKEN":    []byte("tok"),
+			"TRACING_ACCESS_TOKEN": []byte("trace-tok-1"),
+		}, writerCreds.Data)
+		envs := map[string]corev1.EnvVar{}
+		for _, e := range gotJob.Spec.Template.Spec.Containers[0].Env {
+			envs[e.Name] = e
+			if e.ValueFrom != nil && e.ValueFrom.SecretKeyRef != nil {
+				assert.False(t, files, "%s reads the Secret through env in file mode", e.Name)
+				assert.Equal(t, writerCreds.Name, e.ValueFrom.SecretKeyRef.Name, e.Name)
 			}
-		})
+			assert.NotEqual(t, "tok", e.Value, "%s holds the worker token", e.Name)
+			assert.NotEqual(t, "trace-tok-1", e.Value, "%s holds the tracing token", e.Name)
+		}
+		var secretVolumes []corev1.Volume
+		for _, v := range gotJob.Spec.Template.Spec.Volumes {
+			if v.Secret != nil {
+				secretVolumes = append(secretVolumes, v)
+			}
+		}
+		if !files {
+			assert.Empty(t, secretVolumes)
+			return
+		}
+		assert.Equal(t, "/var/run/nvcf/credentials/NVCF_WORKER_TOKEN", envs["NVCF_WORKER_TOKEN_FILE"].Value)
+		require.Len(t, secretVolumes, 1)
+		assert.Equal(t, writerCreds.Name, secretVolumes[0].Secret.SecretName,
+			"the volume reads the copy in the cache namespace")
 	}
 }
 

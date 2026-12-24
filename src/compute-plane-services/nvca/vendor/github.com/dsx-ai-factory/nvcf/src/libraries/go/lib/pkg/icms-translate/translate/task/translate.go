@@ -184,7 +184,7 @@ func translateContainer(t CreationQueueMessage, tcfg TranslateConfig) (objs []me
 		imagePullSecrets = append(imagePullSecrets, corev1.LocalObjectReference{Name: pullSecret.Name})
 	}
 
-	workerEnv := common.NewWorkerEnv(tcfg.ObjectNameBase, allEnvSet)
+	workerEnv := common.NewWorkerEnv(tcfg.ObjectNameBase, allEnvSet).WithCredentialFiles(tcfg.WorkerCredentialFiles)
 	if s := workerEnv.Secret(); s != nil {
 		objs = append(objs, s)
 	}
@@ -468,6 +468,12 @@ func translateContainer(t CreationQueueMessage, tcfg TranslateConfig) (objs []me
 			}
 		}
 
+		if err := workerEnv.MountCredentials(&pod.Spec, common.InitContainerName, common.WorkerInitContainer, allEnvSet); err != nil {
+			return nil, err
+		}
+		if err := workerEnv.MountCredentials(&pod.Spec, common.UtilsContainerName, common.WorkerUtilsContainer, allEnvSet); err != nil {
+			return nil, err
+		}
 		objs = append(objs, pod)
 	}
 

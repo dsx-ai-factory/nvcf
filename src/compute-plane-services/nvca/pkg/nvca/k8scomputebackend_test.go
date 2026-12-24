@@ -990,6 +990,49 @@ func Test_translateFunctionLaunchSpecification(t *testing.T) {
 	for _, pod := range pods.Items {
 		assert.NotContains(t, pod.Name, failReq.Name, "no pod may be created without its credentials Secret")
 	}
+
+	// With the WorkerCredentialFiles flag on, the stored pod artifact gives
+	// worker-init its credentials as files instead of env references.
+	fff.SetFeatureFlags(append(append([]*featureflag.FeatureFlag{}, fff.EnabledFFs...), featureflag.WorkerCredentialFiles)...)
+	filesReq := reqContainer.DeepCopy()
+	filesReq.Name = "sr-credential-files"
+	filesReq.ResourceVersion = ""
+	filesReq.Spec.CreationMsgInfo.LaunchArtifacts = nil
+	filesArts, err := kc.translateFunctionLaunchSpecification(ctx, filesReq)
+	require.NoError(t, err)
+	var filesPod *corev1.Pod
+	for _, a := range filesArts {
+		if a.Type != function.LaunchArtifactTypePod {
+			continue
+		}
+		podBytes, err := base64.StdEncoding.DecodeString(a.Specification)
+		require.NoError(t, err)
+		filesPod = &corev1.Pod{}
+		require.NoError(t, json.Unmarshal(podBytes, filesPod))
+	}
+	require.NotNil(t, filesPod, "pod artifact")
+	var initContainer *corev1.Container
+	for i := range filesPod.Spec.InitContainers {
+		if filesPod.Spec.InitContainers[i].Name == common.InitContainerName {
+			initContainer = &filesPod.Spec.InitContainers[i]
+		}
+	}
+	require.NotNil(t, initContainer)
+	initEnvs := map[string]corev1.EnvVar{}
+	for _, e := range initContainer.Env {
+		initEnvs[e.Name] = e
+	}
+	assert.Equal(t, common.WorkerCredentialsDir+"/NVCF_WORKER_TOKEN", initEnvs["NVCF_WORKER_TOKEN_FILE"].Value)
+	assert.NotContains(t, initEnvs, "NVCF_WORKER_TOKEN", "the token is not in the environment")
+	var credsVolume *corev1.Volume
+	for i := range filesPod.Spec.Volumes {
+		if filesPod.Spec.Volumes[i].Name == "worker-creds-init" {
+			credsVolume = &filesPod.Spec.Volumes[i]
+		}
+	}
+	require.NotNil(t, credsVolume, "worker-init's credentials volume")
+	require.NotNil(t, credsVolume.Secret)
+	assert.True(t, strings.HasPrefix(credsVolume.Secret.SecretName, common.WorkerCredentialsSecretPrefix))
 }
 
 func Test_parseHelmChartURL(t *testing.T) {
