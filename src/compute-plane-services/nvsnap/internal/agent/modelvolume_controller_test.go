@@ -5,6 +5,7 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -924,6 +925,13 @@ func TestModelVolumeController_ServeRank(t *testing.T) {
 	if w.Code != http.StatusOK || w.Header().Get("Content-Type") != "application/x-tar" {
 		t.Fatalf("ready rank served as tar, got %d", w.Code)
 	}
+	wrong := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/v1/cache-rank/"+key+"/3", http.NoBody)
+	wrong.Header.Set("X-Nvsnap-Cache-Rank-Uid", "gone")
+	rejected := httptest.NewRecorder()
+	r.ServeHTTP(rejected, wrong)
+	if rejected.Code != http.StatusNotFound {
+		t.Fatalf("served a different pod of the same ordinal: %d", rejected.Code)
+	}
 	dest := t.TempDir()
 	if files, _, err := tarstream.Extract(w.Body, dest, false); err != nil || files != 1 {
 		t.Fatalf("extract: %d %v", files, err)
@@ -1397,7 +1405,7 @@ func TestModelVolumeController_OversizedGroupAnnotation(t *testing.T) {
 	if _, err := kc.CoreV1().Pods(p.Namespace).Update(ctx, p, metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	ranks, ready, _, ok, err := c.groupRanks(ctx, p.Annotations[cacheURIAnnotation])
+	ranks, ready, _, ok, err := c.groupRanks(ctx, p.Annotations[cacheURIAnnotation], time.Time{})
 	if err != nil || ok || ready != 1 || ranks != nil {
 		t.Fatalf("oversized group was not treated as incomplete: ready=%d complete=%t err=%v", ready, ok, err)
 	}
@@ -1409,7 +1417,7 @@ func TestModelVolumeController_OversizedGroupAnnotation(t *testing.T) {
 		if _, err := kc.CoreV1().Pods(p.Namespace).Update(ctx, p, metav1.UpdateOptions{}); err != nil {
 			t.Fatal(err)
 		}
-		if _, _, _, ok, err := c.groupRanks(ctx, p.Annotations[cacheURIAnnotation]); err != nil || ok != (size == "1") {
+		if _, _, _, ok, err := c.groupRanks(ctx, p.Annotations[cacheURIAnnotation], time.Time{}); err != nil || ok != (size == "1") {
 			t.Errorf("rank count %s complete=%t err=%v", size, ok, err)
 		}
 	}
@@ -1702,7 +1710,225 @@ func TestCacheReaderAttachTimeout(t *testing.T) {
 			if _, err := pods.Get(ctx, p.Name, metav1.GetOptions{}); apierrors.IsNotFound(err) != deleteReader {
 				t.Errorf("unexpected reader outcome: %v", err)
 			}
+			if mode == "timeout" {
+				cache.Now = func() time.Time { return time.Now().Add(2 * modelvolume.FailureTTL) }
+				if next, err := cache.Lookup(ctx, testCacheURI); err != nil || next.Failed || next.Complete || next.Generation != gen {
+					t.Errorf("after cooldown want collection, never seed: %+v, %v", next, err)
+				}
+			}
 		})
+	}
+}
+
+func TestCacheRecollectRankUID(t *testing.T) {
+	ctx := t.Context()
+	kc, cache, c := refreshController(t)
+	c.deltaScan = func(string, time.Time) (int, int64, string, bool, error) {
+		return 0, 0, "", true, nil
+	}
+	// A delayed scan must not stamp a new pod under the same name.
+	for _, p := range []*corev1.Pod{
+		cacheFixture(t, kc, cache, "node-a", 0, 2, true),
+		warmFixture(t, c, "node-a", 1, 2),
+	} {
+		kc.ClearActions()
+		c.Handle(ctx, p)
+		waitUntil(t, "rank patched", func() bool {
+			for _, a := range kc.Actions() {
+				if a.Matches("patch", "pods") {
+					var patched corev1.Pod
+					if err := json.Unmarshal(a.(k8stesting.PatchAction).GetPatch(), &patched); err != nil || patched.UID != p.UID {
+						t.Errorf("patch lacks UID precondition for %s: %v", p.Name, err)
+					}
+					return true
+				}
+			}
+			return false
+		})
+	}
+}
+
+func TestCacheRecollectLegacyPeer(t *testing.T) {
+	ctx := t.Context()
+	kc, cache, c := refreshController(t)
+	pv := completeSet(t, c, 7*time.Hour)
+	pv.Annotations[modelvolume.GenerationAnnotation] = "2"
+	if _, err := kc.CoreV1().PersistentVolumes().Update(ctx, pv, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	p := warmFixtureGen(t, c, "node-b", 0, 1, "2")
+	p.Annotations[modelvolume.CacheRankReadyAnnotation] = "true"
+	p.Annotations[modelvolume.CacheRankDeltaAnnotation] = "true"
+	if _, err := kc.CoreV1().Pods(p.Namespace).Update(ctx, p, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	var upgraded atomic.Bool
+	peer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if upgraded.Load() {
+			w.Header().Set("X-Nvsnap-Cache-Rank-Uid", r.Header.Get("X-Nvsnap-Cache-Rank-Uid"))
+		}
+		_, _ = w.Write([]byte(`{"bytes":17}`))
+	}))
+	defer peer.Close()
+	c.peerURL = func(context.Context, string) (string, error) { return peer.URL, nil }
+	// A refresh after recovery needs a specific warm source too. Wait
+	// for the peer upgrade without burning the local retry budget.
+	for _, gen := range []int{2, 3} {
+		c.Handle(ctx, p)
+		key := "refresh:" + testCacheURI
+		waitUntil(t, "refresh done", func() bool {
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			return !c.inflight[key]
+		})
+		if st, err := cache.Lookup(ctx, testCacheURI); err != nil || st.Generation != gen || c.attempts[key] != 0 {
+			t.Fatalf("wanted generation %d and no retry penalty: %+v, %v", gen, st, err)
+		}
+		upgraded.Store(true)
+	}
+}
+
+func TestCacheRecollectRetryBudget(t *testing.T) {
+	t.Run("persisted", func(t *testing.T) { checkRecollectRetryBudget(t, false) })
+	t.Run("write failed", func(t *testing.T) { checkRecollectRetryBudget(t, true) })
+}
+
+func checkRecollectRetryBudget(t *testing.T, failRecord bool) {
+	ctx := t.Context()
+	kc, cache, c := refreshController(t)
+	c.StagingAttempts = 1
+	c.init()
+	old := completeSet(t, c, 3*time.Hour)
+	old.Annotations[modelvolume.CacheAttachFailedAnnotation] = "true" // legacy fence
+	if _, err := kc.CoreV1().PersistentVolumes().Update(ctx, old, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	p := cacheFixture(t, kc, cache, "node-a", 0, 1, true)
+	p.CreationTimestamp = metav1.Now()
+	p.Annotations[modelvolume.CacheRankReadyAnnotation] = "true"
+	if _, err := kc.CoreV1().Pods(p.Namespace).Update(ctx, p, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	// The first collector exhausts its retry budget. The persisted
+	// cooldown must suppress another attempt only until it expires.
+	attempts := 0
+	if failRecord {
+		kc.PrependReactor("create", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
+			return true, nil, context.DeadlineExceeded
+		})
+	}
+	kc.PrependReactor("create", "persistentvolumeclaims", func(k8stesting.Action) (bool, runtime.Object, error) {
+		attempts++
+		if attempts > 1 {
+			return true, nil, context.DeadlineExceeded
+		}
+		return false, nil, nil
+	})
+	c.collectAttach = func(context.Context, string, string, string) (string, func(context.Context) error, error) {
+		return "", nil, context.DeadlineExceeded
+	}
+	check := func(want int) {
+		t.Helper()
+		c.Handle(ctx, p)
+		waitUntil(t, "writer released", func() bool {
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			return !c.inflight["set:"+testCacheURI]
+		})
+		if attempts != want {
+			t.Fatalf("got %d collection attempts, want %d", attempts, want)
+		}
+	}
+	check(1)
+	check(1)
+	if err := cache.ClearFailure(ctx, testCacheURI); err != nil {
+		t.Fatal(err)
+	}
+	c.mu.Lock()
+	c.checked = nil // expire the local cooldown too
+	c.mu.Unlock()
+	check(2)
+}
+
+func TestCacheRecollectAfterAttachFailure(t *testing.T) {
+	ctx := t.Context()
+	kc, cache, c := refreshController(t)
+	cache.Collector = "nvsnap-system/agent/new"
+	c.RefreshDisabled = true // cold collection must not require warm refresh
+	old := completeSet(t, c, 3*time.Hour)
+	old.Annotations[modelvolume.GenerationAnnotation] = "2"
+	old.Annotations[modelvolume.CacheAttachFailedAnnotation] = "true"
+	old.Annotations["nvsnap.io/cache-attach-failed-at"] = time.Now().Add(-2 * modelvolume.FailureTTL).UTC().Format(time.RFC3339)
+	pvs := kc.CoreV1().PersistentVolumes()
+	if _, err := pvs.Update(ctx, old, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	// An existing warm rank can still be running and marked ready.
+	// Its copy of the fenced generation cannot fill a missing rank.
+	warm := warmFixtureGen(t, c, "node-b", 1, 2, "2")
+	warm.Annotations[modelvolume.CacheRankReadyAnnotation] = "true"
+	if _, err := kc.CoreV1().Pods(warm.Namespace).Update(ctx, warm, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	// The remote node still has both pods of ordinal 1. The collector
+	// must request and receive only the new cold pod's tree.
+	peer := &ModelVolumeController{Kube: kc, Cache: cache, Provisioner: c.Provisioner, NodeName: "node-b", HostFSRoot: t.TempDir()}
+	peer.init()
+	router := mux.NewRouter()
+	router.HandleFunc("/v1/cache-rank/{key}/{ordinal}", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Nvsnap-Cache-Rank-Uid") != "uid-node-b-1" {
+			t.Error("requested an unpinned rank on a recovery")
+		}
+		peer.ServeRank(w, r)
+	})
+	server := httptest.NewServer(router)
+	defer server.Close()
+	c.peerURL = func(context.Context, string) (string, error) { return server.URL, nil }
+	c.fetchRankFn = nil
+	mount := t.TempDir()
+	c.collectAttach = func(context.Context, string, string, string) (string, func(context.Context) error, error) {
+		return mount, func(context.Context) error { return nil }, nil
+	}
+	drive := func(node string, ordinal int) {
+		t.Helper()
+		p := cacheFixture(t, kc, cache, node, ordinal, 2, true)
+		p.CreationTimestamp = metav1.Now()
+		if node == peer.NodeName {
+			p.Annotations[modelvolume.CacheRankReadyAnnotation] = "true"
+			for _, rank := range []*corev1.Pod{warm, p} {
+				root := filepath.Join(peer.HostFSRoot, peer.KubeletPodsDir, string(rank.UID), "volumes", "kubernetes.io~empty-dir", "nvsnap-cachedir", "cache")
+				if err := os.MkdirAll(root, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(root, "source"), []byte(rank.UID), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		if _, err := kc.CoreV1().Pods(p.Namespace).Update(ctx, p, metav1.UpdateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		c.Handle(ctx, p)
+		waitUntil(t, "collection attempt finished", func() bool {
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			return !c.inflight["set:"+testCacheURI] && !c.inflight["rank:"+string(p.UID)]
+		})
+	}
+	drive("node-a", 0)
+	if st, err := cache.Lookup(ctx, testCacheURI); err != nil || st.Complete || st.Failed || st.Generation != 2 {
+		t.Fatalf("only one cold rank should be available: %+v, %v", st, err)
+	}
+	drive("node-b", 1)
+	if b, err := os.ReadFile(filepath.Join(mount, "1", "source")); err != nil || string(b) != "uid-node-b-1" {
+		t.Fatalf("wrong recovery source %q: %v", b, err)
+	}
+	want := "pv-" + cache.Cfg.GenerationClaimName(testCacheURI, 3)
+	if st, err := cache.Lookup(ctx, testCacheURI); err != nil || !st.Complete || st.Failed || st.Generation != 3 || st.PrimaryPV != want {
+		t.Fatalf("expected an independent generation 3: %+v, %v", st, err)
+	}
+	if retained, err := pvs.Get(ctx, old.Name, metav1.GetOptions{}); err != nil || retained.Annotations[modelvolume.CacheAttachFailedAnnotation] != "true" || retained.Spec.PersistentVolumeReclaimPolicy != corev1.PersistentVolumeReclaimRetain {
+		t.Fatalf("lost or reopened old volume: %v", err)
 	}
 }
 

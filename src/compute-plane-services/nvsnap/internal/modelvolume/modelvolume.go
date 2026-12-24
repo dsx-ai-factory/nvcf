@@ -84,6 +84,9 @@ const (
 	// CacheAttachFailedAnnotation fences one unusable generation without
 	// taking the retained primary away from existing readers.
 	CacheAttachFailedAnnotation = "nvsnap.io/cache-attach-failed"
+	// CacheAttachFailedAtAnnotation starts the cooldown for collecting
+	// a replacement. The failed generation itself can never be seeded.
+	CacheAttachFailedAtAnnotation = "nvsnap.io/cache-attach-failed-at"
 	// IdentityAnnotation is the full model URI.
 	IdentityAnnotation = "nvsnap.io/model-uri"
 	// RoleLabel is writer | reader on pods.
@@ -407,10 +410,11 @@ type State struct {
 	// is still running, when the claim is bound; on storage that is
 	// SharedWhileWriting, views may be minted from it before completion.
 	InFlightPV string
-	// Failed is set for a recent collection failure or a cache generation
-	// that could not attach. The former expires after FailureTTL, the
-	// latter stays fenced for the generation's lifetime.
+	// Failed suppresses collection while a failure cools down.
 	Failed bool
+	// RecollectAfter is set when the newest cache generation is fenced.
+	// Once the cooldown ends, new cold ranks can supply the next generation.
+	RecollectAfter time.Time
 	// PrimaryBytes is PrimaryPV's capacity, what a reader's sweep would read.
 	PrimaryBytes int64
 	// Generation of PrimaryPV (1 when unannotated); PrimaryCreated is its
@@ -549,12 +553,19 @@ func (p *Provisioner) ClaimSizedClaimNamed(ctx context.Context, name, uri, ns st
 	// is ours: a complete volume at or past this generation means the
 	// election is void, so give the claim back and report no winner.
 	st, lerr := p.Lookup(ctx, uri)
-	if lerr == nil && (st.Complete || (p.Cfg.Kind == KindCache && st.Failed)) && st.Generation >= p.Cfg.claimGeneration(uri, name) {
+	gen := p.Cfg.claimGeneration(uri, name)
+	void := st.Complete && st.Generation >= gen
+	if p.Cfg.Kind == KindCache {
+		// Only the direct successor can win. This excludes reusing a
+		// fenced generation and racing a fresh election after removal.
+		void = lerr != nil || st.Failed || st.Generation != gen-1
+	}
+	if void {
 		opts := metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &created.UID}}
 		if derr := p.Kube.CoreV1().PersistentVolumeClaims(ns).Delete(ctx, name, opts); derr != nil && !apierrors.IsNotFound(derr) {
 			return "", false, fmt.Errorf("release void claim %s/%s: %w", ns, name, derr)
 		}
-		return name, false, nil
+		return name, false, lerr
 	}
 	return name, true, nil
 }
@@ -641,9 +652,16 @@ func (p *Provisioner) Lookup(ctx context.Context, uri string) (State, error) {
 		}
 		st.Generation, st.PrimaryCreated = Generation(best), best.CreationTimestamp.Time
 		if p.Cfg.Kind == KindCache && best.Annotations[CacheAttachFailedAnnotation] == "true" {
-			// Do not fall back to an older generation or retry this one
-			// when the ordinary failed-collection record expires.
-			st.Complete, st.Failed = false, true
+			// Never retry this volume or fall back to an older one.
+			// Older writers recorded only the fence, so use the PV's
+			// creation time when the failure time is absent.
+			st.Complete = false
+			at := st.PrimaryCreated
+			if raw := best.Annotations[CacheAttachFailedAtAnnotation]; raw != "" {
+				at, _ = time.Parse(time.RFC3339, raw)
+			}
+			st.RecollectAfter = at.Add(FailureTTL)
+			st.Failed = st.Failed || at.IsZero() || p.now().Before(st.RecollectAfter)
 		}
 		st.DeltaFingerprint = best.Annotations[DeltaFingerprintAnnotation]
 		st.RefreshStable = best.Annotations[RefreshStableAnnotation] == "true"
