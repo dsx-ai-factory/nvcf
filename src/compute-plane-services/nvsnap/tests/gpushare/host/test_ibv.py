@@ -1273,6 +1273,9 @@ static int reconnect_edited(const char *how, uint32_t qpn, uint32_t alt)
         if (!strcmp(how, "nogid") && !strncmp(w1 + 5, drop_gid, 32)) continue;
         if (!strncmp(w1, "ibvk:", 5) && ((!strcmp(how, "nokey") && !keys++) || !strcmp(how, "nokeys"))) continue;
         if (!strncmp(w1, "ibvn:", 5) && !strcmp(how, "nocount")) continue;
+        /* Change one of two candidate translations for a lazy connection. */
+        if (!strncmp(w1, "ibvk:", 5) && !strcmp(how, "lazykey") && !keys++)
+            snprintf(w2, sizeof(w2), "%lu", strtoul(w2, NULL, 10) + 1);
         if (row && !strcmp(how, "bump")) {
             snprintf(edit_was, sizeof(edit_was), "%s", w2);
             snprintf(w2, sizeof(w2), "%lu", strtoul(w2, NULL, 10) + 1);
@@ -1280,7 +1283,7 @@ static int reconnect_edited(const char *how, uint32_t qpn, uint32_t alt)
         }
         if (row && !strcmp(how, "qjunk")) strncat(w2, "junk", sizeof(w2) - strlen(w2) - 1);  /* "1101junk" */
         /* "lidbump" / "gidbump": the port's new LID, or the last byte of its new GID, changed */
-        if (!strncmp(w1, "ibvp:", 5) && !strcmp(how, "lidbump")) {
+        if (!strncmp(w1, "ibvp:", 5) && (!strcmp(how, "lidbump") || (!strcmp(how, "lazylid") && !silent++))) {
             char *lid = strrchr(w2, ':');
             snprintf(edit_was, sizeof(edit_was), "%s", lid + 1);
             snprintf(lid + 1, sizeof(w2) - (lid + 1 - w2), "%lu", strtoul(lid + 1, NULL, 10) + 7);
@@ -2291,21 +2294,33 @@ int main(int argc, char **argv)
         (ibv_query_port)(ctx, 1, (struct _compat_ibv_port_attr *)&pa);
         struct ibv_qp_init_attr ia = { .send_cq = cq, .recv_cq = cq, .qp_type = IBV_QPT_RC,
                                        .cap = { .max_send_wr = 16, .max_recv_wr = 16, .max_send_sge = 1, .max_recv_sge = 8 } };
-        qa = ibv_create_qp(pd, &ia), qb = ibv_create_qp(pd, &ia);
         struct ibv_qp *qc = ibv_create_qp(pd, &ia);
+        struct ibv_qp_attr init = { .qp_state = IBV_QPS_INIT, .port_num = 1, .qp_access_flags = IBV_ACCESS_REMOTE_WRITE };
+        int mod = ibv_modify_qp(qc, &init, IBV_QP_STATE | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS);
+        /* With an INIT queue pair both GIDs publish this port's LID and
+         * keys. Neither can list the pair created after the move. */
+        if (argc > 2) {
+            if (mod || nvsnap_ibv_suspend(rep, sizeof(rep))) return 1;
+            fake_move();
+            if (nvsnap_ibv_restore(rep, sizeof(rep)) || reconnect_edited(argv[2], 0, 0)) return 1;
+            nvsnap_ibv_open();
+            printf("ports=%d\n", n_rports);
+        }
+        qa = ibv_create_qp(pd, &ia), qb = ibv_create_qp(pd, &ia);
         struct ibv_qp *pair[2][2] = { { qa, qb }, { qb, qa } };
-        int mod = 0;
         for (int i = 0; i < 2; i++) {
             struct ibv_qp_attr x = { .qp_state = IBV_QPS_INIT, .port_num = 1, .qp_access_flags = IBV_ACCESS_REMOTE_WRITE };
             mod |= ibv_modify_qp(pair[i][0], &x, IBV_QP_STATE | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS);
             struct ibv_qp_attr y = { .qp_state = IBV_QPS_RTR, .dest_qp_num = pair[i][1]->qp_num,
                                      .ah_attr = { .is_global = 0, .dlid = pa.lid, .port_num = 1 } };
             mod |= ibv_modify_qp(pair[i][0], &y, IBV_QP_STATE | IBV_QP_AV | IBV_QP_DEST_QPN);
+            if (mod) {
+                printf("setup=%d untouched=%d\n", mod, fake_qp_state(((struct vqp *)pair[i][0])->real) == IBV_QPS_INIT);
+                return 0;
+            }
             struct ibv_qp_attr z = { .qp_state = IBV_QPS_RTS };
             mod |= ibv_modify_qp(pair[i][0], &z, IBV_QP_STATE);
         }
-        struct ibv_qp_attr x = { .qp_state = IBV_QPS_INIT, .port_num = 1, .qp_access_flags = IBV_ACCESS_REMOTE_WRITE };
-        mod |= ibv_modify_qp(qc, &x, IBV_QP_STATE | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS);
         if (!strcmp(c, "lidcollision")) {
             if (mod || nvsnap_ibv_suspend(rep, sizeof(rep))) return 1;
             fake_move();
@@ -2314,7 +2329,13 @@ int main(int argc, char **argv)
             printf("connect=%d untouched=%d\n", k, fake_qp_state(((struct vqp *)qa)->real) == IBV_QPS_INIT);
             return 0;
         }
-        int r = cycle();
+        if (argc > 2 && !strcmp(argv[2], "lazyretained")) {
+            if (nvsnap_ibv_fence(rep, sizeof(rep))) return 1;
+            printf("duplicate=%d\n", reconnect_edited("lidcollision", 0, 0));
+            if (reconnect()) return 1;
+            nvsnap_ibv_open();
+        }
+        int r = argc > 2 && strcmp(argv[2], "lazyagain") ? 0 : cycle();
         memcpy(buf, "ping", 4);
         memset(buf + 32, 0, 4);
         struct ibv_sge sg = { (uintptr_t)buf, 4, mr->lkey };
@@ -3812,7 +3833,11 @@ int main(int argc, char **argv)
         /* NCCL reads the port's table to choose an entry, empty ones too. */
         for (int i = 0; i < 24; i++) { union ibv_gid x; ibv_query_gid(ctx, 1, i, &x); }
         fake_gid_ex_fail(0);  /* the new node's provider reports types */
-        if (strcmp(c, "roce_ib")) fake_gid(3, 1 + IBV_GID_TYPE_ROCE_V1);
+        if (!strncmp(c, "roce_swap", 9)) {
+            /* The same index and type now belong to a different VLAN. */
+            if (!getenv("NEXT_SYSFS") || setenv("FAKE_SYSFS", getenv("NEXT_SYSFS"), 1)) return 1;
+            if (!strcmp(c, "roce_swap")) fake_gid(5, 1 + IBV_GID_TYPE_ROCE_V2);
+        } else if (strcmp(c, "roce_ib")) fake_gid(3, 1 + IBV_GID_TYPE_ROCE_V1);
         if (!strcmp(c, "roce_type")) fake_gid(4, 1 + IBV_GID_TYPE_ROCE_V2);
         if (!strcmp(c, "roce_multi")) {
             fake_gid(4, 1 + IBV_GID_TYPE_ROCE_V2);
@@ -5112,6 +5137,22 @@ class Ibv(unittest.TestCase):
         self.assertEqual(out["untouched"], "1", out)
         self.assertIn("ambiguous", self.probe_stdout)
 
+    def test_lazy_lid_aliases_translate_the_same_keys_across_moves(self):
+        for how in ("lazy", "lazyagain", "lazyretained"):
+            with self.subTest(how=how):
+                out = self.probe("lidrow", how)
+                self.assertEqual((out["ports"], out["setup"]), ("2", "0"), out)
+                if how == "lazyretained":
+                    self.assertNotEqual(out["duplicate"], "0", out)
+                    self.assertIn("ambiguous", self.probe_stdout)
+                self.assertEqual((out["cycle"], out["polled"], out["status"], out["landed"]), ("0", "1", "0", "1"), out)
+
+    def test_lazy_lid_aliases_refuse_different_translations(self):
+        for how in ("lazylid", "lazykey"):
+            with self.subTest(how=how):
+                out = self.probe("lidrow", how)
+                self.assertEqual((out["ports"], out["setup"], out["untouched"]), ("2", str(errno.EINVAL), "1"), out)
+
     def test_lid_addressed_peer_is_found_under_the_row_holding_its_queue_pair(self):
         out = self.probe("lidrow")
         self.assertEqual((out["setup"], out["cycle"]), ("0", "0"), self.probe_stdout)
@@ -5918,6 +5959,25 @@ class Ibv(unittest.TestCase):
         out = self.probe("roce_multi", FAKE_VLAN="1")
         self.assertNotEqual(out["restore"], "0", out)
         self.assertEqual(out["restore_error"], "ambiguous", out)
+
+    def test_same_gid_index_and_type_on_another_interface(self):
+        for case in ("roce_swap", "roce_swap_missing", "roce_swap_unreadable"):
+            with self.subTest(case=case):
+                before, after = self.sysfs(), self.sysfs()
+                for root, index, nic in ((before, "3", "net0"), (after, "3", "net0.7"), (after, "5", "net0")):
+                    if root == after and case == "roce_swap_unreadable":
+                        continue
+                    base = os.path.join(root, "fake0/ports/1/gid_attrs/ndevs")
+                    os.makedirs(base, exist_ok=True)
+                    with open(os.path.join(base, index), "w") as f:
+                        print(nic, file=f)
+                out = self.probe(case, FAKE_SYSFS=before, NEXT_SYSFS=after)
+                if case != "roce_swap":
+                    self.assertNotEqual(out["restore"], "0", out)
+                    self.assertIn("captured network interface", self.probe_stderr)
+                else:
+                    self.assertEqual((out["restore"], out["sgid_a"], out["sgid_b"], out["completed"]),
+                                     ("0", "5", "5", "1"), out)
 
     def test_restore_picks_a_gid_of_the_same_roce_type(self):
         out = self.probe("roce_type")

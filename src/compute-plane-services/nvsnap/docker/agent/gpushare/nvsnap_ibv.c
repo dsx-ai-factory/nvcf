@@ -695,14 +695,30 @@ static int rport_find(const union ibv_gid *gid, int lid)
     return -1;
 }
 
+/* A lazy connection to a new QPN keeps that number. With no GRH the
+ * provider sees only the translated LID, but w_post_send can use any
+ * remote key later. Compare every translation before accepting an alias.
+ * The exchange is immutable while NCCL's calls are running. */
+static int same_lid_translation(const struct rport *a, const struct rport *b)
+{
+    if (a->cur_lid != b->cur_lid || a->nkeys != b->nkeys) return 0;
+    const struct u32tab *t = a->keys.t;
+    for (int i = 0; t && i < t->cap; i++) {
+        if (t->k[i] == 0xffffffff) continue;
+        uint32_t v;
+        if (map_get(&b->keys, t->k[i], &v) || v != t->v[i]) return 0;
+    }
+    return 1;
+}
+
 /* The remote port a connection's address names: by GID, or, with no GRH,
  * by LID. A port's rows share its LID, one set per GID its process showed,
  * and not every set has every queue pair (one that only a queue pair NCCL
  * had not connected used has its ibvi rows alone): by LID, the first set
  * with a port row whose queue pair rows (qpns; with iq, iqpns too) hold
  * qpn can identify the peer only if it is unique. On separate subnets
- * LIDs and even QPNs repeat. A lazy connection with a new QPN needs a
- * unique LID to translate its address and keys. */
+ * LIDs and even QPNs repeat. Only a lazy connection to a new QPN may
+ * use several port rows with identical translations. */
 enum { AMBIGUOUS_LID = -2 };
 static int rport_of(const struct ibv_ah_attr *ah, uint32_t qpn, int iq)
 {
@@ -717,7 +733,15 @@ static int rport_of(const struct ibv_ah_attr *ah, uint32_t qpn, int iq)
             match = i;
         }
     }
-    return match >= 0 ? match : only;
+    if (match >= 0) return match;
+    if (only != AMBIGUOUS_LID || !iq || qpn == 0xffffffff) return only;
+    int first = -1;
+    for (int i = 0; i < n_rports; i++) {
+        if (!rports[i].port || rports[i].old_lid != ah->dlid) continue;
+        if (first < 0) first = i;
+        else if (!same_lid_translation(&rports[first], &rports[i])) return AMBIGUOUS_LID;
+    }
+    return first;
 }
 
 /* The numbers a peer translates when they come from this process's ports:
@@ -2901,13 +2925,22 @@ static int gid_like(struct vctx *c, const struct vgid *g, int i, union ibv_gid *
 static int pick_gid(struct vctx *c, struct vgid *g)
 {
     union ibv_gid x;
+    int moved = 0;
     if (gid_like(c, g, g->index, &x)) {
-        g->cur = x, g->cur_index = g->index, g->stale = 0;
-        return 0;
+        if (g->netdev[0]) {
+            char name[IBV_SYSFS_NAME_MAX];
+            gid_netdev(c, g->port, g->index, name);
+            moved = strcmp(name, g->netdev) != 0;
+        }
+        if (!moved) {
+            g->cur = x, g->cur_index = g->index, g->stale = 0;
+            return 0;
+        }
     }
-    /* The old index changed. Prefer the original address, then the
-     * same network interface. A tie can send writes onto the wrong
-     * VLAN, so never choose by enumeration order. */
+    /* If an otherwise compatible slot changed interfaces, look for the
+     * captured interface elsewhere. The type alone can select another
+     * VLAN. For a changed family or type, prefer the original address,
+     * then the same network interface. */
     struct ibv_port_attr pa = { 0 };
     if (g->type < 0 || R.query_port(c->real, g->port, (struct _compat_ibv_port_attr *)&pa) ||
         pa.gid_tbl_len <= 0 || pa.gid_tbl_len > 256) return -1;
@@ -2920,11 +2953,12 @@ static int pick_gid(struct vctx *c, struct vgid *g)
             char name[IBV_SYSFS_NAME_MAX];
             gid_netdev(c, g->port, i, name);
             if (!strcmp(name, g->netdev)) score++;
+            else if (moved) continue;
         }
         if (score == best) tied = 1;
         if (score > best) best = score, chosen = i, selected = x, tied = 0;
     }
-    if (chosen < 0) return -1;
+    if (chosen < 0) return moved ? -ENODEV : -1;
     if (tied) return -EEXIST;
     g->cur = selected, g->cur_index = chosen, g->stale = 0;
     return 0;
@@ -2955,6 +2989,9 @@ static int ctx_check(struct vctx *c, int by_pos, char *reply, size_t n)
                          c->cur, g->port, g->index);
             else if (match == -EEXIST)
                 snprintf(reply, n, "err %s port %d: ambiguous GID for index %d (%s)",
+                         c->cur, g->port, g->index, gid_type_name(g->type));
+            else if (match == -ENODEV)
+                snprintf(reply, n, "err %s port %d: no matching GID on the captured network interface for index %d (%s)",
                          c->cur, g->port, g->index, gid_type_name(g->type));
             else
                 snprintf(reply, n, "err %s port %d: no GID of the address family and type (%s) index %d had",

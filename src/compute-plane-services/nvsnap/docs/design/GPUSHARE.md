@@ -829,8 +829,11 @@ library (`docker/agent/gpushare/nvsnap_ibv.c`), and:
     exchange's peer table, and records NCCL's for the next restore. The
     peer's rkeys are translated on that connection as on a reconnected
     one. For an InfiniBand address with only a LID, `rport_of` rejects
-    multiple matching LID and queue pair rows, or a repeated LID when a
-    new queue pair has no row. The local GID index is translated once, from NCCL's index, so
+    multiple matching LID and queue pair rows. A new queue pair whose
+    number has no row keeps its number. It can use a repeated LID only
+    if every candidate gives the same new LID and every remote key maps
+    identically. `same_lid_translation` checks this at connection time.
+    The local GID index is translated once, from NCCL's index, so
     two entries whose indexes swapped (3 to 4, 4 to 3) each get the
     entry of their own RoCE type. The restore looks up only the entries
     a queue pair uses; an entry NCCL read but no queue pair used is
@@ -847,7 +850,10 @@ library (`docker/agent/gpushare/nvsnap_ibv.c`), and:
     replaced or the application successfully resets it.
     If another rank re-created its queue pairs with different
     addresses or numbers, the retained connection cannot reach them,
-    so the remap refuses. A rollback before a fence, while NCCL already
+    so the remap refuses. If this happens during rollback,
+    `docker/agent/gpushare/nvsnap-gpu-suspend.c` `undo` reports the
+    source as `suspended` with failure class `rollback`. The agent must
+    treat the source as unable to serve. A rollback before a fence, while NCCL already
     runs, keeps the old table. A `remap` with no queue pair to reconnect
     while NCCL's calls are held still takes the table from its exchange. Before it does, every port in it must pass
     the key checks a reconnect applies (a count row, one from every
@@ -1044,9 +1050,14 @@ reads the GID: IB on an InfiniBand port, otherwise from `ibv_query_gid_ex`,
 or, with a libibverbs older than rdma-core 32 or when that query fails,
 from `/sys/class/infiniband/<dev>/ports/<port>/gid_attrs/types/<index>`,
 where NCCL reads it. For each GID a queue pair uses (only those), `load`
-uses the entry at the index NCCL used if it still matches. Otherwise
-`pick_gid` in `docker/agent/gpushare/nvsnap_ibv.c` prefers the same address,
-then the interface recorded in `gid_attrs/ndevs`. The address family
+uses the entry at the index NCCL used if it still matches.
+For a RoCE slot with the same family and type, `pick_gid` in
+`docker/agent/gpushare/nvsnap_ibv.c` also checks the interface name
+recorded in `gid_attrs/ndevs` at capture. If the name changed or cannot
+be read, another matching slot must have the captured name. An interface
+rename can therefore prevent a restore. Without a captured name, the
+original index still wins. If the slot lost its family or type, the
+lookup prefers the same address, then the captured interface. The address family
 distinguishes link-local IPv6 (`fe80::/10`). An unknown type, no match or
 a tie refuses the restore. The library cannot infer a route from interface
 names alone. Multiple addresses on one interface may require an explicit
