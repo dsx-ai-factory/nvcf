@@ -243,7 +243,7 @@ static uint32_t last_qpn, last_rkey;
 void fake_on_release(void (*f)(void)) { on_release = f; }
 uint32_t fake_last_qpn(void) { return last_qpn; }
 uint32_t fake_last_rkey(void) { return last_rkey; }
-static void released(void) { void (*f)(void) = on_release; on_release = NULL; if (f) f(); }
+static void released(void) { void (*f)(void) = __atomic_exchange_n(&on_release, NULL, __ATOMIC_SEQ_CST); if (f) f(); }
 static int create_fail = -1;  /* the create (queue pair or registration) after this many fails, ENOMEM */
 void fake_create_fail(int after) { create_fail = after; }
 static int create_fails(void) { if (create_fail < 0 || create_fail--) return 0; errno = ENOMEM; return 1; }
@@ -411,6 +411,14 @@ struct ibv_context *ibv_open_device(struct ibv_device *d)
     const char *u = getenv("FAKE_UVERBS");
     c->device = d; c->cmd_fd = open(u ? u : "/dev/null", O_RDONLY | O_CLOEXEC);
     c->async_fd = u ? timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC) : open("/dev/null", O_RDONLY | O_CLOEXEC);
+    if (c->cmd_fd < 0 || c->async_fd < 0) {
+        int e = errno;
+        if (c->cmd_fd >= 0) close(c->cmd_fd);
+        if (c->async_fd >= 0) close(c->async_fd);
+        free(c);
+        errno = e;
+        return NULL;
+    }
     c->ops.poll_cq = poll_cq; c->ops.post_send = post_send; c->ops.post_recv = post_recv;
     open_ctxs++;
     sysfs_sync();
@@ -499,6 +507,7 @@ static void gid_at(struct ibv_context *c, int p, int i, union ibv_gid *g)
     if (!gkind[i]) { g->raw[0] = 0xfe; g->raw[1] = 0x80; g->raw[12] = (uint8_t)epoch; g->raw[14] = di(c); g->raw[15] = i; }
     else gid_of(epoch, di(c), g);
     if (p == 2) g->raw[13] = 2;
+    if (i == 4 && getenv("FAKE_VLAN")) g->raw[13] = 7;
 }
 static int gid_block, gid_in;
 void fake_gid_block(int on) { __atomic_store_n(&gid_block, on, __ATOMIC_SEQ_CST); }  /* GID queries stay in the provider */
@@ -587,6 +596,7 @@ struct ibv_qp *ibv_create_qp(struct ibv_pd *pd, struct ibv_qp_init_attr *a)
     if (create_fails()) return NULL;
     struct fqp *q = calloc(1, sizeof(*q));
     q->q.context = pd->context; q->q.pd = pd; q->q.send_cq = a->send_cq; q->q.recv_cq = a->recv_cq;
+    q->q.qp_context = a->qp_context;
     q->q.qp_num = 100 + 1000 * epoch + counter[di(pd->context)]++; q->q.state = IBV_QPS_RESET; q->q.qp_type = a->qp_type;
     if (next_qpn) q->q.qp_num = next_qpn, next_qpn = 0;
     last_qpn = q->q.qp_num;
@@ -597,6 +607,11 @@ struct ibv_qp *ibv_create_qp(struct ibv_pd *pd, struct ibv_qp_init_attr *a)
 int ibv_modify_qp(struct ibv_qp *qp, struct ibv_qp_attr *a, int mask)
 {
     struct fqp *q = (struct fqp *)qp;
+    if ((mask & IBV_QP_STATE) && a->qp_state == IBV_QPS_RESET) {
+        if (getenv("FAKE_FAIL_RESET")) return EINVAL;
+        q->nr = 0;
+        q->dest = 0;
+    }
     if ((mask & IBV_QP_STATE) && a->qp_state == IBV_QPS_RTR && __atomic_load_n(&modify_block, __ATOMIC_SEQ_CST)) {
         __atomic_add_fetch(&modify_in, 1, __ATOMIC_SEQ_CST);
         while (__atomic_load_n(&modify_block, __ATOMIC_SEQ_CST)) usleep(1000);
@@ -625,6 +640,15 @@ int ibv_destroy_qp(struct ibv_qp *q)
     if (__atomic_load_n(&f->unacked, __ATOMIC_SEQ_CST)) return EBUSY;
     if (fail_destroy && destroy_skip) destroy_skip--;
     else if (fail_destroy && fail_destroy--) return EIO;
+    if (getenv("FAKE_QP_CHURN")) {
+        /* The ordinary probes inspect old QPs after destroy. In the
+         * lifetime probe the fake itself must retain no allocation. */
+        for (int i = 0; i < n_qps; i++) if (qps[i] == f) {
+            qps[i] = qps[--n_qps];
+            free(f);
+            return 0;
+        }
+    }
     f->live = 0;
     return 0;
 }
@@ -959,10 +983,13 @@ PROBE = r"""
 #include <pthread.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
-/* asyncgen: the first poll of an async event wait runs a whole suspend,
- * restore and resume before it returns that the old descriptor is ready. */
+#include <sys/timerfd.h>
+/* asyncgen: suspend, restore and resume between readiness and the
+ * provider read, when the caller can again be cancelled. */
 static int probe_poll(struct pollfd *p, nfds_t n, int t);
+static inline void probe_testcancel(void);
 #define poll(p, n, t) probe_poll(p, n, t)
+#define pthread_testcancel() probe_testcancel()
 /* openrace: nvsnap_ibv_open stops after its check of the doomed state
  * (NVSNAP_IBV_OPEN_HOOK) until the probe lets it go. */
 static int open_pause, open_paused, open_go;
@@ -1118,6 +1145,7 @@ static void tool_gpus(void)
 #undef malloc
 #undef realloc
 #undef poll
+#undef pthread_testcancel
 #undef pthread_cond_broadcast
 #undef pthread_mutex_lock
 static int gate_opens;
@@ -1191,6 +1219,10 @@ static void up(int qps)
     if (qps == 2) return;  /* the domain, registration and queue, no connected pair */
     struct ibv_qp_init_attr ia = { .send_cq = cq, .recv_cq = cq, .qp_type = IBV_QPT_RC,
                                    .cap = { .max_send_wr = 16, .max_recv_wr = 16, .max_send_sge = 1, .max_recv_sge = 8 } };
+    if (getenv("REUSE_BEFORE_RESTORE")) {
+        struct ibv_qp *old = ibv_create_qp(pd, &ia);
+        if (!old || ibv_destroy_qp(old)) abort();
+    }
     qa = ibv_create_qp(pd, &ia), qb = ibv_create_qp(pd, &ia);
     union ibv_gid gid;
     ibv_query_gid(ctx, 1, 3, &gid);
@@ -1254,6 +1286,11 @@ static int reconnect_edited(const char *how, uint32_t qpn, uint32_t alt)
         if (!strcmp(how, "nogid") && !strncmp(w1 + 5, drop_gid, 32)) continue;
         if (!strncmp(w1, "ibvk:", 5) && ((!strcmp(how, "nokey") && !keys++) || !strcmp(how, "nokeys"))) continue;
         if (!strncmp(w1, "ibvn:", 5) && !strcmp(how, "nocount")) continue;
+        /* Change one of two candidate translations for a lazy connection. */
+        if ((!strncmp(w1, "ibvk:", 5) && !strcmp(how, "lazykey") && !keys++) ||
+            (!strncmp(w1, "ibvi:", 5) && !strcmp(how, "lazyqpn") && !silent++))
+            snprintf(w2, sizeof(w2), "%lu", strtoul(w2, NULL, 10) + 1);
+        if (!strncmp(w1, "ibvi:", 5) && !strcmp(how, "lazymixed") && !silent++) w1[3] = 'q';
         if (row && !strcmp(how, "bump")) {
             snprintf(edit_was, sizeof(edit_was), "%s", w2);
             snprintf(w2, sizeof(w2), "%lu", strtoul(w2, NULL, 10) + 1);
@@ -1261,7 +1298,7 @@ static int reconnect_edited(const char *how, uint32_t qpn, uint32_t alt)
         }
         if (row && !strcmp(how, "qjunk")) strncat(w2, "junk", sizeof(w2) - strlen(w2) - 1);  /* "1101junk" */
         /* "lidbump" / "gidbump": the port's new LID, or the last byte of its new GID, changed */
-        if (!strncmp(w1, "ibvp:", 5) && !strcmp(how, "lidbump")) {
+        if (!strncmp(w1, "ibvp:", 5) && (!strcmp(how, "lidbump") || (!strcmp(how, "lazylid") && !silent++))) {
             char *lid = strrchr(w2, ':');
             snprintf(edit_was, sizeof(edit_was), "%s", lid + 1);
             snprintf(lid + 1, sizeof(w2) - (lid + 1 - w2), "%lu", strtoul(lid + 1, NULL, 10) + 7);
@@ -1292,6 +1329,11 @@ static int reconnect_edited(const char *how, uint32_t qpn, uint32_t alt)
         if (!strncmp(w1, "ibvn:", 5) && !strcmp(how, "growcount") && !silent++)
             for (int i = 0; i < 40; i++) fprintf(o, "%.38s%d 0\n", w1, 2000 + i);
         fprintf(o, "%s %s\n", w1, w2);
+        /* A second rail with another GID and the same LID and QPN. */
+        if (!strcmp(how, "lidcollision") && !strncmp(w1, "ibv", 3)) {
+            w1[5] = w1[5] == 'f' ? 'e' : 'f';
+            fprintf(o, "%s %s\n", w1, w2);
+        }
         if (row && !strcmp(how, "dupq")) fprintf(o, "%s %u\n", w1, alt);
         if (!strcmp(how, "twice")) fprintf(o, "%s %s\n", w1, w2);
         /* "portshort": the port row again with a cut value; "maxtoken": a
@@ -1339,14 +1381,30 @@ static int cycle(void)
     return 0;
 }
 
-static int poll_calls, repolled;
+static int poll_calls, repolled, poll_ready, poll_timeout, counted_poll, nested_query;
+static inline void probe_testcancel(void)
+{
+    pthread_testcancel();
+    if (getenv("ASYNCGEN") && poll_calls == 1 && cycle()) abort();
+}
 static int probe_poll(struct pollfd *p, nfds_t n, int t)
 {
-    if (!getenv("ASYNCGEN")) return poll(p, n, t);
-    if (poll_calls++) { repolled = 1; errno = EBADF; return -1; }
-    int r = cycle();
-    p[0].revents = POLLIN, p[1].revents = 0;
-    return r ? -1 : 1;
+    if (getenv("ASYNCIDLE") && !poll_calls++) {
+        struct ibv_device_attr da;
+        poll_timeout = t;
+        counted_poll = __atomic_load_n(&inflight, __ATOMIC_SEQ_CST);
+        nested_query = !ibv_query_device(ctx, &da);
+        __atomic_store_n(&poll_ready, 1, __ATOMIC_SEQ_CST);
+    }
+    const char *fail = getenv("ASYNCFAIL");
+    if (fail || getenv("ASYNCGEN")) {
+        if (poll_calls++) { repolled = 1; errno = EBADF; return -1; }
+        if (fail && !strcmp(fail, "ebadf")) { errno = EBADF; return -1; }
+        p->revents = !fail ? POLLIN : !strcmp(fail, "nval") ? POLLNVAL :
+                      !strcmp(fail, "hup") ? POLLHUP : POLLERR;
+        return 1;
+    }
+    return poll(p, n, t);
 }
 
 static void *query_port(void *a)
@@ -1384,6 +1442,29 @@ static void *event_t(void *a)
     ibv_ack_async_event(&ev);
     return NULL;
 }
+/* Pause between the completion lookup and the last shadow read, at
+ * the same counted-call boundary as w_poll_cq. */
+static pthread_barrier_t slot_barrier;
+static void *slot_reader(void *arg)
+{
+    (void)arg;
+    enter();
+    struct vqp *q = qp_by_real_num((struct vctx *)ctx, 201);
+    pthread_barrier_wait(&slot_barrier);
+    pthread_barrier_wait(&slot_barrier);
+    int ok = q && q->v.qp_num == 201;
+    leave();
+    return (void *)(intptr_t)ok;
+}
+static void *slot_destroy(void *arg)
+{
+    enter();
+    pthread_barrier_wait(&slot_barrier);
+    int r = ibv_destroy_qp(arg);
+    pthread_barrier_wait(&slot_barrier);
+    leave();
+    return (void *)(intptr_t)r;
+}
 static int sent;
 static void *send_t(void *a)
 {
@@ -1395,6 +1476,26 @@ static void *send_t(void *a)
     __atomic_store_n(&sent, 1, __ATOMIC_SEQ_CST);
     return NULL;
 }
+/* A thread proven to have reached the lock the probe holds. The
+ * timeout only fails the test, never establishes that the call waited. */
+static int start_waiter(pthread_t *t, void *(*fn)(void *), pthread_mutex_t *m)
+{
+    __atomic_store_n(&lock_contended, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&lock_watch, m, __ATOMIC_SEQ_CST);
+    if (pthread_create(t, NULL, fn, NULL)) abort();
+    for (int i = 0; i < 5000 && !__atomic_load_n(&lock_contended, __ATOMIC_SEQ_CST); i++) usleep(1000);
+    __atomic_store_n(&lock_watch, NULL, __ATOMIC_SEQ_CST);
+    return __atomic_load_n(&lock_contended, __ATOMIC_SEQ_CST);
+}
+
+static void send_to_closed_gate(pthread_t *t)
+{
+    pthread_mutex_lock(&gmu);
+    int blocked = start_waiter(t, send_t, &gmu);
+    printf("sender_blocked=%d\n", blocked && !__atomic_load_n(&sent, __ATOMIC_SEQ_CST));
+    pthread_mutex_unlock(&gmu);
+}
+
 /* dupwridrace: two threads post a receive with the same wr_id to qa. */
 static struct ibv_sge race_sa, race_sb;
 static struct ibv_recv_wr race_a, race_b;
@@ -1413,6 +1514,21 @@ static int complete_one(void)
     int ok = 0, n = cq->context->ops.poll_cq(cq, 8, wc);
     for (int i = 0; i < n; i++) ok += wc[i].wr_id == 7 && wc[i].status == IBV_WC_SUCCESS && (wc[i].opcode & IBV_WC_RECV);
     return ok;
+}
+/* Pause after the real queue yielded an old completion, before the
+ * wrapper can look up its queue pair by number. */
+static int (*real_poll_cq)(struct ibv_cq *, int, struct ibv_wc *);
+static int delayed_poll(struct ibv_cq *real, int n, struct ibv_wc *wc)
+{
+    int r = real_poll_cq(real, n, wc);
+    pthread_barrier_wait(&slot_barrier);
+    pthread_barrier_wait(&slot_barrier);
+    return r;
+}
+static void *slot_complete(void *arg)
+{
+    (void)arg;
+    return (void *)(intptr_t)complete_one();
 }
 /* smallstack: one chain of receives, then one of sends, posted from a
  * thread with a 16 KiB stack, as an application thread may have. */
@@ -1636,11 +1752,11 @@ int main(int argc, char **argv)
         /* A protection domain created while its registration waits. */
         up(0);
         pthread_mutex_lock(&omu);
-        pthread_create(&t, NULL, alloc_pd, NULL);
-        usleep(200000);
+        int before = fake_live_pds();
+        int blocked = start_waiter(&t, alloc_pd, &omu);
+        printf("registration_blocked=%d\n", blocked && fake_live_pds() == before + 1);
         printf("inflight_while_registering=%d\n", __atomic_load_n(&inflight, __ATOMIC_SEQ_CST));
         pthread_create(&t2, NULL, suspend_t, NULL);
-        usleep(100000);
         pthread_mutex_unlock(&omu);
         pthread_join(t, NULL);
         pthread_join(t2, NULL);
@@ -2195,13 +2311,14 @@ int main(int argc, char **argv)
         printf("qp=%d qpn_free=%d mr=%d rkey_free=%d\n", qc != NULL, qc && qc->qp_num != 4242, m3 != NULL, m3 && m3->rkey != 424242);
         return 0;
     }
-    if (!strcmp(c, "lidrow")) {
+    if (!strcmp(c, "lidrow") || !strcmp(c, "lidcollision") || !strcmp(c, "lidinit")) {
         /* A pair NCCL connected by LID alone (no GRH), and a queue pair at
          * INIT on the same port. NCCL read GID index 1 before index 0, so
          * the exchange has index 1's rows (the INIT queue pair's, with no
          * queue pair row) before index 0's, with the same LID. The pair's
          * peers are under index 0's rows. */
         up(2);
+        if (!strcmp(c, "lidinit")) fake_ib(1);
         union ibv_gid g;
         ibv_query_gid(ctx, 1, 1, &g);
         ibv_query_gid(ctx, 1, 0, &g);
@@ -2209,22 +2326,55 @@ int main(int argc, char **argv)
         (ibv_query_port)(ctx, 1, (struct _compat_ibv_port_attr *)&pa);
         struct ibv_qp_init_attr ia = { .send_cq = cq, .recv_cq = cq, .qp_type = IBV_QPT_RC,
                                        .cap = { .max_send_wr = 16, .max_recv_wr = 16, .max_send_sge = 1, .max_recv_sge = 8 } };
-        qa = ibv_create_qp(pd, &ia), qb = ibv_create_qp(pd, &ia);
         struct ibv_qp *qc = ibv_create_qp(pd, &ia);
+        struct ibv_qp_attr init = { .qp_state = IBV_QPS_INIT, .port_num = 1, .qp_access_flags = IBV_ACCESS_REMOTE_WRITE };
+        int mod = ibv_modify_qp(qc, &init, IBV_QP_STATE | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS);
+        /* Both GIDs publish this port's LID, keys and qc's INIT mapping.
+         * In lidinit the new qa connects to qc, in lidrow to another new
+         * queue pair that neither GID can list. */
+        if (argc > 2) {
+            if (mod || nvsnap_ibv_suspend(rep, sizeof(rep))) return 1;
+            fake_move();
+            if (nvsnap_ibv_restore(rep, sizeof(rep)) || reconnect_edited(argv[2], 0, 0)) return 1;
+            nvsnap_ibv_open();
+            printf("ports=%d\n", n_rports);
+        }
+        qa = ibv_create_qp(pd, &ia);
+        qb = !strcmp(c, "lidinit") ? qc : ibv_create_qp(pd, &ia);
         struct ibv_qp *pair[2][2] = { { qa, qb }, { qb, qa } };
-        int mod = 0;
         for (int i = 0; i < 2; i++) {
             struct ibv_qp_attr x = { .qp_state = IBV_QPS_INIT, .port_num = 1, .qp_access_flags = IBV_ACCESS_REMOTE_WRITE };
-            mod |= ibv_modify_qp(pair[i][0], &x, IBV_QP_STATE | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS);
+            if (pair[i][0] != qc)
+                mod |= ibv_modify_qp(pair[i][0], &x, IBV_QP_STATE | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS);
             struct ibv_qp_attr y = { .qp_state = IBV_QPS_RTR, .dest_qp_num = pair[i][1]->qp_num,
                                      .ah_attr = { .is_global = 0, .dlid = pa.lid, .port_num = 1 } };
-            mod |= ibv_modify_qp(pair[i][0], &y, IBV_QP_STATE | IBV_QP_AV | IBV_QP_DEST_QPN);
+            int dest = argc > 2 && !strcmp(argv[2], "lazynoqpn") ? 0 : IBV_QP_DEST_QPN;
+            mod |= ibv_modify_qp(pair[i][0], &y, IBV_QP_STATE | IBV_QP_AV | dest);
+            if (mod) {
+                printf("setup=%d untouched=%d\n", mod, fake_qp_state(((struct vqp *)pair[i][0])->real) == IBV_QPS_INIT);
+                return 0;
+            }
             struct ibv_qp_attr z = { .qp_state = IBV_QPS_RTS };
             mod |= ibv_modify_qp(pair[i][0], &z, IBV_QP_STATE);
         }
-        struct ibv_qp_attr x = { .qp_state = IBV_QPS_INIT, .port_num = 1, .qp_access_flags = IBV_ACCESS_REMOTE_WRITE };
-        mod |= ibv_modify_qp(qc, &x, IBV_QP_STATE | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS);
-        int r = cycle();
+        if (qb == qc)
+            printf("mapped=%d\n", qc->qp_num != ((struct vqp *)qc)->real->qp_num &&
+                   ((struct vqp *)qa)->rtr.qpn == ((struct vqp *)qc)->real->qp_num);
+        if (!strcmp(c, "lidcollision")) {
+            if (mod || nvsnap_ibv_suspend(rep, sizeof(rep))) return 1;
+            fake_move();
+            if (nvsnap_ibv_restore(rep, sizeof(rep))) return 1;
+            int k = reconnect_edited("lidcollision", 0, 0);
+            printf("connect=%d untouched=%d\n", k, fake_qp_state(((struct vqp *)qa)->real) == IBV_QPS_INIT);
+            return 0;
+        }
+        if (argc > 2 && !strcmp(argv[2], "lazyretained")) {
+            if (nvsnap_ibv_fence(rep, sizeof(rep))) return 1;
+            printf("duplicate=%d\n", reconnect_edited("lidcollision", 0, 0));
+            if (reconnect()) return 1;
+            nvsnap_ibv_open();
+        }
+        int r = argc > 2 && strcmp(argv[2], "lazyagain") ? 0 : cycle();
         memcpy(buf, "ping", 4);
         memset(buf + 32, 0, 4);
         struct ibv_sge sg = { (uintptr_t)buf, 4, mr->lkey };
@@ -2546,9 +2696,13 @@ int main(int argc, char **argv)
         ibv_query_gid(ctx, 1, 4, &gid);
         struct ibv_port_attr pa;
         (ibv_query_port)(ctx, 1, (struct _compat_ibv_port_attr *)&pa);
-        int gone = argc > 2 && !strcmp(argv[2], "gone");
-        if (!gone) fake_gid(3, 1 + IBV_GID_TYPE_ROCE_V1);
-        fake_gid(4, 1 + IBV_GID_TYPE_ROCE_V2);
+        if (argc > 2 && !strcmp(argv[2], "renamed")) {
+            /* Same index and type, no matching interface on the new node. */
+            if (!getenv("NEXT_SYSFS") || setenv("FAKE_SYSFS", getenv("NEXT_SYSFS"), 1)) return 1;
+        } else {
+            if (argc <= 2 || strcmp(argv[2], "gone")) fake_gid(3, 1 + IBV_GID_TYPE_ROCE_V1);
+            fake_gid(4, 1 + IBV_GID_TYPE_ROCE_V2);
+        }
         if (cycle()) return 1;
         struct ibv_qp_init_attr ia = { .send_cq = cq, .recv_cq = cq, .qp_type = IBV_QPT_RC,
                                        .cap = { .max_send_wr = 16, .max_recv_wr = 16, .max_send_sge = 1, .max_recv_sge = 8 } };
@@ -2825,6 +2979,44 @@ int main(int argc, char **argv)
         pthread_join(t, NULL);
         return 0;
     }
+    if (!strcmp(c, "asyncidle")) {
+        /* An unarmed provider timerfd will never return an event. Wait
+         * until the caller is in poll before cancelling or suspending. */
+        int cancel = argc > 2 && !strcmp(argv[2], "cancel");
+        up(cancel ? 0 : 1);
+        if (pthread_create(&t, NULL, event_t, NULL)) return 1;
+        while (!__atomic_load_n(&poll_ready, __ATOMIC_SEQ_CST)) usleep(1000);
+        double start = now();
+        if (cancel) {
+            if (pthread_cancel(t)) return 1;
+        } else if (nvsnap_ibv_suspend(rep, sizeof(rep))) return 1;
+        double drain = now() - start;
+        if (!cancel) {
+            fake_move();
+            if (nvsnap_ibv_restore(rep, sizeof(rep)) || reconnect()) return 1;
+            fake_raise_qp_event(((struct vqp *)qa)->real);
+            struct itimerspec it = { .it_value = { .tv_nsec = 1 } };
+            if (timerfd_settime(((struct vctx *)ctx)->real->async_fd, 0, &it, NULL)) return 1;
+            nvsnap_ibv_open();
+        }
+        void *ret;
+        if (pthread_join(t, &ret)) return 1;
+        if (cancel) drain = now() - start;
+        int delivered = got_event && ev.element.qp == qa;
+        if (got_event) ibv_ack_async_event(&ev);
+        printf("timeout=%d counted=%d nested=%d wait_ms=%.2f cancelled=%d delivered=%d inflight=%d polls=%d reads=%d\n",
+               poll_timeout, counted_poll, nested_query, drain * 1000, ret == PTHREAD_CANCELED, delivered, inflight,
+               poll_calls, fake_async_calls());
+        if (cancel && ibv_close_device(ctx)) return 1;
+        return 0;
+    }
+    if (!strcmp(c, "asyncfail")) {
+        up(0);
+        struct ibv_async_event e;
+        int r = ibv_get_async_event(ctx, &e);
+        printf("get=%d err=%d polls=%d reads=%d inflight=%d\n", r, errno, poll_calls, fake_async_calls(), inflight);
+        return 0;
+    }
     if (!strcmp(c, "asyncgen")) {
         /* The wait outlives a suspend, restore and resume between its poll
          * and its read. */
@@ -2921,6 +3113,125 @@ int main(int argc, char **argv)
         for (int i = 0; i < 200; i++) refused += reconnect_edited("growcount", qa->qp_num, 0) != 0;
         size_t after = mallinfo2().uordblks;
         printf("refused=%d grew=%ld\n", refused, (long)after - (long)before);
+        return 0;
+    }
+    if (!strcmp(c, "appreset")) {
+        up(1);
+        if (getenv("PRIOR_RESTORE") && cycle()) return 1;
+        struct vqp *a = (struct vqp *)qa;
+        struct ibv_qp_attr init = a->attr[0], rtr = a->attr[1], rts = a->attr[2];
+        int mi = a->mask[0], mrtr = a->mask[1], mrts = a->mask[2], remote = a->remote;
+        struct ibv_sge sg = { (uintptr_t)buf, 4, mr->lkey };
+        struct ibv_recv_wr w = { .wr_id = 7, .sg_list = &sg, .num_sge = 1 }, *bad;
+        struct ibv_qp_attr reset = { .qp_state = IBV_QPS_RESET };
+        if (qa->context->ops.post_recv(qa, &w, &bad)) return 1;
+        if (getenv("FAKE_FAIL_RESET")) {
+            int err = ibv_modify_qp(qa, &reset, IBV_QP_STATE);
+            int kept = qa->state == IBV_QPS_RTS && a->rtr.known && a->remote == remote &&
+                       a->mask[0] == mi && a->mask[1] == mrtr && a->mask[2] == mrts && a->n_recvs == 1;
+            if (nvsnap_ibv_fence(rep, sizeof(rep))) return 1;
+            int refused = reconnect_edited("omit", qb->qp_num, 0) != 0;
+            nvsnap_ibv_open();
+            printf("failed=%d kept=%d refused=%d received=%d\n", err == EINVAL, kept, refused,
+                   !cycle() && complete_one());
+            return 0;
+        }
+        if (!complete_one() || ibv_modify_qp(qa, &reset, IBV_QP_STATE) || ibv_destroy_qp(qb)) return 1;
+        struct ibv_qp_attr queried = { 0 };
+        struct ibv_qp_init_attr ia;
+        if (ibv_query_qp(qa, &queried, IBV_QP_DEST_QPN, &ia)) return 1;
+        printf("cleared=%d ", !a->rtr.known && !a->rtr.set && !a->fresh && a->remote == -1 &&
+               !a->mask[0] && !a->mask[1] && !a->mask[2] && !queried.dest_qp_num);
+        if (getenv("REINIT") && ibv_modify_qp(qa, &init, mi)) return 1;
+        if (nvsnap_ibv_fence(rep, sizeof(rep))) return 1;
+        int kept = reconnect();
+        nvsnap_ibv_open();
+        int rebuilt = cycle();
+        printf("kept=%d rebuilt=%d\n", kept, rebuilt);
+        if (rebuilt) return 0;
+        printf("state=%d ", fake_qp_state(a->real) == (getenv("REINIT") ? IBV_QPS_INIT : IBV_QPS_RESET));
+        /* The application binds the queue pair to a different peer. */
+        qb = ibv_create_qp(pd, &a->init);
+        if (!qb || ibv_modify_qp(qb, &init, mi) || (!getenv("REINIT") && ibv_modify_qp(qa, &init, mi))) return 1;
+        rtr.dest_qp_num = qb->qp_num;
+        if (ibv_modify_qp(qa, &rtr, mrtr) || ibv_modify_qp(qa, &rts, mrts)) return 1;
+        rtr.dest_qp_num = qa->qp_num;
+        if (ibv_modify_qp(qb, &rtr, mrtr) || ibv_modify_qp(qb, &rts, mrts)) return 1;
+        send_t(NULL);
+        struct ibv_wc wc;
+        int ok = cq->context->ops.poll_cq(cq, 1, &wc) == 1 && wc.wr_id == 11 && wc.status == IBV_WC_SUCCESS;
+        if (nvsnap_ibv_fence(rep, sizeof(rep))) return 1;
+        printf("sent=%d checked=%d\n", ok, reconnect_edited("omit", qb->qp_num, 0) != 0);
+        return 0;
+    }
+    if (!strcmp(c, "busyreset")) {
+        up(1);
+        if (getenv("PRIOR_RESTORE") && cycle()) return 1;
+        struct vqp *a = (struct vqp *)qa;
+        struct ibv_qp_attr init = a->attr[0], reset = { .qp_state = IBV_QPS_RESET };
+        int mi = a->mask[0], late = !strcmp(argv[2], "late");
+        struct ibv_sge sg = { (uintptr_t)buf, 4, mr->lkey };
+        struct ibv_recv_wr w = { .wr_id = 7, .sg_list = &sg, .num_sge = 1 }, *bad;
+        struct ibv_context *real = a->real->context;
+        if (late || !strcmp(argv[2], "posted")) {
+            if (qa->context->ops.post_recv(qa, &w, &bad)) return 1;
+            if (late) {
+                real_poll_cq = real->ops.poll_cq;
+                real->ops.poll_cq = delayed_poll;
+                pthread_barrier_init(&slot_barrier, NULL, 2);
+                pthread_create(&t, NULL, slot_complete, NULL);
+                pthread_barrier_wait(&slot_barrier);
+            }
+        } else if (!strcmp(argv[2], "marker")) {
+            fake_fail_marker(2);
+            if (!nvsnap_ibv_fence(rep, sizeof(rep)) || !a->markers) return 1;
+        } else if (!strcmp(argv[2], "error")) {
+            struct ibv_wc wc = { .qp_num = a->real->qp_num, .status = IBV_WC_WR_FLUSH_ERR };
+            seen_wc((struct vcq *)cq, &wc);
+        } else {
+            struct ibv_send_wr sw = { .opcode = IBV_WR_RDMA_WRITE }, *sb; /* unsignaled */
+            if (qa->context->ops.post_send(qa, &sw, &sb)) return 1;
+        }
+        if (ibv_modify_qp(qa, &reset, IBV_QP_STATE) || ibv_modify_qp(qa, &init, mi)) return 1;
+        if (late) {
+            /* Reuse the wr_id before a poll has processed its old completion. */
+            if (qa->context->ops.post_recv(qa, &w, &bad)) return 1;
+            /* Disabled recording still translates keys and returns the
+             * original failed request, even after a device change. */
+            sg.lkey = 0x12345678;
+            bad = NULL;
+            if (qa->context->ops.post_recv(qa, &w, &bad) != EINVAL || bad != &w) return 1;
+            int before = a->n_recvs;
+            pthread_barrier_wait(&slot_barrier);
+            void *done;
+            pthread_join(t, &done);
+            real->ops.poll_cq = real_poll_cq;
+            printf("delivered=%d intact=%d\n", !!done, before == a->n_recvs && fake_qp_receives(a->real) == 1);
+        }
+        struct ibv_wc wc;
+        if (cq->context->ops.poll_cq(cq, 1, &wc)) return 1; /* markers stay hidden */
+        if (ibv_destroy_qp(qb)) return 1;
+        int refused = nvsnap_ibv_fence(rep, sizeof(rep)) != 0;
+        nvsnap_ibv_open();
+        if (ibv_destroy_qp(qa)) return 1;
+        printf("refused=%d after=%d\n", refused, nvsnap_ibv_fence(rep, sizeof(rep)));
+        return 0;
+    }
+    if (!strcmp(c, "keptpeer")) {
+        /* This rank kept its connected QPs. A peer can still have
+         * re-created one of its own and changed its destination. */
+        up(1);
+        if (getenv("PRIOR_RESTORE") && cycle()) return 1;
+        if (nvsnap_ibv_fence(rep, sizeof(rep))) return 1;
+        int k = reconnect_edited(argv[2], qb->qp_num, 0);
+        int again = reconnect();
+        if (again) return 1;
+        nvsnap_ibv_open();
+        send_t(NULL);
+        struct ibv_wc wc[8];
+        int ok = 0, n = cq->context->ops.poll_cq(cq, 8, wc);
+        for (int i = 0; i < n; i++) ok += wc[i].wr_id == 11 && wc[i].status == IBV_WC_SUCCESS;
+        printf("connect=%d retry=%d sent=%d\n", k, again, ok);
         return 0;
     }
     if (!strcmp(c, "remapnorelease")) {
@@ -3397,8 +3708,7 @@ int main(int argc, char **argv)
          * out on a queue pair "release" destroys. */
         up(1);
         if (nvsnap_ibv_fence(rep, sizeof(rep))) return printf("fence: %s\n", rep), 1;
-        pthread_create(&t, NULL, send_t, NULL);
-        usleep(200000);
+        send_to_closed_gate(&t);
         int early = __atomic_load_n(&sent, __ATOMIC_SEQ_CST);
         if (cycle()) return 1;
         pthread_join(t, NULL);
@@ -3473,8 +3783,7 @@ int main(int argc, char **argv)
         int d = doom ? doom() : -1;
         __atomic_store_n(&open_go, 1, __ATOMIC_SEQ_CST);
         pthread_join(t, NULL);
-        pthread_create(&t2, NULL, send_t, NULL);
-        usleep(200000);  /* held: the send stays blocked */
+        send_to_closed_gate(&t2);
         printf("fence=%d paused=%d doom=%d doomed=%d held=%d sent=%d\n", f, paused, d, nvsnap_ibv_doomed(),
                !!__atomic_load_n(&suspended, __ATOMIC_SEQ_CST), __atomic_load_n(&sent, __ATOMIC_SEQ_CST));
         return 0;  /* a held send stays blocked */
@@ -3518,11 +3827,10 @@ int main(int argc, char **argv)
         int after_refusal = !!__atomic_load_n(&suspended, __ATOMIC_SEQ_CST);
         nvsnap_ibv_open();
         int after_open = !!__atomic_load_n(&suspended, __ATOMIC_SEQ_CST);
-        pthread_create(&t, NULL, send_t, NULL);
-        /* Open: the send goes out, so wait for it (no time decides it).
-         * Held: it must stay blocked; give it 200 ms to show otherwise. */
-        if (!after_open) pthread_join(t, NULL);
-        else usleep(200000);
+        if (!after_open) {
+            pthread_create(&t, NULL, send_t, NULL);
+            pthread_join(t, NULL);
+        } else send_to_closed_gate(&t);
         int (*doomed_q)(void) = (int (*)(void))dlsym(RTLD_DEFAULT, "nvsnap_ibv_doomed");
         printf("fence=%d suspend=%d held_after_refusal=%d held_after_open=%d sent=%d doomed=%d\n", f, s,
                after_refusal, after_open, __atomic_load_n(&sent, __ATOMIC_SEQ_CST), doomed_q ? doomed_q() : -1);
@@ -3579,6 +3887,15 @@ int main(int argc, char **argv)
         printf("fence=%d\n", fence_rc);
         return 0;
     }
+    if (!strcmp(c, "linklocal")) {
+        union ibv_gid x = { .raw = { 0xfe } };
+        for (int i = 0; i < 256; i++) {
+            x.raw[1] = i;
+            if ((gid_kind(&x) == 2) != (i >= 0x80 && i <= 0xbf))
+                return printf("mismatch=%d\n", i), 0;
+        }
+        return printf("mismatch=-1\n"), 0;
+    }
     if (!strncmp(c, "roce_", 5)) {
         /* NCCL connected through index 3, IPv4 RoCE v2. On the node of the
          * restore, index 3 holds the same IPv4 address as RoCE v1, and
@@ -3597,8 +3914,16 @@ int main(int argc, char **argv)
         /* NCCL reads the port's table to choose an entry, empty ones too. */
         for (int i = 0; i < 24; i++) { union ibv_gid x; ibv_query_gid(ctx, 1, i, &x); }
         fake_gid_ex_fail(0);  /* the new node's provider reports types */
-        if (strcmp(c, "roce_ib")) fake_gid(3, 1 + IBV_GID_TYPE_ROCE_V1);
+        if (!strncmp(c, "roce_swap", 9)) {
+            /* The same index and type now belong to a different VLAN. */
+            if (!getenv("NEXT_SYSFS") || setenv("FAKE_SYSFS", getenv("NEXT_SYSFS"), 1)) return 1;
+            if (!strcmp(c, "roce_swap")) fake_gid(5, 1 + IBV_GID_TYPE_ROCE_V2);
+        } else if (strcmp(c, "roce_ib")) fake_gid(3, 1 + IBV_GID_TYPE_ROCE_V1);
         if (!strcmp(c, "roce_type")) fake_gid(4, 1 + IBV_GID_TYPE_ROCE_V2);
+        if (!strcmp(c, "roce_multi")) {
+            fake_gid(4, 1 + IBV_GID_TYPE_ROCE_V2);
+            fake_gid(5, 1 + IBV_GID_TYPE_ROCE_V2);
+        }
         if (nvsnap_ibv_suspend(rep, sizeof(rep))) return printf("suspend: %s\n", rep), 1;
         fake_move();
         int q0 = fake_gid_queries(), o0 = rv_opens;
@@ -3606,7 +3931,8 @@ int main(int argc, char **argv)
         printf("restore=%d restore_gid_queries=%d\n", r, fake_gid_queries() - q0);
         printf("opens=%d open_on_closed_number=%d restore_opens=%d\n", rv_opens, rv_open_closed, rv_opens - o0);
         if (r) {
-            printf("restore_error=%s\n", strstr(rep, "did not report") ? "unknown" : strstr(rep, "no GID of") ? "nomatch" : "other");
+            printf("restore_error=%s\n", strstr(rep, "did not report") ? "unknown" : strstr(rep, "ambiguous GID") ? "ambiguous" :
+                   strstr(rep, "no GID of") ? "nomatch" : "other");
             fprintf(stderr, "%s\n", rep);
             return 0;
         }
@@ -3620,6 +3946,128 @@ int main(int argc, char **argv)
                fake_qp_sgid(((struct vqp *)qb)->real), ok);
         return 0;
     }
+    if (!strcmp(c, "slotcycles")) {
+        up(2);
+        struct ibv_qp_init_attr ia = { .send_cq = cq, .recv_cq = cq, .qp_type = IBV_QPT_RC };
+        size_t before = mallinfo2().uordblks + mallinfo2().hblkhd;
+        int first = -1, reused = 0, last = -1, done = 0, stale = 0;
+        for (int i = 0; i < 65537; i++) {
+            fake_next_qpn(i ? 202 : 201);
+            struct vqp *q = (struct vqp *)ibv_create_qp(pd, &ia);
+            if (!q || q->slot < 0) break;
+            last = q->slot;
+            if (!i) first = last;
+            if (i == 1) reused = first == last;
+            if (qp_by_real_num((struct vctx *)ctx, q->real->qp_num) != q ||
+                (i && qp_by_real_num((struct vctx *)ctx, 201))) stale++;
+            if (ibv_destroy_qp(&q->v)) return 1;
+            done++;
+        }
+        size_t after = mallinfo2().uordblks + mallinfo2().hblkhd;
+        printf("done=%d reused=%d stale=%d wrapped=%d slots=%d growth=%ld\n", done, reused, stale,
+               first == last, n_qslots, (long)after - (long)before);
+        return 0;
+    }
+    if (!strcmp(c, "slotwc")) {
+        if (getenv("LAST_GEN")) generations[0] = UINT16_MAX;
+        up(1);
+        uint32_t old = qa->qp_num;
+        struct ibv_sge sg = { (uintptr_t)buf, 4, mr->lkey };
+        struct ibv_recv_wr w = { .wr_id = 7, .sg_list = &sg, .num_sge = 1 }, *bad;
+        if (qa->context->ops.post_recv(qa, &w, &bad)) return 1;
+        struct ibv_context *real = ((struct vcq *)cq)->real->context;
+        real_poll_cq = real->ops.poll_cq;
+        real->ops.poll_cq = delayed_poll;
+        pthread_t t;
+        pthread_barrier_init(&slot_barrier, NULL, 2);
+        pthread_create(&t, NULL, slot_complete, NULL);
+        pthread_barrier_wait(&slot_barrier);
+        if (ibv_destroy_qp(qa)) return 1;
+        fake_next_qpn(old); /* the provider wants to recycle that number */
+        struct ibv_qp_init_attr ia = { .send_cq = cq, .recv_cq = cq, .qp_type = IBV_QPT_RC };
+        struct vqp *new = (struct vqp *)ibv_create_qp(pd, &ia);
+        if (!new || new->v.context->ops.post_recv(&new->v, &w, &bad)) return 1; /* same wr_id */
+        pthread_barrier_wait(&slot_barrier);
+        void *ok;
+        pthread_join(t, &ok);
+        real->ops.poll_cq = real_poll_cq;
+        int held = new->real->qp_num != old;
+        int kept = new->n_recvs == 1 && new->recvs[0].wr_id == 7;
+        fake_next_qpn(old);
+        struct vqp *later = (struct vqp *)ibv_create_qp(pd, &ia);
+        printf("held=%d kept=%d completed=%d reused=%d tracked=%d\n", held, kept, ok != NULL,
+               later && later->real->qp_num == old, later && qp_by_real_num((struct vctx *)ctx, old) == later);
+        return 0;
+    }
+    if (!strcmp(c, "slotlimit")) {
+        up(2);
+        struct ibv_qp_init_attr ia = { .send_cq = cq, .recv_cq = cq, .qp_type = IBV_QPT_RC };
+        qa = ibv_create_qp(pd, &ia);
+        uint32_t old = qa->qp_num;
+        if (ibv_destroy_qp(qa)) return 1;
+        qb = ibv_create_qp(pd, &ia); /* now occupies the original slot */
+        n_qslots = QSLOTS;
+        fake_next_qpn(old);
+        qa = ibv_create_qp(pd, &ia);
+        struct vctx *v = (struct vctx *)ctx;
+        int safe = qa && ((struct vqp *)qa)->slot < 0 && !qp_by_real_num(v, old) &&
+                   qp_by_real_num(v, qb->qp_num) == (struct vqp *)qb;
+        int refused = nvsnap_ibv_fence(rep, sizeof(rep));
+        if (ibv_destroy_qp(qa) || ibv_destroy_qp(qb)) return 1;
+        printf("safe=%d refused=%d after=%d\n", safe, refused != 0, nvsnap_ibv_fence(rep, sizeof(rep)) != 0);
+        return 0;
+    }
+    if (!strcmp(c, "slotreader")) {
+        up(2);
+        struct ibv_qp_init_attr ia = { .send_cq = cq, .recv_cq = cq, .qp_type = IBV_QPT_RC };
+        fake_next_qpn(201);
+        qa = ibv_create_qp(pd, &ia);
+        int old = ((struct vqp *)qa)->slot;
+        pthread_t t;
+        pthread_barrier_init(&slot_barrier, NULL, 2);
+        pthread_create(&t, NULL, slot_reader, NULL);
+        pthread_barrier_wait(&slot_barrier);
+        if (ibv_destroy_qp(qa)) return 1;
+        fake_next_qpn(202);
+        qb = ibv_create_qp(pd, &ia);
+        int delayed = ((struct vqp *)qb)->slot != old && !qp_by_real_num((struct vctx *)ctx, 201);
+        pthread_barrier_wait(&slot_barrier);
+        void *ok = NULL;
+        pthread_join(t, &ok);
+        fake_next_qpn(203);
+        struct vqp *q = (struct vqp *)ibv_create_qp(pd, &ia);
+        int rebound = q->slot == old && !qp_by_real_num((struct vctx *)ctx, 201) &&
+                      qp_by_real_num((struct vctx *)ctx, 203) == q;
+        printf("delayed=%d intact=%d rebound=%d\n", delayed, ok != NULL, rebound);
+        return 0;
+    }
+    if (!strcmp(c, "slotdestroy")) {
+        up(1);
+        uint32_t a = qa->qp_num, b = qb->qp_num;
+        pthread_t ta, tb;
+        pthread_barrier_init(&slot_barrier, NULL, 2);
+        pthread_create(&ta, NULL, slot_destroy, qa);
+        pthread_create(&tb, NULL, slot_destroy, qb);
+        void *ra, *rb;
+        pthread_join(ta, &ra);
+        pthread_join(tb, &rb);
+        if (ra || rb) return 1;
+        struct ibv_qp_init_attr ia = { .send_cq = cq, .recv_cq = cq, .qp_type = IBV_QPT_RC };
+        struct vqp *x = (struct vqp *)ibv_create_qp(pd, &ia);
+        struct vqp *y = (struct vqp *)ibv_create_qp(pd, &ia);
+        struct vctx *v = (struct vctx *)ctx;
+        int live = qp_by_real_num(v, x->real->qp_num) == x && qp_by_real_num(v, y->real->qp_num) == y;
+        printf("reused=%d stale=%d live=%d\n", n_qslots == 2 && x->slot != y->slot,
+               qp_by_real_num(v, a) || qp_by_real_num(v, b), live);
+        return 0;
+    }
+    if (!strcmp(c, "slotrestore")) {
+        up(1);
+        struct vqp *q = (struct vqp *)qa;
+        if (cycle()) return 1;
+        printf("slot=%d current=%d\n", q->slot, qp_by_real_num((struct vctx *)ctx, q->real->qp_num) == q);
+        return 0;
+    }
     if (!strcmp(c, "noslot")) {
         up(0);
         pd = ibv_alloc_pd(ctx);
@@ -3630,9 +4078,8 @@ int main(int argc, char **argv)
         printf("created=%d fence=%d\n", qa != NULL, nvsnap_ibv_fence(rep, sizeof(rep)));
         return 0;
     }
-    if (!strcmp(c, "noeventfd")) {
-        /* No descriptor left for the wake: the open fails, and leaves no
-         * device open. */
+    if (!strcmp(c, "nofds")) {
+        /* A provider open under EMFILE leaves no device open. */
         int nd;
         struct ibv_device **l = ibv_get_device_list(&nd);
         int f = dup(0);
@@ -3651,7 +4098,7 @@ int main(int argc, char **argv)
         return 0;
     }
     if (!strcmp(c, "wakereuse")) {
-        /* A documented limit (R1'): every eventfd the library added to the
+        /* Every eventfd the library added to the
          * app's table for a device NCCL opens is closed by the app and its
          * number reused for the write end of the app's own pipe (a double
          * close, then a pipe2). Reports whether a suspend's wake wrote
@@ -4680,6 +5127,7 @@ class Ibv(unittest.TestCase):
 
     def test_creation_counts_until_registered(self):
         out = self.probe("pdgate")
+        self.assertEqual(out.get("registration_blocked"), "1", out)
         self.assertEqual(out["inflight_while_registering"], "1", "a created object left the gate before its shadow")
         self.assertEqual((out["suspend"], out["live_pds"]), ("0", "0"), out)
 
@@ -4762,6 +5210,41 @@ class Ibv(unittest.TestCase):
         out = self.probe("otherdev")
         self.assertEqual((out["qp"], out["qpn_free"], out["mr"], out["rkey_free"]), ("1", "0", "1", "0"),
                          "a reservation on another NIC made this one reject its numbers: " + self.probe_stdout)
+
+    def test_repeated_lid_and_qpn_refuse_before_modifying_either_rail(self):
+        out = self.probe("lidcollision")
+        self.assertNotEqual(out["connect"], "0", out)
+        self.assertEqual(out["untouched"], "1", out)
+        self.assertIn("ambiguous", self.probe_stdout)
+
+    def check_lazy_lid_delivery(self, case):
+        for how in ("lazy", "lazyagain", "lazyretained"):
+            with self.subTest(how=how):
+                out = self.probe(case, how)
+                self.assertEqual((out["ports"], out["setup"]), ("2", "0"), out)
+                if case == "lidinit":
+                    self.assertEqual(out["mapped"], "1", out)
+                if how == "lazyretained":
+                    self.assertNotEqual(out["duplicate"], "0", out)
+                    self.assertIn("ambiguous", self.probe_stdout)
+                self.assertEqual((out["cycle"], out["polled"], out["status"], out["landed"]), ("0", "1", "0", "1"), out)
+
+    def test_lazy_lid_aliases_translate_the_same_keys_across_moves(self):
+        self.check_lazy_lid_delivery("lidrow")
+
+    def test_lazy_lid_aliases_refuse_different_translations(self):
+        for how in ("lazylid", "lazykey"):
+            with self.subTest(how=how):
+                out = self.probe("lidrow", how)
+                self.assertEqual((out["ports"], out["setup"], out["untouched"]), ("2", str(errno.EINVAL), "1"), out)
+
+    def test_lazy_lid_to_init_requires_equivalent_qpn_lid_and_key_translations(self):
+        self.check_lazy_lid_delivery("lidinit")
+        for how in ("lazyqpn", "lazylid", "lazykey", "lazymixed", "lazynoqpn"):
+            with self.subTest(how=how):
+                out = self.probe("lidinit", how)
+                self.assertEqual((out["ports"], out["setup"]), ("2", str(errno.EINVAL)), out)
+                self.assertEqual(out["untouched"], "1", out)
 
     def test_lid_addressed_peer_is_found_under_the_row_holding_its_queue_pair(self):
         out = self.probe("lidrow")
@@ -4880,6 +5363,17 @@ class Ibv(unittest.TestCase):
         self.assertNotEqual(out["modify"], "0", out)
         self.assertNotEqual(out["state"], str(2), out)  # IBV_QPS_RTR: never reached
 
+    def test_connection_reports_a_missing_captured_interface(self):
+        before, after = self.sysfs(), self.sysfs()
+        for root, nic in ((before, "net0"), (after, "net0.7")):
+            base = os.path.join(root, "fake0/ports/1/gid_attrs/ndevs")
+            os.makedirs(base)
+            with open(os.path.join(base, "4"), "w") as f:
+                print(nic, file=f)
+        out = self.probe("gidunused", "renamed", FAKE_SYSFS=before, NEXT_SYSFS=after)
+        self.assertEqual((out["modify"], out["state"]), (str(errno.EINVAL), "1"), out)
+        self.assertIn("captured network interface", self.probe_stderr)
+
     def test_remap_publishing_only_a_peer_table_checks_its_key_rows(self):
         self.assertEqual(self.probe("peeronly", "ok")["connect"], "0", self.probe_stdout)
         out = self.probe("peeronly", "nocount")
@@ -4983,6 +5477,27 @@ class Ibv(unittest.TestCase):
         out = self.probe("asyncgen", ASYNCGEN="1")
         self.assertEqual(out["provider_reads"], "0", "read the replaced context's events without polling it")
         self.assertEqual(out["repolled"], "1", out)
+
+    def test_idle_async_wait_drains_for_suspend_and_cancellation(self):
+        for how in ("suspend", "cancel"):
+            with self.subTest(how=how):
+                out = self.probe("asyncidle", how, ASYNCIDLE="1", FAKE_UVERBS="/dev/null")
+                print("async wait", how, out)
+                self.assertEqual((out["counted"], out["nested"], out["inflight"]), ("1", "1", "0"), out)
+                self.assertTrue(0 < int(out["timeout"]) <= 100, out)
+                self.assertLess(float(out["wait_ms"]), 2000, out)
+                if how == "suspend":
+                    self.assertEqual((out["delivered"], out["reads"]), ("1", "1"), out)
+                    self.assertGreaterEqual(int(out["polls"]), 2, out)
+                else:
+                    self.assertEqual((out["cancelled"], out["reads"]), ("1", "0"), out)
+
+    def test_async_wait_does_not_spin_on_invalid_or_closed_files(self):
+        for how, err in (("ebadf", errno.EBADF), ("nval", errno.EBADF), ("hup", errno.EIO), ("err", errno.EIO)):
+            with self.subTest(how=how):
+                out = self.probe("asyncfail", ASYNCFAIL=how)
+                self.assertEqual((out["get"], out["err"]), ("-1", str(err)), out)
+                self.assertEqual((out["polls"], out["reads"], out["inflight"]), ("1", "0", "0"), out)
 
     def test_new_registration_after_restore_gets_its_own_key(self):
         out = self.probe("newkey")
@@ -5089,6 +5604,35 @@ class Ibv(unittest.TestCase):
         self.assertEqual(out["alt_connect"], "0", self.probe_stdout)
         self.assertEqual((out["nccl_connect"], out["alt_completed"]), ("0", "1"), out)
 
+    def test_application_reset_forgets_the_old_peer_and_replay_steps(self):
+        for prior in ({}, {"PRIOR_RESTORE": "1"}):
+            for reinit in ({}, {"REINIT": "1"}):
+                with self.subTest(prior=prior, reinit=reinit):
+                    out = self.probe("appreset", **prior, **reinit)
+                    self.assertEqual((out["kept"], out["rebuilt"]), ("0", "0"), self.probe_stdout)
+                    self.assertEqual(tuple(out[k] for k in ("cleared", "state", "sent", "checked")), ("1",) * 4, out)
+
+    def test_failed_application_reset_preserves_peer_and_recv(self):
+        out = self.probe("appreset", FAKE_FAIL_RESET="1", PRIOR_RESTORE="1")
+        self.assertEqual(tuple(out[k] for k in ("failed", "kept", "refused", "received")), ("1",) * 4, out)
+
+    def test_application_reset_with_uncertain_work_refuses_capture_until_destroy(self):
+        for prior in ({}, {"PRIOR_RESTORE": "1"}):
+            for case in ("posted", "late", "marker", "error", "send"):
+                with self.subTest(prior=prior, case=case):
+                    out = self.probe("busyreset", case, **prior)
+                    self.assertEqual((out["refused"], out["after"]), ("1", "0"), out)
+                    if case == "late":
+                        self.assertEqual((out["delivered"], out["intact"]), ("1", "1"), out)
+
+    def test_remap_checks_kept_queue_pairs_before_and_after_a_restore(self):
+        for prior in ({}, {"PRIOR_RESTORE": "1"}):
+            for edit in ("bump", "gidbump", "lidbump", "omit", "unreadable"):
+                with self.subTest(edit=edit, prior=prior):
+                    out = self.probe("keptpeer", edit, **prior)
+                    self.assertNotEqual(out["connect"], "0", out)
+                    self.assertEqual((out["retry"], out["sent"]), ("0", "1"), out)
+
     def test_retry_checks_queue_pairs_already_at_rts(self):
         out = self.probe("partialkeys")
         self.assertNotEqual(out["first"], "0", out)
@@ -5170,6 +5714,7 @@ class Ibv(unittest.TestCase):
 
     def test_sends_after_the_fence_wait_for_the_restore(self):
         out = self.probe("fenceheld")
+        self.assertEqual(out.get("sender_blocked"), "1", out)
         self.assertEqual(out["sent_before_release"], "0", "a send went out after the fence, before release")
         self.assertEqual((out["sent_after_restore"], out["completed"]), ("1", "1"), out)
         self.assertEqual(out["sent_after_open"], "1", out)
@@ -5194,6 +5739,7 @@ class Ibv(unittest.TestCase):
 
     def test_release_refused_after_the_fence_keeps_nccl_held(self):
         out = self.probe("refusefenced")
+        self.assertEqual(out.get("sender_blocked"), "1", out)
         self.assertEqual(out["fence"], "0", out)
         self.assertNotEqual(out["suspend"], "0", out)
         self.assertEqual((out["held_after_refusal"], out["held_after_open"], out["sent"]), ("1", "1", "0"),
@@ -5202,6 +5748,7 @@ class Ibv(unittest.TestCase):
 
     def test_doom_while_an_open_is_deciding_still_wins(self):
         out = self.probe("openrace")
+        self.assertEqual(out.get("sender_blocked"), "1", out)
         self.assertEqual((out["fence"], out["paused"], out["doom"]), ("0", "1", "1"), out)
         self.assertEqual((out["doomed"], out["held"], out["sent"]), ("1", "1", "0"),
                          "an open decided before the doom let NCCL's calls go after it: %s" % out)
@@ -5519,6 +6066,44 @@ class Ibv(unittest.TestCase):
         self.assertNotEqual(self.probe("sge5drain")["fence"], "0",
                             "a receive cut short while the fence waited for its call was checkpointed")
 
+    def test_link_local_gid_covers_the_full_prefix(self):
+        self.assertEqual(self.probe("linklocal")["mismatch"], "-1")
+
+    def test_gid_fallback_uses_the_captured_interface(self):
+        root = self.sysfs()
+        base = os.path.join(root, "fake0/ports/1/gid_attrs/ndevs")
+        os.makedirs(base)
+        for index, nic in ((3, "net0"), (4, "net0.7"), (5, "net0")):
+            with open(os.path.join(base, str(index)), "w") as f:
+                print(nic, file=f)
+        out = self.probe("roce_multi", FAKE_SYSFS=root, FAKE_VLAN="1")
+        self.assertEqual((out["restore"], out["sgid_a"], out["sgid_b"], out["completed"]),
+                         ("0", "5", "5", "1"), out)
+
+    def test_gid_fallback_refuses_ambiguous_addresses(self):
+        out = self.probe("roce_multi", FAKE_VLAN="1")
+        self.assertNotEqual(out["restore"], "0", out)
+        self.assertEqual(out["restore_error"], "ambiguous", out)
+
+    def test_same_gid_index_and_type_on_another_interface(self):
+        for case in ("roce_swap", "roce_swap_missing", "roce_swap_unreadable"):
+            with self.subTest(case=case):
+                before, after = self.sysfs(), self.sysfs()
+                for root, index, nic in ((before, "3", "net0"), (after, "3", "net0.7"), (after, "5", "net0")):
+                    if root == after and case == "roce_swap_unreadable":
+                        continue
+                    base = os.path.join(root, "fake0/ports/1/gid_attrs/ndevs")
+                    os.makedirs(base, exist_ok=True)
+                    with open(os.path.join(base, index), "w") as f:
+                        print(nic, file=f)
+                out = self.probe(case, FAKE_SYSFS=before, NEXT_SYSFS=after)
+                if case != "roce_swap":
+                    self.assertNotEqual(out["restore"], "0", out)
+                    self.assertIn("captured network interface", self.probe_stderr)
+                else:
+                    self.assertEqual((out["restore"], out["sgid_a"], out["sgid_b"], out["completed"]),
+                                     ("0", "5", "5", "1"), out)
+
     def test_restore_picks_a_gid_of_the_same_roce_type(self):
         out = self.probe("roce_type")
         self.assertEqual(out["restore"], "0", out)
@@ -5528,10 +6113,11 @@ class Ibv(unittest.TestCase):
 
     def test_restore_reads_only_the_gids_queue_pairs_use(self):
         # NCCL read 24 entries; one is in use. The others are not searched
-        # for on the new port (up to 256 reads each).
+        # for on the new port. Scan the 32-entry table once, including
+        # the type query for the two IPv4 entries, to exclude ambiguity.
         out = self.probe("roce_type")
         self.assertEqual(out["restore"], "0", out)
-        self.assertLess(int(out["restore_gid_queries"]), 16, out)
+        self.assertLess(int(out["restore_gid_queries"]), 40, out)
 
     def test_restore_without_a_gid_of_the_same_roce_type_is_refused(self):
         out = self.probe("roce_none")
@@ -5574,22 +6160,48 @@ class Ibv(unittest.TestCase):
         self.assertNotEqual(out["restore"], "0", out)
         self.assertEqual(out["restore_error"], "unknown", out)
 
+    def test_slot_reuse_never_wraps_or_retains_every_shadow(self):
+        out = self.probe("slotcycles", FAKE_QP_CHURN="1")
+        self.assertEqual(tuple(out[k] for k in ("done", "reused", "stale", "wrapped", "slots")),
+                         ("65537", "1", "0", "0", "2"), out)
+        self.assertLess(int(out["growth"]), 1024 * 1024, out)
+
+    def test_real_qpn_reuse_waits_for_polled_completion(self):
+        for opts in ({}, {"LAST_GEN": "1"}):
+            with self.subTest(opts=opts):
+                out = self.probe("slotwc", **opts)
+                self.assertEqual(tuple(out[k] for k in ("held", "kept", "completed", "reused", "tracked")),
+                                 ("1", "1", "1", "1", "1"), out)
+
+    def test_slot_overflow_cannot_resolve_a_recycled_real_number(self):
+        out = self.probe("slotlimit")
+        self.assertEqual((out["safe"], out["refused"], out["after"]), ("1", "1", "1"), out)
+
+    def test_slot_reuse_waits_for_an_inflight_poll(self):
+        out = self.probe("slotreader")
+        self.assertEqual(tuple(out[k] for k in ("delayed", "intact", "rebound")), ("1", "1", "1"), out)
+
+    def test_slot_reuse_after_two_concurrent_destroys(self):
+        out = self.probe("slotdestroy")
+        self.assertEqual(tuple(out[k] for k in ("reused", "stale", "live")), ("1", "0", "1"), out)
+
+    def test_slot_reuse_rebinds_the_current_generation_on_restore(self):
+        out = self.probe("slotrestore", REUSE_BEFORE_RESTORE="1")
+        self.assertEqual((out["slot"], out["current"]), ("0", "1"), out)
+
     def test_untracked_queue_pair_refuses_the_checkpoint(self):
         out = self.probe("noslot")
         self.assertEqual(out["created"], "1", out)
         self.assertNotEqual(out["fence"], "0", out)
 
-    def test_open_without_a_wake_fails(self):
-        out = self.probe("noeventfd")
+    def test_provider_open_without_room_for_descriptors_fails(self):
+        out = self.probe("nofds")
         self.assertEqual((out["opened"], out["errno_set"], out["contexts"]), ("0", "1", "0"), out)
 
-    def test_limit_app_reuses_a_wake_eventfds_number(self):
-        """Documents a limit, asserts nothing: the wake that stops an async
-        event wait is an eventfd the shim owns, in the app's table. An app
-        that closes its number and reuses it can have a suspend write into,
-        and NCCL's close of the device close, its own file. See
-        docs/design/GPUSHARE.md, Known limits, "fd ownership (R1')"."""
-        print("wake:", self.probe("wakereuse"))
+    def test_async_wait_leaves_no_wake_fd_for_the_app_to_reuse(self):
+        out = self.probe("wakereuse")
+        self.assertEqual((out["stop"], out["close"]), ("0", "0"), out)
+        self.assertEqual((out["written"], out["app_files_lost"], out["wakes_in_app_table"]), ("0", "0", "0"), out)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

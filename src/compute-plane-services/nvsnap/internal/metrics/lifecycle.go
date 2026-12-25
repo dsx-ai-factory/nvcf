@@ -523,6 +523,10 @@ func Reason(text string) string {
 	// stopped, after one did so because of it.
 	case strings.Contains(t, GPUFaultText):
 		return "gpu_xid"
+	// A stalled resume still needs the capture alert when another
+	// member exited or could not be captured.
+	case strings.Contains(t, ResumeStalledText):
+		return "resume_stalled"
 	// The workload's own doing, checked next: the rest of the text is
 	// what the capture ran into because of it.
 	case strings.Contains(t, WorkloadExitedText):
@@ -533,8 +537,6 @@ func Reason(text string) string {
 		return "modelexpress_version"
 	case strings.Contains(t, HostMemoryText):
 		return "host_memory"
-	case strings.Contains(t, ResumeStalledText):
-		return "resume_stalled"
 	case strings.Contains(t, FDIdentityText), strings.Contains(t, "gpushare_fd_identity"):
 		return "fd_identity"
 	case strings.Contains(t, "mptcp"):

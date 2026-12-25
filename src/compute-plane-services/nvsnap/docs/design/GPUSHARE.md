@@ -544,7 +544,10 @@ load before any remaps, so the markers normally come close together.
   would stall the workload for good. An early launch hangs it only if a
   node has not bound its memory yet. The member's capture fails as
   `resume_stalled`, and the group's error names the members that did not
-  report. No pod is deleted for this. The kernel-log check (`kmsg.go`) reads
+  report. A stalled resume or a member left suspended counts toward the
+  capture alert even if a different member exited or had no GPU process
+  (`metricReason` in `internal/agent/failure_sinks.go`). No pod is deleted
+  for an early gate opening alone. The kernel-log check (`kmsg.go`) reads
   until after the open, so an Xid from an early launch is reported too.
 - The tool prints the same text when a process's library has no `resume
   hold lease` (it got plain `resume`, and opened at its resume), when the
@@ -775,8 +778,22 @@ library (`docker/agent/gpushare/nvsnap_ibv.c`), and:
   process holds no RDMA device file.
 - `load`, once GPU memory is back, opens the devices of the same name and
   creates every object again. GPU memory registered through a dma-buf gets a
-  new dma-buf of the same range from CUDA. The queue pairs go to INIT, and
-  the receives NCCL had posted that were still outstanding are posted again.
+  new dma-buf of the same range from CUDA. Queue pairs that had reached
+  INIT go back to INIT. The library reposts their outstanding receives.
+  - The application must serialize state changes on each queue pair.
+    If it successfully moves a queue pair to RESET, the
+    library forgets the old peer and the saved INIT, RTR and RTS steps.
+    The application can initialize it again. A failed RESET changes none
+    of those records. The library never resets a connection to force a
+    changed peer through a retry.
+  - A RESET with a receive or fence write still outstanding makes capture
+    unsafe until that queue pair is destroyed. A poll may have picked up
+    a completion whose ID the application reuses after RESET, so the
+    library stops recording receives on that queue pair. The same limit
+    applies if the application ever attempted to send on that queue pair
+    before RESET. Sends can be unsignaled, and a fence after RESET cannot
+    prove they finished. These limits leave the application's calls to
+    the provider unchanged.
 - `fabmap` adds the new GIDs, LIDs, queue pair numbers and keys to the
   exchange (`nvsnap_ibv_map`), with each process's count of its keys per
   port and, on each queue pair row, the process's token. It adds them only
@@ -794,13 +811,11 @@ library (`docker/agent/gpushare/nvsnap_ibv.c`), and:
   restore's exchange only, never an earlier one's.
   - A `remap` with no queue pair to reconnect (none re-created since NCCL's
     calls last ran) reconnects nothing. It still reads the numbers to
-    avoid (below). `nvsnap_ibv_connect` also takes the exchange as the
-    peer table when three conditions hold: NCCL's calls are held at the
-    gate, no verbs call is still in flight (the wait for in-flight calls
-    has drained), and no live queue pair translates through the current
-    peer table. It then succeeds only if that exchange opens and passes
-    the checks below; otherwise it refuses. If any condition fails, it
-    leaves the peer table alone and returns success.
+    avoid (below). When NCCL's calls are held at the gate and all verbs
+    calls have drained, `nvsnap_ibv_connect` takes the exchange as the
+    peer table only if the exchange opens and passes the checks below,
+    including those on retained connections. Otherwise the remap fails.
+    If calls are already running, the remap leaves the peer table alone.
   - A `remap` that reconnects queue pairs checks the exchange for every
     queue pair of this restore before it changes any (`nvsnap_ibv_connect`,
     `peer_attr`). That includes queue pairs an earlier try already brought
@@ -843,7 +858,14 @@ library (`docker/agent/gpushare/nvsnap_ibv.c`), and:
     `ibv_modify_qp` sends the provider the current ones, from the last
     exchange's peer table, and records NCCL's for the next restore. The
     peer's rkeys are translated on that connection as on a reconnected
-    one. The local GID index is translated once, from NCCL's index, so
+    one. For an InfiniBand address with only a LID, `rport_of` requires a
+    unique match for a connected queue pair. A peer captured at INIT
+    can appear under several GIDs of one port. A lazy connection to it
+    requires all matching rows to give the same new queue pair number.
+    A new peer with no row keeps its number. In both cases, candidates
+    must agree on the new LID and the translation of every remote key.
+    `same_lid_translation` checks these at connection time.
+    The local GID index is translated once, from NCCL's index, so
     two entries whose indexes swapped (3 to 4, 4 to 3) each get the
     entry of their own RoCE type. The restore looks up only the entries
     a queue pair uses; an entry NCCL read but no queue pair used is
@@ -854,14 +876,45 @@ library (`docker/agent/gpushare/nvsnap_ibv.c`), and:
     still translated. A peer addressed by LID alone (no GRH) is looked up
     among the port's rows with that LID, under the GID whose rows hold
     its queue pair.
-  - A `remap` with no queue pair to reconnect, while NCCL's calls are
-    held and no queue pair reads the peer table, still takes the peer
-    table from its exchange. Before it does, every port in it must pass
+  - While NCCL's calls are held, `nvsnap_ibv_connect` checks retained
+    queue pairs against the exchange too. Each keeps its real peer
+    number, LID and global destination GID until the provider object is
+    replaced or the application successfully resets it.
+    If another rank re-created its queue pairs with different
+    addresses or numbers, the retained connection cannot reach them,
+    so the remap refuses. If this happens during rollback,
+    `docker/agent/gpushare/nvsnap-gpu-suspend.c` `undo` reports the
+    source as `suspended` with failure class `rollback`. The agent must
+    treat the source as unable to serve. A rollback before a fence, while NCCL already
+    runs, keeps the old table. A `remap` with no queue pair to reconnect
+    while NCCL's calls are held still takes the table from its exchange. Before it does, every port in it must pass
     the key checks a reconnect applies (a count row, one from every
     process that sent queue pair rows, as many key rows as the counts);
     otherwise the `remap` refuses. One whose exchange cannot be opened
     refuses too, and keeps the last peer table. A `remap` that takes a peer
     table refuses an exchange with rows for a GID that has no port row.
+  - **Lifetime of a completion lookup.** In `docker/agent/gpushare/nvsnap_ibv.c`,
+    a poll counts in `inflight` from before `qp_by_real_num` through its
+    last access to the receive records. The fence drains callers and
+    serializes with object changes under `omu`. A successful provider
+    destroy, which also requires outstanding asynchronous events to be
+    acknowledged, clears the slot before retiring its shadow. A refused
+    destroy changes neither. The receive buffer is freed under the
+    same lock as completion processing. The library reclaims published
+    shadows under `omu` only when the current call is the sole counted
+    caller. Untracked QPs have no slot and no poll can observe them.
+    A later poll cannot find the retired pointer. It may still read an
+    old queue pair number mapping, so each slot carries a generation.
+    The lookup verifies both slot and generation. A slot at its last
+    generation is retired permanently. A poll may also have obtained
+    a completion without looking up its queue pair yet. Until callers
+    drain, `qpn_taken` reserves that real number in its context. A new
+    creation retries with another number, as for translated numbers.
+    Continuous activity can delay reclamation. If the provider cannot
+    supply a free number within the retry limit, creation fails and
+    NCCL may abort the connection. Exhausting every slot leaves the
+    process ineligible for capture even after an untracked queue pair
+    is destroyed, because a completion might outlive it.
   - **New numbers never collide with translated ones.** A queue pair or
     registration made after a restore keeps its real queue pair number or
     rkey as the one NCCL and its peers see. Peers translate the numbers
@@ -892,6 +945,17 @@ library (`docker/agent/gpushare/nvsnap_ibv.c`), and:
   - A `remap` that reconnects queue pairs needs every process of the
     restore to run a library that sends key counts and tokens. With an
     older one among them, it fails.
+
+`ibv_get_async_event` waits on the provider's descriptor in polls of up to
+100 ms. A ready event ends the poll immediately. The library counts each
+poll as a verbs call so a suspend waits for it before closing the device.
+This avoids a separate wake descriptor that an application could close
+and reuse. A quiet waiter wakes about ten times per second and can add
+one poll interval to suspend or cancellation. The caller checks for
+cancellation after leaving the gate. As before, if suspension has already
+blocked the caller in `enter`, cancellation waits for the gate to reopen.
+If a restore replaces the context between readiness and the provider
+read, the generation check makes the caller poll the new descriptor first.
 
 Every rank NCCL connects must be suspended and restored together, which the
 group checkpoint does. What the library cannot save is refused at one of
@@ -1029,10 +1093,21 @@ reads the GID: IB on an InfiniBand port, otherwise from `ibv_query_gid_ex`,
 or, with a libibverbs older than rdma-core 32 or when that query fails,
 from `/sys/class/infiniband/<dev>/ports/<port>/gid_attrs/types/<index>`,
 where NCCL reads it. For each GID a queue pair uses (only those), `load`
-uses the entry at the index NCCL used if it still matches, otherwise the
-first matching index on the port, and refuses the restore when none matches
-or the type could not be told (a RoCE version that differs from the peer's
-would not connect). Other users of verbs in the process are not covered
+uses the entry at the index NCCL used if it still matches.
+For a RoCE slot with the same family and type, `pick_gid` in
+`docker/agent/gpushare/nvsnap_ibv.c` also checks the interface name
+recorded in `gid_attrs/ndevs` at capture. If the name changed or cannot
+be read, another matching slot must have the captured name. An interface
+rename can therefore prevent a restore even if the address is unchanged.
+On a shared RDMA device, several network namespaces can use the same
+interface name. A name match alone cannot establish which namespace owns
+an address. Without a captured name, the
+original index still wins. If the slot lost its family or type, the
+lookup prefers the same address, then the captured interface. The address family
+distinguishes link-local IPv6 (`fe80::/10`). An unknown type, no match or
+a tie refuses the restore. The library cannot infer a route from interface
+names alone. Multiple addresses on one interface may require an explicit
+network configuration. Other users of verbs in the process are not covered
 by this library: UCX (NIXL's) is released by gpushare itself (see
 "UCX"), and any other user's devices (an NCCL net plugin such as
 Spectrum-X's) still fail the dump, which rolls the workload back, unless
@@ -1401,11 +1476,16 @@ and passes the call on to the caller's UCX copy. No engine code is involved.
   file table of its own (`unshare(CLONE_FILES)`,
   `close_range(CLOSE_RANGE_UNSHARE)`, found with `kcmp(KCMP_FILES)` over
   `/proc/self/task`) may hold dups and epoll sets that `/proc/self/fd`
-  does not list and `dup2` cannot reach: `release` refuses the same way,
-  nothing destroyed (`err ucx-efd-aliases: ... a thread has a file table
-  of its own ...`); after its endpoints close it marks UCX broken, and a
-  rebuild fails (test `test_ucx_release.py`
-  `test_a_thread_with_its_own_file_table_refuses_the_release_untouched`).
+  does not list and `dup2` cannot reach. An exiting thread can still
+  appear there after dropping its files. On a mismatch the library
+  checks the full task list again, immediately and then up to four
+  times within a 25 ms retry window. Only a complete scan with no
+  private table clears the mismatch. A persistent mismatch or an
+  unreadable table still makes `release` refuse before it destroys
+  anything. If the check fails after endpoints close, the library
+  marks UCX broken and refuses to rebuild it. See
+  `test_a_thread_with_its_own_file_table_refuses_the_release_untouched`
+  in `test_ucx_release.py`.
 - **Release reserves, then destroys:** the stand-in eventfd for every
   worker is made before anything is destroyed. With too few fds free,
   `release` refuses (`err UCX cannot be released: no stand-in eventfd for
@@ -1512,8 +1592,8 @@ and passes the call on to the caller's UCX copy. No engine code is involved.
   sockets, pidfds and eventfds, and its own dups. One may live in the
   app's table, and the shim may close it at any time: the control socket
   (`listen_fd`), the lease pidfd polled with it, an accepted control
-  connection, a peer request socket, the IMEX OS event, NCCL's wake
-  eventfd (`libnvsnap_ibv`). An app-owned fd is one the app or its
+  connection, a peer request socket, the IMEX OS event or its wake
+  eventfd. An app-owned fd is one the app or its
   libraries created or received. The shim never closes, `dup2`s over or
   writes to an app-owned number, and keeps no copy of one whose identity
   it must prove later; the one exception is `void`, with every app thread
@@ -1534,9 +1614,10 @@ and passes the call on to the caller's UCX copy. No engine code is involved.
     shim may then act on the app's file there: close it when a lease
     ends, accept on it, write a wake into it, close it when a peer request
     ends. Every library with long-lived fds has this exposure, libcuda
-    included. It is not guarded; the lease, listener, peer-socket and wake
-    cases in `test_import_keeper.py` and `test_ibv.py` record what happens
-    and assert nothing.
+    included. The lease, listener and peer-socket cases in
+    `test_import_keeper.py` record what happens without asserting safety.
+    The verbs library keeps no wake fd. The `wakereuse` case in
+    `test_ibv.py` checks that the application's files survive.
   - Driver windows, where a number the driver needs is in the app's table
     for one call, open to the same exposure: a POSIX-fd export sent to a
     peer (`send_export`) and one received for an import (`fetch_import`,
@@ -2138,9 +2219,16 @@ and passes the call on to the caller's UCX copy. No engine code is involved.
   came between) leaves the allocation to the driver, shared or not
   (`xd_why_not`), until a `cuMemCreate` hands out its handle again: when
   unsure, memory stays in place, never a wrong copy.
-- `hostNetwork`: such pods share abstract socket names. If two run a process
-  with the same pid, the second cannot bind its control socket and its
-  checkpoint is refused.
+- Two containers in one pod, or pods on `hostNetwork`, can share a
+  network namespace while using distinct PID namespaces. If both use
+  gpushare under the same local PID, the second cannot bind its control
+  socket (`docker/agent/gpushare/gpushare.c`, `start_ctl`). This layout
+  is unsupported. An abstract name in `/proc/net/unix` only identifies
+  a candidate. Before sending a command, `ctl_rep_ms` in
+  `docker/agent/gpushare/nvsnap-gpu-suspend.c` checks the peer's PID
+  and refuses the operation on a mismatch or an incomplete credential
+  read. A collision cannot safely be treated as an idle process without
+  a control socket. The second process may need to be quiesced too.
 - glibc 2.17 or later in the workload image: the shim and the tool run in the
   workload's container (built on Rocky Linux 8 against the oldest symbol
   versions; the build check enforces the floor). Images without glibc (musl,

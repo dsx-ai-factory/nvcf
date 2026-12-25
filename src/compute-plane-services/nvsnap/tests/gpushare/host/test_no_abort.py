@@ -729,7 +729,9 @@ int main(int argc, char **argv)
         int found = map_get(&m, 999, &v) == 0 && v == 7;
         for (i = 0; i < 64 && PUT(&m, 2000 + i, i) == 0; i++) {}
         int full = i;  /* how many more it took before refusing */
-        int slot = qslot_add(NULL);
+        struct vqp q = { 0 };
+        qslot_add(&q);
+        int slot = q.slot;
         fail_calloc = 0;
         union ibv_gid g;
         memset(&g, 7, sizeof(g));

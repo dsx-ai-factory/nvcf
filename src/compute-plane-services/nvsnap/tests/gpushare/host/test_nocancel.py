@@ -90,8 +90,8 @@ SHELLS = {
                  "which start with NOCANCEL",
     },
     "nvsnap_ibv.c": {
-        "ibv_get_async_event": "waits in poll as the real call waits in read; its gate work is in "
-                               "async_arm and async_take",
+        "ibv_get_async_event": "tests cancellation after each bounded poll outside the gate; "
+                               "async_arm and async_take guard the counted work",
     },
 }
 
