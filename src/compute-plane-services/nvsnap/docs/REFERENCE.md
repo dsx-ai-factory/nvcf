@@ -99,7 +99,7 @@ where the files column says.
 | `nvsnap.io/leader-namespace` | `LeaderNamespaceAnnotation` (internal/election/election.go) | And LeaderIDAnnotation on the Lease name the leader pod (namespace + election id) so its liveness can be checked. |
 | `nvsnap.io/leader-spec` | `LeaderSpecAnnotation` (internal/election/election.go) | On the Lease is the SpecIdentity of the leader as admitted: what it runs, which a capture under the election's hash must match. |
 | `nvsnap.io/leader-uid` | `LeaderUIDAnnotation` (internal/election/election.go) | On the Lease is the UID of the leader pod, bound once the pod exists (see ResolveLeader). |
-| `nvsnap.io/lease-kind` | inline: internal/agent/replication_poll.go, internal/checkpointstore/percapture_pvc.go |  |
+| `nvsnap.io/lease-kind` | inline: internal/checkpointstore/percapture_pvc.go |  |
 | `nvsnap.io/model` | `IdentityLabel` (internal/modelvolume/modelvolume.go)<br>`annModel` (internal/server/manifests.go) | Is the short identity key on claims, PVs and pods. |
 | `nvsnap.io/model-cache-init` | `ModelCacheInitAnnotation` (internal/webhook/node_model_cache.go) | Names the wrapped download init, whose successful exit tells the agent the volume is complete. |
 | `nvsnap.io/model-cache-key` | `ModelCacheKeyLabel` (internal/webhook/node_model_cache.go) | Carries the download's cache key, for the agent on the pod's node (harvest, peer fetch, eviction pins). |
@@ -133,6 +133,7 @@ where the files column says.
 | `nvsnap.io/rails-sources` | `railsAnnoSources` (internal/agent/rails_serve.go) | Lists, on a fetch pod, the nodes it reads from (railsLabelValue of each, comma-separated). |
 | `nvsnap.io/rails-wanted-until` | `railsAnnoWantedUntil` (internal/agent/rails_serve.go) | Keeps a serve pod until a fetcher that is waiting for it has created its fetch pod. |
 | `nvsnap.io/reclaim-pending` | `labelReclaimPending` (internal/checkpointstore/promoter_shared.go) | On a primary PV is the short hash of a delete that found it through a view and is waiting for the views to go: a later Delete finds the primary through it when no view is left. |
+| `nvsnap.io/replica-owner` | `CMReplicaOwner` (internal/checkpointstore/cmregistry.go) | Identifies the current request lease. |
 | `nvsnap.io/replica-reservation` | `cmReplicaReservation` (internal/checkpointstore/cmregistry.go) | Reserves a capture name during recovery of an interrupted replica import. |
 | `nvsnap.io/restore-failure-threshold` | inline: internal/manifests/restore.go |  |
 | `nvsnap.io/restore-from` | `RestoreFromAnnotation` (internal/podtimings/podtimings.go)<br>`RestoreFromAnnotation` (internal/webhook/mutate.go) | Is the annotation key NVCA's Hook A stamps to tell NvSnap's restore webhook which checkpoint to inject. |

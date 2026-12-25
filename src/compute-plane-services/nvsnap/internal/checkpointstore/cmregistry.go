@@ -71,6 +71,12 @@ const (
 	// CMLabelKindCapture is the value for capture manifest ConfigMaps.
 	CMLabelKindCapture = "rootfs-capture-manifest"
 
+	// CMLabelKindReplicaRequest marks a one-shot request at the final registration's name.
+	// Claim, renewal and publication all update this exact object.
+	CMLabelKindReplicaRequest = "replica-request"
+	// CMReplicaOwner identifies the current request lease.
+	CMReplicaOwner = "nvsnap.io/replica-owner"
+
 	// CMLabelShortHash is the 32-char short hash (128 bits), suitable
 	// for label selectors. K8s label values are ≤ 63 chars; full sha256
 	// is 64 — too long. The 32-char prefix gives crypto-strength
@@ -203,9 +209,196 @@ func CMNameFor(hash string) string {
 	return "nvsnap-capture-" + ShortHash(hash)
 }
 
+// IsReplicaRequest excludes real manifests, recovery reservations and
+// retiring or incompletely identified records from automatic imports.
+func IsReplicaRequest(cm *corev1.ConfigMap) bool {
+	hash := cm.Annotations[CMAnnotationHash]
+	return IsHash(hash) && cm.Name == CMNameFor(hash) && cm.UID != "" && cm.ResourceVersion != "" &&
+		(cm.Immutable == nil || !*cm.Immutable) &&
+		cm.Labels[CMLabelKind] == CMLabelKindReplicaRequest && cm.DeletionTimestamp == nil &&
+		cm.Annotations[CMRetiring] == "" && cm.Annotations[cmReplicaReservation] == "" &&
+		len(cm.BinaryData) == 0 && len(cm.Data) == 3 && cm.Data["generation"] != "" &&
+		cm.Data["namespace"] != "" && cm.Data["namespaceUID"] != ""
+}
+
+// InstallRequestedReplica consumes a verified staging tree on the same
+// filesystem. Never create a missing registration or retry a conflict
+// with a newer version: that version may belong to another worker.
+func (c *ConfigMapBackend) InstallRequestedReplica(ctx context.Context, request *corev1.ConfigMap, stage string, m Manifest) error {
+	local, ok := c.inner.(*Local)
+	if !ok || !IsReplicaRequest(request) || request.Namespace != c.namespace || request.Annotations[CMReplicaOwner] == "" ||
+		request.Annotations[CMAnnotationHash] != m.Hash || m.CapturedAt.IsZero() || len(m.CapturedOnNodes) != 1 ||
+		filepath.Dir(stage) != filepath.Join(local.root, ".pull", "automatic") || !strings.HasPrefix(filepath.Base(stage), m.Hash+"-") {
+		return errors.New("invalid replica request or staging directory")
+	}
+	mu := local.publicationLock(m.Hash)
+	if !mu.TryLock() {
+		return errors.New("capture in progress")
+	}
+	defer mu.Unlock()
+	if err := c.checkDeferredRetirement(ctx, m.Hash, m); err != nil {
+		return err
+	}
+	if err := verifyTreeMatchesManifest(filepath.Join(stage, "tree"), m); err != nil {
+		return err
+	}
+	dir := filepath.Join(local.root, m.Hash)
+	if _, err := os.Lstat(dir); !os.IsNotExist(err) {
+		return ErrExists
+	}
+	if err := writeManifest(filepath.Join(stage, "manifest.json"), m); err != nil {
+		return err
+	}
+	// Link the publication marker into the private staging directory
+	// before the rename. Only that exact inode authorizes recovery.
+	marker := filepath.Join(stage, PendingPublicationFile)
+	receipt := filepath.Join(filepath.Dir(stage), "pending")
+	record := pendingImport{Hash: m.Hash, Version: request.ResourceVersion, UID: string(request.UID)}
+	data, marshalErr := json.Marshal(record)
+	if marshalErr != nil {
+		return marshalErr
+	}
+	if err := os.WriteFile(marker, data, 0o600); err != nil {
+		return err
+	}
+	if err := os.Link(marker, receipt); err != nil {
+		return err
+	}
+	keepReceipt := false
+	defer func() {
+		if !keepReceipt {
+			_ = os.Remove(receipt)
+		}
+	}()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := os.Rename(stage, dir); err != nil {
+		return err
+	}
+	if err := c.mergeManifestCM(ctx, request.DeepCopy(), m.Hash, m, request.Data["generation"]); err != nil {
+		// The server may have applied the update despite a lost reply.
+		committed, settleErr := c.resolvePendingImport(context.WithoutCancel(ctx), local, receipt, record)
+		keepReceipt = settleErr != nil
+		if committed {
+			return settleErr
+		}
+		return errors.Join(err, settleErr)
+	}
+	err := os.Remove(filepath.Join(dir, PendingPublicationFile))
+	keepReceipt = err != nil
+	return err
+}
+
+type pendingImport struct {
+	Hash, Version, UID string
+}
+
+// RecoverRequestedReplica runs under the node's exclusive .pull lock
+// before accepting more work, even if no requests remain. A crash can
+// leave either a partial reservation or a renamed tree whose final
+// registration was in flight. Never sweep ordinary manual staging.
+func (c *ConfigMapBackend) RecoverRequestedReplica(ctx context.Context) error {
+	local, ok := c.inner.(*Local)
+	if !ok {
+		return errors.New("missing local replica backend")
+	}
+	parent := filepath.Join(local.root, ".pull", "automatic")
+	info, err := os.Lstat(parent)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil || !info.IsDir() {
+		return errors.New("invalid automatic staging directory")
+	}
+	receipt := filepath.Join(parent, "pending")
+	info, err = os.Lstat(receipt)
+	if err == nil {
+		if !info.Mode().IsRegular() || info.Size() > 8192 {
+			return errors.New("invalid replica recovery file")
+		}
+		data, readErr := os.ReadFile(receipt)
+		if readErr != nil {
+			return readErr
+		}
+		var r pendingImport
+		if json.Unmarshal(data, &r) != nil || !IsHash(r.Hash) || r.Version == "" || r.UID == "" {
+			return errors.New("invalid replica recovery record")
+		}
+		mu := local.publicationLock(r.Hash)
+		if !mu.TryLock() {
+			return errors.New("capture in progress")
+		}
+		defer mu.Unlock()
+		if _, settleErr := c.resolvePendingImport(ctx, local, receipt, r); settleErr != nil {
+			return settleErr
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	return os.RemoveAll(parent)
+}
+
+// Under the per-hash publication lock, confirm a completed import or
+// fence its delayed update before reclaiming its tree. A registry outage
+// leaves one pinned copy and stops new transfers until the next check.
+func (c *ConfigMapBackend) resolvePendingImport(ctx context.Context, local *Local, receipt string, r pendingImport) (bool, error) {
+	dir := filepath.Join(local.root, r.Hash)
+	marker := filepath.Join(dir, PendingPublicationFile)
+	owned, err := os.Lstat(receipt)
+	if err != nil {
+		return false, err
+	}
+	live, err := os.Lstat(marker)
+	if os.IsNotExist(err) || (err == nil && !os.SameFile(owned, live)) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	check, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	cms := c.client.CoreV1().ConfigMaps(c.namespace)
+	cm, err := cms.Get(check, CMNameFor(r.Hash), metav1.GetOptions{})
+	if err == nil && cm.ResourceVersion == r.Version && string(cm.UID) == r.UID {
+		delete(cm.Annotations, CMReplicaOwner)
+		cm, err = cms.Update(check, cm, metav1.UpdateOptions{})
+	}
+	if err != nil && !apierrors.IsNotFound(err) {
+		return false, err
+	}
+	if err == nil {
+		var active Manifest
+		if json.Unmarshal([]byte(cm.Data[CMDataKey]), &active) == nil {
+			stored, readErr := local.Stat(check, r.Hash)
+			if readErr != nil {
+				return false, readErr
+			}
+			active.CapturedOnNodes = CaptureHolders(cm, active)
+			if SameFilesystemCapture(active, stored) && allNodesPresent(active, stored) {
+				return true, os.Remove(marker)
+			}
+		}
+	}
+	// The object disappeared or changed without registering this copy.
+	// Detach the whole tree before removing it so a crash is retryable.
+	retired := filepath.Join(filepath.Dir(receipt), "retired")
+	if renameErr := os.Rename(dir, retired); renameErr != nil {
+		return false, renameErr
+	}
+	return false, os.RemoveAll(retired)
+}
+
 // Put delegates to the inner Backend, then publishes the manifest to a ConfigMap.
 func (c *ConfigMapBackend) Put(ctx context.Context, hash string, sources []CaptureSource, m Manifest) (Manifest, error) {
-	stored, _, err := c.put(ctx, hash, sources, m)
+	stored, _, err := c.put(ctx, hash, sources, m, "")
+	return stored, err
+}
+
+// PutHomeReplica can satisfy an outstanding L1 request only from the
+// exact generation just fetched and verified in the home bucket.
+func (c *ConfigMapBackend) PutHomeReplica(ctx context.Context, generation string, sources []CaptureSource, m Manifest) (Manifest, error) {
+	stored, _, err := c.put(ctx, m.Hash, sources, m, generation)
 	return stored, err
 }
 
@@ -263,12 +456,12 @@ func (c *ConfigMapBackend) RetireStalePendingReplica(ctx context.Context, incomi
 	if !pending || !slices.Equal(old.CapturedOnNodes, incoming.CapturedOnNodes) {
 		return errors.New("not a pending replica on this node")
 	}
-	if old.CapturedAt.Equal(incoming.CapturedAt) {
+	if old.CapturedAt.Equal(incoming.CapturedAt) && (seen == nil || !IsReplicaRequest(seen)) {
 		return nil // The publication path checks this exact retry.
 	}
 	// Reading a sibling namespace's capture does not authorize deleting it.
 	if old.SourcePodMeta[SourceNamespaceMetaKey] != incoming.SourcePodMeta[SourceNamespaceMetaKey] ||
-		!CanRefreshFilesystemCapture(old, incoming) {
+		(!CanRefreshFilesystemCapture(old, incoming) && !SameFilesystemCapture(old, incoming)) {
 		return errors.New("cannot replace pending capture of another scope or generation")
 	}
 	if err := c.fencePendingReplica(ctx, incoming, seen); err != nil {
@@ -358,6 +551,13 @@ func (c *ConfigMapBackend) fencePendingReplica(ctx context.Context, incoming Man
 	if seen != nil && (create || cm.UID != seen.UID || cm.ResourceVersion != seen.ResourceVersion || cm.Annotations[cmReplicaReservation] != "") {
 		return errors.New("replica registration changed before local retirement")
 	}
+	if seen != nil && IsReplicaRequest(cm) && cm.Annotations[CMReplicaOwner] != "" {
+		// Fence any delayed publication against this exact request
+		// before clearing its manual copy. Also ends this poll's lease.
+		delete(cm.Annotations, CMReplicaOwner)
+		_, err = cms.Update(ctx, cm, metav1.UpdateOptions{})
+		return err
+	}
 	if !create && cm.Annotations[cmReplicaReservation] == "" {
 		active, readErr := decodeManifestCM(cm, hash)
 		if readErr != nil {
@@ -437,7 +637,7 @@ func (c *ConfigMapBackend) PutRegisteredReplica(ctx context.Context, cm *corev1.
 
 	updateCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	if err := c.mergeManifestCM(updateCtx, cm, m.Hash, m); err != nil {
+	if err := c.mergeManifestCM(updateCtx, cm, m.Hash, m, ""); err != nil {
 		// A deleted registration cannot have accepted our update. Keep
 		// pre-existing copies and ambiguous writes pinned for a retry.
 		if fresh && apierrors.IsNotFound(err) {
@@ -520,14 +720,14 @@ func checkReplicaCopy(dir string, m, imported Manifest) error {
 
 // put also tells a fan-out chain where to find the exact bytes of a
 // resumed publication. The workload's sources can have changed on retry.
-func (c *ConfigMapBackend) put(ctx context.Context, hash string, sources []CaptureSource, m Manifest) (Manifest, string, error) {
+func (c *ConfigMapBackend) put(ctx context.Context, hash string, sources []CaptureSource, m Manifest, generation string) (Manifest, string, error) {
 	local, ok := c.inner.(*Local)
 	if !ok {
 		stored, err := c.inner.Put(ctx, hash, sources, m)
 		if err != nil {
 			return Manifest{}, "", err
 		}
-		return stored, "", c.writeManifestCM(ctx, hash, stored)
+		return stored, "", c.writeManifestCM(ctx, hash, stored, "")
 	}
 	mu := local.publicationLock(hash)
 	mu.Lock()
@@ -544,7 +744,7 @@ func (c *ConfigMapBackend) put(ctx context.Context, hash string, sources []Captu
 	}
 	stored, err := local.putLocked(ctx, hash, sources, m, true)
 	if errors.Is(err, ErrExists) {
-		if _, statErr := os.Lstat(marker); os.IsNotExist(statErr) {
+		if info, statErr := os.Lstat(marker); os.IsNotExist(statErr) {
 			// ErrExists lets the chain publish its next tier. A returning
 			// peer may still have an unregistered copy of the old tree.
 			previous, readErr := local.Stat(ctx, hash)
@@ -558,6 +758,8 @@ func (c *ConfigMapBackend) put(ctx context.Context, hash string, sources []Captu
 			return Manifest{}, "", ErrExists
 		} else if statErr != nil {
 			return Manifest{}, "", statErr
+		} else if info.Size() != 0 || !info.Mode().IsRegular() {
+			return Manifest{}, "", errors.New("pending automatic replica must settle first")
 		}
 		stored, err = local.Stat(ctx, hash)
 		if err == nil {
@@ -585,7 +787,12 @@ func (c *ConfigMapBackend) put(ctx context.Context, hash string, sources []Captu
 	if replay != "" {
 		err = c.resumePublication(ctx, hash, stored)
 	} else {
-		err = c.writeManifestCM(ctx, hash, stored)
+		err = c.writeManifestCM(ctx, hash, stored, generation)
+		if errors.Is(err, errReplicaRequestConflict) && IsHash(hash) {
+			// This fresh copy lost Create to an existing request.
+			// The request rejected it or its conditional update lost.
+			return Manifest{}, "", errors.Join(err, local.retireLocked(context.WithoutCancel(ctx), hash, stored.CapturedAt))
+		}
 	}
 	if err != nil {
 		// An ambiguous Create can still commit after a missing read.
@@ -625,9 +832,9 @@ func (c *ConfigMapBackend) resumePublication(ctx context.Context, hash string, s
 		return checkErr
 	}
 	if err == nil {
-		return c.mergeManifestCM(ctx, existing, hash, stored)
+		return c.mergeManifestCM(ctx, existing, hash, stored, "")
 	}
-	return c.writeManifestCM(ctx, hash, stored)
+	return c.writeManifestCM(ctx, hash, stored, "")
 }
 
 func (c *ConfigMapBackend) checkDeferredRetirement(ctx context.Context, hash string, stored Manifest) error {
@@ -763,7 +970,7 @@ func (c *ConfigMapBackend) Mount(ctx context.Context, hash string, vol VolumeMet
 // live elsewhere (a CRIU checkpoint dir), and only the record has to be
 // readable cluster-wide, so a restore can find it by hash.
 func (c *ConfigMapBackend) RecordManifest(ctx context.Context, hash string, m Manifest) error {
-	return c.writeManifestCM(ctx, hash, m)
+	return c.writeManifestCM(ctx, hash, m, "")
 }
 
 // ManifestRecorder stores a capture record without data.
@@ -771,7 +978,7 @@ type ManifestRecorder interface {
 	RecordManifest(ctx context.Context, hash string, m Manifest) error
 }
 
-func (c *ConfigMapBackend) writeManifestCM(ctx context.Context, hash string, m Manifest) error {
+func (c *ConfigMapBackend) writeManifestCM(ctx context.Context, hash string, m Manifest, generation string) error {
 	data, err := json.Marshal(m)
 	if err != nil {
 		return err
@@ -804,25 +1011,42 @@ func (c *ConfigMapBackend) writeManifestCM(ctx context.Context, hash string, m M
 		if getErr != nil {
 			return fmt.Errorf("get existing cm: %w", getErr)
 		}
-		return c.mergeManifestCM(ctx, existing, hash, m)
+		requested := IsReplicaRequest(existing)
+		mergeErr := c.mergeManifestCM(ctx, existing, hash, m, generation)
+		if requested && (apierrors.IsConflict(mergeErr) || apierrors.IsNotFound(mergeErr)) {
+			return errors.Join(errReplicaRequestConflict, mergeErr)
+		}
+		return mergeErr
 	}
 	return err
 }
 
+var errReplicaRequestConflict = errors.New("capture conflicts with a pinned replica request")
+
 // Merge the holders on the resourceVersion we read. A retry must never
 // recreate a registration that disappeared during the merge.
-func (c *ConfigMapBackend) mergeManifestCM(ctx context.Context, existing *corev1.ConfigMap, hash string, m Manifest) error {
+func (c *ConfigMapBackend) mergeManifestCM(ctx context.Context, existing *corev1.ConfigMap, hash string, m Manifest, generation string) error {
 	if existing.Annotations[CMAnnotationHash] != hash || existing.Annotations[CMRetiring] != "" || existing.DeletionTimestamp != nil {
 		return errors.New("capture is retiring or belongs to another hash")
 	}
 	var old Manifest
-	if existing.Annotations[cmReplicaReservation] != "" {
+	switch {
+	case IsReplicaRequest(existing):
+		// A concurrent authorized manual import may finish first. Its
+		// update also consumes the request and fences the auto worker.
+		if generation != existing.Data["generation"] || m.SourcePodMeta[SourceNamespaceMetaKey] != existing.Data["namespace"] ||
+			m.SourcePodMeta[SourceNamespaceUIDMetaKey] != existing.Data["namespaceUID"] {
+			return errReplicaRequestConflict
+		}
+		delete(existing.Annotations, CMReplicaOwner)
+		old = m
+	case existing.Annotations[cmReplicaReservation] != "":
 		if m.Hash != hash || !ReplicaReservationAllows(existing, m) {
 			return errors.New("conflicting replica reservation")
 		}
 		delete(existing.Annotations, cmReplicaReservation)
 		old = m
-	} else if json.Unmarshal([]byte(existing.Data[CMDataKey]), &old) != nil || old.Hash != hash {
+	case json.Unmarshal([]byte(existing.Data[CMDataKey]), &old) != nil || old.Hash != hash:
 		return errors.New("invalid existing capture manifest")
 	}
 	// CRIU records track successive checkpoint directories. A filesystem

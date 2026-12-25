@@ -70,7 +70,7 @@ func (a *Agent) captureManifestHandler(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusServiceUnavailable, codeUnavailable, report.Msg("capture cache not configured on this agent"))
 		return
 	}
-	if _, err := os.Stat(captureDir); os.IsNotExist(err) {
+	if !peerCaptureReadable(hash, captureDir) {
 		fail(w, http.StatusNotFound, codeNotFound, report.Msg("capture not found"))
 		return
 	}
@@ -159,7 +159,7 @@ func (a *Agent) captureFileHandler(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusServiceUnavailable, codeUnavailable, report.Msg("capture cache not configured on this agent"))
 		return
 	}
-	if _, err := os.Stat(captureDir); os.IsNotExist(err) {
+	if !peerCaptureReadable(hash, captureDir) {
 		fail(w, http.StatusNotFound, codeNotFound, report.Msg("capture not found"))
 		return
 	}
@@ -204,6 +204,23 @@ func (a *Agent) captureFileHandler(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Content-Length", fmt.Sprintf("%d", info.Size()))
 	http.ServeContent(w, r, info.Name(), info.ModTime(), f)
+}
+
+// Never serve hidden staging directories or an alias to one. Older
+// capture IDs need not be full hashes.
+func peerCaptureReadable(hash, dir string) bool {
+	if hash == "" || strings.HasPrefix(hash, ".") || filepath.Base(hash) != hash {
+		return false
+	}
+	info, err := os.Lstat(dir)
+	return err == nil && info.IsDir() && !unsettledReplica(dir)
+}
+
+// A nonempty pending marker belongs to a provisional automatic import.
+// A regular empty marker keeps its existing manual retry semantics.
+func unsettledReplica(dir string) bool {
+	info, err := os.Lstat(filepath.Join(dir, checkpointstore.PendingPublicationFile)) //nolint:gosec // The serving path accepts one checked directory, never a user-supplied file name.
+	return !os.IsNotExist(err) && (err != nil || !info.Mode().IsRegular() || info.Size() != 0)
 }
 
 // captureDirFor returns <CacheDir>/<hash> when the rootfs-capture cache
@@ -301,7 +318,7 @@ func (a *Agent) retireOfflineCopy(ctx context.Context, hash string, capturedAt t
 	}
 	unregistered := func() error {
 		current, err := a.readPeerCapture(ctx, hash)
-		if apierrors.IsNotFound(err) || errors.Is(err, errReplicaReservation) {
+		if apierrors.IsNotFound(err) || errors.Is(err, errReplicaReservation) || errors.Is(err, errReplicaRequest) {
 			return nil
 		}
 		if err != nil {

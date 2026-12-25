@@ -4,8 +4,8 @@
 (`internal/objectstore`; `s3` returns "not yet implemented"), the push of a
 committed cachedir capture to the home bucket (`internal/agent/replication.go`
 `postCaptureCommit`), the pull into a local L2 volume (`POST
-/v1/replicate/{hash}`, `internal/agent/replication_pull.go`) and an elected
-auto-pull poller (`replication_poll.go`). Not built: S3, replication of CRIU
+/v1/replicate/{hash}`, `internal/agent/replication_pull.go`) and requested
+L1 imports (`replication_poll.go`). Not built: S3, replication of CRIU
 checkpoints, and a pull from the restore fetch order (`EnsureLocal` tries L1
 to L3 only).
 
@@ -33,10 +33,10 @@ The importer keeps the source
 identity for audit and re-export, binds the local copy to the live namespace
 UID, and registers the importing node for cleanup.
 
-**Automatic pulls are off by default.** Use manual pulls for production.
-Polling can republish deleted captures that remain in the bucket and fill a
-new leader's disk with compatible captures. The lease is checked once per
-tick, so a slow pull can overlap the next leader's work.
+**Automatic pulls are off by default.** Use manual pulls for production
+and for all L2 imports. The poller refuses L2 because a ConfigMap update
+cannot fence a separate volume promotion. Disable polling on all older
+agents before upgrading or rolling back. Older agents scan the bucket.
 
 For an isolated test, set `agent.replication.objectStore.autoPull=true`
 with a provider and home bucket. The nested `pollInterval` then defaults
@@ -53,18 +53,59 @@ the old bucket scan.
 See `deploy/helm/nvsnap/templates/agent-daemonset.yaml` and
 `internal/agent/replication_poll.go` (`replicationPollTick`).
 
-The elected agent reads the bucket manifest each tick. A different
-registered generation blocks the file transfer until retirement. Without
-L2, a registered holder with a matching local tree skips the transfer.
-With L2, the poller retries a missing reader volume. A failed promotion
-keeps the L1 registration. See `pollRegistration` and
-`publishPolledReplica` in `internal/agent/replication_pull.go`.
+**Request one generation.** Only allow trusted operators and agents to
+write ConfigMaps in the agent namespace. Use this namespace for the
+capture registry. Copy the hash and generation from the home bucket's
+`<hash>/replica-v1.json` and the namespace UID from the destination cluster.
+Use `kubectl create` once. A controller that continually recreates this
+request would authorize another import after every deletion.
 
-If an interrupted import left a pending copy, a newer import in the same
+```yaml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  namespace: nvsnap-system
+  name: nvsnap-capture-<first 32 hex digits of hash>
+  labels:
+    nvsnap.io/kind: replica-request
+  annotations:
+    nvsnap.io/capture-hash: "<64 hex digits>"
+data:
+  generation: "<generation>"
+  namespace: "<destination namespace>"
+  namespaceUID: "<destination namespace UID>"
+```
+
+Keep at most eight outstanding requests. Each agent considers at most one
+transfer per tick. It checks the destination's live UID and the same
+tenant or function rules as a manual import. It reserves the files before
+downloading their contents and verifies every digest. It requires 20%
+disk headroom and a filesystem that supports preallocation. Staging and
+the final tree share one filesystem and one copy.
+
+An agent claims a request with a unique token and renews it every
+20 seconds. Another agent can take over after observing the same version
+for a minute on its own clock. Renewal and publication update the
+request's exact resource version. A failed renewal cancels the transfer.
+Each automatic attempt times out after two hours, even if renewals succeed.
+Publication replaces the request with the capture registration in one
+update. Deleting the request cancels it. Deleting or expiring the
+registration leaves no request, even if the bucket still holds the data.
+To import a new generation, create a new request after retirement.
+An L1 manual pull of the same home generation into the same namespace
+can satisfy the request. Cancel the request before publishing a different
+generation or importing from a peer or into L2.
+
+On restart the next enabled tick reclaims abandoned downloads. If the API
+is unavailable after publication, the agent keeps one pending copy and
+blocks new automatic transfers on the node until it can confirm or fence
+the update. Keep polling enabled during recovery.
+
+If an interrupted manual import left a pending copy, a newer import in the same
 scope can retire it after checking for users. When the registration is
 missing, the agent first reserves its ConfigMap name against delayed
-writes. This record has no manifest and cannot serve restores. Another
-poll can finish the import. After two hours a fresh authorized import
+writes. This record has no manifest and cannot serve restores. A manual
+retry can finish the import. After two hours a fresh authorized import
 can take over an abandoned reservation by updating its exact version.
 See `RetireStalePendingReplica` and `ReplicaReservationAllows` in
 `internal/checkpointstore/cmregistry.go`.

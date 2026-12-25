@@ -233,7 +233,20 @@ func (a *Agent) pollRegistration(ctx context.Context, dest checkpointstore.Files
 	return g, false, err
 }
 
-func (a *Agent) pullReplica(ctx context.Context, hash, namespace string, automatic bool) error {
+func (a *Agent) importManifest(manifest checkpointstore.Manifest, dest checkpointstore.FilesystemScope) checkpointstore.Manifest {
+	// Keep the original commit intact for peer-to-home publication.
+	manifest.SourcePodMeta = maps.Clone(manifest.SourcePodMeta)
+	for _, k := range replicaScopeKeys {
+		manifest.SourcePodMeta["replica_origin_"+k] = manifest.SourcePodMeta[k]
+	}
+	dest.Stamp(manifest.SourcePodMeta)
+	// Register only this node for L1 fallback and retirement. L2 mounts
+	// do not use L1 node affinity.
+	manifest.CapturedOnNodes = []string{a.config.NodeName}
+	return manifest
+}
+
+func (a *Agent) pullReplica(ctx context.Context, hash, namespace string, recoverRegistration bool) error {
 	if a.objectStoreHome == nil {
 		return errors.New("ReplicateFromObjectStore: replication not enabled")
 	}
@@ -272,7 +285,7 @@ func (a *Agent) pullReplica(ctx context.Context, hash, namespace string, automat
 	manifest := commit.Manifest
 	// Gate exactly the generation we will consume, even if a concurrent
 	// re-upload replaces the commit during a poll.
-	if automatic && !a.captureIsCompatible(manifest.SourcePodMeta, log) {
+	if recoverRegistration && !a.captureIsCompatible(ctx, manifest.SourcePodMeta, log) {
 		return nil
 	}
 	dest, err := a.replicaDestination(ctx, manifest, namespace)
@@ -294,15 +307,7 @@ func (a *Agent) pullReplica(ctx context.Context, hash, namespace string, automat
 	if cacheRoot == "" {
 		return errors.New("ReplicateFromObjectStore: RootfsCapture.CacheDir empty")
 	}
-	// Keep the original commit intact for peer-to-home publication.
-	manifest.SourcePodMeta = maps.Clone(manifest.SourcePodMeta)
-	for _, k := range replicaScopeKeys {
-		manifest.SourcePodMeta["replica_origin_"+k] = manifest.SourcePodMeta[k]
-	}
-	dest.Stamp(manifest.SourcePodMeta)
-	// Register only this node for L1 fallback and retirement. L2 mounts
-	// do not use L1 node affinity.
-	manifest.CapturedOnNodes = []string{a.config.NodeName}
+	manifest = a.importManifest(manifest, dest)
 	var registration peerCaptureGeneration
 	// buildAgentBackend places the same registry first in the L2 chain.
 	first := a.captureBackend
@@ -313,8 +318,8 @@ func (a *Agent) pullReplica(ctx context.Context, hash, namespace string, automat
 	// Keep ordinary manual transfers independent of the poller's skip
 	// policy. A pinned import needs the same recovery and publication
 	// checks regardless of who initiated the retry.
-	useRegistry := automatic && registry != nil
-	if !automatic && registry != nil && a.localCaptures != nil && checkpointstore.IsHash(hash) {
+	useRegistry := recoverRegistration && registry != nil
+	if !recoverRegistration && registry != nil && a.localCaptures != nil && checkpointstore.IsHash(hash) {
 		_, markerErr := os.Lstat(filepath.Join(a.localCaptures.Root(), hash, checkpointstore.PendingPublicationFile))
 		if markerErr != nil && !os.IsNotExist(markerErr) {
 			return fmt.Errorf("check pending replica: %w", markerErr)
@@ -329,7 +334,7 @@ func (a *Agent) pullReplica(ctx context.Context, hash, namespace string, automat
 		if skip {
 			// A matching registration means another writer finished
 			// the pending publication during the lookup.
-			if !automatic && g.cm == nil {
+			if !recoverRegistration && g.cm == nil {
 				return errors.New("pending replica conflicts with current registration")
 			}
 			return nil
@@ -385,6 +390,8 @@ func (a *Agent) pullReplica(ctx context.Context, hash, namespace string, automat
 	}}
 	if useRegistry {
 		err = a.publishPolledReplica(ctx, registry, registration, manifest, commit.Manifest, dest, sources)
+	} else if registry != nil && a.captureBackend == registry && src.Name() == a.objectStoreHome.Name() {
+		_, err = registry.PutHomeReplica(ctx, commit.Generation, sources, manifest)
 	} else {
 		_, err = a.captureBackend.Put(ctx, hash, sources, manifest)
 	}
@@ -506,7 +513,8 @@ func (a *Agent) retirePendingReplica(ctx context.Context, registry *checkpointst
 		return err
 	}
 	old, err := readPeerTree(dir)
-	if err == nil && !checkpointstore.CanRefreshFilesystemCapture(old, incoming) {
+	if err == nil && !checkpointstore.CanRefreshFilesystemCapture(old, incoming) &&
+		(seen.cm == nil || !checkpointstore.IsReplicaRequest(seen.cm)) {
 		// Exact retries and conflicting copies are checked by the writer.
 		return nil
 	}
@@ -541,6 +549,20 @@ func (a *Agent) probeBucketsForHash(ctx context.Context, hash string) (objectsto
 	return nil, checkpointstore.ErrNotFound
 }
 
+// Check the worker lease between reads, including buffered responses
+// where the transport would otherwise have no reason to notice cancellation.
+type replicaReader struct {
+	ctx context.Context
+	io.Reader
+}
+
+func (r replicaReader) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.Reader.Read(p)
+}
+
 // Pin one immutable generation for the whole pull. Never infer a complete
 // file inventory by listing a bucket while other writers are uploading.
 func fetchReplica(ctx context.Context, src objectstore.Bucket, hash string) (replicaCommit, error) {
@@ -550,7 +572,7 @@ func fetchReplica(ctx context.Context, src objectstore.Bucket, hash string) (rep
 		return c, err
 	}
 	defer func() { _ = r.Close() }()
-	data, err := io.ReadAll(io.LimitReader(r, maxReplicaRecord+1))
+	data, err := io.ReadAll(io.LimitReader(replicaReader{ctx, r}, maxReplicaRecord+1))
 	if err != nil {
 		return c, err
 	}
@@ -569,6 +591,12 @@ func fetchReplica(ctx context.Context, src objectstore.Bucket, hash string) (rep
 // following a symlink. The write is direct (no temp+rename) — the whole
 // staging dir is removed on any error by the caller.
 func downloadOneObject(ctx context.Context, src objectstore.Bucket, key string, root *os.Root, file replicaFile) error {
+	return writeReplicaObject(ctx, src, key, root, file, false)
+}
+
+// A requested replica writes into its preallocated file. Ordinary
+// manual downloads continue to create each destination exclusively.
+func writeReplicaObject(ctx context.Context, src objectstore.Bucket, key string, root *os.Root, file replicaFile, reserved bool) error {
 	rel := filepath.FromSlash(file.Path)
 	if err := root.MkdirAll(filepath.Dir(rel), 0o755); err != nil {
 		return fmt.Errorf("mkdir for %s: %w", rel, err)
@@ -578,12 +606,16 @@ func downloadOneObject(ctx context.Context, src objectstore.Bucket, key string, 
 		return fmt.Errorf("get %s: %w", key, err)
 	}
 	defer func() { _ = r.Close() }()
-	f, err := root.OpenFile(rel, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o644)
+	flags := os.O_WRONLY | syscall.O_NOFOLLOW
+	if !reserved {
+		flags |= os.O_CREATE | os.O_EXCL
+	}
+	f, err := root.OpenFile(rel, flags, 0o644)
 	if err != nil {
 		return fmt.Errorf("create %s: %w", rel, err)
 	}
 	h := sha256.New()
-	n, err := io.Copy(io.MultiWriter(f, h), io.LimitReader(r, file.Size+1))
+	n, err := io.Copy(io.MultiWriter(f, h), io.LimitReader(replicaReader{ctx, r}, file.Size))
 	if err != nil {
 		_ = f.Close()
 		return fmt.Errorf("write %s: %w", rel, err)
@@ -591,7 +623,8 @@ func downloadOneObject(ctx context.Context, src objectstore.Bucket, key string, 
 	if err := f.Close(); err != nil {
 		return err
 	}
-	if n != file.Size || hex.EncodeToString(h.Sum(nil)) != file.SHA256 {
+	var extra [1]byte
+	if _, end := io.ReadFull(replicaReader{ctx, r}, extra[:]); end != io.EOF || n != file.Size || hex.EncodeToString(h.Sum(nil)) != file.SHA256 {
 		return fmt.Errorf("replica integrity failure: %s", key)
 	}
 	return nil

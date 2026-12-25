@@ -258,9 +258,9 @@ func TestReplicateFromObjectStore_RoundTrip(t *testing.T) {
 	}
 }
 
-// Count object GETs through real poll ticks. A successful Put or ErrExists
-// alone cannot tell whether we downloaded the entire tree again.
-func TestReplicationPollLocalCopy(t *testing.T) {
+// Exercise the registry recovery used by manual retries of an interrupted
+// import. One-shot automatic requests have their own publication path.
+func TestReplicationRegistrationRecovery(t *testing.T) {
 	hash := strings.Repeat("a", 64)
 	const file = "tree/rootfs/weights.bin"
 	setup := func(t *testing.T, native bool) (*Agent, func(int)) {
@@ -316,7 +316,9 @@ func TestReplicationPollLocalCopy(t *testing.T) {
 				}
 				return nil
 			}
-			a.replicationPollTick(ctx)
+			if err := a.pullReplica(ctx, hash, "", true); err != nil {
+				t.Fatalf("recover publication: %v", err)
+			}
 			if warnings.Len() != 0 {
 				t.Fatalf("poll failed: %s", &warnings)
 			}
@@ -959,7 +961,9 @@ func TestReplicationPollLocalCopy(t *testing.T) {
 			for _, delta := range []time.Duration{-time.Second, 2 * time.Second} {
 				c.Manifest.CapturedAt = c.Manifest.CapturedAt.Add(delta)
 				seedReplica(t, home, c.Manifest, file)
-				a.replicationPollTick(ctx)
+				if pullErr := a.pullReplica(ctx, hash, "", true); pullErr != nil {
+					t.Fatalf("recover publication: %v", pullErr)
+				}
 				if gets != 0 {
 					t.Fatalf("downloaded %d files despite conflicting registration", gets)
 				}
