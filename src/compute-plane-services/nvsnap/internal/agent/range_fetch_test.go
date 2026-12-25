@@ -26,6 +26,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -38,6 +39,7 @@ type rangeAwareServer struct {
 	srv      *httptest.Server
 	payload  []byte
 	requests int64
+	mu       sync.Mutex
 	ranges   []string // captured Range header per request, in order
 }
 
@@ -48,7 +50,9 @@ func newRangeAwareServer(t *testing.T, payload []byte) *rangeAwareServer {
 	mux.HandleFunc("/data", func(w http.ResponseWriter, r *http.Request) {
 		atomic.AddInt64(&ras.requests, 1)
 		if rh := r.Header.Get("Range"); rh != "" {
+			ras.mu.Lock()
 			ras.ranges = append(ras.ranges, rh)
+			ras.mu.Unlock()
 		}
 		http.ServeContent(w, r, "data", time.Time{}, &readSeekerAt{data: payload})
 	})
@@ -89,6 +93,16 @@ func (r *readSeekerAt) Seek(offset int64, whence int) (int64, error) {
 func (ras *rangeAwareServer) URL() string { return ras.srv.URL + "/data" }
 func (ras *rangeAwareServer) Hits() int64 { return atomic.LoadInt64(&ras.requests) }
 
+func downloadToFile(ctx context.Context, client *http.Client, urls []string, size int64, dst string) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	peers := make([]peerInfo, 0, len(urls))
+	for _, u := range urls {
+		peers = append(peers, peerInfo{AgentURL: u})
+	}
+	return newRangePool(ctx, client, peers).downloadToFile(ctx, "", size, dst)
+}
+
 func TestDownloadToFile_Small_SingleStream(t *testing.T) {
 	// 1 MiB payload — well below threshold.
 	payload := randomBytes(t, 1*1024*1024)
@@ -111,6 +125,8 @@ func TestDownloadToFile_Small_SingleStream(t *testing.T) {
 	if ras.Hits() != 1 {
 		t.Errorf("small file should be 1 request, got %d", ras.Hits())
 	}
+	ras.mu.Lock()
+	defer ras.mu.Unlock()
 	if len(ras.ranges) != 0 {
 		t.Errorf("small file should not send Range header, got %v", ras.ranges)
 	}
@@ -135,34 +151,48 @@ func TestDownloadToFile_Large_RangeChunked(t *testing.T) {
 	if !equalBytes(got, payload) {
 		t.Errorf("payload mismatch for large file (got %d bytes, want %d)", len(got), len(payload))
 	}
-	// chunks=1 + threshold=64MiB: file above threshold routes through
-	// downloadRangeChunked with one chunk = one Range GET.
-	if got := ras.Hits(); got != int64(rangeFetchChunks) {
-		t.Errorf("expected %d request, got %d", rangeFetchChunks, got)
+	// With one source keep the single range request.
+	if got := ras.Hits(); got != 1 {
+		t.Errorf("expected one request, got %d", got)
 	}
-	if len(ras.ranges) != rangeFetchChunks {
-		t.Errorf("expected %d Range headers, got %d: %v", rangeFetchChunks, len(ras.ranges), ras.ranges)
+	ras.mu.Lock()
+	defer ras.mu.Unlock()
+	if len(ras.ranges) != 1 {
+		t.Errorf("expected one Range header, got %d: %v", len(ras.ranges), ras.ranges)
 	}
 }
 
-// TestDownloadToFile_Threshold_* tests are skipped — rangeFetchThreshold
-// is now set to MaxInt64 (chunked path disabled). The boundary behavior
-// these tests covered is no longer meaningful. Kept as t.Skip stubs so
-// future readers see the intent if we ever revive chunking.
-func TestDownloadToFile_Threshold_BoundaryBelow(t *testing.T) {
-	t.Skip("chunked path disabled (rangeFetchThreshold = MaxInt64)")
-}
-
-func TestDownloadToFile_Threshold_BoundaryAt(t *testing.T) {
-	t.Skip("chunked path disabled (rangeFetchThreshold = MaxInt64)")
-}
-
-func TestDownloadToFile_AboveThreshold_ContentIntact(t *testing.T) {
-	// Chunked path currently disabled (rangeFetchThreshold = MaxInt64).
-	// If we ever re-enable it, this test should be revived to catch the
-	// dup()-shared-OFD bug we hit on 2026-05-18 where parallel chunks
-	// raced on a single file position and left holes in the dest file.
-	t.Skip("chunked path disabled — see range_fetch.go threshold comment")
+// One byte below the threshold is a single GET. At the threshold
+// two matching sources should share the file. A non-aligned tail
+// catches off-by-one ranges and writes through a shared file position.
+func TestDownloadToFile_Threshold(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		size  int64
+		split bool
+	}{{"below", rangeFetchThreshold - 1, false}, {"at", rangeFetchThreshold, true}, {"tail", rangeFetchThreshold + 317, true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			payload := randomBytes(t, int(tc.size))
+			a, b := newRangeAwareServer(t, payload), newRangeAwareServer(t, payload)
+			dst := filepath.Join(t.TempDir(), "pages.img")
+			if err := downloadToFile(t.Context(), http.DefaultClient, []string{a.URL(), b.URL()}, tc.size, dst); err != nil {
+				t.Fatal(err)
+			}
+			got, err := os.ReadFile(dst)
+			if err != nil || !equalBytes(got, payload) {
+				t.Fatalf("range output differs, read error %v", err)
+			}
+			hits := a.Hits() + b.Hits()
+			a.mu.Lock()
+			b.mu.Lock()
+			n := int64(len(a.ranges) + len(b.ranges))
+			b.mu.Unlock()
+			a.mu.Unlock()
+			if tc.split && (a.Hits() == 0 || b.Hits() == 0 || n != hits) || !tc.split && (hits != 1 || n != 0) {
+				t.Fatalf("split=%t, hits=%d/%d, ranges=%d", tc.split, a.Hits(), b.Hits(), n)
+			}
+		})
+	}
 }
 
 func TestDownloadToFile_LargeSizeMismatch(t *testing.T) {
@@ -197,10 +227,7 @@ func TestDownloadToFile_Zero(t *testing.T) {
 }
 
 func TestDownloadToFile_Large_MultiSourceChunks(t *testing.T) {
-	// 128 MiB is below rangeFetchThreshold (1 GiB) so this goes
-	// through the single-stream path. Tests that downloadToFile
-	// works correctly when given multiple URLs even though only
-	// urls[0] is used for small files.
+	// Two peers share a large file.
 	payload := randomBytes(t, 128*1024*1024)
 	src1 := newRangeAwareServer(t, payload)
 	src2 := newRangeAwareServer(t, payload)
@@ -217,16 +244,15 @@ func TestDownloadToFile_Large_MultiSourceChunks(t *testing.T) {
 	if !equalBytes(got, payload) {
 		t.Errorf("payload mismatch (got %d bytes, want %d)", len(got), len(payload))
 	}
-	// Small-file path: single GET, urls[0] gets the hit.
-	if src1.Hits() != 1 || src2.Hits() != 0 {
-		t.Errorf("expected src1 hit only, got src1=%d src2=%d", src1.Hits(), src2.Hits())
+	if src1.Hits() == 0 || src2.Hits() == 0 {
+		t.Errorf("want both sources, got src1=%d src2=%d", src1.Hits(), src2.Hits())
 	}
 }
 
 func TestDownloadToFile_Large_ThreeSources(t *testing.T) {
-	// Same as above — small payload (< rangeFetchThreshold), goes
-	// through single-stream path using urls[0].
-	payload := randomBytes(t, 80*1024*1024)
+	// With one worker the file splits into halves. The trailing byte
+	// gives the third source a range even in the serial case.
+	payload := randomBytes(t, 80*1024*1024+1)
 	src1 := newRangeAwareServer(t, payload)
 	src2 := newRangeAwareServer(t, payload)
 	src3 := newRangeAwareServer(t, payload)
@@ -243,8 +269,8 @@ func TestDownloadToFile_Large_ThreeSources(t *testing.T) {
 	if !equalBytes(got, payload) {
 		t.Errorf("payload mismatch")
 	}
-	if src1.Hits() != 1 || src2.Hits() != 0 || src3.Hits() != 0 {
-		t.Errorf("expected only src1 hit, got src1=%d src2=%d src3=%d",
+	if src1.Hits() == 0 || src2.Hits() == 0 || src3.Hits() == 0 {
+		t.Errorf("expected every source hit, got src1=%d src2=%d src3=%d",
 			src1.Hits(), src2.Hits(), src3.Hits())
 	}
 }
@@ -276,3 +302,91 @@ func equalBytes(a, b []byte) bool {
 var _ = fmt.Sprintf
 var _ = io.EOF
 var _ = time.Time{}
+
+// A maliciously long chunk must not be able to write even the first
+// byte of its neighbour before the short-lived attempt fails.
+func TestRangeFetchRejectsWrongRange(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		status             int
+		contentRange, body string
+	}{
+		{"ignored", 200, "", "0123"},
+		{"no range", 206, "", "0123"},
+		{"wrong start", 206, "bytes 0-3/67108864", "0123"},
+		{"wrong file size", 206, "bytes 4-7/67108865", "0123"},
+		{"too long", 206, "bytes 4-7/67108864", "012345"},
+		{"too short", 206, "bytes 4-7/67108864", "01"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Range", tc.contentRange)
+				w.WriteHeader(tc.status)
+				w.(http.Flusher).Flush() // chunked body, no Content-Length
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer srv.Close()
+			f, err := os.CreateTemp(t.TempDir(), "range")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = f.Close() }()
+			if _, err = f.WriteString("prev____next"); err != nil {
+				t.Fatal(err)
+			}
+			if err = fetchOneRange(t.Context(), srv.Client(), srv.URL, "", 4, 4, rangeFetchThreshold, f); err == nil {
+				t.Error("accepted invalid range")
+			}
+			got, err := os.ReadFile(f.Name())
+			if err != nil || len(got) != 12 || string(got[:4]) != "prev" || string(got[8:]) != "next" {
+				t.Errorf("overwrote another range: %q, %v", got, err)
+			}
+		})
+	}
+}
+
+// BenchmarkPeerTransport compares the same HTTP/1.1 range and file
+// publication path with and without server-authenticated TLS. It includes
+// fsync. Use an in-memory destination to measure a fast receiver. The
+// test server's client trusts its certificate without disabling checks.
+func BenchmarkPeerTransport(b *testing.B) {
+	payload := make([]byte, 128<<20)
+	if _, err := rand.Read(payload); err != nil {
+		b.Fatal(err)
+	}
+	for _, secure := range []bool{false, true} {
+		b.Run(fmt.Sprintf("tls=%t", secure), func(b *testing.B) {
+			h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				http.ServeContent(w, r, "pages.img", time.Time{}, &readSeekerAt{data: payload})
+			})
+			s := httptest.NewUnstartedServer(h)
+			if secure {
+				s.StartTLS()
+			} else {
+				s.Start()
+			}
+			defer s.Close()
+			dst := filepath.Join(b.TempDir(), "pages.img")
+			client := s.Client()
+			copyFile := func() {
+				ctx, cancel := context.WithTimeout(b.Context(), time.Minute)
+				defer cancel()
+				pool := newRangePool(ctx, client, []peerInfo{{NodeName: "source", AgentURL: s.URL}})
+				if err := pool.downloadToFile(ctx, "/pages.img", int64(len(payload)), dst); err != nil {
+					b.Fatal(err)
+				}
+			}
+			copyFile()
+			b.SetBytes(int64(len(payload)))
+			b.ResetTimer()
+			for range b.N {
+				copyFile()
+			}
+			b.StopTimer()
+			got, err := os.ReadFile(dst)
+			if err != nil || !equalBytes(got, payload) {
+				b.Fatalf("transferred data differs, read error %v", err)
+			}
+		})
+	}
+}

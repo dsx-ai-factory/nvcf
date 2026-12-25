@@ -462,7 +462,10 @@ is a group record: a ConfigMap naming every member's checkpoint
    restored. The companions are restored once every rank has, so an etcd's
    clock starts after the reload. Then the leader unlocks every member's
    connections together (`internal/agent/gpushare_group_restore.go`
-   `groupRestore`).
+   `groupRestore`). GPU ranks share the largest [restore clock budget](design/RESTORE-CLOCK-GPU-RELOAD.md)
+   across the group. The estimate keeps 60 s for driver restore, remap and
+   resume. A measured span keeps a 10% margin plus 5 s (`internal/agent/restore_clock_gpu.go`
+   `groupClockBudget`).
 3. A member whose new address collides with an old one is replaced
    (`criu_group.go` `replaceColliding`).
    A Dynamo rank on Kubernetes discovery (`DYN_DISCOVERY_BACKEND=kubernetes`)
@@ -712,7 +715,7 @@ A restore takes the first copy of a checkpoint it finds, in this order
 | L1 | The node's own disk | `localCheckpointComplete` |
 | Rails | Another node that holds it, over the nodes' RDMA NICs (opt-in, `agent.rails`): each node has one rails pod, `nvsnap-rails-serve-<node>`, that serves the node's checkpoints and runs the node's own fetches beside that; it stays while a fetch has claimed it (`nvsnap.io/rails-wanted-until`). How it gets NICs is `agent.rails.nicMode`: `claim` (default) claims them through DRA; `host` uses the host's NICs; `resource` requests the device-plugin resource as a worker does, only NICs free on the node. With `resource` (and `agent.hostPID`), a copy always first runs over NICs pods already hold: nvstor-peer in the restoring pod's network namespace, fetching from a server the source node's agent starts in a pod of the checkpoint's tenant scope (`rails_netns.go`); without a source served that way, the rails pods are used | `internal/agent/rails_fetch.go` `fetchOverRails`, `rails_serve.go`, `rails_jobs.go`, `rails_netns.go`; the node registers as a peer after the copy; [RAILS-FETCH-CONCURRENCY.md](design/RAILS-FETCH-CONCURRENCY.md) 2.1 to 2.3 |
 | L2 | A shared filesystem, when configured; then the checkpoint's `rox-<hash>` read-only volume | `EnsureLocal` (FSStore), `fetchFromL2`; `internal/checkpointstore` |
-| L3 | Another agent that holds it, over HTTP; the agent tries first the peers it has the fewest fetches in flight from, and spreads large files over every peer that holds them | `sortPeersByLoad`, `fetchFromPeer`; every node that fetches registers as a peer (`registerAsPeer`) |
+| L3 | HTTP agents with matching checkpoint nonces and inventories share the transfer. Failed ranges move to other verified agents. The last agent keeps the remaining file deadline. Cachedir captures stay with one peer per attempt. | `internal/agent/cascade_fetch.go` `probePeers`, `internal/agent/range_fetch.go` `fetchRange`, [HTTP peer tier](design/RAILS-FETCH-CONCURRENCY.md#step-1-the-http-peer-tier). A node with a complete copy registers as a peer (`registerAsPeer`). |
 | L4 | An object-store bucket shared between clusters (opt-in) | `internal/objectstore`, `internal/agent/replication*.go` |
 
 The L2 pair is written after the capture, in the background: an `rwx-<hash>`
@@ -827,6 +830,14 @@ their controllers replace them instead of leaving ranks suspended
 replacements (3 each), starting cold from then on (`criu_group.go`).
 
 ## 9. Security model
+
+The bearer token travels over HTTP. Neither `required` nor disabling
+redirects provides transport confidentiality. The server
+(`internal/server/agent_auth.go` `agentAuthTransport`), the peer client
+(`internal/agent/auth.go` `authTransport`) and the mount-prep URL
+(`internal/webhook/mount_prep_init.go`) rely on a trusted node network.
+The [transport proposal](design/AGENT-TRANSPORT.md) describes the remaining
+exposure, a possible rollout and how to measure transfer cost.
 
 | Condition | Enforcing code |
 |---|---|

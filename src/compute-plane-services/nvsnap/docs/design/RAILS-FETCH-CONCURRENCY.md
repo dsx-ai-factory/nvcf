@@ -25,7 +25,8 @@ Scope: those files and the agent chart's `rails.*` values.
   - [Step 0: nvstor-peer behaviour](#step-0-nvstor-peer-behaviour)
   - [Step 1: the HTTP peer tier](#step-1-the-http-peer-tier)
 - [5. Tests](#5-tests)
-- [6. Not addressed here](#6-not-addressed-here)
+- [6. Models and cachedir captures](#6-models-and-cachedir-captures)
+- [7. Not addressed here](#7-not-addressed-here)
 <!-- /toc -->
 
 ## 1. The problem
@@ -275,8 +276,55 @@ bedrock-peer 0.1.0 (fd09ff3), nvstor-peer's name before its rename, one serve po
 
 ### Step 1: the HTTP peer tier
 
-An agent read real checkpoints' files from another node's agent through `/manifest` and `/file`,
-authenticated, 8 files at a time as `fetchFromPeer` does, to `/dev/null`:
+`fetchFromPeers` in `internal/agent/cascade_fetch.go` checks the manifests of the catalog peers
+that passed node and address verification. Each probe pass has up to five minutes within
+the caller deadline. On the first pass, once a usable manifest arrives, the agent stops
+waiting for others after 20 s from the start of probing or half the initial budget,
+whichever comes first. When probes fill every worker, the agent divides that shorter
+budget across waves to reach queued peers.
+
+If no peer delivers the checkpoint, the agent retries interrupted probes once. A failed
+file download counts against the caller deadline. The retry window starts when that transfer
+ends. A peer that already used the full five-minute probe timeout gets no retry.
+The retry pass divides its budget across waves and reserves an equal share for files.
+Without a usable inventory the last wave can use that reserve to finish a slow listing.
+With fewer workers than peers, an earlier probe can still be interrupted to give another
+peer a turn. A short caller deadline can expire before all sources have answered.
+
+Two captures can have the same configuration hash and timestamp down to the second.
+The agent reserves a new directory for each CRIU dump. It leaves an empty
+`snapshot.nonce` there until validation succeeds, then writes a random 128-bit nonce.
+The agent refuses a listing with an empty or invalid nonce.
+
+Only peers listing the same checkpoint ID, nonce, paths and sizes can share work.
+Each file or range request names the listed nonce in `X-Nvsnap-Capture-Nonce`.
+The serving agent checks it on both sides of the file open and returns it in the
+response. The receiver checks each response and the copied nonce before advertising
+the copy. Older peers and checkpoints without a nonce supply whole copies alone.
+If an older agent lists the nonce file but cannot pin its replies, the receiver
+discards the nonce after checking it. That copy can only supply whole checkpoints.
+The nonce distinguishes separate dumps. It cannot detect corruption of the same
+length within a dump. A listing that omits paths from a more complete copy is
+discarded even if the latter fails during the transfer. If cleanup fails, the
+receiver stops before another source can inherit a partial copy's nonce.
+A cachedir capture stays with the peer that listed its requested generation.
+A caller that verifies the copy as a whole also tries one peer at a time.
+
+`internal/agent/range_fetch.go` shares the existing stream limit across files and ranges. With
+several matching peers, workers take the next range of a large file as they finish. Each response
+must cover exactly its assigned bytes before that range counts as complete. While another peer
+is available, `fetchRange` shortens the request deadline to allow a retry. If that deadline expires
+and all other peers have dropped out, the last peer gets the remaining file budget to retry the
+range. Other failures drop the peer and return its unfinished work to healthy peers.
+Finished files survive a peer failure. Switching to a different inventory or failing the caller's
+whole-copy check still requires a clean directory. The completion log reports the accepted bytes
+from each source and its contribution to the overall transfer rate. A source refuses to list or open files across a concurrent local
+fetch. The on-disk marker also blocks serving a copy interrupted by an agent restart, and an
+in-process counter catches a fetch that starts and finishes during a read
+(`peerReadGuard` in `internal/agent/local_fetch.go`).
+
+The original single-source measurement used real checkpoints from another node through `/manifest`
+and `/file`, authenticated, 8 files at a time, to `/dev/null`.
 
 | Data | Files | Time | Rate |
 |---|---|---|---|
@@ -312,7 +360,37 @@ source candidates by node, phase, network, NICs and tenant scope, the bounded gi
 process, the fall-back to the rails pods when no source pod serves, and validation; the chart check covers the
 rails-tools container and the refused values.
 
-## 6. Not addressed here
+## 6. Models and cachedir captures
+
+Enabling `agent.rails.enabled` accelerates eligible checkpoint transfers.
+It leaves the [shared model and compile-cache volumes](helm-shared-model-volume.md)
+in place when configured. Two other paths use the agent HTTP API.
+
+| Data | Current behavior |
+|---|---|
+| [Node-local model cache](node-model-cache.md) | The agent checks the local key and fetches a missing tree from registered peers. A verified copy becomes another source. If no copy is available when the init stops waiting, the pod runs its own download. |
+| Cachedir fallback after a CRIU refusal | A later pod of the refused configuration can supply the first cachedir capture. The next admission pins its rank's complete generation. A miss on the new node uses HTTP into a private staging directory. The agent checks the rank record again before publishing. |
+
+`TestModelCacheCoalescesPeerFetchAndRelays` and `TestModelCachePeerMissAllowsDownload`
+exercise shared fills, a new source serving two nodes and recovery after a
+failed peer read. `TestRefusalFallbackFetchOnRailsCluster` follows a preflight
+refusal through capture, HTTP fetch and the seed helper on another node.
+These tests use local HTTP servers and fake Kubernetes clients.
+
+**Requirements for a future rails transfer.** Today's job writes directly
+to `/data/<checkpoint-id>`. A late job there could overwrite a newer capture.
+Before enabling either path over rails, the transfer must meet these requirements.
+
+1. Authorize the tenant, artifact and generation at the source. Pin one
+   immutable source generation for the entire transfer, including retries.
+2. Reserve space and write to a private directory per attempt. Keep the
+   directory away from readers and reapers while a cancelled writer may still
+   reach it. Preserve HTTP fallback when no NIC is free.
+3. Verify the manifest, contents and completeness before publishing. Recheck
+   ownership and generation under the install lock. Register the new source
+   only after publication. A failed attempt leaves any earlier copy intact.
+
+## 7. Not addressed here
 
 - Sandbox failures right after a rails pod ends (the CNI cannot find a NIC the previous pod released) are in
   the cluster's networking. Fewer rails pods make them rarer, not gone.

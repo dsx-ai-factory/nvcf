@@ -19,6 +19,8 @@ package agent
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -620,6 +622,33 @@ type ReplayMount struct {
 	Bytes int64 `json:"bytes,omitempty"`
 }
 
+// Two pods may have the same ID in one second. Do not write into, or
+// install failure cleanup for, a directory already owned by another dump.
+func reserveCaptureDir(dir string) error {
+	if err := os.MkdirAll(filepath.Dir(dir), 0o755); err != nil {
+		return err
+	}
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		return err
+	}
+	// Until validation, distinguish this capture from an older checkpoint
+	// without a nonce, even if a peer is still looking for another copy.
+	if err := writeCaptureNonce(dir, nil); err != nil {
+		_ = os.Remove(dir)
+		return err
+	}
+	return nil
+}
+
+func writeCaptureNonce(dir string, nonce []byte) error {
+	d, err := openConfinedDir(dir)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = d.Close() }()
+	return d.writeFileAtomic(captureNonceFile, []byte(hex.EncodeToString(nonce)))
+}
+
 // CheckpointIntegrity holds SHA-256 checksums for checkpoint files.
 type CheckpointIntegrity struct {
 	Algorithm  string            `json:"algorithm"`  // "sha256"
@@ -877,7 +906,14 @@ func (a *Agent) Checkpoint(ctx context.Context, req CheckpointRequest) (_ *Check
 	// The tool logs of the capture go with its checkpoint (the reaper
 	// removes them with it, or once old when the capture failed).
 	ctx = toollog.WithRecord(ctx, checkpointID)
-	if mkErr := os.MkdirAll(checkpointDir, 0o755); mkErr != nil {
+	// A local fetch of this ID clears files in place. Do not wait
+	// behind a long transfer with the source already held.
+	state := fetchState(checkpointID)
+	if !state.TryLock() {
+		return nil, fmt.Errorf("checkpoint %s already in use", checkpointID)
+	}
+	defer state.Unlock()
+	if mkErr := reserveCaptureDir(checkpointDir); mkErr != nil {
 		return nil, fmt.Errorf("failed to create checkpoint dir: %w", mkErr)
 	}
 	defer func() {
@@ -1192,6 +1228,12 @@ func (a *Agent) Checkpoint(ctx context.Context, req CheckpointRequest) (_ *Check
 		log.Info("Streaming checkpoint — skipping individual file validation")
 	}
 	validateSpan.End()
+
+	var nonce [captureNonceBytes]byte
+	_, _ = rand.Read(nonce[:])
+	if err := writeCaptureNonce(checkpointDir, nonce[:]); err != nil {
+		return nil, fmt.Errorf("write capture nonce: %w", err)
+	}
 
 	duration := time.Since(startTime).Seconds()
 	log.WithField("duration", fmt.Sprintf("%.2fs", duration)).Info("Checkpoint completed")
