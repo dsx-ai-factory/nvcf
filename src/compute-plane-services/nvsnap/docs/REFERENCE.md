@@ -30,7 +30,10 @@ where the files column says.
 | `nvsnap.io/admitted-config` | `AdmittedConfigAnnotation` (internal/webhook/admitted_config.go) | Is the configuration identity (cacheURI) of a pod as admission received it, before the webhook's own patches. |
 | `nvsnap.io/attempt-record` | `attemptRecordLabel` (internal/agent/restore_claim.go) | Marks an attempt record: the attempt entry and lease of a restore whose instance has no group record it may act under. |
 | `nvsnap.io/cache` | `CacheLabel` (internal/modelvolume/modelvolume.go) | Is the identity key of a compile-cache volume (KindCache). |
+| `nvsnap.io/cache-attach-failed` | `CacheAttachFailedAnnotation` (internal/modelvolume/modelvolume.go) | Fences one unusable generation without taking the retained primary away from existing readers. |
+| `nvsnap.io/cache-attach-failed-at` | `CacheAttachFailedAtAnnotation` (internal/modelvolume/modelvolume.go) | Starts the cooldown for collecting a replacement. |
 | `nvsnap.io/cache-capture` | `CacheCaptureLabel` (internal/webhook/cache_volume.go)<br>`cacheCaptureLabel` (internal/agent/modelvolume_controller.go) | Opts the pod into capture. |
+| `nvsnap.io/cache-collector` | `CacheCollectorAnnotation` (internal/modelvolume/modelvolume.go) | Identifies the agent pod that won the collection election, including a refresh of a later generation. |
 | `nvsnap.io/cache-delta-fingerprint` | `DeltaFingerprintAnnotation` (internal/modelvolume/modelvolume.go) | Records the delta that produced a generation; the same delta proposed again means the engine rewrites those files every start, and the set is marked stable instead. |
 | `nvsnap.io/cache-generation` | `GenerationAnnotation` (internal/modelvolume/modelvolume.go) | On a complete set primary counts refreshes; absent means 1. |
 | `nvsnap.io/cache-group-size` | `CacheGroupSizeAnnotation` (internal/modelvolume/modelvolume.go) | Is how many ranks the set must contain. |
@@ -151,11 +154,43 @@ where the files column says.
 
 ## Environment variables
 
-Every environment variable an nvsnap binary reads. "Chart" marks the
-ones the Helm chart sets on the agent DaemonSet
-(`deploy/helm/nvsnap/templates/agent-daemonset.yaml`); the others are
-set by hand through `agent.extraEnv`, or by the pod spec that runs the
-binary.
+The following groups cover the environment reads found in Go source.
+The chart column marks names set in the agent DaemonSet template.
+See [agent settings](../cmd/agent/README.md#configuration) for flag
+precedence, retired names and the CUDA wrapper's `NVSNAP_CUDA_LIB_DIR`
+fallback. Set helper and native library inputs in the consuming pod.
+The daemon rejects unknown `NVSNAP_*` names in its own environment.
+
+- **Process and pod wiring** includes `HOST_IP`, `KUBERNETES_SERVICE_HOST`, `NODE_NAME`,
+  `NVSNAP_AGENT_TOKEN`, `NVSNAP_AGENT_URL`, `NVSNAP_CAPTURED_DIR`,
+  `NVSNAP_CAPTURE_NODE`, `NVSNAP_CAPTURE_PLAN`, `NVSNAP_CHECKPOINT_HASH`,
+  `NVSNAP_CHECKPOINT_HOST_PATH`, `NVSNAP_ORIG_COMMAND`, `NVSNAP_ORIG_CWD`,
+  `NVSNAP_PIDNS_FDS`, `NVSNAP_PIDNS_UNIX_LISTENERS`, `NVSNAP_POD_UID`,
+  `NVSNAP_PREP_MOUNTS`, `NVSNAP_PREP_NAME`, `NVSNAP_PREP_TOKEN`, `NVSNAP_PREP_UID`,
+  `NVSNAP_PREWARM_DIR`, `NVSNAP_RESTORE_HASH`, `NVSNAP_ROOTFS_VOLUMES`,
+  `NVSNAP_RUNTIME_DIRS`, `NVSNAP_SCRATCH_DIR`, `NVSNAP_SERVER_URL`, `NVSNAP_VERSION`,
+  `OTEL_TRACE_PARENT`, `OTEL_TRACE_STATE`, `POD_IP`, `POD_NAME`, `POD_NAMESPACE`,
+  `POD_UID`.
+- **Deployment settings** includes `CONTAINERD_RUN_ROOT`, `NVSNAP_CACHEDIR_ENV_FILE`,
+  `NVSNAP_CATALOG_URL`, `NVSNAP_FSSTORE_PATH`, `NVSNAP_IMAGE_STORAGE_DIR`,
+  `NVSNAP_KUBELET_ROOT_DIR`, `NVSNAP_L2_NAMESPACE`, `NVSNAP_L2_SNAPSHOT_CLASS`,
+  `NVSNAP_L2_STORAGE_CLASS`, `NVSNAP_L2_WRITER_IMAGE`, `NVSNAP_L2_WRITER_PULL_SECRET`,
+  `NVSNAP_POD_CACHE_DIR`, `NVSNAP_PREVIOUS_CHECKPOINT_DIRS`, `NVSNAP_RAILS_IMAGE`,
+  `NVSNAP_RAILS_NAMESPACE`, `NVSNAP_RECORD_DIR`, `NVSNAP_REPLICATION_HOME_BUCKET`,
+  `NVSNAP_REPLICATION_PEER_BUCKETS`, `NVSNAP_REPLICATION_PROVIDER`,
+  `NVSNAP_WEBHOOK_AGENT_BASE_URL`, `NVSNAP_WORKLOADS_DIR`,
+  `OTEL_EXPORTER_OTLP_ENDPOINT`.
+- **Agent behavior** includes `NVSNAP_AGENT_AUTH_MODE`, `NVSNAP_ALLOW_DATA_ON_IMAGE_FS`,
+  `NVSNAP_ALLOW_WHOLE_ROOTFS`, `NVSNAP_CRIU_CAPTURE_OPT_IN`, `NVSNAP_CRIU_V2`,
+  `NVSNAP_DEFAULT_CAPTURE_PATH`, `NVSNAP_DISABLE_CUDA`, `NVSNAP_PREWARM`,
+  `NVSNAP_REPLAY_MOUNTS`, `NVSNAP_ROOTFS_DIFF_EXCLUDE`.
+- **Transfer and storage tuning** includes `NVSNAP_L2_FETCH_WORKERS`,
+  `NVSNAP_PEER_FETCH_CONCURRENCY`, `NVSNAP_REPLAY_EMPTYDIR_MAX_BYTES`,
+  `NVSNAP_REPLICATION_POLL_INTERVAL`, `NVSNAP_TREECOPY_WORKERS`.
+- **Helper behavior and timeouts** includes `NVSNAP_ALLOW_EMPTY_STATE`,
+  `NVSNAP_MAX_POLL_INTERVAL`, `NVSNAP_NO_OVERLAY`, `NVSNAP_POLL_INTERVAL`,
+  `NVSNAP_PREP_DEADLINE`, `NVSNAP_PREP_POLL`, `NVSNAP_WAIT_TIMEOUT`.
+- **Diagnostics** includes `NVSNAP_GPUSHARE_RESUME_DIAG`, `NVSNAP_WEBHOOK_DEBUG_ENV`.
 
 | Variable | Chart | Read in |
 |---|---|---|
@@ -234,9 +269,9 @@ binary.
 | `OTEL_TRACE_PARENT` |  | internal/tracing/tracing.go |
 | `OTEL_TRACE_STATE` |  | internal/tracing/tracing.go |
 | `POD_IP` | yes | cmd/agent/main.go |
-| `POD_NAME` | yes | cmd/agent/main.go |
-| `POD_NAMESPACE` | yes | cmd/agent/main.go |
-| `POD_UID` | yes | cmd/agent/main.go |
+| `POD_NAME` | yes | cmd/agent/main.go, internal/agent/l2_integration.go |
+| `POD_NAMESPACE` | yes | cmd/agent/main.go, internal/agent/l2_integration.go |
+| `POD_UID` | yes | cmd/agent/main.go, internal/agent/l2_integration.go |
 
 ## Agent HTTP API
 

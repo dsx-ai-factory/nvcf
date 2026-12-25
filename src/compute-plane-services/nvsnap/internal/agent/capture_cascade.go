@@ -231,7 +231,7 @@ func (a *Agent) probePeerCapture(ctx context.Context, hash, dir string) (peerCap
 
 // fetchCaptureFromPeer pulls every file under <cacheRoot>/<hash>/ on
 // one peer agent. Two-step: GET /manifest, then parallel
-// /file?path=<rel> for each entry. Mirrors fetchFromPeer (CRIU) but
+// /file?path=<rel> for each entry. Mirrors fetchPeerFiles (CRIU) but
 // scoped to the rootfs cache URL space.
 func (a *Agent) fetchCaptureFromPeer(ctx context.Context, peerURL string, g peerCaptureGeneration, destDir string) error {
 	hash := g.manifest.Hash

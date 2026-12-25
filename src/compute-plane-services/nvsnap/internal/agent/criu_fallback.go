@@ -363,7 +363,7 @@ func (a *Agent) criuFallbackFor(ctx context.Context, ns, uri string, ordinal int
 // replaced by a capture of this one.
 func otherConfiguration(data map[string]string, ordinal int, processConfig string, now time.Time) bool {
 	slot := data[fmt.Sprintf("processConfig.%d", ordinal)]
-	if slot == "" || processConfig == "" || !replaceableRecord(data, now) {
+	if slot == "" || processConfig == "" || webhook.EnvSourcesUnresolved(processConfig) || !replaceableRecord(data, now) {
 		return false
 	}
 	return len(webhook.ProcessConfigChanges(slot, processConfig)) > 0

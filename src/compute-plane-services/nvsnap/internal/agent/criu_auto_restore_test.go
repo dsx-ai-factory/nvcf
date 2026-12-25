@@ -238,7 +238,14 @@ func TestRecordCRIUCapture_RecordsGPUShareMountsTheProcessDidNotUse(t *testing.T
 		cm := checkpointstore.NewConfigMapBackend(local, fake.NewSimpleClientset(), "nvsnap-system", logrus.New())
 		a := &Agent{captureBackend: cm, kubeClient: fake.NewSimpleClientset(ns, tc.pod), log: logrus.New(), config: Config{NodeName: "n1"}}
 		req := CheckpointRequest{Namespace: "fn-ns", SourcePodUID: "original", PodName: tc.pod.Name, ContainerName: "inference"}
-		a.recordCRIUCapture(ctx, hash, "7a11__1", req, "img", tc.gpushare, log)
+		l2 := a.recordCRIUCapture(ctx, hash, "7a11__1", req, "img", tc.gpushare, log)
+		want := "false"
+		if tc.want {
+			want = "true"
+		}
+		if l2["gpushare"] != want {
+			t.Errorf("%s: L2 recorded gpushare=%q, want %q", tc.name, l2["gpushare"], want)
+		}
 		got, err := cm.Stat(ctx, hash)
 		if err != nil {
 			t.Fatalf("%s: %v", tc.name, err)
@@ -267,13 +274,26 @@ func TestRecordCRIUCapture_KeepsTheProcessConfig(t *testing.T) {
 		}
 		cm := checkpointstore.NewConfigMapBackend(local, fake.NewSimpleClientset(), "nvsnap-system", logrus.New())
 		a := &Agent{captureBackend: cm, kubeClient: fake.NewSimpleClientset(ns, pod), log: logrus.New(), config: Config{NodeName: "n1"}}
-		a.recordCRIUCapture(ctx, hash, "9c0f__1", CheckpointRequest{Namespace: "fn-ns", SourcePodUID: "original", PodName: "p", ContainerName: "inference"}, "img", false, log)
+		req := CheckpointRequest{Namespace: "fn-ns", SourcePodUID: "original", PodName: "p", ContainerName: "inference"}
+		l2 := a.recordCRIUCapture(ctx, hash, "9c0f__1", req, "img", false, log)
+		if l2[webhook.ProcessConfigMeta] != annotations[webhook.ProcessConfigAnnotation] {
+			t.Errorf("%s: L2 missing the process configuration", name)
+		}
 		got, err := cm.Stat(ctx, hash)
 		if err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
 		if got.SourcePodMeta[webhook.ProcessConfigMeta] != annotations[webhook.ProcessConfigAnnotation] {
 			t.Errorf("%s: recorded %q, want %q", name, got.SourcePodMeta[webhook.ProcessConfigMeta], annotations[webhook.ProcessConfigAnnotation])
+		}
+		// L2 can publish a different checkpoint of the same hash, or
+		// publish without a local manifest recorder.
+		for _, id := range []string{"9c0f__2", "9c0f__3"} {
+			meta := a.recordCRIUCapture(ctx, hash, id, req, "img", true, log)
+			if meta["gpushare"] != "true" || meta[webhook.ProcessConfigMeta] != annotations[webhook.ProcessConfigAnnotation] {
+				t.Errorf("%s: %s lost restore metadata for L2", name, id)
+			}
+			a.captureBackend = nil
 		}
 	}
 }

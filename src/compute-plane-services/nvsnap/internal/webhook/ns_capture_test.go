@@ -446,6 +446,28 @@ func TestNSCaptureCrossNamespacePlaceholderUsesTheView(t *testing.T) {
 	}
 }
 
+func TestNSCaptureGPUShareOptOutEndsSessionCold(t *testing.T) {
+	b := newNSBed(t)
+	b.labels["sr-b"] = nsFnLabels
+	rec := recordOf(t, nsShapes[0], "sr-src", b.scale)
+	b.records[rec.Key] = rec
+	pods := nsShapes[0].pods("sr-b", "2")
+	if first := b.admit(t, pods[0]); first.Annotations[CRIURestoreAnnotation] == "" {
+		t.Fatal("first rank did not claim its slot")
+	}
+	pods[1].Annotations = map[string]string{GPUShareAnnotation: "false"}
+	for _, p := range pods[1:] {
+		got := b.admit(t, p)
+		if got.Annotations[CRIURestoreAnnotation] != "" || held(got) {
+			t.Fatalf("%s restored or held after gpushare opt-out", p.Name)
+		}
+	}
+	s, err := b.m.NamespaceCapture.Sessions.Get(t.Context(), "sr-b")
+	if err != nil || s == nil || s.State != nscapture.SessionCold {
+		t.Fatalf("session did not go cold: %+v %v", s, err)
+	}
+}
+
 func TestNSCaptureColdCases(t *testing.T) {
 	for name, set := range map[string]func(b *nsBed, rec *nscapture.Record){
 		"a blocked checkpoint": func(b *nsBed, rec *nscapture.Record) { b.blocked = rec.Checkpoints[1] },
@@ -774,5 +796,47 @@ func TestNSCaptureStampIsTheSameInEveryNamespace(t *testing.T) {
 	}
 	if stamps["sr-a"] == "" || stamps["sr-a"] != stamps["sr-b"] {
 		t.Fatalf("stamps %v: the namespace changed the fingerprint", stamps)
+	}
+}
+
+func TestNSCaptureConfigMapRotation(t *testing.T) {
+	for _, changed := range []bool{false, true} {
+		t.Run(fmt.Sprint(changed), func(t *testing.T) {
+			b := newNSBed(t)
+			b.labels["sr-b"] = nsFnLabels
+			withEnv := func(p *corev1.Pod) *corev1.Pod {
+				p.Spec.Containers[0].EnvFrom = []corev1.EnvFromSource{{ConfigMapRef: &corev1.ConfigMapEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "params"}}}}
+				return p
+			}
+			cfg := func(ns string) *corev1.ConfigMap {
+				return &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "params"}, Data: map[string]string{"SIZE": "1"}}
+			}
+			next := cfg("sr-b")
+			if changed {
+				next.Data["SIZE"] = "2"
+			}
+			b.m.Kube = fake.NewSimpleClientset(cfg("sr-a"), next)
+			b.m.CRIUCapture = true
+			source := withEnv(nsShapes[0].pods("sr-a", "1")[0])
+			stamp := b.admit(t, source).Annotations[ProcessConfigAnnotation]
+			if stamp == "" {
+				t.Fatal("missing capture identity")
+			}
+			rec := recordOf(t, nsShapes[0], "sr-a", b.scale, withEnv)
+			for range rec.Slots {
+				rec.Identity = append(rec.Identity, map[string]string{ProcessConfigAnnotation: stamp})
+			}
+			b.records[rec.Key] = rec
+			got := b.admit(t, withEnv(nsShapes[0].pods("sr-b", "2")[0]))
+			if restore := got.Annotations[CRIURestoreAnnotation] != ""; restore == changed {
+				t.Fatalf("changed=%v, got restore=%v", changed, restore)
+			}
+			if changed {
+				s, err := b.m.NamespaceCapture.Sessions.Get(t.Context(), "sr-b")
+				if err != nil || s == nil || s.State != nscapture.SessionCold {
+					t.Fatalf("mismatched slot did not release the session: %v %v", s, err)
+				}
+			}
+		})
 	}
 }

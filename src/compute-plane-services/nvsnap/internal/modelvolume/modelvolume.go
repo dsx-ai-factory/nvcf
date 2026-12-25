@@ -78,6 +78,15 @@ const (
 	IdentityLabel = "nvsnap.io/model"
 	// CacheLabel is the identity key of a compile-cache volume (KindCache).
 	CacheLabel = "nvsnap.io/cache"
+	// CacheCollectorAnnotation identifies the agent pod that won the
+	// collection election, including a refresh of a later generation.
+	CacheCollectorAnnotation = "nvsnap.io/cache-collector"
+	// CacheAttachFailedAnnotation fences one unusable generation without
+	// taking the retained primary away from existing readers.
+	CacheAttachFailedAnnotation = "nvsnap.io/cache-attach-failed"
+	// CacheAttachFailedAtAnnotation starts the cooldown for collecting
+	// a replacement. The failed generation itself can never be seeded.
+	CacheAttachFailedAtAnnotation = "nvsnap.io/cache-attach-failed-at"
 	// IdentityAnnotation is the full model URI.
 	IdentityAnnotation = "nvsnap.io/model-uri"
 	// RoleLabel is writer | reader on pods.
@@ -401,10 +410,11 @@ type State struct {
 	// is still running, when the claim is bound; on storage that is
 	// SharedWhileWriting, views may be minted from it before completion.
 	InFlightPV string
-	// Failed: the last attempt to produce the volume gave up recently.
-	// Pods admitted while this holds are left alone and download for
-	// themselves; the record expires so a later deployment retries.
+	// Failed suppresses collection while a failure cools down.
 	Failed bool
+	// RecollectAfter is set when the newest cache generation is fenced.
+	// Once the cooldown ends, new cold ranks can supply the next generation.
+	RecollectAfter time.Time
 	// PrimaryBytes is PrimaryPV's capacity, what a reader's sweep would read.
 	PrimaryBytes int64
 	// Generation of PrimaryPV (1 when unannotated); PrimaryCreated is its
@@ -438,6 +448,8 @@ const FailureTTL = time.Hour
 type Provisioner struct {
 	Kube kubernetes.Interface
 	Cfg  Config
+	// Collector is namespace/name/UID of the agent pod writing a cache.
+	Collector string
 	// Now is a clock seam for tests; nil uses time.Now.
 	Now func() time.Time
 }
@@ -523,7 +535,10 @@ func (p *Provisioner) ClaimSizedClaimNamed(ctx context.Context, name, uri, ns st
 			Resources:        corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceStorage: size}},
 		},
 	}
-	_, err := p.Kube.CoreV1().PersistentVolumeClaims(ns).Create(ctx, pvc, metav1.CreateOptions{})
+	if p.Cfg.Kind == KindCache && p.Collector != "" {
+		pvc.Annotations[CacheCollectorAnnotation] = p.Collector
+	}
+	created, err := p.Kube.CoreV1().PersistentVolumeClaims(ns).Create(ctx, pvc, metav1.CreateOptions{})
 	switch {
 	case err == nil:
 	case apierrors.IsAlreadyExists(err):
@@ -538,11 +553,19 @@ func (p *Provisioner) ClaimSizedClaimNamed(ctx context.Context, name, uri, ns st
 	// is ours: a complete volume at or past this generation means the
 	// election is void, so give the claim back and report no winner.
 	st, lerr := p.Lookup(ctx, uri)
-	if lerr == nil && st.Complete && st.Generation >= p.Cfg.claimGeneration(uri, name) {
-		if derr := p.Kube.CoreV1().PersistentVolumeClaims(ns).Delete(ctx, name, metav1.DeleteOptions{}); derr != nil && !apierrors.IsNotFound(derr) {
+	gen := p.Cfg.claimGeneration(uri, name)
+	void := st.Complete && st.Generation >= gen
+	if p.Cfg.Kind == KindCache {
+		// Only the direct successor can win. This excludes reusing a
+		// fenced generation and racing a fresh election after removal.
+		void = lerr != nil || st.Failed || st.Generation != gen-1
+	}
+	if void {
+		opts := metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &created.UID}}
+		if derr := p.Kube.CoreV1().PersistentVolumeClaims(ns).Delete(ctx, name, opts); derr != nil && !apierrors.IsNotFound(derr) {
 			return "", false, fmt.Errorf("release void claim %s/%s: %w", ns, name, derr)
 		}
-		return name, false, nil
+		return name, false, lerr
 	}
 	return name, true, nil
 }
@@ -555,6 +578,15 @@ func (c Config) claimGeneration(uri, name string) int {
 		return n
 	}
 	return 1
+}
+
+// IsCacheWriter excludes views and unrelated claims, even within the
+// system namespace. Only the collector creates a claim of this shape.
+func (p *Provisioner) IsCacheWriter(pvc *corev1.PersistentVolumeClaim, uri string) bool {
+	return p.Cfg.Kind == KindCache && pvc.Namespace == p.Cfg.SystemNamespace() &&
+		uri != "" && pvc.Annotations[IdentityAnnotation] == uri && pvc.Labels[CacheLabel] == Key(uri) &&
+		pvc.Labels["app.kubernetes.io/managed-by"] == managedBy &&
+		pvc.Name == p.Cfg.GenerationClaimName(uri, p.Cfg.claimGeneration(uri, pvc.Name))
 }
 
 // WaitBound polls until the claim in ns has a bound volume and returns
@@ -619,6 +651,18 @@ func (p *Provisioner) Lookup(ctx context.Context, uri string) (State, error) {
 			st.PrimaryBytes = b
 		}
 		st.Generation, st.PrimaryCreated = Generation(best), best.CreationTimestamp.Time
+		if p.Cfg.Kind == KindCache && best.Annotations[CacheAttachFailedAnnotation] == "true" {
+			// Never retry this volume or fall back to an older one.
+			// Older writers recorded only the fence, so use the PV's
+			// creation time when the failure time is absent.
+			st.Complete = false
+			at := st.PrimaryCreated
+			if raw := best.Annotations[CacheAttachFailedAtAnnotation]; raw != "" {
+				at, _ = time.Parse(time.RFC3339, raw)
+			}
+			st.RecollectAfter = at.Add(FailureTTL)
+			st.Failed = st.Failed || at.IsZero() || p.now().Before(st.RecollectAfter)
+		}
 		st.DeltaFingerprint = best.Annotations[DeltaFingerprintAnnotation]
 		st.RefreshStable = best.Annotations[RefreshStableAnnotation] == "true"
 		st.OwnersKept = best.Annotations[CacheOwnersAnnotation] == CacheOwnersKept
@@ -682,13 +726,28 @@ func (p *Provisioner) MarkCompleteClaim(ctx context.Context, uri, ns, name strin
 	// The claim is released only once the PV is complete and retained:
 	// with a Delete reclaim policy, releasing the last claim of a volume
 	// whose completion did not persist would destroy the model.
-	if err := p.persistComplete(ctx, pvc.Spec.VolumeName, uri, ns, meta); err != nil {
+	if p.Cfg.Kind == KindCache {
+		if pvc.DeletionTimestamp != nil || pvc.Annotations[CacheCollectorAnnotation] != p.Collector {
+			return fmt.Errorf("cache writer changed for claim %s/%s", ns, name)
+		}
+		if p.Cfg.Mode == ModeBlock {
+			detached, err := p.Detached(ctx, pvc.Spec.VolumeName)
+			if err != nil {
+				return err
+			}
+			if !detached {
+				return fmt.Errorf("cache writer volume %s still attached", pvc.Spec.VolumeName)
+			}
+		}
+	}
+	if err := p.persistComplete(ctx, pvc, uri, ns, meta); err != nil {
 		return err
 	}
 	if err := p.ReleaseDownload(ctx, uri); err != nil {
 		return err
 	}
-	if err := p.Kube.CoreV1().PersistentVolumeClaims(ns).Delete(ctx, name, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+	opts := metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &pvc.UID}}
+	if err := p.Kube.CoreV1().PersistentVolumeClaims(ns).Delete(ctx, name, opts); err != nil && !apierrors.IsNotFound(err) {
 		return fmt.Errorf("release writer claim %s/%s: %w", ns, name, err)
 	}
 	return nil
@@ -701,11 +760,18 @@ const completeConflictRetries = 5
 // persistComplete labels pvName complete and sets Retain, retrying update
 // conflicts against a freshly read PV. It returns nil only once the stored
 // PV carries both.
-func (p *Provisioner) persistComplete(ctx context.Context, pvName, uri, ns string, meta map[string]string) error {
+func (p *Provisioner) persistComplete(ctx context.Context, pvc *corev1.PersistentVolumeClaim, uri, ns string, meta map[string]string) error {
+	pvName := pvc.Spec.VolumeName
 	for attempt := 0; ; attempt++ {
 		pv, err := p.Kube.CoreV1().PersistentVolumes().Get(ctx, pvName, metav1.GetOptions{})
 		if err != nil {
 			return fmt.Errorf("get volume %s: %w", pvName, err)
+		}
+		if p.Cfg.Kind == KindCache && pvc.UID != "" {
+			ref := pv.Spec.ClaimRef
+			if ref == nil || ref.UID != pvc.UID || ref.Name != pvc.Name || ref.Namespace != ns || pv.DeletionTimestamp != nil {
+				return fmt.Errorf("cache writer volume %s no longer belongs to %s/%s", pvName, ns, pvc.Name)
+			}
 		}
 		if pv.Labels[CompleteLabel] == "true" && pv.Labels[p.Cfg.Label()] == Key(uri) &&
 			pv.Spec.PersistentVolumeReclaimPolicy == corev1.PersistentVolumeReclaimRetain {

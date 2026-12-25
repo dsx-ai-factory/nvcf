@@ -657,3 +657,90 @@ func TestRuleRecaptureRefusalIsWrittenUnderTheLock(t *testing.T) {
 		t.Fatalf("a rule-recapture refusal that may still land must leave the lock to expire: held by %q, left %q", held, left)
 	}
 }
+
+// pendingEdge fails its edge writes as a transport error would (the
+// request may have reached the API server): the edge release, or the
+// unmark after a mark the API server refused (a conflict: not applied).
+type pendingEdge struct {
+	*fakeEngine
+	release, unmark error
+	markErr         error
+}
+
+func (e *pendingEdge) ReleaseEdge(ctx context.Context, edge []*corev1.Pod, reason, message string) error {
+	_ = e.fakeEngine.ReleaseEdge(ctx, edge, reason, message)
+	return e.release
+}
+
+func (e *pendingEdge) MarkCapturing(ctx context.Context, edge []*corev1.Pod) (string, error) {
+	if e.markErr != nil {
+		return "", e.markErr
+	}
+	return e.fakeEngine.MarkCapturing(ctx, edge)
+}
+
+func (e *pendingEdge) UnmarkCapturing(ctx context.Context, edge []*corev1.Pod) error {
+	_ = e.fakeEngine.UnmarkCapturing(ctx, edge)
+	return e.unmark
+}
+
+// An edge release or unmark that may still land leaves the lock to
+// expire, as a worker release does: a late release could let the next
+// capture's edge serve. One refused by the API server (a conflict) or
+// that succeeded gives the lock up.
+func TestEdgeWriteThatMayStillLandLeavesTheLockToExpire(t *testing.T) {
+	reset := errors.New("connection reset by peer")
+	conflict := apierrors.NewConflict(schema.GroupResource{Resource: "pods"}, "a", errors.New("changed"))
+	release := func(err error) func(*fakeEngine) *pendingEdge {
+		return func(f *fakeEngine) *pendingEdge { return &pendingEdge{fakeEngine: f, release: err} }
+	}
+	refused := func(b *captureBed) { b.eng.preflight = refuse(ReasonTransport, "process 7 holds RDMA devices") }
+	for _, tc := range []struct {
+		name   string
+		eng    func(*fakeEngine) *pendingEdge
+		set    func(b *captureBed)
+		leaves bool
+	}{
+		{"release fails", release(reset), refused, true},
+		{"release refused", release(conflict), refused, false},
+		{"release conflict then reset", release(errors.Join(conflict, reset)), refused, true},
+		{"release reset then conflict", release(errors.Join(reset, conflict)), refused, true},
+		{"release all conflicts", release(errors.Join(conflict, conflict)), refused, false},
+		{"unmark fails", func(f *fakeEngine) *pendingEdge {
+			return &pendingEdge{fakeEngine: f, markErr: conflict, unmark: reset}
+		}, func(b *captureBed) {
+			b.now = t0.Add(20 * time.Minute)
+			ack(b, heldWorkers(b), b.now.Add(-4*time.Minute))
+		}, true},
+		{"unmark lands", func(f *fakeEngine) *pendingEdge { return &pendingEdge{fakeEngine: f, markErr: conflict} },
+			func(b *captureBed) {
+				b.now = t0.Add(20 * time.Minute)
+				ack(b, heldWorkers(b), b.now.Add(-4*time.Minute))
+			}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testShape := shapes[0]
+			if strings.HasPrefix(tc.name, "unmark") {
+				testShape = shapes[2]
+			}
+			b := newCaptureBed(t, testShape, "sr-a")
+			tc.set(b)
+			eng := tc.eng(b.eng)
+			b.cap.Engine = eng
+			res := b.cap.Attempt(context.Background(), "sr-a")
+			if strings.HasPrefix(tc.name, "unmark") && b.eng.unmarks == 0 {
+				t.Fatalf("fixture: want the mark refused and undone, got %+v", res)
+			}
+			if strings.HasPrefix(tc.name, "release") && len(b.eng.released) == 0 {
+				t.Fatalf("fixture: want the edge released, got %+v", res)
+			}
+			held, left := b.eng.locks["sr-a"], strings.Join(b.eng.left, ",")
+			if tc.leaves && (held == "" || left != "sr-a") {
+				t.Fatalf("an edge write that may still land must leave the lock to expire: held by %q, left %q (%+v)", held, left, res)
+			}
+			if !tc.leaves && (held != "" || left != "") {
+				t.Fatalf("an edge write refused or applied must give the lock up: held by %q, left %q (%+v)", held, left, res)
+			}
+		})
+	}
+}

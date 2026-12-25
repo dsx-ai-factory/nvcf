@@ -160,40 +160,6 @@ export async function fetchHealth(): Promise<{ status: string }> {
   return data;
 }
 
-// --- Blobstore types ---
-
-export interface BlobstoreDiskStats {
-  total_bytes: number;
-  free_bytes: number;
-  used_bytes: number;
-}
-
-export interface BlobstoreStats {
-  blob_count: number;
-  blob_bytes: number;
-  capture_count: number;
-  manifest_count: number;
-  disk: BlobstoreDiskStats | null;
-}
-
-export interface BlobstoreCapture {
-  hash: string;
-  file_count: number;
-  total_bytes: number;
-  has_manifest: boolean;
-  modified_at: string;
-}
-
-export async function fetchBlobstoreStats(): Promise<BlobstoreStats> {
-  const { data } = await api.get<BlobstoreStats>('/blobstore/stats');
-  return data;
-}
-
-export async function fetchBlobstoreCaptures(): Promise<BlobstoreCapture[]> {
-  const { data } = await api.get<{ captures: BlobstoreCapture[]; total: number }>('/blobstore/captures');
-  return data.captures || [];
-}
-
 // --- Demo types ---
 
 export type DemoPhase =

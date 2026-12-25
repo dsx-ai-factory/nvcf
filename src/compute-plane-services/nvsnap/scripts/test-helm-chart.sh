@@ -8,7 +8,8 @@
 # nvsnap.io/gpucheckpoints, causing /api/v1/checkpoints to 500 on the
 # deployed server.
 #
-# Self-contained — needs only `helm` on PATH; no cluster connection.
+# Uses Helm, its downloaded chart dependencies and Python 3 with PyYAML.
+# All renders run locally without a cluster connection.
 # Exit 0 = all checks pass. Any failure exits non-zero.
 
 set -euo pipefail
@@ -29,16 +30,85 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 BASE=(--set agent.dataRoot=/var/lib/kubelet/nvsnap)
 pass() { echo "PASS: $*"; }
 
-# NOTE: helm lint currently fails on this chart due to missing
-# dependency declarations in Chart.yaml (jaeger, cert-manager,
-# gpu-operator are referenced as subcharts but not declared as deps).
-# Pre-existing on main; tracked separately. Skip lint until that's
-# fixed so this regression test isn't held hostage by an unrelated bug.
+python3 "$SCRIPT_DIR/test-helm-images.py" || fail "dependency image inventory and overrides"
+pass "bundled image settings, hooks, profiles and registry overrides"
 
 # 1. helm template renders without error
 RENDER=$(helm template "$RELEASE" "$CHART" --namespace "$NS" "${BASE[@]}") \
   || fail "helm template failed"
 pass "helm template renders"
+
+# Secret comparisons are optional and scoped to named inputs.
+if grep -q -- '--secret-env-key-file=' <<<"$RENDER"; then
+  fail "default agent enables Secret reads"
+fi
+SECRET_ENV=(--set agent.secretEnvKeySecret=digest-key --set 'agent.secretEnvGrants.example[0]=settings')
+helm template "$RELEASE" "$CHART" --namespace "$NS" "${BASE[@]}" "${SECRET_ENV[@]}" | python3 -c '
+import sys, yaml
+docs = [d for d in yaml.safe_load_all(sys.stdin) if d]
+spec = next(d["spec"]["template"]["spec"] for d in docs if d["kind"] == "DaemonSet" and any(c["name"] == "agent" for c in d["spec"]["template"]["spec"]["containers"]))
+agent = next(c for c in spec["containers"] if c["name"] == "agent")
+assert "--secret-env-key-file=/etc/nvsnap/secret-env/key" in agent["args"]
+assert any(m["mountPath"] == "/etc/nvsnap/secret-env" and m["readOnly"] for m in agent["volumeMounts"])
+assert any(v.get("secret", {}).get("secretName") == "digest-key" for v in spec["volumes"])
+role = next(d for d in docs if d["kind"] == "Role" and d["metadata"].get("namespace") == "example")
+assert role["rules"] == [{"apiGroups":[""], "resources":["secrets"], "verbs":["get"], "resourceNames":["settings"]}]
+binding = next(d for d in docs if d["kind"] == "RoleBinding" and d["metadata"].get("namespace") == "example")
+assert binding["roleRef"]["name"] == role["metadata"]["name"]
+assert binding["subjects"] == [{"kind":"ServiceAccount", "name":"nvsnap-agent", "namespace":sys.argv[1]}]
+' "$NS" || fail "Secret key or named grant missing"
+for setting in 'agent.secretEnvGrants.example[0]=*' 'agent.secretEnvGrants.example={}'; do
+  if helm template "$RELEASE" "$CHART" --namespace "$NS" "${BASE[@]}" --set agent.secretEnvKeySecret=digest-key --set "$setting" >/dev/null 2>&1; then
+    fail "unsafe Secret grant $setting accepted"
+  fi
+done
+pass "Secret checks use only explicitly named grants"
+
+# A zonal volume must remain in Helm inventory when the operator
+# temporarily moves the server to an empty catalog in another zone.
+for mode in persistent temporary disabled; do
+  dbvalues=()
+  case "$mode" in
+    temporary) dbvalues+=(--set server.persistence.useEmptyDir=true) ;;
+    disabled) dbvalues+=(--set server.persistence.enabled=false) ;;
+  esac
+  helm template "$RELEASE" "$CHART" --namespace "$NS" "${BASE[@]}" "${dbvalues[@]}" | python3 -c '
+import sys, yaml
+mode=sys.argv[1]
+docs=[d for d in yaml.safe_load_all(sys.stdin) if d]
+db="nvsnap-server-db"
+deploy=next(d for d in docs if d["kind"]=="Deployment" and d["metadata"]["name"]=="nvsnap-server")
+spec=deploy["spec"]["template"]["spec"]
+server=next(c for c in spec["containers"] if c["name"]=="server")
+claims=[d for d in docs if d["kind"]=="PersistentVolumeClaim" and d["metadata"]["name"]==db]
+if len(claims)!=int(mode!="disabled"): sys.exit("unexpected server PVC count")
+if deploy["spec"]["strategy"]["type"]!="Recreate": sys.exit("SQLite needs a single server")
+mount=next(m for m in server["volumeMounts"] if m["mountPath"]=="/data")
+vol=next(v for v in spec["volumes"] if v["name"]==mount["name"])
+if mode=="persistent":
+    if vol["persistentVolumeClaim"]["claimName"]!=db: sys.exit("lost persistent database")
+elif "emptyDir" not in vol or any("persistentVolumeClaim" in v for v in spec["volumes"]):
+    sys.exit("temporary catalog is still tied to a zone")
+' "$mode" || fail "server catalog storage $mode"
+done
+if helm template "$RELEASE" "$CHART" --namespace "$NS" "${BASE[@]}" \
+    --set-string server.persistence.useEmptyDir=false >/dev/null 2>&1; then
+  fail "a string value can implicitly enable the temporary catalog"
+fi
+pass "server can run without mounting its zonal PVC and retains the claim for rollback"
+
+
+# Restart recovery needs the collector identity even with rails disabled.
+helm template "$RELEASE" "$CHART" --namespace "$NS" "${BASE[@]}" \
+  --set agent.modelVolume.enabled=true --set agent.nodeModelCache.enabled=false | python3 -c '
+import sys, yaml
+spec = next(d["spec"]["template"]["spec"] for d in yaml.safe_load_all(sys.stdin) if d and d["kind"] == "DaemonSet" and d["metadata"]["name"] == "nvsnap-agent")
+env = {e["name"]: e for c in spec["containers"] if c["name"] == "agent" for e in c["env"]}
+for key, field in [("POD_NAME","metadata.name"), ("POD_NAMESPACE","metadata.namespace"), ("POD_UID","metadata.uid")]:
+    if env.get(key, {}).get("valueFrom", {}).get("fieldRef", {}).get("fieldPath") != field:
+        sys.exit("missing cache collector identity " + key)
+' || fail "cache collector identity"
+pass "cache collection records the agent pod identity"
 
 # A deployment can use a separate L2 namespace. Both processes must use
 # it, and only a replication agent needs to discover destination namespaces.
@@ -210,6 +280,39 @@ if alerts != want:
     sys.exit("nvsnap-health alerts %s, want %s" % (alerts, want))
 ' || fail "nvsnap-health PrometheusRule is wrong"
 pass "health alerts always render as PrometheusRule nvsnap-health beside nvsnap"
+
+# An image-only rollback must not see new flags unless an operator opts in.
+if grep -Eq -- '--(peer-fetch-concurrency|l2-fetch-workers|treecopy-workers|replay-emptydir-max-bytes|prewarm|allow-whole-rootfs)=' <<<"$RENDER"; then
+  fail "unset agent tuning overrides the binary defaults"
+fi
+TUNED=$(helm template "$RELEASE" "$CHART" --namespace "$NS" "${BASE[@]}" \
+  --set agent.peerFetchConcurrency=1 --set agent.l2FetchWorkers=256 \
+  --set agent.treecopyWorkers=7 --set agent.replayEmptyDirMaxBytes=0 \
+  --set agent.prewarm=false --set agent.allowWholeRootfs=false)
+for flag in peer-fetch-concurrency=1 l2-fetch-workers=256 treecopy-workers=7 replay-emptydir-max-bytes=0 prewarm=false allow-whole-rootfs=false; do
+  grep -Fq -- "- --$flag" <<<"$TUNED" || fail "agent lost --$flag"
+done
+MAX_BYTES=$(helm template "$RELEASE" "$CHART" --namespace "$NS" "${BASE[@]}" -f - <<'YAML'
+agent:
+  replayEmptyDirMaxBytes: 9007199254740991
+  treecopyWorkers: null
+YAML
+)
+grep -Fq -- '- --replay-emptydir-max-bytes=9007199254740991' <<<"$MAX_BYTES" || fail "agent lost byte precision"
+if grep -Fq -- '--treecopy-workers=' <<<"$MAX_BYTES"; then
+  fail "null treecopyWorkers overrode the agent default"
+fi
+for invalid in peerFetchConcurrency=0 peerFetchConcurrency=257 l2FetchWorkers=-1 l2FetchWorkers=3.5 prewarm=no allowWholeRootfs=1 \
+  treecopyWorkers=0 treecopyWorkers=257 replayEmptyDirMaxBytes=-1 replayEmptyDirMaxBytes=1.5 \
+  replayEmptyDirMaxBytes=true replayEmptyDirMaxBytes=9007199254740992 replayEmptyDirMaxBytes=9223372036854775808; do
+  if helm template "$RELEASE" "$CHART" --namespace "$NS" "${BASE[@]}" --set "agent.$invalid" >/dev/null 2>&1; then
+    fail "agent accepted $invalid"
+  fi
+done
+if helm template "$RELEASE" "$CHART" --namespace "$NS" "${BASE[@]}" --set-string agent.replayEmptyDirMaxBytes=4 >/dev/null 2>&1; then
+  fail "agent accepted a string byte limit"
+fi
+pass "agent worker counts, replay byte limit and boolean settings"
 
 # 2. ClusterRole 'nvsnap-server' has the nvsnap.io rule block (nvsnap#54)
 # Split the rendered output on '---\n' (YAML doc separators), then

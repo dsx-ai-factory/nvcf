@@ -210,6 +210,15 @@ var (
 		Buckets:   secondsBuckets,
 	}, []string{"method", "gpu", "ranks"})
 
+	// PodStartPhaseSeconds covers completed init containers and the
+	// engine's own timings. The phases can overlap.
+	PodStartPhaseSeconds = prometheus.NewHistogramVec(prometheus.HistogramOpts{
+		Namespace: namespace,
+		Name:      "pod_start_phase_seconds",
+		Help:      "Observed GPU pod startup phases by start method, in seconds.",
+		Buckets:   secondsBuckets,
+	}, []string{"method", "phase"})
+
 	// TeardownOutcomes counts how restored ranks' group teardowns ended:
 	// released (every rank of the restore exited, then the pod went) or
 	// deadline (the pod's grace period ran out first, so it was killed).
@@ -409,7 +418,7 @@ var (
 var lifecycleCollectors = []prometheus.Collector{
 	CaptureOutcomes, CapturePhaseSeconds, CaptureBytes,
 	RestoreOutcomes, RestorePhaseSeconds, RestoreFetches, RestoreFetchSeconds,
-	PodReadySeconds, PodStartSeconds, TeardownOutcomes, TeardownSeconds,
+	PodReadySeconds, PodStartSeconds, PodStartPhaseSeconds, TeardownOutcomes, TeardownSeconds,
 	CaptureRecords, CaptureRecordOldestSeconds, CaptureRecordsUnrestored, InventoryLeader, InventoryScanTimestamp,
 	Admissions, PatchesDropped, WebhookRequests, WebhookSeconds, GPUProbes, BuildInfo,
 	ModelCacheInits, ModelCacheOps, ModelCacheBytes, ModelCacheSourceInits, ModelCacheSourceBytes,
@@ -623,6 +632,11 @@ func ObservePodStart(method, gpu string, ranks int, d time.Duration) {
 		return
 	}
 	observe("pod_start", PodStartSeconds, d.Seconds(), method, GPU(gpu), Ranks(ranks))
+}
+
+// ObservePodStartPhase records a known phase once per GPU pod.
+func ObservePodStartPhase(method, phase string, d time.Duration) {
+	observe("pod_start_phase", PodStartPhaseSeconds, d.Seconds(), method, phase)
 }
 
 // ObserveTeardown records how a restored rank's group teardown ended

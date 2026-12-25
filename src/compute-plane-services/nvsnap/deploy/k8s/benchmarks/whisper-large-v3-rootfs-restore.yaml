@@ -3,11 +3,8 @@
 
 # Rootfs-path restore for whisper-large-v3 NIM.
 #
-# Why a separate manifest from whisper-large-v3-restore.yaml: the CRIU restore
-# yaml chains restore-entrypoint + nvsnap-lib LD_PRELOAD, which is meaningless on
-# the rootfs path. The webhook injects per-pod OverlayFS upper layers on top of
-# the captured rootfs based on nvsnap.io/restore-from, then the container just
-# boots whisper-large-v3 cleanly — no in-process restore step.
+# The webhook uses nvsnap.io/restore-from to add a per-pod OverlayFS upper
+# layer over the captured rootfs. Whisper starts normally in the container.
 #
 # Created 2026-06-08 to validate whether rootfs is a viable path for whisper
 # (the CRIU+cuda-checkpoint path hits the cudaHostUnregister/SIGTERM bug).

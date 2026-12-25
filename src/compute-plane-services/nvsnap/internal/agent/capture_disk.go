@@ -285,7 +285,7 @@ func (a *Agent) dumpBytes(procBase string, initPID int, pids []int, limit int64)
 			n += used
 		case classifyMount(m.Root, m.MountPoint, m.FsType, m.Opts, allowlist) == MountClassReplay:
 			if isEmptyDirMount(m.Root) && !onAllowlist(m.MountPoint, allowlist) {
-				if over, _, err := emptyDirOver(initPID, m.MountPoint, ReplayEmptyDirMaxBytes()); err != nil || over {
+				if over, _, sizeErr := emptyDirOver(initPID, m.MountPoint, a.config.ReplayEmptyDirMaxBytes()); sizeErr != nil || over {
 					continue // not copied (captureReplayMounts)
 				}
 			}

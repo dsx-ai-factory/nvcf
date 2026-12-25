@@ -1,0 +1,71 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Cachedir restore for gemma-4-31b-nim.yaml. Match the workload container,
+# image and NIM profile so the webhook can attach the captured model.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: bench-gemma-4-31b-nim-restored
+  namespace: nvsnap-system
+  labels:
+    app: bench-gemma-4-31b-nim-restored
+    nvsnap.io/bench: "pdf-matrix"
+  annotations:
+    nvsnap.io/restore-from: "__CAPTURE_HASH__"
+spec:
+  nodeSelector:
+    nvidia.com/gpu.present: "true"   # any GPU node (GFD label), not a pinned host
+  tolerations:
+    - key: "nvidia.com/gpu"
+      operator: "Exists"
+      effect: "NoSchedule"
+  imagePullSecrets:
+    - name: nvsnap-pull-secret
+
+  containers:
+    - name: nim
+      image: nvcr.io/nim/google/gemma-4-31b-it:1.7.1-variant
+      imagePullPolicy: IfNotPresent
+      env:
+        - name: NGC_API_KEY
+          valueFrom:
+            secretKeyRef:
+              name: ngc-api-key
+              key: NGC_API_KEY
+        # The cachedir webhook supplies NIM_CACHE_PATH and the cache mount.
+        # Pin profile: NIM has 2 H100-compatible profiles for this image
+        # — nvfp4/34GiB (this one, fits H100 80GB) and bf16/105GiB (OOM).
+        # tp:1 selector alone matches both and NIM errors out.
+        - { name: NIM_MODEL_PROFILE, value: "161f84390660c5287ce5439a4504827bd0b8552ab0adf218c737eacc05d44df1" }
+        # NVSNAP interception
+        - { name: LD_LIBRARY_PATH,      value: "/usr/local/nvidia/lib64:/usr/local/cuda/lib64" }
+        - { name: PYTHONFAULTHANDLER,   value: "1" }
+        - { name: PYTHONUNBUFFERED,     value: "1" }
+        - { name: NVSNAP_LOG_LEVEL,       value: "3" }
+        - { name: NVSNAP_ZMQ_INTERCEPT,   value: "0" }
+        - { name: NVSNAP_QUIESCE_SIGNALS, value: "1" }
+        - { name: NVSNAP_QUIESCE_METADATA_ONLY, value: "1" }
+        - { name: NVSNAP_SECCOMP_ENABLED, value: "0" }
+        - { name: CUDA_VISIBLE_DEVICES, value: "0" }
+      ports:
+        - { containerPort: 8000, name: http }
+      readinessProbe:
+        httpGet: { path: /v1/health/ready, port: 8000 }
+        initialDelaySeconds: 120
+        periodSeconds: 15
+        timeoutSeconds: 5
+        failureThreshold: 80
+      resources:
+        limits:   { nvidia.com/gpu: "1" }
+        requests: { nvidia.com/gpu: "1" }
+      securityContext:
+        privileged: true
+      volumeMounts:
+        - { name: shm,       mountPath: /dev/shm }
+
+  volumes:
+    - name: shm
+      emptyDir: { medium: Memory, sizeLimit: 32Gi }
+
+  restartPolicy: Never

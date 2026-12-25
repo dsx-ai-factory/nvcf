@@ -34,6 +34,7 @@ source "$SCRIPT_DIR/versions.sh"
 source "$SCRIPT_DIR/lib/agent-auth.sh"
 source "$SCRIPT_DIR/lib/wait-progress.sh"
 source "$SCRIPT_DIR/lib/restore-guard.sh"
+source "$SCRIPT_DIR/lib/e2e.sh"
 DEPLOYED=$(kubectl get ds nvsnap-agent -n nvsnap-system -o jsonpath='{.spec.template.spec.containers[0].image}' 2>/dev/null)
 EXPECTED="${NVSNAP_REGISTRY}/nvsnap-agent:${NVSNAP_APP_VERSION}"
 if [ "$DEPLOYED" != "$EXPECTED" ]; then
@@ -447,7 +448,7 @@ poll_api() {
     while [ "$(date +%s)" -lt "$deadline" ]; do
         attempt=$((attempt + 1))
         POLL_RESULT=$(pod_curl "$pod" "$container" "$method" "$path" "$data" 30 || true)
-        if echo "$POLL_RESULT" | grep -q "$pattern"; then
+        if inference_response_ok "$pattern" <<< "$POLL_RESULT"; then
             log_info "  $desc OK (attempt $attempt)"
             return 0
         fi
@@ -540,29 +541,8 @@ if [ -z "$SELECTED_NODE" ]; then
 fi
 log_info "Pre-flight: pinning to node $SELECTED_NODE (needs $GPU_REQ GPU)"
 
-# Multi-GPU pods (TP>=2) can't be checkpointed via CRIU + cuda-checkpoint
-# (libcudart wall) — they use the rootfs-only path: agent's watcher
-# captures the container's overlay diff after a warmup window, keyed by
-# pod identity (image + mounts + env). Restore goes through the webhook
-# via nvsnap.io/restore-from: <hash> annotation, not a hostPath checkpoint
-# volume. Single-GPU keeps the CRIU + agent /v1/checkpoint flow.
-# An explicit CAPTURE_PATH in the environment wins — needed for single-GPU
-# workloads on a cachedir/rootfs-default agent, which redirects the CRIU
-# /v1/checkpoint call to the rootfs path (HTTP 422) so the hardcoded
-# default below would otherwise fail. Otherwise: multi-GPU → rootfs,
-# single-GPU → criu.
-if [ -n "${CAPTURE_PATH:-}" ]; then
-    : # respect caller override
-elif grep -q 'nvsnap.io/gpushare: "true"' "$SOURCE_MANIFEST"; then
-    # gpushare makes multi-GPU CRIU work: stay on criu-v2 at any GPU count.
-    CAPTURE_PATH="criu-v2"
-elif [ "$GPU_REQ" -ge 2 ]; then
-    CAPTURE_PATH="rootfs"
-else
-    # criu-v2 is the default single-GPU engine (the legacy CRIU injection path
-    # is retired). rootfs stays for multi-GPU / arm above.
-    CAPTURE_PATH="criu-v2"
-fi
+GPUSHARE=$(yq -r '.metadata.annotations."nvsnap.io/gpushare" // "false"' "$SOURCE_MANIFEST")
+CAPTURE_PATH=$(capture_path_for_workload "$GPU_REQ" "$GPUSHARE" "${CAPTURE_PATH:-}")
 log_info "Capture path: $CAPTURE_PATH"
 
 # RESTORE_CONTAINER_NAME defaults to "restore" per workload, which is right
@@ -578,21 +558,7 @@ if [ "$CAPTURE_PATH" = "rootfs" ]; then
     RESTORE_CONTAINER_NAME="$CONTAINER_NAME"
 fi
 
-# On the rootfs/cachedir path, prefer a dedicated <workload>-rootfs-restore.yaml
-# if one exists: the CRIU restore template is a placeholder pod that waits for
-# the agent's in-namespace restore, which never comes on the rootfs path. The rootfs variant is a
-# plain pod with a nvsnap.io/restore-from annotation the webhook acts on.
-if [ "$CAPTURE_PATH" = "rootfs" ]; then
-    _rootfs_tmpl="${RESTORE_MANIFEST_TEMPLATE%-restore.yaml}-rootfs-restore.yaml"
-    if [ -f "$_rootfs_tmpl" ]; then
-        RESTORE_MANIFEST_TEMPLATE="$_rootfs_tmpl"
-        log_info "Using rootfs restore manifest: $(basename "$RESTORE_MANIFEST_TEMPLATE")"
-        # The rootfs restore pod runs the plain engine container (named like
-        # the source), not a CRIU 'restore' wrapper — post-restore exec/verify
-        # must target it.
-        RESTORE_CONTAINER_NAME="$CONTAINER_NAME"
-    fi
-fi
+RESTORE_MANIFEST_TEMPLATE=$(restore_template_for_workload "$CAPTURE_PATH" "$RESTORE_MANIFEST_TEMPLATE")
 
 # ─── Step 2: Deploy source pod ───────────────────────────────────────────────
 log_info "Step 2: Deploying $WORKLOAD pod..."
@@ -762,13 +728,7 @@ else
         fail "Checkpoint (backend mismatch — use rootfs path)"
     fi
 
-    # Pipefail kills the whole script if grep finds nothing (the typical
-    # failure mode), which silently swallows checkpoint.sh's error
-    # output. Guard the extraction so the diagnostic block below
-    # actually runs and the user sees what checkpoint.sh said.
-    CHECKPOINT_ID=$(printf '%s\n' "$CHECKPOINT_OUTPUT" | grep "Checkpoint ID:" | awk '{print $NF}' || true)
-
-    if [ -z "$CHECKPOINT_ID" ]; then
+    if ! CHECKPOINT_ID=$(checkpoint_id_from_output <<< "$CHECKPOINT_OUTPUT"); then
         log_error "Failed to create checkpoint"
         echo "$CHECKPOINT_OUTPUT"
         fail "Checkpoint"
@@ -813,34 +773,7 @@ log_info "Step 9: Restoring on node $POD_NODE..."
 RESTORE_MANIFEST=$(mktemp)
 trap "rm -f $RESTORE_MANIFEST" EXIT
 
-# Substitute the CHECKPOINT_ID env value AND the nodeName.
-#
-# We use a literal placeholder __CHECKPOINT_ID__ in restore manifests
-# (cf. vllm-small-restore.yaml etc.) rather than a "find name: then
-# rewrite the next line" sed dance, because the latter only handles
-# block-style YAML — flow-style entries like `- { name: FOO, value: "x" }`
-# break it by clobbering the wrong line. Direct placeholder substitution
-# is style-agnostic and matches the same pattern we use for __NODE_NAME__.
-#
-# For backwards compatibility we ALSO keep the old block-style rewrite
-# for any restore manifest that hasn't yet adopted the placeholder.
-if [ "$CAPTURE_PATH" = "rootfs" ]; then
-    # Rootfs restore manifests use __CAPTURE_HASH__ in a nvsnap.io/restore-from
-    # annotation; the webhook injects the storage. No nodeName pin —
-    # webhook may add nodeAffinity based on backend.CapturedOnNodes
-    # (Local) or pull via cascade (peer / blobstore) on any node.
-    # __NODE_NAME__ is shared with the CRIU template; pin it to the
-    # capture node (the local copy lives there — the fast path; the
-    # webhook can still cascade-fetch if scheduled elsewhere).
-    sed -e "s|__CAPTURE_HASH__|$CHECKPOINT_ID|g" \
-        -e "s|__NODE_NAME__|$POD_NODE|g" \
-        "$RESTORE_MANIFEST_TEMPLATE" > "$RESTORE_MANIFEST"
-else
-    sed -e "s|__CHECKPOINT_ID__|$CHECKPOINT_ID|g" \
-        -e "/name: CHECKPOINT_ID/{n; s|value: \"__CHECKPOINT_ID__\"|value: \"$CHECKPOINT_ID\"|;}" \
-        -e "s|nodeName: .*|nodeName: $POD_NODE|" \
-        "$RESTORE_MANIFEST_TEMPLATE" > "$RESTORE_MANIFEST"
-fi
+render_restore_manifest "$CAPTURE_PATH" "$CHECKPOINT_ID" "$POD_NODE" "$RESTORE_MANIFEST_TEMPLATE" > "$RESTORE_MANIFEST"
 
 # See scripts/lib/restore-guard.sh: a surviving placeholder leaves the webhook
 # nothing to resolve, so the pod cold-starts while looking like a slow restore.

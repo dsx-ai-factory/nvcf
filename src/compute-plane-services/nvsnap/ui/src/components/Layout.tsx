@@ -12,7 +12,6 @@ import {
   ShieldCheckIcon,
   Cog6ToothIcon,
   CpuChipIcon,
-  CircleStackIcon,
   ChartBarIcon,
   ChartBarSquareIcon,
   ArrowsRightLeftIcon,
@@ -28,7 +27,6 @@ const navigation = [
   { name: 'Captures', href: '/checkpoints', icon: ArchiveBoxIcon },
   { name: 'Restores', href: '/restores', icon: ArrowPathIcon },
   { name: 'Nodes', href: '/nodes', icon: ServerStackIcon },
-  { name: 'Blobstore', href: '/blobstore', icon: CircleStackIcon },
   { name: 'Policies', href: '/policies', icon: ShieldCheckIcon },
   { name: 'Settings', href: '/settings', icon: Cog6ToothIcon },
 ];

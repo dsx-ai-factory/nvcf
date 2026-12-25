@@ -20,6 +20,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 )
@@ -27,13 +28,42 @@ import (
 const fetchingDirName = ".fetching"
 
 // localFetchLocks serializes the fetches of one checkpoint on this node.
-var localFetchLocks sync.Map // checkpoint id -> *sync.Mutex
+var localFetchLocks sync.Map // checkpoint id -> *localFetchState
+
+type localFetchState struct {
+	sync.Mutex
+	epoch atomic.Uint64
+}
+
+func fetchState(id string) *localFetchState {
+	m, _ := localFetchLocks.LoadOrStore(id, &localFetchState{})
+	return m.(*localFetchState)
+}
 
 func lockLocalFetch(id string) func() {
-	m, _ := localFetchLocks.LoadOrStore(id, &sync.Mutex{})
-	mu := m.(*sync.Mutex)
+	mu := fetchState(id)
 	mu.Lock()
 	return mu.Unlock
+}
+
+// peerReadGuard checks the marker on either side of a listing or file
+// open. The epoch catches a fetch that came and went between checks.
+// Readers never wait for a fetch (two nodes can be fetching from one
+// another), and a read alone does not add a key to localFetchLocks.
+func peerReadGuard(root, id string) func() bool {
+	epoch := func() uint64 {
+		if s, ok := localFetchLocks.Load(id); ok {
+			return s.(*localFetchState).epoch.Load()
+		}
+		return 0
+	}
+	before := epoch()
+	unmarked := func() bool {
+		_, err := os.Lstat(fetchMarker(root, id))
+		return os.IsNotExist(err)
+	}
+	clearAtStart := unmarked()
+	return func() bool { return clearAtStart && unmarked() && epoch() == before }
 }
 
 func fetchMarker(checkpointDir, id string) string {
@@ -41,14 +71,18 @@ func fetchMarker(checkpointDir, id string) string {
 }
 
 // localCheckpointComplete reports whether checkpoint id is whole on this
-// node: a CRIU dump's inventory.img, or a cachedir capture's manifest
-// (criu_fallback.go), each written last.
+// node: a CRIU dump's inventory.img and, for new dumps, its validated
+// nonce, or a cachedir capture's manifest (criu_fallback.go).
 func localCheckpointComplete(checkpointDir, id string) bool {
 	if _, err := os.Stat(fetchMarker(checkpointDir, id)); err == nil {
 		return false
 	}
-	fi, err := os.Stat(filepath.Join(checkpointDir, id, "inventory.img"))
-	return (err == nil && fi.Size() > 0) || cachedirCaptureComplete(filepath.Join(checkpointDir, id))
+	dir := filepath.Join(checkpointDir, id)
+	if fi, err := os.Stat(filepath.Join(dir, "inventory.img")); err == nil && fi.Size() > 0 {
+		_, nonceErr := readCaptureNonce(dir)
+		return nonceErr == nil
+	}
+	return cachedirCaptureComplete(dir)
 }
 
 // beginLocalFetch marks a fetch of id and empties what an earlier fetch
@@ -60,6 +94,7 @@ func beginLocalFetch(checkpointDir, id string) error {
 	if err := os.WriteFile(fetchMarker(checkpointDir, id), nil, 0o644); err != nil {
 		return err
 	}
+	fetchState(id).epoch.Add(1)
 	dir := filepath.Join(checkpointDir, id)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err

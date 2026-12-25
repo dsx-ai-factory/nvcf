@@ -138,6 +138,16 @@ func namespaceCRIUIdentity(ns string, n *corev1.Namespace) string {
 	return scope
 }
 
+// Admission and capture must resolve Secret values under the same scope and
+// key. A key rotation or failed lookup between those checks prevents capture.
+func (a *Agent) captureEnvironmentMatches(ctx context.Context, pod *corev1.Pod, container string) bool {
+	m := webhook.Mutator{Kube: a.kubeClient, CRIUScope: a.criuGroupScopeFresh, SecretEnvKey: a.config.SecretEnvKey}
+	if a.log != nil {
+		m.Log = a.log
+	}
+	return m.EnvironmentMatches(ctx, pod, container)
+}
+
 // criuCaptureScope supplies both manifests from the same verified pod,
 // including deployments that use function versions without a tenant label.
 func (a *Agent) criuCaptureScope(ctx context.Context, req CheckpointRequest) (map[string]string, *corev1.Pod, error) {
@@ -147,6 +157,9 @@ func (a *Agent) criuCaptureScope(ctx context.Context, req CheckpointRequest) (ma
 	source, pod, err := a.captureSourcePod(ctx, req.Namespace, req.PodName, req.SourcePodUID)
 	if err != nil {
 		return nil, nil, err
+	}
+	if !a.captureEnvironmentMatches(ctx, pod, req.ContainerName) {
+		return nil, nil, fmt.Errorf("capture environment changed or cannot be verified")
 	}
 	scope := webhook.CRIUNamespaceScope(source.Namespace) + "/" + source.UID
 	if source.Function != "" {
@@ -187,11 +200,14 @@ func (a *Agent) lookupCRIUGroupFor(ctx context.Context, ns, uri, processConfig s
 		// back to the cachedir, companions start cold.
 		return webhook.CRIUGroup{}, false
 	}
-	key := criuGroupKeyDriver(uri, scope, a.keyDriver(ctx))
+	base := criuGroupKeyDriver(uri, scope, a.keyDriver(ctx))
 	// A configuration with an identity pool restores from a slot no pod of
 	// the namespace holds (identity_pool.go); with every slot held, cold.
-	if key = a.poolSlotForRestore(ctx, ns, key, processConfig); key == "" {
-		return webhook.CRIUGroup{}, false
+	key := a.poolSlotForRestore(ctx, ns, base, processConfig)
+	if key == "" {
+		// No restore. Keep the base for the cold pod's opt-out check
+		// while its predecessor may still hold the pool's last slot.
+		return webhook.CRIUGroup{Key: base}, false
 	}
 	g, ok := a.lookupCRIUGroup(ctx, key)
 	if ok && !a.admissionOwnerCurrent(ctx, ns) {
@@ -223,8 +239,14 @@ func (a *Agent) lookupCRIUGroupFor(ctx context.Context, ns, uri, processConfig s
 //
 // A pod that cannot restore as a group starts cold.
 func (a *Agent) criuGroupAdmits(ctx context.Context, pod *corev1.Pod, g webhook.CRIUGroup) (bool, string) {
-	if time.Now().Before(g.ColdUntil[groupAttemptKey(pod)]) {
-		return false, "the instance had a placeholder without a restore leader"
+	if g.ColdUntil != nil {
+		now := time.Now()
+		if now.Before(g.ColdUntil[groupAttemptKey(pod)]) {
+			return false, "the instance had a placeholder without a restore leader"
+		}
+		if now.Before(g.ColdUntil[optOutHoldKey(pod)]) {
+			return false, "the instance opted out of gpushare after admission"
+		}
 	}
 	if c := metav1.GetControllerOf(pod); c != nil && c.Kind == "StatefulSet" && groveInstance(pod) == "" && pod.Labels[lwsGroupKeyLabel] == "" {
 		sts, err := a.kubeClient.AppsV1().StatefulSets(pod.Namespace).Get(ctx, c.Name, metav1.GetOptions{})

@@ -46,6 +46,23 @@ func mustWriteRegular(t *testing.T, path, body string, mode os.FileMode) {
 	}
 }
 
+func TestDefaultWorkerPrecedence(t *testing.T) {
+	t.Setenv("NVSNAP_TREECOPY_WORKERS", "17")
+	if got := NewCopier(nil, nil).workers; got != 17 {
+		t.Fatalf("legacy count = %d", got)
+	}
+	ConfigureDefaultWorkers(5)
+	t.Cleanup(func() { ConfigureDefaultWorkers(0) })
+	c := NewCopier(nil, nil)
+	if c.workers != 5 {
+		t.Fatalf("agent override = %d", c.workers)
+	}
+	c.SetWorkers(32) // L2 fetch has a separate limit.
+	if c.workers != 32 || NewCopier(nil, nil).workers != 5 {
+		t.Fatal("per-copy count must override the agent default for this copy only")
+	}
+}
+
 // TestTreeCopier_PreservesMtime is the regression guard for the gemma
 // SGLang full-kernel-recompile bug (2026-06-19): a plain copy stamps every
 // file with copy-time, so ninja (sgl_kernel/tvm-ffi) sees its cached

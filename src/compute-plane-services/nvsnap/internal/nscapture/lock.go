@@ -217,8 +217,7 @@ func lockLost(ctx context.Context) bool {
 // whose context ended before it returned, or that failed without the API
 // server's answer that it was not applied (mayHaveLanded). The lock is
 // then left to expire (another takes it only after any such write was
-// applied or dropped), not given up. Writes whose errors the engine keeps
-// pass nil.
+// applied or dropped), not given up.
 func writeCtx(ctx context.Context) (context.Context, func(error)) {
 	lk := lockOf(ctx)
 	if lk == nil || lk.held == nil {
@@ -264,16 +263,24 @@ func mayHaveLanded(err error) bool {
 func (c *Capturer) releaseEdge(ctx context.Context, edge []*corev1.Pod, reason, message string) {
 	if c.mayWrite(ctx) {
 		wctx, done := writeCtx(ctx)
-		c.Engine.ReleaseEdge(wctx, edge, reason, message)
-		done(nil)
+		err := c.Engine.ReleaseEdge(wctx, edge, reason, message)
+		done(err)
+		c.warn("edge release status patch failed", err)
 	}
 }
 
 func (c *Capturer) unmarkCapturing(ctx context.Context, edge []*corev1.Pod) {
 	if c.mayWrite(ctx) {
 		wctx, done := writeCtx(ctx)
-		c.Engine.UnmarkCapturing(wctx, edge)
-		done(nil)
+		err := c.Engine.UnmarkCapturing(wctx, edge)
+		done(err)
+		c.warn("cannot clear edge capturing marks", err)
+	}
+}
+
+func (c *Capturer) warn(what string, err error) {
+	if err != nil && c.Warn != nil {
+		c.Warn(what, err)
 	}
 }
 

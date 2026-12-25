@@ -463,6 +463,36 @@ func TestClaimSizedClaim_VoidAfterCompletion(t *testing.T) {
 	if cfg.claimGeneration(uri, cfg.GenerationClaimName(uri, 3)) != 3 || cfg.claimGeneration(uri, cfg.ClaimName(uri)) != 1 {
 		t.Fatal("claimGeneration must invert GenerationClaimName")
 	}
+	t.Run("fenced generation", func(t *testing.T) {
+		latest := complete("pv-gen2", "2")
+		latest.Annotations[CacheAttachFailedAnnotation] = "true"
+		latest.Annotations["nvsnap.io/cache-attach-failed-at"] = time.Now().Add(-2 * FailureTTL).UTC().Format(time.RFC3339)
+		client := fake.NewSimpleClientset(complete("older", ""), latest)
+		cache := &Provisioner{Kube: client, Cfg: cfg}
+		if st, err := cache.Lookup(ctx, uri); err != nil || st.Complete || st.Failed || st.Generation != 2 {
+			t.Fatalf("want a cold rebuild above the fenced generation: %+v, %v", st, err)
+		}
+		for _, g := range []int{1, 2, 4, 3} {
+			name := cfg.GenerationClaimName(uri, g)
+			if _, won, err := cache.ClaimSizedClaimNamed(ctx, name, uri, cfg.SystemNamespace(), cfg.VolumeSize(1)); err != nil || won != (g == 3) {
+				t.Fatalf("claim generation %d: won=%v err=%v", g, won, err)
+			}
+		}
+	})
+	t.Run("unknown generation", func(t *testing.T) {
+		client := fake.NewSimpleClientset()
+		client.PrependReactor("list", "persistentvolumes", func(k8stesting.Action) (bool, runtime.Object, error) {
+			return true, nil, context.DeadlineExceeded
+		})
+		cache := &Provisioner{Kube: client, Cfg: cfg}
+		name := cfg.GenerationClaimName(uri, 3)
+		if _, won, err := cache.ClaimSizedClaimNamed(ctx, name, uri, cfg.SystemNamespace(), cfg.VolumeSize(1)); err == nil || won {
+			t.Fatalf("missing generation read: won=%v err=%v", won, err)
+		}
+		if _, err := client.CoreV1().PersistentVolumeClaims(cfg.SystemNamespace()).Get(ctx, name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+			t.Fatalf("unverified claim left behind: %v", err)
+		}
+	})
 }
 
 // The byte count a writer leaves in the marker is recorded on the primary

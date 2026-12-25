@@ -11,8 +11,9 @@ SPDX-License-Identifier: Apache-2.0
 // -checkpoint-root and -bundle-root set the node paths the placeholders
 // mount; they must match the cluster's agent.dataRoot and bundle root.
 //
-// -check is what the test uses, so a hand-edited placeholder fails CI instead
-// of silently diverging from its source.
+// Use -check when regenerating a deployment. The checked-in examples
+// include site-specific mount paths and startup commands. Their shared
+// invariants are tested in internal/manifests/conformance_test.go.
 package main
 
 import (

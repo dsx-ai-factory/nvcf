@@ -283,9 +283,10 @@ func (e *fakeEngine) MarkCapturing(_ context.Context, edge []*corev1.Pod) (strin
 	return e.serving, nil
 }
 
-func (e *fakeEngine) UnmarkCapturing(_ context.Context, edge []*corev1.Pod) {
+func (e *fakeEngine) UnmarkCapturing(_ context.Context, edge []*corev1.Pod) error {
 	e.unmarks++
 	e.setHold(edge, corev1.ConditionFalse, capturehold.AwaitingReason, capturehold.CapturingReason)
+	return nil
 }
 
 // setHold sets the gate condition of the gated, unsettled pods of edge to
@@ -467,7 +468,7 @@ func (e *fakeEngine) DeleteMembers(ctx context.Context, d Deletion, pods []*core
 	e.pods = keep
 }
 
-func (e *fakeEngine) ReleaseEdge(_ context.Context, edge []*corev1.Pod, _, message string) {
+func (e *fakeEngine) ReleaseEdge(_ context.Context, edge []*corev1.Pod, _, message string) error {
 	e.released = append(e.released, message)
 	// Settle each released pod's gate, as the agent does; never one
 	// marked as being captured.
@@ -480,6 +481,7 @@ func (e *fakeEngine) ReleaseEdge(_ context.Context, edge []*corev1.Pod, _, messa
 		}
 	}
 	e.setHold(free, corev1.ConditionTrue, "NotCaptured", "")
+	return nil
 }
 
 func (e *fakeEngine) Sticky(key string) string { return key + "|bundle-1" }

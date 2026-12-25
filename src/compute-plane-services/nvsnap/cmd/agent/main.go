@@ -37,6 +37,7 @@ import (
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/agent"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/nscapture"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/redact"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/treecopy"
 )
 
 func main() {
@@ -138,6 +139,7 @@ func main() {
 		"Agent API authentication: disabled (default), permissive (check, log failures, still serve), or required (401). Token comes from NVSNAP_AGENT_TOKEN. See GH #486.")
 	// The data and tool log paths (registerPathFlags).
 	registerPathFlags(flag.CommandLine, &config, os.Getenv)
+	peerWorkers, treeWorkers := registerCopyFlags(flag.CommandLine, &config)
 	flag.StringVar(&config.CRIUPath, "criu-path", "/usr/local/sbin/criu", "Path to CRIU binary (on host filesystem)")
 	flag.StringVar(&config.CudaCheckpointPath, "cuda-checkpoint-path", "/usr/local/bin/cuda-checkpoint", "Path to cuda-checkpoint binary (on host filesystem)")
 	flag.StringVar(&config.ContainerdSocket, "containerd-socket", "/run/containerd/containerd.sock", "containerd socket path")
@@ -347,6 +349,7 @@ func main() {
 		"Override: label selector of the Services that front a captured namespace; the pods they select are its edge, held out of service until captured. Empty: the Service the NVCF worker health-checks (HELM_CHART_INFERENCE_SERVICE_NAME or INFERENCE_SERVICE_NAME), or the worker's own pod when it names none.")
 	flag.StringVar(&config.NamespaceCapture.ExcludeSelector, "namespace-capture-exclude-selector", "",
 		"Label selector of pods left out of a namespace capture, besides the nvsnap.io/exclude label and the platform's own pods.")
+	secretEnvKeyFile := flag.String("secret-env-key-file", "", "File containing a 32-byte random key for comparing Secret-backed environment values. Unset compares only references.")
 	nsIndexLabels := flag.String("namespace-capture-index-labels", "",
 		"Comma-separated pod labels that carry a pod's index under its controller, first match wins. Empty: the built-in list.")
 	flag.DurationVar(&config.NamespaceCapture.WarmFor, "namespace-capture-warm-for", 0,
@@ -370,11 +373,23 @@ func main() {
 		"Run even if nvsnap data is on the container runtime's image filesystem; env NVSNAP_ALLOW_DATA_ON_IMAGE_FS=true. For dev setups only: filling that filesystem puts the node in DiskPressure, which evicts the agent.")
 
 	flag.Parse()
+	if err := checkAgentEnvironment(os.Environ(), logrus.StandardLogger()); err != nil {
+		logrus.WithError(err).Fatal("invalid agent environment")
+	}
+	agent.ConfigurePeerFetchConcurrency(*peerWorkers)
+	treecopy.ConfigureDefaultWorkers(*treeWorkers)
 	config.NamespaceCapture.IndexLabelKeys = nscapture.SplitList(*nsIndexLabels)
 	for _, s := range strings.Split(*railsPullSecrets, ",") {
 		if s = strings.TrimSpace(s); s != "" {
 			config.Rails.PullSecrets = append(config.Rails.PullSecrets, s)
 		}
+	}
+	if *secretEnvKeyFile != "" {
+		key, err := os.ReadFile(*secretEnvKeyFile)
+		if err != nil || len(key) != 32 {
+			logrus.Fatal("--secret-env-key-file requires a readable 32-byte key")
+		}
+		config.SecretEnvKey = key
 	}
 	if config.Rails.Namespace == "" {
 		config.Rails.Namespace = "nvsnap-system"
@@ -425,8 +440,7 @@ func main() {
 	log := redact.NewLogger()
 	log.SetFormatter(&logrus.TextFormatter{FullTimestamp: true})
 	warnRemovedFlags(flag.CommandLine, log)
-	// v0.0.88 instrumentation: confirm at boot whether prewarm is enabled.
-	log.WithField("prewarm", config.Prewarm).Info("nvsnap-agent config: page-cache prewarm")
+	logAgentConfig(log, &config)
 
 	// Pod holds are recorded where a data root move cannot hide them, and
 	// recovered from earlier checkpoint directories too (env only, so an

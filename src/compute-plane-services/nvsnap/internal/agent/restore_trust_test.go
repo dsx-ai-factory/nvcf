@@ -6,6 +6,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -23,6 +24,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
 
@@ -435,7 +437,7 @@ func TestRestoreScopeRechecked(t *testing.T) {
 				t.Fatal(err)
 			}
 			req := RestoreRequest{CheckpointID: "ck-w", PlaceholderNamespace: p.Namespace, PlaceholderPodName: p.Name, PlaceholderPodUID: string(p.UID), PlaceholderContainerName: "main"}
-			if err := b.a.verifyPlaceholder(ctx, req); err != nil {
+			if err := b.a.verifyPlaceholder(ctx, req, false); err != nil {
 				t.Fatalf("control: %v", err)
 			}
 			if !b.c.admitted(ctx, p) {
@@ -467,11 +469,83 @@ func TestRestoreScopeRechecked(t *testing.T) {
 			if b.c.admitted(ctx, p) {
 				t.Error("prior approval survived the scope change")
 			}
-			if err := b.a.verifyPlaceholder(ctx, req); err == nil {
+			if err := b.a.verifyPlaceholder(ctx, req, false); err == nil {
 				t.Error("target accepted stale authorization")
 			}
 		})
 	}
+}
+
+// Only a trusted placeholder qualifies for an in-place cold start. A
+// late opt-out cannot override a refusal for another tenant's checkpoint.
+func TestLateOptOutRequiresTrustedPlaceholder(t *testing.T) {
+	c, kc := trustFixture(t)
+	p := placeholderPod(ownedBy("ReplicaSet", true))
+	p.Namespace = "tenant"
+	p.Annotations[webhook.CRIURestoreAnnotation] = "v0"
+	p.Annotations[webhook.GPUShareAnnotation] = "false"
+	if _, err := kc.CoreV1().Pods(p.Namespace).Create(t.Context(), p, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	req := RestoreRequest{CheckpointID: "v0", PlaceholderNamespace: p.Namespace, PlaceholderPodName: p.Name,
+		PlaceholderPodUID: string(p.UID), PlaceholderContainerName: "inference", VerifyPlaceholder: true}
+	err := c.a.verifyPlaceholder(t.Context(), req, true)
+	if !errors.Is(err, errCheckpointUnavailable) || errors.Is(err, errRankOptedOut) {
+		t.Fatalf("untrusted placeholder qualified for the opt-out fallback: %v", err)
+	}
+}
+
+func TestRestoreRechecksGPUShareOptOut(t *testing.T) {
+	b := newCrossBed(t)
+	p := b.placeholder("b", "w-0", "1", "ck-w", true)
+	pods := b.kc.CoreV1().Pods(p.Namespace)
+	if _, err := pods.Create(t.Context(), p, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	b.a.runtime = uidRuntime{uid: string(p.UID)}
+	path := filepath.Join(b.a.config.CheckpointDir, "ck-w", "metadata.json")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var meta CheckpointMetadata
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		t.Fatal(err)
+	}
+	req := RestoreRequest{CheckpointID: "ck-w", PlaceholderNamespace: p.Namespace, PlaceholderPodName: p.Name,
+		PlaceholderPodUID: string(p.UID), PlaceholderContainerName: "main", VerifyPlaceholder: true,
+		HostAliases: []hostAlias{{}}}
+	restore := func(gpu *GPUShareInfo, refused bool) {
+		t.Helper()
+		meta.GPUShare = gpu
+		data, err := json.Marshal(meta)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = os.WriteFile(path, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		// PID zero in the fake stops the control after authorization,
+		// before any writes to the placeholder.
+		_, err = b.a.Restore(t.Context(), req)
+		if refused {
+			if !errors.Is(err, errCheckpointUnavailable) || !errors.Is(err, errRankOptedOut) {
+				t.Fatalf("gpushare opt-out not enforced: %v", err)
+			}
+			if code := report.CodeOf(err, codeRestoreFailed); code != errRankOptedOut.Code() {
+				t.Errorf("the peer must see the opt-out, got %v", code)
+			}
+		} else if err == nil || !strings.Contains(err.Error(), "placeholder's start time") {
+			t.Fatalf("control failed before reaching the placeholder: %v", err)
+		}
+	}
+	restore(&GPUShareInfo{}, false)
+	p.Annotations[webhook.GPUShareAnnotation] = "false"
+	if _, err := pods.Update(t.Context(), p, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	restore(nil, false)
+	restore(&GPUShareInfo{}, true)
 }
 
 func TestRestoreRejectsEditedGroupRanks(t *testing.T) {

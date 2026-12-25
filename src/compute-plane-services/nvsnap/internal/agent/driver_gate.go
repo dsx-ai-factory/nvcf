@@ -349,12 +349,16 @@ func (a *Agent) seedDrivers(majors ...int) {
 	a.drivers.failedAt, a.drivers.unreported, a.drivers.checkNodes = time.Time{}, nil, nil
 }
 
-// criuMinDriverMajor is the configured minimum, or the default.
-func (a *Agent) criuMinDriverMajor() int {
-	if a.config.CRIUMinDriverMajor > 0 {
-		return a.config.CRIUMinDriverMajor
+// EffectiveCRIUMinDriverMajor reports the driver floor used by the gate.
+func (cfg *Config) EffectiveCRIUMinDriverMajor() int {
+	if cfg.CRIUMinDriverMajor > 0 {
+		return cfg.CRIUMinDriverMajor
 	}
 	return DefaultCRIUMinDriverMajor
+}
+
+func (a *Agent) criuMinDriverMajor() int {
+	return a.config.EffectiveCRIUMinDriverMajor()
 }
 
 // driverGate is why the cluster's drivers keep CRIU from serving, "" when

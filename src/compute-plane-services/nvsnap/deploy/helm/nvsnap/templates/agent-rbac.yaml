@@ -64,10 +64,8 @@ rules:
   - apiGroups: [""]
     resources: ["pods/status"]
     verbs: ["patch"]
-  # pods/log (get): the end of a GPU container's failed run's log, logged
-  # by the agent before it replaces a pod that did not start under the GPU
-  # library (internal/agent/gpushare_evidence.go); kept in the agent's log
-  # only.
+  # pods/log (get) provides failure signatures and startup timings.
+  # The agent discards the text (internal/agent/tenant_text.go).
   - apiGroups: [""]
     resources: ["pods/log"]
     verbs: ["get"]
@@ -223,4 +221,43 @@ subjects:
   - kind: ServiceAccount
     name: nvsnap-agent
     namespace: {{ .Release.Namespace }}
+{{- range $ns, $names := .Values.agent.secretEnvGrants }}
+{{- if not $.Values.agent.secretEnvKeySecret }}
+{{- fail "agent.secretEnvGrants requires agent.secretEnvKeySecret" }}
+{{- end }}
+{{- if or (not $ns) (not (kindIs "slice" $names)) (empty $names) }}
+{{- fail "agent.secretEnvGrants requires a workload namespace and a nonempty list of Secret names" }}
+{{- end }}
+{{- range $name := $names }}
+{{- if or (not (kindIs "string" $name)) (empty $name) (eq $name "*") }}
+{{- fail "agent.secretEnvGrants requires explicit Secret names" }}
+{{- end }}
+{{- end }}
+{{- $role := printf "nvsnap-env-%s-%s" $.Release.Namespace $.Release.Name }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $role | quote }}
+  namespace: {{ $ns | quote }}
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get"]
+    resourceNames: {{ $names | toJson }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $role | quote }}
+  namespace: {{ $ns | quote }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $role | quote }}
+subjects:
+  - kind: ServiceAccount
+    name: nvsnap-agent
+    namespace: {{ $.Release.Namespace | quote }}
+{{- end }}
 {{- end }}

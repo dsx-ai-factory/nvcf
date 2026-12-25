@@ -497,13 +497,18 @@ looked up by its namespace (`TestNextHolderClearsMarksNoLiveCaptureBacks`,
 decided namespace with a pod still marked is decided again, so such a
 mark ends even on a node without an agent, where no capturing hold limit
 runs (`TestDecidedNamespaceEndsACapturingMarkNoCaptureBacks`). The lock is deleted when the attempt ends, but only if every
-write made under it succeeded and it was never lost. A write that did
+write made under it succeeded, or was refused by the API server (a 4xx
+other than 408), and it was never lost. Worker releases, edge releases,
+unmarks, marks, claims and refusals all report their write errors for
+this. A write that did
 not succeed (its context ended before it returned, or it failed without
 the API server's answer) may still be applied, so then, and after a
 loss, the agent stops renewing the Lease and leaves it to expire: the
 next holder takes it only after the same 120 s as from a holder that
 died, by when that write was applied or dropped
 (`TestWriteThatMayStillLandLeavesTheLockToExpire`,
+`TestEdgeWriteThatMayStillLandLeavesTheLockToExpire`,
+`TestNSEdgeWritesReturnTheirPatchErrors`,
 `TestLockThatRanOutIsLeftNotGivenUp`,
 `TestLeftNamespaceLockIsTakenOverOnlyOnceExpired`). One an agent died
 holding is taken over once it expires, and one an agent has seen

@@ -486,6 +486,51 @@ func TestGroupRestore_OneClockBudgetForTheRanks(t *testing.T) {
 	}
 }
 
+// Model #2940's 54.2–54.6 s work spans, two known and two ranks new
+// to their nodes. The synthetic image sizes reproduce the current 108 s
+// estimate. Exercise the driver's actual request and rank-side budget.
+func TestGroupRestore_MixedKimiClockBudgets(t *testing.T) {
+	ckpts := make(map[string]*CheckpointMetadata)
+	pods := make(map[string]string)
+	req := GroupRestoreRequest{}
+	for i, id := range []string{"a", "b", "c", "d"} {
+		ckpts[id] = &CheckpointMetadata{SourcePodIP: fmt.Sprintf("10.0.0.%d", i+1),
+			GPUShareGroup: &GPUShareGroupInfo{Session: "sx", Index: i, Size: 4}}
+		pod := "new-" + id
+		pods[pod] = fmt.Sprintf("10.1.0.%d", i+10)
+		req.Members = append(req.Members, GroupRestoreMember{CheckpointID: id, PlaceholderNamespace: "llm", PlaceholderPodName: pod})
+	}
+	h := newGroupRestoreHarness(t, ckpts)
+	h.spans = map[string]string{"a": "54200", "b": "54600"}
+	for id := range ckpts {
+		dir := filepath.Join(h.a.config.CheckpointDir, id)
+		writeSized(t, filepath.Join(dir, "pages-1.img"), 30<<30)
+		writeSized(t, filepath.Join(dir, "gpushare", "chunks", "a"), 528<<30)
+		if got := restoreSpanEstimate(dir); got != 108*time.Second {
+			t.Errorf("first estimate %s, want 108s", got)
+		}
+	}
+	groupRestoreCluster(t, h, pods)
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	if _, err := h.a.groupRestore(ctx, req, quietFabricLog()); err != nil {
+		t.Fatal(err)
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if len(h.requests) != len(ckpts) {
+		t.Fatalf("got %d restore requests, want %d", len(h.requests), len(ckpts))
+	}
+	for _, r := range h.requests {
+		group := restoreV2Group{Session: "sx", ClockBudget: time.Duration(r.GroupRestoreClockBudgetMS) * time.Millisecond}
+		dir := filepath.Join(h.a.config.CheckpointDir, r.CheckpointID)
+		budget, err := h.a.rankClockBudget(ctx, dir, ckpts[r.CheckpointID], group, true, quietFabricLog())
+		if err != nil || budget != 108*time.Second {
+			t.Errorf("%s budget %v, %v, want 108s", r.CheckpointID, budget, err)
+		}
+	}
+}
+
 // The SGLang GLM disaggregated instance whose decodes exited before the
 // unlock: 4 decodes (estimate 115 s each) and a prefill (estimate 327 s),
 // on nodes new to their checkpoints. Driven through groupRestore, every
@@ -651,6 +696,65 @@ func learnedSpanForANewRank(t *testing.T, c0Span string, want time.Duration) {
 		if r.GroupRestoreClockBudgetMS != w {
 			t.Errorf("%s: budget %d ms, want %d", r.CheckpointID, r.GroupRestoreClockBudgetMS, w)
 		}
+	}
+}
+
+// A later webhook may opt a rank out after it became a placeholder.
+// The member's refusal must survive the agent HTTP reply, without hiding
+// an independent restore failure on another rank.
+func TestGroupRestore_LateGPUShareOptOut(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		independent  bool
+		wantFailures string
+	}{
+		{"peer abort", false, ""},
+		{"independent failure", true, "1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newGroupRestoreHarness(t, groupCkpts())
+			h.failCkpt = "c1"
+			h.failErr = errRankOptedOut.Wrap(errCheckpointUnavailable)
+			if tc.independent {
+				h.failOther = map[string]string{"c0": "criu-v2 restore: exit status 1"}
+			}
+			groupRestoreCluster(t, h, map[string]string{"new-0": "10.1.0.10", "new-1": "10.1.0.11"})
+			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+			defer cancel()
+			req := groupRestoreReq()
+			req.KeepFailedPods, req.refusedIsFailure = true, true
+			res, err := h.a.groupRestore(ctx, req, quietFabricLog())
+			if res == nil || !errors.Is(err, errRankOptedOut) || res.Fabric.Unlocked {
+				t.Fatalf("expected a refused group with the opt-out code: result=%+v err=%v", res, err)
+			}
+			failed := errors.As(err, new(*groupRestoreFailure))
+			if failed != tc.independent || (!failed && !errors.Is(err, errCheckpointUnavailable)) {
+				t.Fatalf("wrong group classification: restore failed=%t, err=%v", failed, err)
+			}
+			c, kc, leader := groupFixture(t)
+			setRecord(t, kc, map[string]string{"gpushare": "true"})
+			if _, createErr := kc.AppsV1().StatefulSets("fn").Create(ctx, parallelSTS(), metav1.CreateOptions{}); createErr != nil {
+				t.Fatal(createErr)
+			}
+			c.failGroup(ctx, leader, "k1", failed, err, quietFabricLog())
+			if d := groupData(t, kc); d["state"] != criuGroupStateComplete || d["stalls"] != "" || d[groupNodeRefusalsKey] != "" || d[groupRestoreFailuresKey] != tc.wantFailures {
+				t.Errorf("record = %v, want restore failures %q and no other charges", d, tc.wantFailures)
+			}
+			// A mutating webhook can opt out the replacement again. Its
+			// instance must start cold without affecting another instance.
+			g, ok := c.a.lookupCRIUGroup(ctx, "k1")
+			if !ok {
+				t.Fatal("the shared capture should still be available")
+			}
+			for _, owner := range []types.UID{"sts-a", "sts-c"} {
+				next := stsRank("kimi-1", "1", "2", owner, false)
+				next.UID = "new-uid"
+				wantRestore := tc.independent || owner != "sts-a"
+				if admitted, why := c.a.criuGroupAdmits(ctx, &next, g); admitted != wantRestore {
+					t.Errorf("owner %s: replacement admitted=%v (%s), want %v", owner, admitted, why, wantRestore)
+				}
+			}
+		})
 	}
 }
 

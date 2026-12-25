@@ -9,6 +9,8 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -299,5 +301,41 @@ func autoRestoreKeepsTheMarker(t *testing.T, verb string) {
 	case <-released:
 		t.Error("the marker was released though the placeholder was not disposed of")
 	default:
+	}
+}
+
+// A successful in-place cold start must clear the failed restore's
+// disposal marker. Otherwise a restarted agent deletes the serving pod.
+func TestCRIUAutoRestore_ReleasesTheMarkerAfterColdStart(t *testing.T) {
+	cmd, cold := startPlaceholder(t, "/bin/sh", "-c", "exec sleep 30")
+	pod := placeholderPod()
+	pod.UID = markerUID
+	kc := fake.NewSimpleClientset(pod)
+	a := &Agent{config: Config{CheckpointDir: t.TempDir()}, kubeClient: kc, log: logrus.New(), runtime: pidRuntime{pid: procPID(cmd)}}
+	prev := restoreForRequest
+	t.Cleanup(func() { restoreForRequest = prev })
+	restoreForRequest = func(*Agent, context.Context, RestoreRequest) (*RestoreResult, error) {
+		clearMarker, err := a.markCapturing(captureMarker{Namespace: pod.Namespace, Pod: pod.Name, UID: markerUID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		a.markDisposal(markerUID)
+		e := &restoredNotServingError{Namespace: pod.Namespace, Pod: pod.Name, UID: pod.UID,
+			Container: "inference", err: errors.New("nixl-resume failed")}
+		e.release = func() {
+			if _, err := os.Stat(cold); err != nil {
+				t.Errorf("restore marker released before cold start: %v", err)
+			}
+			clearMarker()
+		}
+		return nil, e
+	}
+	a.criuRestorer().restore(t.Context(), pod.Namespace, pod.Name, pod.UID, "abc__20261008-101010", "inference", "", false)
+	got, err := kc.CoreV1().Pods(pod.Namespace).Get(t.Context(), pod.Name, metav1.GetOptions{})
+	if err != nil || !coldStarted(got) || !exited(cmd) {
+		t.Fatalf("placeholder did not start cold in place: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(a.captureMarkerDir(), markerUID+".json")); !os.IsNotExist(err) {
+		t.Errorf("disposal marker left after cold start: %v", err)
 	}
 }

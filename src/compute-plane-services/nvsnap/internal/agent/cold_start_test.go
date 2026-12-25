@@ -5,6 +5,8 @@ package agent
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -13,6 +15,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
@@ -23,7 +26,9 @@ import (
 	kruntime "k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
+	k8sevents "k8s.io/client-go/tools/record"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/rootfsonly"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/runtime"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
@@ -80,11 +85,15 @@ func TestIdleColdStartMarker(t *testing.T) {
 // pidRuntime answers FindContainerByPod with one container's pid and id.
 type pidRuntime struct {
 	runtime.Runtime
-	pid uint32
-	id  string
+	pid             uint32
+	id              string
+	requireDeadline *testing.T
 }
 
-func (r pidRuntime) FindContainerByPod(context.Context, string, string, string) (*runtime.ContainerInfo, error) {
+func (r pidRuntime) FindContainerByPod(ctx context.Context, _, _, _ string) (*runtime.ContainerInfo, error) {
+	if _, ok := ctx.Deadline(); !ok && r.requireDeadline != nil {
+		r.requireDeadline.Error("unbounded runtime lookup during late opt-out disposal")
+	}
 	return &runtime.ContainerInfo{Name: "inference", PID: r.pid, ID: r.id}, nil
 }
 
@@ -292,15 +301,11 @@ func TestConsiderColdStart_FinishesAHalfDoneColdStart(t *testing.T) {
 	kc := fake.NewSimpleClientset(pod)
 	a := &Agent{kubeClient: kc, log: logrus.New(), runtime: pidRuntime{pid: procPID(cmd)}}
 	c := a.criuRestorer()
-	// Child exit does not join the cold-start goroutine. Wait before
-	// startPlaceholder restores containerRoot, even on t.Fatal.
-	t.Cleanup(func() {
-		eventually(t, "the cold-start worker to finish", func() bool {
-			_, busy := c.attempted.Load("cold-start/" + string(pod.UID))
-			return !busy
-		})
+	// Join the worker before checking the child. Waiting for the child
+	// alone races the restart and leaves containerRoot in use at cleanup.
+	synctest.Test(t, func(*testing.T) {
+		c.considerColdStart(context.Background(), pod)
 	})
-	c.considerColdStart(context.Background(), pod)
 	if !exited(cmd) {
 		t.Fatal("the idling container was not restarted")
 	}
@@ -403,6 +408,279 @@ func TestDisposeFailedPlaceholder_RetriesAFailureThatMayPass(t *testing.T) {
 	}
 	if _, err := os.Stat(marker); err != nil || !exited(cmd) {
 		t.Errorf("not restarted to start cold: marker %v", err)
+	}
+}
+
+// A later mutating webhook can opt out every replacement after nvsnap
+// turns it into a placeholder. Deleting it would repeat the refusal.
+func TestCRIUAutoRestore_LateGPUShareOptOutStartsColdInPlace(t *testing.T) {
+	ctx := t.Context()
+	cmd, marker := startPlaceholder(t, "/bin/sh", "-c", "exec sleep 30")
+	pod := placeholderPod(ownedBy("ReplicaSet", true))
+	pod.Annotations[webhook.GPUShareAnnotation] = "false"
+	kc := fake.NewSimpleClientset(pod, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: pod.Namespace}})
+	a := &Agent{kubeClient: kc, log: logrus.New(), runtime: pidRuntime{pid: procPID(cmd), requireDeadline: t}}
+	c := a.criuRestorer()
+	id := pod.Annotations[webhook.CRIURestoreAnnotation]
+	vouchCRIU(t, c, pod.Namespace, false, id)
+	if !c.admitted(ctx, pod) {
+		t.Fatal("the scoped placeholder was refused before checking the checkpoint")
+	}
+	prev := restoreForRequest
+	t.Cleanup(func() { restoreForRequest = prev })
+	restoreForRequest = func(a *Agent, ctx context.Context, req RestoreRequest) (*RestoreResult, error) {
+		err := a.verifyPlaceholder(ctx, req, true)
+		if !errors.Is(err, errRankOptedOut) {
+			t.Fatalf("expected opt-out, got %v", err)
+		}
+		return nil, err
+	}
+	c.restore(ctx, pod.Namespace, pod.Name, pod.UID, id, "inference", "", false)
+	got, err := kc.CoreV1().Pods(pod.Namespace).Get(ctx, pod.Name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("opted-out pod deleted: %v", err)
+	}
+	if !coldStarted(got) || got.UID != pod.UID || c.Blocked(ctx, id) {
+		t.Fatal("the same pod must start cold without blocking the checkpoint")
+	}
+	if _, err := os.Stat(marker); err != nil || !exited(cmd) {
+		t.Errorf("placeholder not restarted for a cold start: marker %v", err)
+	}
+}
+
+func lateOptOutAdmission(t *testing.T, a *Agent) (*webhook.Mutator, *corev1.Pod, func(string, bool, bool)) {
+	t.Helper()
+	m := webhook.Mutator{Backend: a.captureBackend, Composer: &rootfsonly.HashInputComposer{CUDADriverMajor: 610},
+		CheckpointHostRoot: "/checkpoints", GPUShareByDefault: true, CRIUCapture: true, CaptureHold: true,
+		CaptureCandidate: func(context.Context, *corev1.Pod) bool { return true }}
+	a.wireCRIUAdmission(&m)
+	m.CRIUFallback = nil
+	m.CaptureHoldAdmits = nil
+	next := gatedPod("victim", "a", gateGPUContainer())
+	admit := func(label string, idle, preload bool) {
+		t.Helper()
+		ops, err := m.Mutate(t.Context(), next)
+		b, _ := json.Marshal(ops)
+		if err != nil || strings.Contains(string(b), webhook.IdleBin) != idle ||
+			strings.Contains(string(b), "LD_PRELOAD") != preload ||
+			strings.Contains(string(b), "/spec/readinessGates") != (idle || preload) {
+			t.Errorf("%s: unexpected admission: %v %s", label, err, b)
+		}
+	}
+	return &m, next, admit
+}
+
+// A mutator after ours opts out every replacement. A controller whose
+// placeholder cannot start in place must get a plain cold replacement
+// even when a different agent admits the next pod.
+func TestLateOptOutReplacement(t *testing.T) {
+	ctx := t.Context()
+	t.Setenv("NVSNAP_DEFAULT_CAPTURE_PATH", "criu")
+	c, kc := trustFixture(t)
+	rec := k8sevents.NewFakeRecorder(16)
+	c.a.events = rec
+	p := placeholderPod(ownedBy("ReplicaSet", true))
+	p.Namespace = "victim"
+	p.OwnerReferences[0].UID = "rs-a"
+	p.Annotations[webhook.CRIURestoreAnnotation] = "v0"
+	p.Annotations[webhook.GPUShareAnnotation] = "false"
+	p.Spec.RestartPolicy = corev1.RestartPolicyNever
+	pods := kc.CoreV1().Pods(p.Namespace)
+	if _, err := pods.Create(ctx, p, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	c.a.runtime = labelRuntime{pidRuntime: pidRuntime{id: "0123456789abcdef"}, podUID: string(p.UID)}
+	hash := fmt.Sprintf("%x", sha256.Sum256([]byte("v0")))
+	raw, _ := json.Marshal(CheckpointMetadata{ID: "v0", Hash: hash, GPUShare: &GPUShareInfo{}})
+	if err := os.WriteFile(filepath.Join(c.a.config.CheckpointDir, "v0", "metadata.json"), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// The first write commits but its reply is lost. The unchanged pod
+	// must survive until resync and an acknowledged write, even on conflict.
+	const name = "nvsnap-criu-opt-outs"
+	kc.PrependReactor("create", "configmaps", func(action k8stesting.Action) (bool, kruntime.Object, error) {
+		cm := action.(k8stesting.CreateAction).GetObject().(*corev1.ConfigMap)
+		if cm.Name != name {
+			return false, nil, nil
+		}
+		cm.Data[orphanHoldPrefix+"expired"] = time.Now().Add(-time.Hour).Format(time.RFC3339Nano)
+		if err := kc.Tracker().Create(action.GetResource(), cm, action.GetNamespace()); err != nil {
+			return true, nil, err
+		}
+		return true, nil, errors.New("lost create reply")
+	})
+	conflict := true
+	kc.PrependReactor("update", "configmaps", func(action k8stesting.Action) (bool, kruntime.Object, error) {
+		if action.(k8stesting.UpdateAction).GetObject().(*corev1.ConfigMap).Name == name && conflict {
+			conflict = false
+			return true, nil, apierrors.NewConflict(corev1.Resource("configmaps"), name, errors.New("other writer"))
+		}
+		return false, nil, nil
+	})
+	c.attempted.Store(p.UID, struct{}{})
+	c.restore(ctx, p.Namespace, p.Name, p.UID, "v0", "inference", "", false)
+	if _, err := pods.Get(ctx, p.Name, metav1.GetOptions{}); err != nil {
+		t.Fatalf("deleted before confirming replacement admission: %v", err)
+	}
+	var warnings []string
+	for msg := event(rec); msg != ""; msg = event(rec) {
+		warnings = append(warnings, msg)
+	}
+	if !strings.Contains(strings.Join(warnings, "\n"), "Warning "+eventRestoreFailed.String()+" cannot confirm a cold replacement") {
+		t.Errorf("missing warning about the retained placeholder: %v", warnings)
+	}
+	c.podEvents(ctx).UpdateFunc(p, p)
+	for deadline := time.Now().Add(3 * time.Second); ; {
+		if _, err := pods.Get(ctx, p.Name, metav1.GetOptions{}); apierrors.IsNotFound(err) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("resync did not retry and remove the placeholder")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cms := kc.CoreV1().ConfigMaps(c.a.criuFailedNamespace())
+	cm, err := cms.Get(ctx, name, metav1.GetOptions{})
+	if err != nil || conflict || len(cm.Data) != 1 || cm.Data[orphanHoldPrefix+"expired"] != "" || c.Blocked(ctx, "v0") {
+		t.Fatalf("expected one scoped hold after conflict, no global block: %v, %v", cm, err)
+	}
+
+	other := &Agent{log: logrus.New(), kubeClient: kc, captureBackend: c.a.captureBackend}
+	m, next, admit := lateOptOutAdmission(t, other)
+	var g webhook.CRIUGroup
+	m.CRIUGroups = func(context.Context, string, string, string) (webhook.CRIUGroup, bool) { return g, g.Key != "" }
+	admit("ordinary cold pod", false, true)
+	next.Annotations = map[string]string{webhook.RestoreFromAnnotation: hash}
+	admit("explicit restore", false, false)
+	blocked := m.CRIURestoreBlocked
+	m.CRIURestoreBlocked = func(context.Context, string) bool { return true }
+	admit("explicit restore concurrently blocked", false, false)
+	m.CRIURestoreBlocked = blocked
+	next.OwnerReferences[0].UID = "rs-b"
+	admit("other controller", true, false)
+	next.OwnerReferences[0].UID = "rs-a"
+	next.Annotations = nil
+	g = webhook.CRIUGroup{Key: "g", Checkpoints: []string{"v0"}, GPUShare: true}
+	admit("single rank", false, false)
+	g.Checkpoints[0] = "v1"
+	admit("other checkpoint", true, false)
+	g.Checkpoints[0] = "v0"
+	for k := range cm.Data {
+		cm.Data[k] = time.Now().Add(-time.Second).Format(time.RFC3339Nano)
+	}
+	if _, err := cms.Update(ctx, cm, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	admit("expired", true, false)
+	if err := cms.Delete(ctx, name, metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	admit("no opt-out list", true, false)
+	kc.PrependReactor("get", "configmaps", func(action k8stesting.Action) (bool, kruntime.Object, error) {
+		if action.(k8stesting.GetAction).GetName() == name {
+			return true, nil, errors.New("unreadable opt-out list")
+		}
+		return false, nil, nil
+	})
+	admit("unreadable list", false, false)
+	next.Annotations = map[string]string{webhook.RestoreFromAnnotation: hash}
+	admit("unreadable list for explicit restore", false, false)
+	next.Annotations = nil
+	g.GPUShare = false
+	admit("plain checkpoint needs no lookup", true, false)
+	g.GPUShare = true
+	g.Checkpoints = append(g.Checkpoints, "companion")
+	g.Companion = []bool{false, true}
+	g.ColdUntil = map[string]time.Time{optOutHoldKey(next): time.Now().Add(time.Minute)}
+	admit("group with companion", false, false)
+}
+
+// The pool's sole claim still belongs to the terminating placeholder.
+// Even without a free slot to restore, admission must skip the preload.
+func TestLateOptOutIdentityPool(t *testing.T) {
+	for _, discovery := range []string{"kubernetes", "etcd"} {
+		t.Run(discovery, func(t *testing.T) {
+			ctx := t.Context()
+			t.Setenv("NVSNAP_DEFAULT_CAPTURE_PATH", "criu")
+			c, kc := trustFixture(t)
+			a := c.a
+			a.dynClient = fakeDyn()
+			driverAgentPod(t, kc, a.criuFailedNamespace(), "node-1", 610)
+			m, next, admit := lateOptOutAdmission(t, a)
+			uri, _ := m.SpecCacheURI(next)
+			base := criuGroupKeyDriver(webhook.CRIUURI(uri, next), webhook.CRIUNamespaceScope(next.Namespace), a.keyDriver(ctx))
+			old := livePod(next.Namespace, "old", "uid")
+			old.OwnerReferences = next.DeepCopy().OwnerReferences
+			record := poolRecord(base, "10.0.0.1", 111)
+			if discovery == "etcd" {
+				record = etcdSlot(t, 0, 101, old)
+				record.Name = criuGroupConfigMapName(base)
+			} else if err := kc.Tracker().Add(instanceClaim(old.Namespace, "111", old.Name, string(old.UID))); err != nil {
+				t.Fatal(err)
+			}
+			record.Data["gpushare"] = "true"
+			if err := kc.Tracker().Add(record); err != nil {
+				t.Fatal(err)
+			}
+			id := record.Data["checkpoint.0"]
+			old.Annotations = map[string]string{webhook.CRIUGroupAnnotation: base, webhook.CRIURestoreAnnotation: id, webhook.GPUShareAnnotation: "false"}
+			if err := a.holdLoneOptOut(ctx, old, id); err != nil {
+				t.Fatal(err)
+			}
+			now := metav1.Now()
+			old.DeletionTimestamp = &now
+			if err := kc.Tracker().Add(old); err != nil {
+				t.Fatal(err)
+			}
+			if a.poolSlotForRestore(ctx, old.Namespace, base, "") != "" {
+				t.Fatal("expected the terminating pod to retain its slot")
+			}
+			admit("terminating pool owner", false, false)
+			next.OwnerReferences[0].UID = "other"
+			admit("unrelated controller", false, true)
+			free := poolRecord(poolSlotKey(base, 1), "10.0.0.2", 222)
+			free.Data["gpushare"] = "true"
+			if err := kc.Tracker().Add(free); err != nil {
+				t.Fatal(err)
+			}
+			admit("other controller has a free slot", true, false)
+			next.OwnerReferences[0].UID = "rs-a"
+			admit("another slot of same pool", false, false)
+			next.Annotations = map[string]string{webhook.RestoreFromAnnotation: fmt.Sprintf("%x", sha256.Sum256([]byte("v0")))}
+			admit("explicit restore from an unrelated checkpoint", true, false)
+		})
+	}
+}
+
+// The verified slot can retire during the in-place attempt. No future
+// restore event will accept the stale placeholder, so finish its disposal
+// without extending the hold to a different capture.
+func TestLateOptOutRetiredPoolSlot(t *testing.T) {
+	for _, state := range []string{"deleted", "replaced"} {
+		t.Run(state, func(t *testing.T) {
+			ctx := t.Context()
+			old := gatedPod("victim", "a", gateGPUContainer())
+			old.UID = "uid"
+			old.Annotations = map[string]string{webhook.CRIUGroupAnnotation: "g", webhook.CRIURestoreAnnotation: "old", webhook.GPUShareAnnotation: "false"}
+			kc := fake.NewSimpleClientset(old)
+			a := &Agent{kubeClient: kc, log: logrus.New()}
+			if state == "replaced" {
+				if err := kc.Tracker().Add(poolRecord("g", "10.0.0.2", 222)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if !a.disposeFailedPlaceholderIn(ctx, old.Namespace, old.Name, old.UID, "main", false, "old", logrus.NewEntry(a.log)) {
+				t.Fatal("retired slot prevented disposal")
+			}
+			if _, err := kc.CoreV1().Pods(old.Namespace).Get(ctx, old.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+				t.Fatal("stale placeholder still present")
+			}
+			g := &webhook.CRIUGroup{Key: "g", Checkpoints: []string{"new"}}
+			if !a.criuGPUShareOptedOut(ctx, old, "old", nil) || a.criuGPUShareOptedOut(ctx, old, "new", g) {
+				t.Fatal("hold should cover only the old checkpoint")
+			}
+		})
 	}
 }
 

@@ -103,14 +103,16 @@ type CaptureEngine interface {
 	EndCapture(ctx context.Context, key, claim, why string)
 	// ReleaseEdge lets the edge pods serve; never one marked as being
 	// captured (MarkCapturing), read fresh: its capture unmarks it first.
-	ReleaseEdge(ctx context.Context, edge []*corev1.Pod, reason, message string)
+	// Join all failed writes, even if a retry succeeds. The capturer
+	// checks whether any write may still land and reports the error.
+	ReleaseEdge(ctx context.Context, edge []*corev1.Pod, reason, message string) error
 	// MarkCapturing marks the held edge pods as being captured, so that
 	// their hold lasts the capture's timeout from now rather than running
 	// out from when they became warm; serving names an edge pod already
 	// released into service. UnmarkCapturing undoes it for a capture that
-	// did not start.
+	// did not start; its error joins those of the writes that failed.
 	MarkCapturing(ctx context.Context, edge []*corev1.Pod) (serving string, err error)
-	UnmarkCapturing(ctx context.Context, edge []*corev1.Pod)
+	UnmarkCapturing(ctx context.Context, edge []*corev1.Pod) error
 	// Sticky is the sticky key of record key: the bundle version and shim
 	// flags with it.
 	Sticky(key string) string
@@ -181,6 +183,8 @@ type Capturer struct {
 	Config Config
 	Engine CaptureEngine
 	Scale  ScaleReader
+	// Warn, when set, reports a failed edge release or unmark.
+	Warn func(what string, err error)
 	// Driver is the cluster's driver major for the record key.
 	Driver int
 	// Node is this agent's node: only the leader's node drives.

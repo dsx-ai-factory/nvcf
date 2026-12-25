@@ -530,6 +530,7 @@ func (c *criuAutoRestorer) settleAttempt(ctx context.Context, key, token string)
 			for k, v := range d {
 				if strings.HasPrefix(k, groupAttemptPrefix) && attemptToken(v) == token {
 					delete(d, k)
+					delete(d, failedAttemptPrefix+k)
 					changed = true
 				}
 			}

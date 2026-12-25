@@ -124,13 +124,26 @@ func TestTreeBytesOver(t *testing.T) {
 }
 
 func TestReplayEmptyDirMaxBytes(t *testing.T) {
+	var cfg Config
 	t.Setenv("NVSNAP_REPLAY_EMPTYDIR_MAX_BYTES", "")
-	if got := ReplayEmptyDirMaxBytes(); got != defaultReplayEmptyDirMaxBytes {
+	if got := cfg.ReplayEmptyDirMaxBytes(); got != defaultReplayEmptyDirMaxBytes {
 		t.Errorf("default = %d", got)
 	}
 	t.Setenv("NVSNAP_REPLAY_EMPTYDIR_MAX_BYTES", "0")
-	if got := ReplayEmptyDirMaxBytes(); got != 0 {
+	if got := cfg.ReplayEmptyDirMaxBytes(); got != 0 {
 		t.Errorf("0 = %d", got)
+	}
+	t.Setenv("NVSNAP_REPLAY_EMPTYDIR_MAX_BYTES", "5")
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "data"), []byte("bytes"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, limit := range []int64{0, 4, 5} {
+		cfg.ReplayEmptyDirLimit = &limit
+		over, size, err := emptyDirOver(os.Getpid(), dir, cfg.ReplayEmptyDirMaxBytes())
+		if err != nil || size != 5 || over != (limit < 5) {
+			t.Fatalf("limit %d, over=%v, size=%d, err=%v", limit, over, size, err)
+		}
 	}
 }
 

@@ -88,9 +88,12 @@ const emptyDirRootMarker = "/volumes/kubernetes.io~empty-dir/"
 // A larger one (typically a model downloaded into the pod) is not replayed.
 const defaultReplayEmptyDirMaxBytes int64 = 4 << 30
 
-// ReplayEmptyDirMaxBytes returns the largest emptyDir the capture copies,
-// NVSNAP_REPLAY_EMPTYDIR_MAX_BYTES when set to a non-negative integer.
-func ReplayEmptyDirMaxBytes() int64 {
+// ReplayEmptyDirMaxBytes is the size limit used for both disk estimates
+// and capture. An explicit flag takes precedence over the environment.
+func (c *Config) ReplayEmptyDirMaxBytes() int64 {
+	if c.ReplayEmptyDirLimit != nil {
+		return *c.ReplayEmptyDirLimit
+	}
 	if v, err := strconv.ParseInt(strings.TrimSpace(os.Getenv("NVSNAP_REPLAY_EMPTYDIR_MAX_BYTES")), 10, 64); err == nil && v >= 0 {
 		return v
 	}

@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/sirupsen/logrus"
 
@@ -1821,5 +1822,51 @@ func TestModelVolume_PlaceholderReadsItsTenantsVolume(t *testing.T) {
 	}
 	if got := viewMV(pod, patches).annotations[modelvolume.IdentityAnnotation]; got != own {
 		t.Errorf("placeholder identity %q, want %q", got, own)
+	}
+}
+
+func TestCacheVolumeCannotAttachCompilesLocally(t *testing.T) {
+	kc := fake.NewSimpleClientset()
+	completeModelPV(t, kc, scoped("sr-fn", ngcFunctionKey))
+	m := cacheMutator(t, kc)
+	pod := ngcFunctionPod()
+	pod.Name = "mini-service-kimi-k3-0"
+	raw, ok := m.cacheURI(pod)
+	if !ok {
+		t.Fatal("missing cache identity")
+	}
+	uri := scoped(pod.Namespace, raw)
+	pv := &corev1.PersistentVolume{ObjectMeta: metav1.ObjectMeta{Name: "broken",
+		Labels:      map[string]string{modelvolume.CacheLabel: modelvolume.Key(uri), modelvolume.CompleteLabel: "true"},
+		Annotations: map[string]string{"nvsnap.io/cache-attach-failed": "true", "nvsnap.io/cache-attach-failed-at": time.Now().UTC().Format(time.RFC3339)}}}
+	pv.Spec.CSI = &corev1.CSIPersistentVolumeSource{Driver: "nvmesh-csi.excelero.com", VolumeHandle: "c:csi-c:v"}
+	pv.Spec.PersistentVolumeReclaimPolicy = corev1.PersistentVolumeReclaimRetain
+	pv.Spec.Capacity = corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Gi")}
+	if err := kc.Tracker().Add(pv); err != nil {
+		t.Fatal(err)
+	}
+	ops, err := m.Mutate(t.Context(), pod)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := viewMV(pod, ops)
+	if _, ok := v.volumes[cacheSeedVolumeName]; ok || v.labels[CacheCaptureLabel] != "" {
+		t.Fatal("admitted a cache writer or reader for the failed generation")
+	}
+	for _, init := range v.newInits {
+		if init.Name == cacheSeedInitName {
+			t.Fatal("injected cache seed init for a failed generation")
+		}
+	}
+	// Once the cooldown ends, the next pod is a cold capture candidate.
+	// It must never get the failed generation's volume, even as a seed.
+	m.CacheVolume.Now = func() time.Time { return time.Now().Add(2 * modelvolume.FailureTTL) }
+	ops, err = m.Mutate(t.Context(), pod)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v = viewMV(pod, ops)
+	if _, seeded := v.volumes[cacheSeedVolumeName]; seeded || v.labels[CacheCaptureLabel] != "true" || v.annotations[CacheURIAnnotation] != uri {
+		t.Fatal("recovery must admit a cold capture for this cache identity")
 	}
 }

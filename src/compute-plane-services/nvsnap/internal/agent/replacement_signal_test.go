@@ -219,3 +219,37 @@ func TestGroupCheckpointRefusesChangedUID(t *testing.T) {
 		t.Fatalf("want refusal before contacting either agent, got %v", err)
 	}
 }
+
+func TestGroupCheckpointRefusesChangedEnvironment(t *testing.T) {
+	pod := memberPod("a", true, 0)
+	pod.Spec.Containers = []corev1.Container{{Name: "engine", EnvFrom: []corev1.EnvFromSource{{ConfigMapRef: &corev1.ConfigMapEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "settings"}}}}}}
+	pod.Annotations = map[string]string{"nvsnap.io/process-config": "v1 engine/envSources=" + strings.Repeat("a", 64)}
+	cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "settings", Namespace: "ns"}, Data: map[string]string{"MODE": "rotated"}}
+	ag := &Agent{kubeClient: fake.NewClientset(pod, cm)}
+	_, err := ag.groupCheckpoint(t.Context(), GroupCheckpointRequest{Members: []CheckpointRequest{
+		{Namespace: "ns", PodName: "a", SourcePodUID: string(pod.UID), ContainerName: "engine"},
+		{Namespace: "ns", PodName: "b"},
+	}}, guardLog())
+	if err == nil || !strings.Contains(err.Error(), "environment") {
+		t.Fatalf("want refusal before contacting either agent, got %v", err)
+	}
+}
+
+func TestSingleCheckpointRefusesUnverifiableEnvironment(t *testing.T) {
+	old := checkpointMember
+	t.Cleanup(func() { checkpointMember = old })
+	checkpointMember = func(*Agent, context.Context, CheckpointRequest) (*CheckpointResult, error) {
+		return nil, errors.New("sent the checkpoint")
+	}
+	pod := memberPod("a", true, 0)
+	pod.Annotations = map[string]string{"nvsnap.io/process-config": "v1 engine/envSources=unknown"}
+	ag := &Agent{kubeClient: fake.NewClientset(pod)}
+	if !preflightBlocked(ag.podPreflight(pod, "engine", false), "environment") {
+		t.Fatal("preflight accepts an unknown source")
+	}
+	c := &criuAutoRestorer{a: ag}
+	_, stopped, err := c.checkpointInstance(t.Context(), []*corev1.Pod{pod}, nil, nil, guardLog(), nil)
+	if stopped || err == nil || !strings.Contains(err.Error(), "environment") {
+		t.Fatalf("expected refusal before stopping the pod, stopped=%t err=%v", stopped, err)
+	}
+}

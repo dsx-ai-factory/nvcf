@@ -18,6 +18,7 @@ is described in [ARCHITECTURE.md](../ARCHITECTURE.md#1-what-nvsnap-is-and-what-a
   - [Helm install](#helm-install)
   - [Verify](#verify)
 - [Choose how nvsnap behaves](#choose-how-nvsnap-behaves)
+  - [Verifying environment inputs for CRIU](#verifying-environment-inputs-for-criu)
 - [Turning nvsnap off for some or all pods](#turning-nvsnap-off-for-some-or-all-pods)
 - [Node data paths](#node-data-paths)
   - [Before choosing agent.dataRoot (required, per cluster)](#before-choosing-agentdataroot-required-per-cluster)
@@ -26,6 +27,7 @@ is described in [ARCHITECTURE.md](../ARCHITECTURE.md#1-what-nvsnap-is-and-what-a
 - [Upgrade](#upgrade)
 - [Uninstall](#uninstall)
 - [Troubleshooting](#troubleshooting)
+  - [Server Pending after a node drain](#server-pending-after-a-node-drain)
   - [Agent pods stuck in `ImagePullBackOff`](#agent-pods-stuck-in-imagepullbackoff)
   - [Agent DaemonSet shows 0/0, or pods stuck in `Pending`](#agent-daemonset-shows-00-or-pods-stuck-in-pending)
   - [Reaching nvsnap-server](#reaching-nvsnap-server)
@@ -108,6 +110,51 @@ pod is prepared for capture or restore, and every pod starts cold.
 | `agent.election.enabled` | `false` | One downloader per hash when a chart starts many workers (cachedir only) |
 | `agent.l2.storageClass` | | The StorageClass of the per-checkpoint volume pair; empty keeps checkpoints on their nodes |
 | `agent.auth.enabled`, `agent.auth.mode` | `false`, `permissive` | Bearer-token checks on the agent API. Turn on, run `permissive` until no unauthenticated calls are counted, then `required` |
+
+### Verifying environment inputs for CRIU
+
+NVSnap compares the exact ConfigMap values used by the container. A
+namespace-specific URL that changes across deployments requires a cold
+start. The captured process would keep using its previous endpoint.
+
+By default the agent compares Secret references only. It never reads
+workload Secrets in this mode. **A rotation under the same name and
+key goes undetected.** Invalidate affected captures on rotation or
+enable value checks before capturing those workloads.
+
+For value checks, first deploy an agent image that supports
+`--secret-env-key-file`. Supply a Secret in the release namespace with exactly
+32 random bytes in its `key` entry. Use a dedicated key, identical on
+every agent that shares captures. For example, these Helm values grant
+the agent `get` on one named Secret in each of two existing namespaces.
+
+```yaml
+agent:
+  secretEnvKeySecret: nvsnap-env-key
+  secretEnvGrants:
+    serving-a: [app-settings]
+    serving-b: [app-settings]
+```
+
+The agent can read **all keys** in each granted Secret. You can instead
+provision namespaced Roles and RoleBindings separately for dynamic
+namespaces. The chart adds no cluster-wide Secret grant. When enabled,
+the agent verifies every referenced Secret. It checks selected keys for
+`secretKeyRef` and the whole data map for `envFrom`. Only a keyed digest
+bound to the workload scope goes into the environment fingerprint.
+A changed UID alone does not invalidate equivalent inputs. Roll all
+agents after replacing the verification key. Recapture affected
+workloads after a key change or when enabling checks for older records.
+
+Admission and capture each read a given source once per check, with a
+one-second budget and a limit of 32 distinct sources. A required input
+that is missing or unverifiable forces a cold start and prevents reuse
+of that capture. Look for `CRIU cannot verify referenced environment
+inputs` in the agent logs. The `pod` field identifies the workload.
+The reason identifies permission errors
+(`forbidden`), timeouts (`deadline`) and the source limit (`source-limit`)
+without logging credentials. Complete the rollout before relying on
+checks or cache fences. Older agents cannot enforce them.
 
 ## Turning nvsnap off for some or all pods
 
@@ -412,6 +459,22 @@ the agent, not the chart, and are not removed.
 
 ## Troubleshooting
 
+### Server Pending after a node drain
+
+A zonal SQLite volume can keep `nvsnap-server` Pending when its zone has
+no suitable node. Check the scheduler events for a volume node affinity
+conflict. To keep the server available in another zone with a temporary
+catalog, upgrade with the existing values and set
+`server.persistence.useEmptyDir=true`. Keep `server.persistence.enabled=true`
+so Helm retains the original PVC. Disabling persistence removes the claim.
+
+The temporary catalog starts empty. The reconciler imports available
+capture manifests, but the server cannot reconstruct all past events.
+Each replacement pod gets a fresh catalog. Once a suitable node is available
+in the original zone, set `useEmptyDir=false` to remount the original PVC.
+Temporary history is discarded. This option provides no automatic failover
+or cross-zone replication.
+
 ### Agent pods stuck in `ImagePullBackOff`
 
 The pull secret is missing from the namespace or holds the wrong key:
@@ -489,7 +552,7 @@ mismatch).
 |---|---|
 | Agent | DaemonSet `nvsnap-system/nvsnap-agent` |
 | Server | Deployment `nvsnap-system/nvsnap-server`, Service port 8080 |
-| Catalog | PVC `nvsnap-server-db` (SQLite) |
+| Catalog | SQLite on PVC `nvsnap-server-db` by default, or on a pod-local `emptyDir` |
 | Webhook | MutatingWebhookConfiguration `nvsnap-rootfs-restore` |
 | Checkpoints on each node | `<agent.dataRoot>/checkpoints` |
 | Captured caches, overlays, staging, model volume binds and the node model cache on each node | under `agent.dataRoot`; see [Node data paths](#node-data-paths) |
