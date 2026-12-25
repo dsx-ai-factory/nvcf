@@ -94,7 +94,18 @@ check_poll_interval 45s "${POLLING[@]}" --set agent.replication.objectStore.poll
 check_poll_interval 0 "${POLLING[@]}" --set agent.replication.objectStore.pollInterval=0
 check_poll_interval 1m "${REPLICATION[@]}" --set agent.replication.pollInterval=1m
 check_poll_interval 0 "${POLLING[@]}" --set agent.replication.pollInterval=0
-for invalid in --set-string=agent.replication.objectStore.autoPull=false --set=agent.replication.pollInterval=30 --set=agent.replication.objectStore.pollInterval=30; do
+check_poll_interval 1m0.5s "${POLLING[@]}" --set agent.replication.objectStore.pollInterval=1m0.5s
+check_poll_interval 1s "${POLLING[@]}" --set agent.replication.objectStore.pollInterval=1s
+check_poll_interval 1000ms "${POLLING[@]}" --set agent.replication.objectStore.pollInterval=1000ms
+check_poll_interval 0s "${REPLICATION[@]}" --set agent.replication.pollInterval=0s
+check_poll_interval 0 "${POLLING[@]}" --set agent.replication.pollInterval=0 --set agent.replication.objectStore.pollInterval=30sec
+bad_poll=(--set-string=agent.replication.objectStore.autoPull=false)
+for key in agent.replication.pollInterval agent.replication.objectStore.pollInterval; do
+  for value in 00 0.0 30 30sec 1e3 1000000 10ms -30s 1h2 99999999999999999999h false; do
+    bad_poll+=("--set=$key=$value")
+  done
+done
+for invalid in "${bad_poll[@]}"; do
   if helm template "$RELEASE" "$CHART" --namespace "$NS" "${BASE[@]}" "${POLLING[@]}" "$invalid" >/dev/null 2>&1; then
     fail "accepted invalid replication polling value $invalid"
   fi

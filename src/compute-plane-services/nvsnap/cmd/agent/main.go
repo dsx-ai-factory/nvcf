@@ -117,8 +117,15 @@ func main() {
 	var replicationPeerBuckets string
 	flag.StringVar(&replicationPeerBuckets, "replication-peer-buckets", os.Getenv("NVSNAP_REPLICATION_PEER_BUCKETS"),
 		"Comma-separated peer bucket names probed (in order) on a pull miss against the home bucket. A capture pulled from a peer is cached into the home bucket.")
-	flag.DurationVar(&config.Replication.PollInterval, "replication-poll-interval", parseDurationEnv("NVSNAP_REPLICATION_POLL_INTERVAL"),
-		"Interval for the cross-cluster auto-pull poller: an elected agent lists the home bucket every interval and pulls every GPU/driver-compatible capture it finds (no manual POST /v1/replicate needed). 0 (default) disables it; a sane value is 60s. Requires --replication-home-bucket.")
+	// Validate only the effective setting. A flag can repair a stale env value.
+	pollInterval := os.Getenv("NVSNAP_REPLICATION_POLL_INTERVAL")
+	if pollInterval == "" {
+		pollInterval = "0"
+	}
+	flag.Func("replication-poll-interval", "Automatic replica polling interval (Go duration of at least 1s, or 0 to disable). Defaults to NVSNAP_REPLICATION_POLL_INTERVAL or 0.", func(raw string) error {
+		pollInterval = raw
+		return nil
+	})
 	flag.StringVar(&config.ListenAddr, "listen", ":8081", "Listen address")
 	// The token itself is env-only, never a flag: flag values show up in the
 	// pod spec and in `ps`, and this is a credential.
@@ -371,6 +378,11 @@ func main() {
 	if err := config.Rails.Validate(); err != nil {
 		logrus.WithError(err).Fatal("invalid rails configuration")
 	}
+	interval, pollErr := time.ParseDuration(pollInterval)
+	if pollErr != nil || interval != 0 && interval < time.Second {
+		logrus.Fatal("--replication-poll-interval or NVSNAP_REPLICATION_POLL_INTERVAL must be a duration of at least 1s, or 0 to disable")
+	}
+	config.Replication.PollInterval = interval
 	agent.KubeClientQPS = float32(*kubeQPS)
 	if raw := os.Getenv("NVSNAP_CRIU_CAPTURE_OPT_IN"); raw != "" {
 		if err := json.Unmarshal([]byte(raw), &config.CaptureOptIn); err != nil {
@@ -553,18 +565,6 @@ func envOr(key, def string) string {
 		return v
 	}
 	return def
-}
-
-// parseDurationEnv reads a Go duration string (e.g. "60s") from env key,
-// returning 0 if unset or unparseable. Used as the default for the
-// --replication-poll-interval flag so the env var can configure it directly.
-func parseDurationEnv(key string) time.Duration {
-	if v := os.Getenv(key); v != "" {
-		if d, err := time.ParseDuration(v); err == nil {
-			return d
-		}
-	}
-	return 0
 }
 
 // configurePodHolds sets where the records startup recovery reads are

@@ -43,6 +43,8 @@ with a provider and home bucket. The nested `pollInterval` then defaults
 to 30 seconds. A prior release's nested interval alone never enables polling.
 The legacy `agent.replication.pollInterval` takes precedence over both
 settings. Set that legacy key to zero to stop an existing poller.
+Use a Go duration of at least one second, such as `30s` or `1m30s`.
+The chart and the daemon reject malformed settings and subsecond polling.
 See `deploy/helm/nvsnap/templates/agent-daemonset.yaml` and
 `internal/agent/replication_poll.go` (`replicationPollTick`).
 

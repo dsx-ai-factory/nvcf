@@ -466,11 +466,13 @@ spec:
             {{- fail "agent.replication.objectStore.autoPull must be a boolean" }}
             {{- end }}
             {{- $pollInterval := dig "pollInterval" (ternary $store.pollInterval 0 $auto) .Values.agent.replication }}
-            {{- if or (eq $pollInterval nil) (eq (toString $pollInterval) "") }}
-            {{- fail "set the replication poll interval to 0 to disable it" }}
-            {{- end }}
-            {{- if regexMatch "^[+-]?[0-9]+([.][0-9]+)?$" (toString $pollInterval) | and (ne (toString $pollInterval) "0") }}
-            {{- fail "the replication poll interval needs a unit, e.g. 30s, or 0 to disable it" }}
+            {{- /* Sprig parses durations with time.ParseDuration but rounds exactly
+                   one second down to 0s. Prefixing 1ns includes that boundary
+                   without converting a unitless number to a duration. */}}
+            {{- $text := trimPrefix "+" (toString $pollInterval) }}
+            {{- $off := regexMatch "^(0|(0+([.]0+)?(ns|us|µs|μs|ms|s|m|h))+)$" $text }}
+            {{- if and (not $off) (eq (durationRound (printf "1ns%s" $text)) "0s") }}
+            {{- fail "the replication poll interval must be a Go duration of at least 1s, or 0 to disable" }}
             {{- end }}
             - name: NVSNAP_REPLICATION_POLL_INTERVAL
               value: {{ $pollInterval | quote }}

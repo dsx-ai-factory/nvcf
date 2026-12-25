@@ -625,6 +625,7 @@ agent:
       # interval below without ever having run the poller. A legacy flat
       # agent.replication.pollInterval explicitly overrides both settings.
       autoPull: false
+      # Use a Go duration of at least one second, or 0 to disable.
       pollInterval: 30s
       serviceAccount: ""  # GCP Workload-Identity SA email (gcs provider)
 
