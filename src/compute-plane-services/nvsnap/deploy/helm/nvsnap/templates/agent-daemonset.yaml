@@ -15,8 +15,13 @@
 {{- if .Values.agent.enabled }}
 {{- /* Check the existing digest key before rolling any agents. A client-only
        render returns empty objects from both lookups. */}}
-{{- with .Values.agent.secretEnvKeySecret }}
-{{- if or (not (kindIs "string" .)) (not (regexMatch "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$" .)) }}
+{{- $name := .Values.agent.secretEnvKeySecret }}
+{{- if and (ne $name nil) (not (kindIs "string" $name)) }}
+{{- fail "agent.secretEnvKeySecret must be a string" }}
+{{- end }}
+{{- with $name }}
+{{- $label := "[a-z0-9]([-a-z0-9]*[a-z0-9])?" }}
+{{- if or (gt (len .) 253) (not (regexMatch (printf "^%s([.]%s)*$" $label $label) .)) }}
 {{- fail "agent.secretEnvKeySecret must be a Secret name" }}
 {{- end }}
 {{- $secret := lookup "v1" "Secret" $.Release.Namespace . }}

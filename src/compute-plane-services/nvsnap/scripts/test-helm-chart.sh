@@ -63,6 +63,11 @@ for setting in 'agent.secretEnvGrants.example[0]=*' 'agent.secretEnvGrants.examp
     fail "unsafe Secret grant $setting accepted"
   fi
 done
+for badName in false 0 a..b a.-x .bad 'bad.' "$(printf 'a%.0s' {1..254})"; do
+  if helm template "$RELEASE" "$CHART" --namespace "$NS" "${BASE[@]}" --set "agent.secretEnvKeySecret=$badName" >/dev/null 2>&1; then
+    fail "accepted invalid secretEnvKeySecret"
+  fi
+done
 pass "Secret checks use only explicitly named grants"
 
 # A zonal volume must remain in Helm inventory when the operator
