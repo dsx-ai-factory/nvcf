@@ -1122,7 +1122,7 @@ v1.Pod utils
 
 	gotRes, err = r.Reconcile(ctx, req)
 	require.NoError(t, err)
-	assert.Equal(t, reconcile.Result{}, gotRes)
+	assert.Equal(t, reconcile.Result{RequeueAfter: r.K8sTimeConfig.RunningStatusRequeueInterval}, gotRes)
 
 	sms = &v1alpha1.MiniService{}
 	err = r.Client.Get(ctx, client.ObjectKeyFromObject(ms), sms)
@@ -2990,7 +2990,7 @@ rules:
 
 	gotRes, err = r.Reconcile(ctx, req)
 	require.NoError(t, err)
-	assert.Equal(t, reconcile.Result{}, gotRes)
+	assert.Equal(t, reconcile.Result{RequeueAfter: r.K8sTimeConfig.RunningStatusRequeueInterval}, gotRes)
 
 	sms := &v1alpha1.MiniService{}
 	err = r.Client.Get(ctx, client.ObjectKeyFromObject(ms), sms)
@@ -3019,7 +3019,7 @@ rules:
 
 	gotRes, err = r.Reconcile(ctx, req)
 	assert.NoError(t, err)
-	assert.Equal(t, reconcile.Result{}, gotRes)
+	assertPendingCleanupRequeue(t, gotRes)
 
 	sms = &v1alpha1.MiniService{}
 	err = r.Client.Get(ctx, client.ObjectKeyFromObject(ms), sms)
@@ -3584,7 +3584,7 @@ rules:
 
 	gotRes, err = r.Reconcile(ctx, req)
 	require.NoError(t, err)
-	assert.Equal(t, reconcile.Result{}, gotRes)
+	assert.Equal(t, reconcile.Result{RequeueAfter: r.K8sTimeConfig.RunningStatusRequeueInterval}, gotRes)
 
 	err = r.Client.Get(ctx, client.ObjectKeyFromObject(ms), ms)
 	require.NoError(t, err)
@@ -3625,7 +3625,7 @@ rules:
 
 	gotRes, err = r.Reconcile(ctx, req)
 	require.NoError(t, err)
-	assert.Equal(t, reconcile.Result{}, gotRes)
+	assert.Equal(t, reconcile.Result{RequeueAfter: r.K8sTimeConfig.RunningStatusRequeueInterval}, gotRes)
 
 	err = r.Client.Get(ctx, client.ObjectKeyFromObject(ms), ms)
 	require.NoError(t, err)
@@ -3912,7 +3912,7 @@ rules:
 
 	gotRes, err = r.Reconcile(ctx, req)
 	require.NoError(t, err)
-	assert.Equal(t, reconcile.Result{}, gotRes)
+	assertPendingCleanupRequeue(t, gotRes)
 
 	podList = &corev1.PodList{}
 	err = r.Client.List(ctx, podList, client.InNamespace(ms.Spec.Namespace))
@@ -3924,6 +3924,15 @@ rules:
 	gotRes, err = r.Reconcile(ctx, req)
 	require.NoError(t, err)
 	assert.Equal(t, reconcile.Result{}, gotRes)
+}
+
+// assertPendingCleanupRequeue checks that cleanup waiting on pending objects
+// comes back by the utils pod's two-hour grace deadline.
+func assertPendingCleanupRequeue(t *testing.T, res reconcile.Result) {
+	t.Helper()
+	assert.False(t, res.Requeue)
+	assert.Positive(t, res.RequeueAfter)
+	assert.LessOrEqual(t, res.RequeueAfter, 2*time.Hour)
 }
 
 func newBool(v bool) *bool { return &v }
