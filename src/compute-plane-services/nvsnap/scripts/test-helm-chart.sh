@@ -62,7 +62,7 @@ pass "agent and server share the L2 namespace and replication can discover desti
 
 # The poller runs only with replication enabled. Both value paths must
 # preserve numeric zero, including an old override of the chart default.
-# The poller uses the L2 namespace for its Lease even without a storage class.
+# Pre-upgrade pollers use the L2 namespace for their Lease even without L2.
 check_poll_interval() {
   local want=$1
   shift
@@ -90,6 +90,8 @@ check_poll_interval 0 "${REPLICATION[@]}" --set agent.replication.objectStore.po
 check_poll_interval 0 "${REPLICATION[@]}" --set agent.replication.objectStore.pollInterval=45s
 POLLING=("${REPLICATION[@]}" --set agent.replication.objectStore.autoPull=true)
 check_poll_interval 30s "${POLLING[@]}"
+check_poll_interval 0 "${POLLING[@]}" --set agent.replication.pollInterval=null
+check_poll_interval 0 "${POLLING[@]}" --set agent.replication.objectStore.pollInterval=null
 check_poll_interval 45s "${POLLING[@]}" --set agent.replication.objectStore.pollInterval=45s
 check_poll_interval 0 "${POLLING[@]}" --set agent.replication.objectStore.pollInterval=0
 check_poll_interval 1m "${REPLICATION[@]}" --set agent.replication.pollInterval=1m

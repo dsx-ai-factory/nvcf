@@ -122,7 +122,7 @@ func main() {
 	if pollInterval == "" {
 		pollInterval = "0"
 	}
-	flag.Func("replication-poll-interval", "Automatic replica polling interval (Go duration of at least 1s, or 0 to disable). Defaults to NVSNAP_REPLICATION_POLL_INTERVAL or 0.", func(raw string) error {
+	flag.Func("replication-poll-interval", "L1 replica import request polling interval (Go duration of at least 1s, or 0 to disable). Defaults to NVSNAP_REPLICATION_POLL_INTERVAL or 0.", func(raw string) error {
 		pollInterval = raw
 		return nil
 	})

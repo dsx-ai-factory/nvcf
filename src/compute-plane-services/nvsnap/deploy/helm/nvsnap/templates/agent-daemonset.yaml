@@ -435,7 +435,7 @@ spec:
               value: {{ .Values.agent.l2.snapshotClass | quote }}
             {{- end }}
             {{- $replication := and .Values.agent.replication.objectStore.provider .Values.agent.replication.objectStore.homeBucket }}
-            {{- /* The replication poller also takes its Lease in this namespace. */}}
+            {{- /* Older agents coordinate replication via a Lease here during upgrades. */}}
             {{- if or .Values.agent.l2.storageClass $replication }}
             - name: NVSNAP_L2_NAMESPACE
               value: {{ .Values.agent.l2.namespace | default "nvsnap-system" | quote }}
@@ -466,6 +466,7 @@ spec:
             {{- fail "agent.replication.objectStore.autoPull must be a boolean" }}
             {{- end }}
             {{- $pollInterval := dig "pollInterval" (ternary $store.pollInterval 0 $auto) .Values.agent.replication }}
+            {{- if eq $pollInterval nil }}{{- $pollInterval = 0 }}{{- end }}
             {{- /* Sprig parses durations with time.ParseDuration but rounds exactly
                    one second down to 0s. Prefixing 1ns includes that boundary
                    without converting a unitless number to a duration. */}}
