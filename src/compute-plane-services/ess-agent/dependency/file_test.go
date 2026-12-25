@@ -7,10 +7,12 @@ package dependency
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func init() {
@@ -217,4 +219,24 @@ func TestFileQuery_String(t *testing.T) {
 			assert.Equal(t, tc.exp, d.String())
 		})
 	}
+}
+
+func TestFileQuery_StoppedSandboxIsNotReopened(t *testing.T) {
+	sandbox := t.TempDir()
+	path := filepath.Join(sandbox, "secret.txt")
+	require.NoError(t, os.WriteFile(path, []byte("v"), 0o600))
+	d, err := NewSandboxedFileQuery(path, sandbox)
+	require.NoError(t, err)
+
+	_, err = d.statPath()
+	require.NoError(t, err)
+	d.Stop()
+
+	// A watcher that wakes up after Stop must get ErrStopped and leave the
+	// directory closed.
+	_, err = d.statPath()
+	require.ErrorIs(t, err, ErrStopped)
+	d.rootMu.Lock()
+	defer d.rootMu.Unlock()
+	require.Nil(t, d.root)
 }

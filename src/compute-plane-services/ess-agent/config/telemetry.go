@@ -35,6 +35,10 @@ const (
 type TelemetryConfig struct {
 	Stdout     *StdoutConfig     `mapstructure:"stdout"`
 	Prometheus *PrometheusConfig `mapstructure:"prometheus"`
+
+	// LabelSecretPaths records secret paths as plain metric label values.
+	// When unset or false, the secret label carries a hash of the path.
+	LabelSecretPaths *bool `mapstructure:"label_secret_paths"`
 }
 
 // StdoutConfig is the configuration for emitting metrics to stdout.
@@ -72,6 +76,8 @@ func (c *TelemetryConfig) Copy() *TelemetryConfig {
 		o.Prometheus = c.Prometheus.Copy()
 	}
 
+	o.LabelSecretPaths = c.LabelSecretPaths
+
 	return &o
 }
 
@@ -101,6 +107,10 @@ func (c *TelemetryConfig) Merge(o *TelemetryConfig) *TelemetryConfig {
 		r.Prometheus = o.Prometheus.Copy()
 	}
 
+	if o.LabelSecretPaths != nil {
+		r.LabelSecretPaths = o.LabelSecretPaths
+	}
+
 	return r
 }
 
@@ -123,9 +133,11 @@ func (c *TelemetryConfig) GoString() string {
 	return fmt.Sprintf("&TelemetryConfig{"+
 		"Stdout:%s, "+
 		"Prometheus:%s, "+
+		"LabelSecretPaths:%s"+
 		"}",
 		c.Stdout.GoString(),
 		c.Prometheus.GoString(),
+		BoolGoString(c.LabelSecretPaths),
 	)
 }
 
