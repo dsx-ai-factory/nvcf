@@ -511,15 +511,11 @@ func (a *Agent) groupRestoreOutcome(ctx context.Context, req GroupRestoreRequest
 			res.DeletedPods = append(res.DeletedPods, name)
 		}
 	}
-	if nixlResumeUnavailable(res.Members) {
-		// A member's node cannot bring its paused NIXL KV connector back:
-		// it refused before CRIU ran, and the others failed with it. The
-		// checkpoint is not at fault. The members' errors are strings, so
-		// the sentinel is wrapped here, for recordFailure to count a node
-		// refusal rather than a stall.
-		return res, fmt.Errorf("%w: %w: %w", errCheckpointUnavailable, errNIXLResumeUnavailable, membersFailed(report.Msg("group restore"), res.Session, len(res.Members), failed))
+	cause := membersFailed(report.Msg("group restore"), res.Session, len(res.Members), failed)
+	if refusal := groupRestoreRefusal(res.Members); refusal != nil {
+		return res, fmt.Errorf("%w: %w: %w", errCheckpointUnavailable, refusal, cause)
 	}
-	failure := &groupRestoreFailure{err: membersFailed(report.Msg("group restore"), res.Session, len(res.Members), failed)}
+	failure := &groupRestoreFailure{err: cause}
 	var faults []gpuFault
 	for _, m := range res.Members {
 		faults = append(faults, m.GPUFaults...)
@@ -574,24 +570,26 @@ func (e *groupRestoreFailure) Unwrap() []error {
 	return []error{e.err}
 }
 
-// nixlResumeUnavailable reports whether the group's restore did not run,
-// as far as its capture goes: a member refused it before CRIU because its
-// node cannot resume the NIXL KV connector (errNIXLResumeUnavailable, as
-// text from its agent), and every other member that failed was aborted
-// for it (openHeldGPUOnUnlock, or no unlock in time). Another member that
-// failed on its own makes the failure that member's.
-func nixlResumeUnavailable(members []GroupRestoreMemberResult) bool {
-	refused := false
+// groupRestoreRefusal returns a pre-CRIU refusal only when all other
+// failures were refusals or peer aborts. An opt-out applies on every
+// node, so it takes precedence over a node's NIXL limitation.
+func groupRestoreRefusal(members []GroupRestoreMemberResult) error {
+	var refusal error
 	for _, m := range members {
 		switch {
-		case m.Failure.IsZero():
+		case m.Failure.IsZero(), abortedByAPeer(m.Failure):
+			continue
+		case errors.Is(m.Failure.Err(), errRankOptedOut):
+			refusal = errRankOptedOut
 		case errors.Is(m.Failure.Err(), errNIXLResumeUnavailable):
-			refused = true
-		case !abortedByAPeer(m.Failure):
-			return false
+			if refusal == nil {
+				refusal = errNIXLResumeUnavailable
+			}
+		default:
+			return nil
 		}
 	}
-	return refused
+	return refusal
 }
 
 // companionNotRestored is the failure of a companion (a member without

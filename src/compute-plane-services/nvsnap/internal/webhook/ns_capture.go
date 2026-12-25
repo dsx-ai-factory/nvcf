@@ -320,9 +320,7 @@ func (m *Mutator) nsPlaceholder(ctx context.Context, pod *corev1.Pod, rec nscapt
 func (m *Mutator) nsPlaceholderPatches(ctx context.Context, pod *corev1.Pod, rec nscapture.Record, i int, session string) ([]PatchOp, error) {
 	gpu := i < len(rec.GPU) && rec.GPU[i]
 	man := checkpointstore.Manifest{SourcePodMeta: map[string]string{}}
-	if rec.GPUShare && gpu {
-		man.SourcePodMeta["gpushare"] = "true"
-	}
+	man.SourcePodMeta["gpushare"] = strconv.FormatBool(rec.GPUShare && gpu)
 	if i < len(rec.Nodes) && rec.Nodes[i] != "" {
 		man.CapturedOnNodes = []string{rec.Nodes[i]}
 	}

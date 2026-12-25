@@ -155,7 +155,7 @@ func TestCRIUGroupRestore_ProcessConfigChangedStartsCold(t *testing.T) {
 			m, _ := groupMutator(t, g, "")
 			pod := lwsRank("1")
 			tc.edit(pod)
-			got := m.criuGroupRestorePatches(context.Background(), pod) != nil
+			got := m.criuGroupRestorePatches(context.Background(), new(admissionPlan), pod) != nil
 			if got != tc.restores {
 				t.Errorf("restores = %v, want %v", got, tc.restores)
 			}
@@ -235,7 +235,7 @@ func TestCRIUGroupRestore_CompanionProcessConfig(t *testing.T) {
 		g := CRIUGroup{Checkpoints: []string{"r0__1", "f__1"}, Nodes: []string{"n0", "n1"}, Companion: []bool{false, true},
 			Containers: []string{"engine", "frontend"}, ProcessConfigs: []string{"", rec}, Slots: []int{1}}
 		m, _ := groupMutator(t, g, "")
-		if got := m.criuGroupRestorePatches(context.Background(), frontend(temp)) != nil; got != restores {
+		if got := m.criuGroupRestorePatches(context.Background(), new(admissionPlan), frontend(temp)) != nil; got != restores {
 			t.Errorf("DYN_ROUTER_TEMPERATURE=%s: restores = %v, want %v", temp, got, restores)
 		}
 	}
@@ -348,7 +348,7 @@ func TestCRIUGroupRestore_CompanionSlotMatchesItsConfig(t *testing.T) {
 	for temp, want := range map[string]string{"0.0": "2", "0.5": "1", "0.9": ""} {
 		m, _ := groupMutator(t, g, "")
 		pod := frontend(temp)
-		patches := m.criuGroupRestorePatches(context.Background(), pod)
+		patches := m.criuGroupRestorePatches(context.Background(), new(admissionPlan), pod)
 		got := ""
 		if patches != nil {
 			got = applyPatches(t, pod, patches).Annotations[CRIUGroupOrdinalAnnotation]

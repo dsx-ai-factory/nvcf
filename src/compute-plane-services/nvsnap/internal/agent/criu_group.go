@@ -2558,11 +2558,23 @@ func isGroupPlaceholder(pod *corev1.Pod) bool {
 	return pod.Annotations[webhook.CRIUGroupAnnotation] != "" && ok && s >= 2
 }
 
-// An expired follower without a driver can outlive a webhook failure on
-// the leader. A short hold on just this instance makes its replacement
-// start cold even if the leader never appeared. Other deployments using
-// the same capture can still restore.
+// A short hold makes this instance's replacements start cold. It covers
+// orphaned followers and an opt-out discovered only after admission.
+// Other instances using the same capture can still restore.
 const orphanHoldPrefix = "orphaned."
+
+func holdInstanceCold(d map[string]string, instance string) {
+	now := time.Now()
+	for k, v := range d {
+		if strings.HasPrefix(k, orphanHoldPrefix) {
+			until, _ := time.Parse(time.RFC3339Nano, v)
+			if !now.Before(until) {
+				delete(d, k)
+			}
+		}
+	}
+	d[orphanHoldPrefix+instance] = now.Add(criuGroupPlaceholderWait).UTC().Format(time.RFC3339Nano)
+}
 
 func (c *criuAutoRestorer) recoverOrphanedRank(ctx context.Context, seen *corev1.Pod) {
 	if isCompanion(seen) || seen.CreationTimestamp.IsZero() || time.Since(seen.CreationTimestamp.Time) < groupPlaceholderWait || !waitingV1Placeholder(seen) {
@@ -2602,16 +2614,7 @@ func (c *criuAutoRestorer) recoverOrphanedRank(ctx context.Context, seen *corev1
 				return false
 			}
 		}
-		now := time.Now()
-		for k, v := range d {
-			if strings.HasPrefix(k, orphanHoldPrefix) {
-				until, _ := time.Parse(time.RFC3339Nano, v)
-				if !now.Before(until) {
-					delete(d, k)
-				}
-			}
-		}
-		d[orphanHoldPrefix+instance] = now.Add(criuGroupPlaceholderWait).UTC().Format(time.RFC3339Nano)
+		holdInstanceCold(d, instance)
 		held = true
 		return true
 	})
@@ -2700,6 +2703,49 @@ func (c *criuAutoRestorer) mayRestoreShared(ctx context.Context, leader *corev1.
 // cold for criuGroupNodeRefusalHold), not as a stall, which after
 // criuGroupMaxStalls retires a complete capture for good.
 var errPlaceholdersUnschedulable = report.Sentinel(report.NewCode("PLACEHOLDERS_UNSCHEDULABLE"), report.Msg("a placeholder cannot be scheduled: the cluster has no room for it"))
+
+var errRankOptedOut = report.Sentinel(report.NewCode("RANK_OPTED_OUT"), report.Msg("a GPU rank opted out of gpushare and starts cold"))
+
+// A rank admitted cold after the leader cannot fill its placeholder slot.
+// Return only the GPU placeholders waiting in that same listing. A later
+// replacement or an unclaimed companion is not this attempt's to end.
+func (c *criuAutoRestorer) ranksWaitingOnOptOut(ctx context.Context, pods []corev1.Pod, leader *corev1.Pod, key string, size int) []*corev1.Pod {
+	var g webhook.CRIUGroup
+	var waiting []*corev1.Pod
+	for i := range pods {
+		p := &pods[i]
+		if p.Annotations[webhook.GPUShareAnnotation] != "false" || p.DeletionTimestamp != nil ||
+			p.Status.Phase == corev1.PodFailed || p.Status.Phase == corev1.PodSucceeded ||
+			p.Annotations[webhook.CRIUGroupAnnotation] != "" || p.Annotations[webhook.CRIURestoreAnnotation] != "" ||
+			!sameInstance(leader, p) || !hasGPU(p) {
+			continue
+		}
+		o, n, ok := podRank(p, modelvolume.CacheOrdinalAnnotation, modelvolume.CacheGroupSizeAnnotation)
+		if !ok || o == 0 || !webhook.CRIURankMatches(p, o) {
+			continue
+		}
+		if g.Key == "" {
+			g, ok = c.a.lookupCRIUGroup(ctx, key)
+			if !ok || !g.GPUShare || g.Key != key || len(g.Checkpoints) != size || g.Checkpoints[0] != leader.Annotations[webhook.CRIURestoreAnnotation] {
+				return nil
+			}
+			waiting = slices.DeleteFunc(groupPlaceholders(pods, leader, key, false), isCompanion)
+			if !slices.ContainsFunc(waiting, func(q *corev1.Pod) bool { return q.UID == leader.UID }) {
+				return nil // another leader's listing
+			}
+		}
+		if n != g.Ranks() || c.a.leavingPod(g, p, time.Now()) || slices.ContainsFunc(waiting, func(q *corev1.Pod) bool {
+			rank, s, ok := podRank(q, webhook.CRIUGroupOrdinalAnnotation, webhook.CRIUGroupSizeAnnotation)
+			return ok && rank == o && s == size
+		}) {
+			continue
+		}
+		if why, err := c.groupKeyRefusal(ctx, p, key); err == nil && why == "" {
+			return waiting
+		}
+	}
+	return nil
+}
 
 // groupPlaceholderWait and groupPlaceholderPoll are how long restoreGroup
 // waits for an instance's placeholders to run (criuGroupPlaceholderWait)
@@ -2811,6 +2857,12 @@ func (c *criuAutoRestorer) restoreGroup(ctx context.Context, leader *corev1.Pod,
 			}
 			if waitErr == nil {
 				break
+			}
+			if waiting := c.ranksWaitingOnOptOut(ctx, pods.Items, leader, key, size); len(waiting) != 0 {
+				// A controller can replace the whole group, leader first.
+				// Hold this instance cold before deleting its placeholders.
+				c.failRanks(ctx, leader, key, waiting, false, errRankOptedOut.Wrap(errCheckpointUnavailable), log)
+				return
 			}
 			// A placeholder on a node no agent will run on is never
 			// restored (a pod without GPUs on a CPU node): the restore does
@@ -3477,8 +3529,19 @@ func groupAttemptKey(pod *corev1.Pod) string {
 	if o := metav1.GetControllerOf(pod); o != nil && o.Kind == "ReplicaSet" && strings.HasPrefix(id, "owner:") {
 		id = "pod:" + string(pod.UID)
 	}
-	sum := sha256.Sum256([]byte(pod.Namespace + "\x00" + id))
-	return groupAttemptPrefix + hex.EncodeToString(sum[:8])
+	return groupAttemptPrefix + instanceDigest(pod.Namespace, id)
+}
+
+// A ReplicaSet worker with companions has a per-pod attempt, but only
+// one replica may use the companions (replicasShareCompanions). Its
+// replacement needs the hold even though it has a fresh pod UID.
+func optOutHoldKey(pod *corev1.Pod) string {
+	return "optout." + instanceDigest(pod.Namespace, instanceIdentity(pod))
+}
+
+func instanceDigest(namespace, id string) string {
+	sum := sha256.Sum256([]byte(namespace + "\x00" + id))
+	return hex.EncodeToString(sum[:8])
 }
 
 // parseAttempt splits an attempt entry into its driver's namespace and
@@ -3944,6 +4007,14 @@ func (c *criuAutoRestorer) endGroup(ctx context.Context, leader *corev1.Pod, key
 				stale = true
 				return false
 			}
+			// A GPU rank's opt-out can recur on every replacement.
+			// Fence the next admission before deleting any rank,
+			// only for the current attempt and capture.
+			if !restoreFailed && errors.Is(cause, errRankOptedOut) && errors.Is(cause, errCheckpointUnavailable) &&
+				recordUsable(d) && d["checkpoint.0"] == leaderID {
+				holdInstanceCold(d, optOutHoldKey(leader))
+				return true
+			}
 			switch {
 			case restoreFailed && fault != nil:
 				if !recordGPUFault(d, leaderID, fault) {
@@ -4268,6 +4339,9 @@ func recordFailure(d map[string]string, id string, restoreFailed bool, cause err
 		d["state"] = criuGroupStateRestoreFailed
 		setFailure(d, "reason", report.SafeOf(cause, codeRestoreFailed))
 		return true
+	}
+	if errors.Is(cause, errRankOptedOut) {
+		return false // this instance's admission choice says nothing about the capture or the node
 	}
 	if errors.Is(cause, errNIXLResumeUnavailable) || errors.Is(cause, errPlaceholdersUnschedulable) || errors.Is(cause, errAttemptsFull) {
 		n, _ := strconv.Atoi(d[groupNodeRefusalsKey])

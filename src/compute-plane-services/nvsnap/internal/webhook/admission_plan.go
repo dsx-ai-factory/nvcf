@@ -83,9 +83,10 @@ var coldStartReplaces = map[planPart]string{
 // time a path asks for it, so a path that replaces a part does not run its
 // lookups.
 type admissionPlan struct {
-	build [numPlanParts]func() []PatchOp
-	done  [numPlanParts]bool
-	ops   [numPlanParts][]PatchOp
+	skipGPUShare bool
+	build        [numPlanParts]func() []PatchOp
+	done         [numPlanParts]bool
+	ops          [numPlanParts][]PatchOp
 }
 
 func (p *admissionPlan) part(part planPart) []PatchOp {

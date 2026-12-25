@@ -17,9 +17,13 @@ import (
 	"github.com/sirupsen/logrus"
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
+	k8sevents "k8s.io/client-go/tools/record"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/metrics"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
@@ -333,6 +337,152 @@ func TestRankAdmittedCold(t *testing.T) {
 		if got := rankAdmittedCold(&companion, c.pods); got != c.want {
 			t.Errorf("%s: %q, want %q", name, got, c.want)
 		}
+	}
+}
+
+func TestCompanionColdGPUShareRank(t *testing.T) {
+	for _, mode := range []string{"opt-out", "ordinary", "other instance", "other configuration", "plain capture", "leaving", "timeout", "prior rollout", "occupied"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := t.Context()
+			c, kc, leader := groupFixture(t)
+			c.a.events = k8sevents.NewFakeRecorder(16)
+			vouchCRIU(t, c, "fn", true, "cc", "next")
+			pods := kc.CoreV1().Pods("fn")
+			leader.Annotations[webhook.CRIUGroupOrdinalAnnotation] = "0"
+			leader.Annotations[webhook.CRIUGroupSizeAnnotation] = "4"
+			if _, err := pods.Update(ctx, leader, metav1.UpdateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			comp := companionPlaceholder("frontend", "k1", "2")
+			comp.UID, comp.CreationTimestamp = "frontend", metav1.Now()
+			comp.Annotations[webhook.CRIURestoreAnnotation] = "cc"
+			rank := stsRank("kimi-1", "1", "2", "sts-a", false)
+			rank.CreationTimestamp = metav1.Now()
+			rank.Annotations[webhook.GPUShareAnnotation] = "false"
+			record := map[string]string{"gpushare": "true", "stalls": "1", "size": "4",
+				"companion.2": "true", "checkpoint.2": "cc", "companion.3": "true", "checkpoint.3": "next"}
+			switch mode {
+			case "ordinary":
+				delete(rank.Annotations, webhook.GPUShareAnnotation)
+			case "other instance":
+				rank.OwnerReferences[0].UID = "sts-b"
+			case "other configuration":
+				rank.Annotations[cacheURIAnnotation] = "cache://other"
+			case "plain capture":
+				delete(record, "gpushare")
+			case "leaving":
+				record[groupLeavingKey] = string(rank.UID)
+				record[groupLeavingAtKey] = time.Now().UTC().Format(time.RFC3339)
+			case "timeout":
+				comp.CreationTimestamp = metav1.NewTime(time.Now().Add(-time.Hour))
+			case "prior rollout":
+				rank.CreationTimestamp = metav1.NewTime(time.Now().Add(-time.Hour))
+				// A current cold start still triggers ordinary cleanup.
+				other := namedPods(t, kc, "fn", "other-0")[0]
+				other.CreationTimestamp = metav1.Now()
+				if _, err := pods.Update(ctx, other, metav1.UpdateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			case "occupied":
+				leader.Annotations[webhook.CRIUGroupOrdinalAnnotation] = "1"
+				leader.Annotations[webhook.CRIURestoreAnnotation] = "c1"
+				if _, err := pods.Update(ctx, leader, metav1.UpdateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			setRecord(t, kc, record)
+			if _, err := pods.Update(ctx, &rank, metav1.UpdateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := pods.Create(ctx, comp, metav1.CreateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			if mode == "opt-out" {
+				// A new companion appears between the decision and cleanup.
+				next := companionPlaceholder("later", "k1", "3")
+				next.UID, next.Annotations[webhook.CRIURestoreAnnotation] = "later", "next"
+				var lists int
+				kc.PrependReactor("list", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+					if action.GetNamespace() == "fn" {
+						lists++
+						if lists == 2 {
+							if err := kc.Tracker().Create(corev1.SchemeGroupVersion.WithResource("pods"), next, "fn"); err != nil {
+								t.Error(err)
+							}
+						}
+					}
+					return false, nil, nil
+				})
+			}
+			c.considerCompanionPlaceholder(ctx, comp)
+			want := "2"
+			if mode == "opt-out" {
+				want = "1"
+			}
+			if got := groupData(t, kc)["stalls"]; got != want {
+				t.Errorf("stalls %s, want %s", got, want)
+			}
+			if _, err := pods.Get(ctx, comp.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+				t.Errorf("companion still waiting: %v", err)
+			}
+			if mode == "opt-out" {
+				namedPods(t, kc, "fn", "kimi-0", "kimi-1", "later")
+			}
+		})
+	}
+}
+
+// A webhook that opts out only placeholders leaves the replacement GPU
+// rank unmarked. Its companion may already be waiting when it starts cold.
+func TestCompanionBeforeHeldGPUShareRank(t *testing.T) {
+	for _, mode := range []string{"held", "expired", "other instance", "other configuration"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := t.Context()
+			c, kc, leader := groupFixture(t)
+			c.a.events = k8sevents.NewFakeRecorder(16)
+			pods := kc.CoreV1().Pods("fn")
+			if err := pods.Delete(ctx, "other-0", metav1.DeleteOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			vouchCRIU(t, c, "fn", true, "cc")
+			setRecord(t, kc, map[string]string{"gpushare": "true", "stalls": "2", "size": "3", "companion.2": "true", "checkpoint.2": "cc"})
+			c.failGroup(ctx, leader, "k1", false, errRankOptedOut.Wrap(errCheckpointUnavailable), quietFabricLog())
+			if mode == "expired" {
+				setRecord(t, kc, map[string]string{orphanHoldPrefix + optOutHoldKey(leader): time.Now().Add(-time.Minute).Format(time.RFC3339Nano)})
+			}
+			comp := companionPlaceholder("frontend", "k1", "2")
+			comp.UID, comp.CreationTimestamp = "frontend", metav1.Now()
+			comp.Annotations[webhook.CRIUGroupSizeAnnotation] = "3"
+			comp.Annotations[webhook.CRIURestoreAnnotation] = "cc"
+			if _, err := pods.Create(ctx, comp, metav1.CreateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			c.considerCompanionPlaceholder(ctx, comp)
+			namedPods(t, kc, "fn", "frontend")
+			rank := stsRank("kimi-0", "0", "2", "sts-a", false)
+			rank.UID, rank.CreationTimestamp = "replacement", metav1.Now()
+			switch mode {
+			case "other instance":
+				rank.OwnerReferences[0].UID = "sts-b"
+			case "other configuration":
+				rank.Annotations[cacheURIAnnotation] = "cache://other"
+			}
+			if _, err := pods.Create(ctx, &rank, metav1.CreateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			c.considerCompanionPlaceholder(ctx, comp)
+			want := "3"
+			if mode == "held" {
+				want = "2"
+			}
+			if got := groupData(t, kc)["stalls"]; got != want {
+				t.Errorf("stalls %s, want %s", got, want)
+			}
+			if _, err := pods.Get(ctx, comp.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+				t.Errorf("companion still waiting: %v", err)
+			}
+			namedPods(t, kc, "fn", rank.Name)
+		})
 	}
 }
 

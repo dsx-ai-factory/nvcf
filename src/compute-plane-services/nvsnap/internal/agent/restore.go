@@ -421,7 +421,7 @@ func (a *Agent) Restore(ctx context.Context, req RestoreRequest) (*RestoreResult
 			return nil, err
 		}
 		if req.VerifyPlaceholder {
-			if verifyErr := a.verifyPlaceholder(ctx, req); verifyErr != nil {
+			if verifyErr := a.verifyPlaceholder(ctx, req, metadata.GPUShare != nil); verifyErr != nil {
 				return nil, verifyErr
 			}
 			// Authorization can block on Kubernetes. A restart can reuse a PID

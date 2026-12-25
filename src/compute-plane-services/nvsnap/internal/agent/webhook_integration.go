@@ -302,6 +302,7 @@ func (a *Agent) wireCRIUAdmission(mut *webhook.Mutator) {
 	if a.kubeClient != nil {
 		// A checkpoint that failed to restore starts its next pods fresh.
 		mut.CRIURestoreBlocked = a.criuRestorer().Blocked
+		mut.CRIUGPUShareOptedOut = a.criuGPUShareOptedOut
 		mut.AdmissionContext = a.withAdmissionNamespace
 		// An explicit CRIU restore admits only captures of the pod's scope.
 		mut.CRIUScope = a.criuGroupScopeFresh

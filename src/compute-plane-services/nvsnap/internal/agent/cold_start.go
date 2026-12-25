@@ -71,14 +71,23 @@ var errNoColdStart = report.Sentinel(report.NewCode("NO_COLD_START"), report.Msg
 // restore marker kept for it is then kept (releaseNotServing), so an agent
 // that restarts replaces the pod.
 func (a *Agent) disposeFailedPlaceholder(ctx context.Context, ns, name string, uid types.UID, container string, log *logrus.Entry) bool {
-	return a.disposeFailedPlaceholderIn(ctx, ns, name, uid, container, false, log)
+	return a.disposeFailedPlaceholderIn(ctx, ns, name, uid, container, false, "", log)
 }
 
 // disposeFailedPlaceholderIn is disposeFailedPlaceholder; inPlace starts
 // the workload cold in place even in a pod its controller would replace
 // (deleted only when it cannot): for a failure of the node, where a
-// replacement could land again.
-func (a *Agent) disposeFailedPlaceholderIn(ctx context.Context, ns, name string, uid types.UID, container string, inPlace bool, log *logrus.Entry) bool {
+// replacement could land again. For a verified late gpushare opt-out,
+// optedOutID names the checkpoint the replacement should skip.
+func (a *Agent) disposeFailedPlaceholderIn(ctx context.Context, ns, name string, uid types.UID, container string, inPlace bool, optedOutID string, log *logrus.Entry) bool {
+	if optedOutID != "" {
+		// The caller decouples cleanup from cancellation. Bound even a
+		// stalled runtime lookup, allowing both retry windows plus the
+		// initial pod read and the replacement hold.
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, coldStartRetry.total+deleteRetryBounds().total+10*time.Second)
+		defer cancel()
+	}
 	pod, err := a.kubeClient.CoreV1().Pods(ns).Get(ctx, name, metav1.GetOptions{})
 	if err != nil {
 		if !apierrors.IsNotFound(err) {
@@ -112,7 +121,7 @@ func (a *Agent) disposeFailedPlaceholderIn(ctx context.Context, ns, name string,
 			return false, err
 		})
 		if cerr == nil && permanent == nil {
-			log.Warn("CRIU auto-restore failed in a pod nothing would recreate; its workload starts cold in place")
+			log.Warn("CRIU auto-restore failed; the workload starts cold in place")
 			return true
 		}
 		if permanent != nil {
@@ -120,10 +129,17 @@ func (a *Agent) disposeFailedPlaceholderIn(ctx context.Context, ns, name string,
 		}
 		if coldStarted(pod) {
 			// Marked: considerColdStart finishes it on the pod's next event.
-			log.WithError(cerr).Error("CRIU auto-restore failed in a pod nothing would recreate; its cold start in place is marked but not done, and is tried again on the pod's next event")
+			log.WithError(cerr).Error("CRIU auto-restore failed; the cold start in place is marked but not done, and is tried again on the pod's next event")
 			return true
 		}
-		log.WithError(cerr).Error("CRIU auto-restore failed in a pod nothing would recreate, and it cannot start cold in place; deleting it")
+		log.WithError(cerr).Error("CRIU auto-restore failed and the pod cannot start cold in place")
+	}
+	if optedOutID != "" && podRecreatedOnDelete(pod) {
+		if err := a.holdLoneOptOut(ctx, pod, optedOutID); err != nil {
+			log.WithError(err).Error("CRIU auto-restore: cannot confirm a cold replacement; keeping the placeholder for retry on the next pod event")
+			a.podEvent(pod, true, eventRestoreFailed, report.Msg("cannot confirm a cold replacement for this gpushare opt-out. Keeping the placeholder for retry."))
+			return false
+		}
 	}
 	a.placeholderDeleted(ctx, pod, "a placeholder's restore failed and it could not start cold in place", log)
 	if err := a.deletePodRetrying(ctx, ns, name, pod.UID); err != nil {

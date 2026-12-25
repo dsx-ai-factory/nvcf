@@ -81,6 +81,46 @@ func TestCRIUGroupRestore_EachRankRestoresItsCheckpoint(t *testing.T) {
 	}
 }
 
+func TestCRIUGroupRestoreGPUShareOptOut(t *testing.T) {
+	source := lwsRank("0")
+	source.Annotations[GPUShareAnnotation] = "true"
+	for _, tc := range []struct {
+		name     string
+		captured bool
+		choice   string
+		want     string
+	}{
+		{"opted out", true, "false", ""},
+		{"opted in", true, "true", "r0__1"},
+		{"cluster default", true, "", "r0__1"},
+		{"plain checkpoint", false, "false", "r0__1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := CRIUGroup{Checkpoints: []string{"r0__1", "r1__1"}, GPUShare: tc.captured,
+				ProcessConfigs: []string{ProcessConfig(source)}}
+			m, _ := groupMutator(t, g, "")
+			m.GPUShareByDefault = true
+			p := source.DeepCopy()
+			if tc.choice == "" {
+				delete(p.Annotations, GPUShareAnnotation)
+			} else {
+				p.Annotations[GPUShareAnnotation] = tc.choice
+			}
+			patches, err := m.Mutate(t.Context(), p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := applyPatches(t, p, patches)
+			if id := got.Annotations[CRIURestoreAnnotation]; id != tc.want {
+				t.Fatalf("selected checkpoint %q, want %q", id, tc.want)
+			}
+			if tc.want == "" && (got.Spec.Containers[0].Command[0] != "vllm" || podHasVolume(got, gpushareStoreVolume)) {
+				t.Error("opted-out pod lost its command or received a gpushare store")
+			}
+		})
+	}
+}
+
 func TestCRIUGroupRestore_ColdStarts(t *testing.T) {
 	two := CRIUGroup{Checkpoints: []string{"r0__1", "r1__1"}}
 	three := CRIUGroup{Checkpoints: []string{"r0__1", "r1__1", "r2__1"}}
@@ -93,7 +133,7 @@ func TestCRIUGroupRestore_ColdStarts(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			m, _ := groupMutator(t, tc.g, tc.blocked)
-			if p := m.criuGroupRestorePatches(context.Background(), lwsRank("0")); p != nil {
+			if p := m.criuGroupRestorePatches(context.Background(), new(admissionPlan), lwsRank("0")); p != nil {
 				t.Errorf("want a cold start, got %d patches", len(p))
 			}
 		})
@@ -226,7 +266,7 @@ func TestCRIUGroupRestore_PlaceholderWithoutTheModelStartsCold(t *testing.T) {
 		return CRIUGroup{Key: "k", Checkpoints: []string{"r0__1"}, GPUShare: true}, true
 	}
 	pod := ngcFunctionPod()
-	if p := m.criuGroupRestorePatches(context.Background(), pod); p != nil {
+	if p := m.criuGroupRestorePatches(context.Background(), new(admissionPlan), pod); p != nil {
 		t.Errorf("admitted as a placeholder without its model landing: %v", p)
 	}
 	if jobs, _ := kc.BatchV1().Jobs("sr-fn").List(context.Background(), metav1.ListOptions{}); len(jobs.Items) != 0 {

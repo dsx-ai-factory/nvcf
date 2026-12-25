@@ -55,7 +55,7 @@ type CRIUGroup struct {
 	Checkpoints []string
 	Nodes       []string
 	GPUShare    bool
-	// ColdUntil limits recovery of an orphaned rank to its own instance.
+	// ColdUntil limits cold starts after an orphan or late opt-out to that instance.
 	ColdUntil map[string]time.Time
 	// Companion marks the members without GPUs (by slot), captured with
 	// the GPU ranks, which hold slots 0 to Ranks()-1.
@@ -174,7 +174,7 @@ func CRIURankMatches(pod *corev1.Pod, ordinal int) bool {
 // when a group capture of its configuration exists, else returns nil: a
 // GPU rank by its ordinal in its instance, a companion by the slot its own
 // configuration names.
-func (m *Mutator) criuGroupRestorePatches(ctx context.Context, pod *corev1.Pod) []PatchOp {
+func (m *Mutator) criuGroupRestorePatches(ctx context.Context, plan *admissionPlan, pod *corev1.Pod) []PatchOp {
 	if m.CRIUGroups == nil || pod.Annotations[CRIUGroupAnnotation] != "" {
 		return nil
 	}
@@ -184,6 +184,9 @@ func (m *Mutator) criuGroupRestorePatches(ctx context.Context, pod *corev1.Pod) 
 	}
 	g, ok := m.CRIUGroups(ctx, pod.Namespace, CRIUURI(uri, pod), ProcessConfig(pod))
 	if !ok {
+		if g.Key != "" && gpuRequest(pod) > 0 && m.CRIUGPUShareOptedOut != nil {
+			plan.skipGPUShare = m.CRIUGPUShareOptedOut(ctx, pod, "", &g)
+		}
 		return nil
 	}
 	key := g.Key
@@ -248,6 +251,11 @@ func (m *Mutator) criuGroupRestorePatches(ctx context.Context, pod *corev1.Pod) 
 				return nil
 			}
 		}
+		if g.GPUShare && m.CRIUGPUShareOptedOut != nil && m.CRIUGPUShareOptedOut(ctx, pod, g.Checkpoints[ordinal], &g) {
+			plan.skipGPUShare = true
+			admit(metrics.AdmitCold, "not-restorable-as-group")
+			return nil
+		}
 		// Only an instance of several ranks waits for all of them; one
 		// pod restores alone whatever its controller, unless it restores
 		// companions too, which the namespace's other workers may share.
@@ -277,9 +285,7 @@ func (m *Mutator) criuGroupRestorePatches(ctx context.Context, pod *corev1.Pod) 
 		}
 	}
 	man := checkpointstore.Manifest{SourcePodMeta: map[string]string{}}
-	if g.GPUShare && !companion {
-		man.SourcePodMeta["gpushare"] = "true"
-	}
+	man.SourcePodMeta["gpushare"] = strconv.FormatBool(g.GPUShare && !companion)
 	if ordinal < len(g.Nodes) && g.Nodes[ordinal] != "" {
 		man.CapturedOnNodes = []string{g.Nodes[ordinal]}
 	}

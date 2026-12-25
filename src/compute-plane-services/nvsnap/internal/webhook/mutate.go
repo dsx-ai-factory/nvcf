@@ -505,6 +505,10 @@ type Mutator struct {
 	// CRIURestoreBlocked reports a checkpoint that failed to restore; its
 	// pods start fresh instead. Nil: none is blocked.
 	CRIURestoreBlocked func(ctx context.Context, checkpointID string) bool
+	// CRIUGPUShareOptedOut reports a verified late opt-out of this
+	// checkpoint by the pod's controller. The replacement must start
+	// without either the captured library or a fresh preload.
+	CRIUGPUShareOptedOut func(ctx context.Context, pod *corev1.Pod, checkpointID string, group *CRIUGroup) bool
 	// GPUShareByDefault puts every GPU pod under the gpushare library
 	// unless it is annotated nvsnap.io/gpushare: "false" (CRIU clusters).
 	GPUShareByDefault bool
@@ -528,6 +532,8 @@ type Mutator struct {
 	// restored with CRIU.
 	// processConfig is the pod's (ProcessConfig): a configuration with an
 	// identity pool restores only from a slot of the same one.
+	// A pool with no available slot returns just its base key and false
+	// so a late opt-out also covers that cold admission.
 	CRIUGroups func(ctx context.Context, namespace, cacheURI, processConfig string) (CRIUGroup, bool)
 	// CRIUFallback returns why a configuration CRIU cannot serve falls
 	// back to the caches, and the cachedir capture of the pod's rank
@@ -786,8 +792,7 @@ func (m *Mutator) mutate(ctx context.Context, pod *corev1.Pod) ([]PatchOp, error
 			metrics.CountAdmission(metrics.AdmitFallback, fallback.Reason)
 		}
 	}
-	// gpushare placement is independent of every other decision below and
-	// rides along with whichever patches they return. Whether the pod
+	// gpushare placement rides along with the cold patches. Whether the pod
 	// already runs from the node's nvsnap bundle (the gpushare library):
 	// only then may the model cache add the helper, which comes from the
 	// same bundle.
@@ -797,7 +802,7 @@ func (m *Mutator) mutate(ctx context.Context, pod *corev1.Pod) ([]PatchOp, error
 		}
 		gpushareDecided = true
 		decideFallback()
-		if !isFallback || (fallback.Reason != FallbackGPUShareFailed && fallback.Reason != FallbackDriver) {
+		if !plan.skipGPUShare && (!isFallback || (fallback.Reason != FallbackGPUShareFailed && fallback.Reason != FallbackDriver)) {
 			gpushareOps = m.gpusharePatches(ctx, pod)
 			_, helperBundle := m.bundleHelperVolume(pod)
 			gpushareBundled = len(gpushareOps) > 0 || podHasVolume(pod, gpushareLibVolume) || helperBundle
@@ -807,7 +812,7 @@ func (m *Mutator) mutate(ctx context.Context, pod *corev1.Pod) ([]PatchOp, error
 	plan.build[partGPUShare] = func() []PatchOp { decideGPUShare(); return gpushareOps }
 	plan.build[partCaptureHold] = func() []PatchOp {
 		decideGPUShare()
-		if nsa.owned || (isFallback && (fallback.Reason == FallbackGPUShareFailed || fallback.Reason == FallbackDriver)) {
+		if plan.skipGPUShare || nsa.owned || (isFallback && (fallback.Reason == FallbackGPUShareFailed || fallback.Reason == FallbackDriver)) {
 			return nil
 		}
 		return m.captureHoldPatches(ctx, pod, len(gpushareOps) > 0)
@@ -839,7 +844,7 @@ func (m *Mutator) mutate(ctx context.Context, pod *corev1.Pod) ([]PatchOp, error
 		// restore placeholder; that carries the model volume too.
 		var gp []PatchOp
 		if !nsa.owned {
-			gp = m.criuGroupRestorePatches(ctx, pod)
+			gp = m.criuGroupRestorePatches(ctx, plan, pod)
 		}
 		if gp != nil {
 			return mergePatchPlan(append(plan.placeholder(), gp...)), nil
@@ -884,9 +889,6 @@ func (m *Mutator) mutate(ctx context.Context, pod *corev1.Pod) ([]PatchOp, error
 		}
 		return mergePatchPlan(patches), nil
 	}
-	// injectPatches are the parts a rootfs or cachedir restore keeps.
-	injectPatches := plan.except(sourceReplaces)
-
 	span.SetAttributes(attribute.Bool("nvsnap.restore", true))
 	resolveCtx, resolveSpan := tracing.Tracer().Start(ctx, "webhook.resolve_hash")
 	hash, err := m.resolveHash(resolveCtx, pod, raw)
@@ -905,7 +907,15 @@ func (m *Mutator) mutate(ctx context.Context, pod *corev1.Pod) ([]PatchOp, error
 	// A CRIU capture: the pod becomes the placeholder the agent restores
 	// the captured process into.
 	plog := m.logger().WithFields(logrus.Fields{"pod": pod.Namespace + "/" + pod.Name, "hash": checkpointstore.ShortHash(hash)})
-	if id, cman := m.criuRestoreFor(ctx, pod, hash, plog); id != "" {
+	id, cman := m.criuRestoreFor(ctx, pod, hash, plog)
+	// A scoped manifest still identifies the replacement when, for
+	// example, another restore has since blocked the checkpoint.
+	if checkpoint := criuCheckpointID(cman); checkpoint != "" && cman.SourcePodMeta["gpushare"] != "false" &&
+		m.CRIUGPUShareOptedOut != nil && m.CRIUGPUShareOptedOut(ctx, pod, checkpoint, nil) {
+		plan.skipGPUShare = true
+		return coldStart()
+	}
+	if id != "" {
 		cp, err := m.criuRestorePatches(pod, id, cman)
 		if err != nil {
 			plog.WithError(err).Warn("CRIU restore: cannot prepare the pod; cold start")
@@ -925,6 +935,10 @@ func (m *Mutator) mutate(ctx context.Context, pod *corev1.Pod) ([]PatchOp, error
 		cp = append(cp, m.placeholderModelCachePatches(ctx, pod, cp)...)
 		return mergePatchPlan(withPIDReserve(pod, append(append(plan.placeholder(), cp...), vp...))), nil
 	}
+
+	// Build the rootfs or cachedir injection only after CRIU has had
+	// the chance to decline a preload for an opted-out replacement.
+	injectPatches := plan.except(sourceReplaces)
 
 	// Resolve the manifest so the L2 dispatch can branch on the capture
 	// TYPE, not merely on "does a rox PVC exist". A rootfs capture
