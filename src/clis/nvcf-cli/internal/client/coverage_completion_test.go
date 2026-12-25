@@ -42,7 +42,7 @@ func TestICMSClientsRejectMalformedSuccessBodies(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			calls := 0
-			c := &Client{config: &Config{}, httpClient: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			c := &Client{config: &Config{Token: testAdminToken}, httpClient: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 				calls++
 				return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("{")), Request: r}, nil
 			})}}
@@ -66,7 +66,7 @@ func TestICMSMutationsReportUnreadableErrorResponses(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			calls := 0
-			c := &Client{config: &Config{}, httpClient: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			c := &Client{config: &Config{Token: testAdminToken}, httpClient: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 				calls++
 				return &http.Response{StatusCode: 503, Header: make(http.Header), Body: fixtureBrokenResponseBody{}, Request: r}, nil
 			})}}
@@ -229,7 +229,7 @@ func TestReadAndMutationClientsPropagateTransportFailures(t *testing.T) {
 
 func TestInvocationAndICMSBodyReadFailures(t *testing.T) {
 	ctx := context.Background()
-	c := &Client{baseURL: "http://fixture.invalid", config: &Config{Debug: true}, httpClient: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+	c := &Client{baseURL: "http://fixture.invalid", config: &Config{Debug: true, Token: testAdminToken}, httpClient: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
 		return &http.Response{StatusCode: 200, Body: fixtureBrokenResponseBody{}, Header: make(http.Header)}, nil
 	})}}
 	_, err := c.RegisterCluster(ctx, "http://fixture.invalid", "a", &RegisterClusterRequest{})

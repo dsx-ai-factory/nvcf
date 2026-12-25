@@ -34,6 +34,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"nvcf-cli/internal/httpsafe"
 	"nvcf-cli/internal/state"
 
 	"github.com/spf13/viper"
@@ -255,7 +256,7 @@ func TestWaitForFunctionDeployment(t *testing.T) {
 			client := &Client{
 				httpClient: server.Client(),
 				baseURL:    server.URL,
-				config:    &Config{BaseHTTPURL: server.URL},
+				config:     &Config{BaseHTTPURL: server.URL},
 			}
 			err := client.WaitForFunctionDeployment(context.Background(), "function-id", "version-id", 1)
 			if len(tt.wantError) == 0 {
@@ -284,7 +285,7 @@ func TestWaitForFunctionDeployment(t *testing.T) {
 		client := &Client{
 			httpClient: server.Client(),
 			baseURL:    server.URL,
-			config:    &Config{BaseHTTPURL: server.URL},
+			config:     &Config{BaseHTTPURL: server.URL},
 		}
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
@@ -486,7 +487,11 @@ func TestNewClientOAuth2UsesConfiguredTLSConfig(t *testing.T) {
 	if !ok {
 		t.Fatalf("HTTP transport = %T, want *oauth2.Transport", client.httpClient.Transport)
 	}
-	baseTransport, ok := oauthTransport.Base.(*http.Transport)
+	guarded, ok := httpsafe.Unwrap(oauthTransport.Base)
+	if !ok {
+		t.Fatalf("OAuth2 base transport = %T, want a redirect guard", oauthTransport.Base)
+	}
+	baseTransport, ok := guarded.(*http.Transport)
 	if !ok {
 		t.Fatalf("OAuth2 base transport = %T, want *http.Transport", oauthTransport.Base)
 	}
@@ -2017,14 +2022,16 @@ client_id: "nvcf-default"
 	if err := configState.Load(); err != nil {
 		t.Fatalf("load config state: %v", err)
 	}
-	configState.SetTokens("config-token", "", time.Now().Add(time.Hour), time.Time{})
-	if err := configState.Save(); err != nil {
-		t.Fatalf("save config state: %v", err)
-	}
-
 	viper.SetConfigFile(configPath)
 	if err := viper.ReadInConfig(); err != nil {
 		t.Fatalf("read config: %v", err)
+	}
+
+	configState.SetTokens("config-token", "", time.Now().Add(time.Hour), time.Time{})
+	// Record the binding the way init does, from the active configuration.
+	configState.SetTokenBinding(AdminTokenBinding(loadRouteConfig()))
+	if err := configState.Save(); err != nil {
+		t.Fatalf("save config state: %v", err)
 	}
 
 	config, err := LoadConfig()
@@ -2128,9 +2135,9 @@ func TestLoadConfigAuthCredentials(t *testing.T) {
 
 func TestLoadConfigWithoutAuthAuthSelection(t *testing.T) {
 	tests := []struct {
-		name    string
-		env     map[string]string
-		debug   bool
+		name     string
+		env      map[string]string
+		debug    bool
 		wantAuth AuthType
 	}{
 		{
@@ -2898,7 +2905,14 @@ func TestClientConfigurationDebugStateFallbackAndCorruptState(t *testing.T) {
 	})
 	t.Setenv("HOME", t.TempDir())
 	state.DefaultStateManager = state.NewStateManager()
+	route, err := LoadConfigWithoutAuth()
+	if err != nil {
+		t.Fatal(err)
+	}
 	state.DefaultStateManager.SetTokens("fixture-admin-token", "fixture-api-key", time.Now().Add(time.Hour), time.Now().Add(time.Hour))
+	// Saved credentials are only reused for the route they were bound to.
+	state.DefaultStateManager.SetTokenBinding(AdminTokenBinding(route))
+	state.DefaultStateManager.SetAPIKeyBindings(FunctionKeyBinding(route), "", "", "")
 	if err := state.DefaultStateManager.Save(); err != nil {
 		t.Fatal(err)
 	}

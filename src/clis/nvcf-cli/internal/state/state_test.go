@@ -344,14 +344,17 @@ func TestNewStateManagerForConfig_StatePath(t *testing.T) {
 		// Default cases — empty or "default" → ~/.nvcf-cli.state
 		{"", filepath.Join(home, ".nvcf-cli.state")},
 		{"default", filepath.Join(home, ".nvcf-cli.state")},
-		// Auto-discovered default config (the regression case) → ~/.nvcf-cli.state
-		{".nvcf-cli.yaml", filepath.Join(home, ".nvcf-cli.state")},
+		// The home config → ~/.nvcf-cli.state. Relative spellings are covered
+		// by TestNewStateManagerForConfig_RelativeConfigPaths.
 		{filepath.Join(home, ".nvcf-cli.yaml"), filepath.Join(home, ".nvcf-cli.state")},
 		// Explicit named config → ~/.nvcf-cli.<name>.state
 		{"dev.yaml", filepath.Join(home, ".nvcf-cli.dev.state")},
 		{filepath.Join(home, "dev.yaml"), filepath.Join(home, ".nvcf-cli.dev.state")},
 		// A file literally named nvcf-cli.yaml (no leading dot) is a distinct named config
 		{"nvcf-cli.yaml", filepath.Join(home, ".nvcf-cli.nvcf-cli.state")},
+		// A default-named config outside the home directory, such as one in a
+		// project checkout, does not share the home state
+		{"/srv/project/.nvcf-cli.yaml", filepath.Join(home, ".nvcf-cli.local-"+configDirID("/srv/project/.nvcf-cli.yaml")+".state")},
 	}
 
 	for _, tt := range tests {
@@ -429,6 +432,42 @@ func TestLoad_KeepsStateWhenFileIsInvalid(t *testing.T) {
 	require.Error(t, sm.Load())
 
 	assert.Equal(t, "function-key", sm.GetState().APIKey)
+}
+
+func TestNewStateManagerForConfig_ProjectConfigDoesNotShareHomeState(t *testing.T) {
+	home, err := os.UserHomeDir()
+	require.NoError(t, err)
+	projectA := NewStateManagerForConfig(filepath.Join(t.TempDir(), ".nvcf-cli.yaml"))
+	projectB := NewStateManagerForConfig(filepath.Join(t.TempDir(), ".nvcf-cli.yml"))
+	homeState := filepath.Join(home, ".nvcf-cli.state")
+
+	assert.NotEqual(t, homeState, projectA.statePath)
+	assert.NotEqual(t, homeState, projectB.statePath)
+	assert.NotEqual(t, projectA.statePath, projectB.statePath)
+}
+
+// The state file follows the directory the config file is in, however its
+// path is spelled.
+func TestNewStateManagerForConfig_RelativeConfigPaths(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	homeState := filepath.Join(home, ".nvcf-cli.state")
+	project := t.TempDir()
+	projectConfig := filepath.Join(project, ".nvcf-cli.yaml")
+
+	t.Chdir(project)
+	projectState := NewStateManagerForConfig(projectConfig).statePath
+	assert.NotEqual(t, homeState, projectState)
+	for _, name := range []string{".nvcf-cli.yaml", "./.nvcf-cli.yaml", projectConfig} {
+		assert.Equal(t, projectState, NewStateManagerForConfig(name).statePath, name)
+	}
+
+	link := filepath.Join(t.TempDir(), "home-link")
+	require.NoError(t, os.Symlink(home, link))
+	t.Chdir(home)
+	for _, name := range []string{".nvcf-cli.yaml", "./.nvcf-cli.yaml", filepath.Join(home, ".nvcf-cli.yaml"), filepath.Join(link, ".nvcf-cli.yaml")} {
+		assert.Equal(t, homeState, NewStateManagerForConfig(name).statePath, name)
+	}
 }
 
 func TestPrintStatus(t *testing.T) {

@@ -27,6 +27,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"nvcf-cli/internal/httpsafe"
 )
 
 const maxErrorBody = 1024
@@ -59,7 +61,7 @@ func NewClient(cfg Config) (*Client, error) {
 	if timeout <= 0 {
 		timeout = 30 * time.Second
 	}
-	return &Client{config: cfg, httpClient: &http.Client{Timeout: timeout}}, nil
+	return &Client{config: cfg, httpClient: httpsafe.NewClient(timeout)}, nil
 }
 
 // StatsResponse is the latest event per context in a namespace.
