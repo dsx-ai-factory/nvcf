@@ -246,6 +246,7 @@ func TestAgentStartupCaptureRejectsInvalid(t *testing.T) {
 		`--criu-capture-opt-in=[{"label":"service","valus":["bad"]}]`, `--criu-capture-opt-in=[{}]`, "--criu-capture-opt-in=null",
 		`--criu-capture-opt-in=[{"label":"service","values":null}]`,
 		`--criu-capture-opt-in=[{"label":"service","values":[null]}]`,
+		`--criu-capture-opt-in=[{"label":"service","values":["api"],"values":[]}]`,
 		"--mount-prep-deadline=0", "--mount-prep-poll=1ms", "--mount-prep-poll=61s",
 		"--l2-wait-timeout=25h", "--l2-wait-poll=-1s", "--l2-wait-max-poll=1s",
 	} {
@@ -253,5 +254,60 @@ func TestAgentStartupCaptureRejectsInvalid(t *testing.T) {
 		if strings.Contains(out, "flag provided but not defined") || strings.Contains(out, "nvsnap-agent configuration") || !strings.Contains(out, "invalid") {
 			t.Errorf("bad setting %s not validated: %s", arg, out)
 		}
+	}
+}
+
+func TestAgentStartupSelectorValidation(t *testing.T) {
+	const name = "NVSNAP_CRIU_CAPTURE_OPT_IN="
+	const warning = "ignoring invalid NVSNAP_CRIU_CAPTURE_OPT_IN"
+	for _, raw := range []string{
+		`[{"label":"private-canary","value":["api"]}]`,
+		`[{"label":"private-canary","values":null}]`,
+		`[{"label":"private-canary","values":[null]}]`,
+		`[{"label":"private-canary","values":["api"],"Values":[]}]`,
+		`[{"label":"private-canary","values":["api"],"values":[]}]`,
+		`[{"label":"private-canary","label":"other"}]`,
+		`[{"label":"private-canary"},{"label":"bad..prefix/service"}]`,
+		`[{"label":"service","values":["bad/value"]}]`,
+	} {
+		out := startAgentForTest(t, []string{name + raw})
+		if !strings.Contains(out, warning) || !strings.Contains(out, "capture_opt_ins=0") ||
+			!strings.Contains(out, "invalid tool log directory") {
+			t.Errorf("invalid selector %s did not disable the legacy list: %s", raw, out)
+		}
+	}
+	const valid = `[{"Label":"apps.example/Service_1","Values":["api.v2",""]},{"LABEL":"wildcard"}]`
+	for _, tc := range []struct {
+		env  string
+		args []string
+	}{
+		{valid, nil},
+		{`[{"label":"private-canary","values":null}]`, []string{"--criu-capture-opt-in=" + valid}},
+	} {
+		out := startAgentForTest(t, []string{name + tc.env}, tc.args...)
+		if strings.Contains(out, warning) || !strings.Contains(out, "capture_opt_ins=2") {
+			t.Errorf("lost valid serialized selectors: %s", out)
+		}
+	}
+	items, err := parseCaptureSelectors(valid)
+	if err != nil || len(items) != 2 || items[0].Label != "apps.example/Service_1" ||
+		!slices.Equal(items[0].Values, []string{"api.v2", ""}) || len(items[1].Values) != 0 {
+		t.Fatalf("changed legacy selector scope: %v, %v", items, err)
+	}
+}
+
+func TestAgentStartupCaptureFlagErrorsOmitValues(t *testing.T) {
+	for name, input := range map[string]string{
+		"criu-capture-opt-in": `[{"label":"private-canary","values":null}]`,
+		"replay-mounts":       `["private-canary"]`,
+		"rootfs-diff-exclude": `["*/private-canary",null]`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			// startAgentForTest checks all stdout and stderr for the canary.
+			out := startAgentForTest(t, nil, "--"+name+"="+input)
+			if !strings.Contains(out, "invalid --"+name) || strings.Contains(out, "nvsnap-agent configuration") {
+				t.Fatalf("missing safe validation error for %s: %s", name, out)
+			}
+		})
 	}
 }

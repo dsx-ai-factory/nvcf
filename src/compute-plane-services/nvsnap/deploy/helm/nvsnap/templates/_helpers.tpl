@@ -396,6 +396,52 @@ server open while the agent ran required.
 {{- $mode -}}
 {{- end -}}
 
+{{/* Match Kubernetes label key and value syntax in both chart modes. Keep
+     legacy JSON field casing, but disallow aliases in the same selector. */}}
+{{- define "nvsnap.agent.validateCaptureSelectors" -}}
+{{- if not (kindIs "slice" .) -}}
+  {{- fail "agent.criuCaptureOptIn must be an array of label selectors" -}}
+{{- end -}}
+{{- $name := "^[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?$" -}}
+{{- $dns := "[a-z0-9]([-a-z0-9]*[a-z0-9])?" -}}
+{{- range $raw := . -}}
+  {{- if not (kindIs "map" $raw) -}}
+    {{- fail "agent.criuCaptureOptIn entries must be objects" -}}
+  {{- end -}}
+  {{- $selector := dict -}}
+  {{- range $key, $value := $raw -}}
+    {{- $field := lower $key -}}
+    {{- if or (not (has $field (list "label" "values"))) (hasKey $selector $field) -}}
+      {{- fail "agent.criuCaptureOptIn requires one label and optional values" -}}
+    {{- end -}}
+    {{- $_ := set $selector $field $value -}}
+  {{- end -}}
+  {{- if not (kindIs "string" $selector.label) -}}
+    {{- fail "agent.criuCaptureOptIn requires a string label" -}}
+  {{- end -}}
+  {{- $parts := splitList "/" $selector.label -}}
+  {{- if or (gt (len $parts) 2) (not (regexMatch $name (last $parts))) -}}
+    {{- fail "agent.criuCaptureOptIn requires a valid Kubernetes label key" -}}
+  {{- end -}}
+  {{- if eq (len $parts) 2 -}}
+    {{- $prefix := first $parts -}}
+    {{- if or (gt (len $prefix) 253) (not (regexMatch (printf "^%s([.]%s)*$" $dns $dns) $prefix)) -}}
+      {{- fail "agent.criuCaptureOptIn label prefix must be a DNS subdomain" -}}
+    {{- end -}}
+  {{- end -}}
+  {{- if hasKey $selector "values" -}}
+    {{- if not (kindIs "slice" $selector.values) -}}
+      {{- fail "agent.criuCaptureOptIn values must be an array" -}}
+    {{- end -}}
+    {{- range $value := $selector.values -}}
+      {{- if or (not (kindIs "string" $value)) (and (ne $value "") (not (regexMatch $name $value))) -}}
+        {{- fail "agent.criuCaptureOptIn values must be valid Kubernetes label values" -}}
+      {{- end -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- end -}}
+
 {{/* Validate init helper timings before converting each integer to a Go duration. */}}
 {{- define "nvsnap.agent.initTiming" -}}
 {{- $specs := dict

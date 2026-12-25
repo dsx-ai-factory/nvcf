@@ -88,7 +88,14 @@ rolling back to an older image.
 Explicit flags win over the environment, including `=false` and `=[]`.
 The command line accepts JSON arrays for label selectors, mount paths and
 tar exclusion patterns. A selector has a Kubernetes `label` and optional
-`values`. A selector with no values matches any pod carrying that label.
+`values`. Omitting `values` or setting `values: []` matches any pod
+carrying that label. To limit capture, supply a list of strings. Quote
+numeric and boolean labels and values in YAML. Both chart modes and
+the agent flag reject unknown selector fields, null values and invalid
+Kubernetes label syntax. If the legacy environment list is invalid,
+the agent warns at startup and ignores the entire list. Explicit pod
+annotations can still opt in to capture.
+
 Mount paths must be clean absolute paths below `/`. An empty array clears
 the allowlist or extra exclusions. Disk-backed emptyDir capture still
 follows the size rule below. Clear the extra exclusions for workloads
@@ -109,6 +116,9 @@ when scheduling took part of that hour.
 Use integer chart values in the named units and Go durations on the
 agent command line. Each initial poll interval must fit within its
 deadline. The L2 maximum must be at least the initial interval.
+The L2 helper adds up to 10% jitter after capping the backoff. The
+helpers check deadlines between polls. Allow time for a final request
+and sleep when setting the pod's startup budget.
 
 | Chart value | Agent flag | Default | Chart range | Helper environment |
 |---|---|---|---|---|

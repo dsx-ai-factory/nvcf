@@ -267,29 +267,14 @@ spec:
             {{- if and (ne .Values.agent.useCaptureFlags nil) (not (kindIs "bool" .Values.agent.useCaptureFlags)) }}
             {{- fail "agent.useCaptureFlags must be a boolean" }}
             {{- end }}
-            {{- if .Values.agent.useCaptureFlags }}
-            - --capture-method={{ $method }}
             {{- $selectors := .Values.agent.criuCaptureOptIn }}
             {{- if ne $selectors nil }}
-            {{- if not (kindIs "slice" $selectors) }}
-            {{- fail "agent.criuCaptureOptIn must be an array of label selectors" }}
+            {{- include "nvsnap.agent.validateCaptureSelectors" $selectors }}
             {{- end }}
-            {{- range $selector := $selectors }}
-            {{- if or (not (kindIs "map" $selector)) (not (kindIs "string" $selector.label)) (empty $selector.label) (not (empty (omit $selector "label" "values"))) }}
-            {{- fail "agent.criuCaptureOptIn requires a label and optional values" }}
-            {{- end }}
-            {{- if hasKey $selector "values" }}
-            {{- if not (kindIs "slice" $selector.values) }}
-            {{- fail "agent.criuCaptureOptIn values must be an array" }}
-            {{- end }}
-            {{- range $v := $selector.values }}
-            {{- if not (kindIs "string" $v) }}
-            {{- fail "agent.criuCaptureOptIn values must be strings" }}
-            {{- end }}
-            {{- end }}
-            {{- end }}
-            {{- end }}
-            - {{ printf "--criu-capture-opt-in=%s" (mustToJson $selectors | replace "$" "\\u0024") | quote }}
+            {{- if .Values.agent.useCaptureFlags }}
+            - --capture-method={{ $method }}
+            {{- if ne $selectors nil }}
+            - {{ printf "--criu-capture-opt-in=%s" (mustToJson $selectors) | quote }}
             {{- end }}
             {{- end }}
             {{- range $key, $flag := dict "replayMounts" "replay-mounts" "rootfsDiffExclude" "rootfs-diff-exclude" }}
@@ -598,9 +583,9 @@ spec:
             {{- if not .Values.agent.useCaptureFlags }}
             - name: NVSNAP_DEFAULT_CAPTURE_PATH
               value: {{ $method | quote }}
-            {{- with .Values.agent.criuCaptureOptIn }}
+            {{- with $selectors }}
             - name: NVSNAP_CRIU_CAPTURE_OPT_IN
-              value: {{ toJson . | quote }}
+              value: {{ mustToJson . | quote }}
             {{- end }}
             {{- end }}
             {{- with .Values.webhook.debugEnv }}

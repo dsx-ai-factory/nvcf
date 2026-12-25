@@ -4,6 +4,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -102,7 +103,7 @@ func registerCopyFlags(fs *flag.FlagSet, cfg *agent.Config) (peerWorkers, treeWo
 
 // Nil overrides leave the legacy environment fallback in place. In
 // particular false and an empty JSON array are both explicit settings.
-func registerCaptureFlags(fs *flag.FlagSet, cfg *agent.Config) {
+func registerCaptureFlags(fs *flag.FlagSet, cfg *agent.Config) func() error {
 	fs.Func("capture-method", "Default capture method, cachedir or criu (default cachedir)", func(value string) error {
 		if value != "cachedir" && value != "criu" {
 			return errors.New("expected cachedir or criu")
@@ -122,7 +123,18 @@ func registerCaptureFlags(fs *flag.FlagSet, cfg *agent.Config) {
 	}
 	fs.BoolFunc("criu-v2", "Treat automatic CRIU-default requests as explicit CRIU requests (default true)", boolean(&cfg.CRIUV2))
 	fs.BoolFunc("disable-cuda", "Skip GPU discovery and CUDA checkpointing (default false)", boolean(&cfg.DisableCUDA))
-	fs.Func("criu-capture-opt-in", "JSON array of capture label selectors (label and optional values)", func(value string) error {
+	// flag.Parse echoes the entire value on error. Save only the first
+	// safe validation error and report it immediately after parsing.
+	var listErr error
+	listFlag := func(name, usage string, set func(string) error) {
+		fs.Func(name, usage, func(value string) error {
+			if err := set(value); err != nil && listErr == nil {
+				listErr = fmt.Errorf("invalid --%s: %w", name, err)
+			}
+			return nil
+		})
+	}
+	listFlag("criu-capture-opt-in", "JSON array of capture label selectors (label and optional values)", func(value string) error {
 		items, err := parseCaptureSelectors(value)
 		if err != nil {
 			return err
@@ -130,10 +142,10 @@ func registerCaptureFlags(fs *flag.FlagSet, cfg *agent.Config) {
 		cfg.CaptureOptIn = items
 		return nil
 	})
-	fs.Func("replay-mounts", "JSON array of absolute mount paths to replay, [] for none", func(value string) error {
+	listFlag("replay-mounts", "JSON array of absolute mount paths to replay, [] for none", func(value string) error {
 		return parseCaptureList(value, &cfg.ReplayMounts, true)
 	})
-	fs.Func("rootfs-diff-exclude", "JSON array of tar exclusion patterns for the writable layer, [] for none", func(value string) error {
+	listFlag("rootfs-diff-exclude", "JSON array of tar exclusion patterns for the writable layer, [] for none", func(value string) error {
 		return parseCaptureList(value, &cfg.RootfsDiffExclude, false)
 	})
 	timing := &cfg.Webhook.InitTiming
@@ -152,37 +164,59 @@ func registerCaptureFlags(fs *flag.FlagSet, cfg *agent.Config) {
 	fs.Func("l2-wait-timeout", "L2 promotion wait timeout (default 15m)", duration(&timing.L2WaitTimeout, time.Second, 24*time.Hour))
 	fs.Func("l2-wait-poll", "Initial L2 promotion polling interval (default 2s)", duration(&timing.L2WaitPoll, 100*time.Millisecond, time.Minute))
 	fs.Func("l2-wait-max-poll", "Maximum L2 promotion polling interval (default 30s)", duration(&timing.L2WaitMaxPoll, 100*time.Millisecond, time.Minute))
+	return func() error {
+		if listErr != nil {
+			return listErr
+		}
+		return validateInitTiming(cfg)
+	}
 }
 
 // Decoding null into []string silently opts in every pod with that label.
 // Accept the wildcard only if values is absent or an explicit empty array.
 func parseCaptureSelectors(value string) ([]agent.CaptureOptIn, error) {
-	var input []map[string]any
+	var input []json.RawMessage
 	if err := json.Unmarshal([]byte(value), &input); err != nil || input == nil {
 		return nil, errors.New("expected an array of capture label selectors")
 	}
 	items := make([]agent.CaptureOptIn, len(input))
-	for i, fields := range input {
-		label, ok := fields["label"].(string)
-		if !ok || len(validation.IsQualifiedName(label)) != 0 {
-			return nil, errors.New("invalid capture label")
+	for i, raw := range input {
+		// Keep the original case-insensitive field names. Read each key
+		// before decoding its value so a duplicate cannot erase a filter.
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		if token, err := dec.Token(); err != nil || token != json.Delim('{') {
+			return nil, errors.New("expected a capture label selector")
 		}
-		items[i].Label = label
-		for key, field := range fields {
-			if key == "label" {
-				continue
+		item := &items[i]
+		for dec.More() {
+			token, err := dec.Token()
+			key, ok := token.(string)
+			if err != nil || !ok {
+				return nil, errors.New("invalid selector field")
 			}
-			values, ok := field.([]any)
-			if key != "values" || !ok {
-				return nil, errors.New("expected a label and optional values array")
-			}
-			for _, v := range values {
-				s, ok := v.(string)
-				if !ok || len(validation.IsValidLabelValue(s)) != 0 {
-					return nil, errors.New("invalid capture label value")
+			switch strings.ToLower(key) {
+			case "label":
+				if item.Label != "" || dec.Decode(&item.Label) != nil || len(validation.IsQualifiedName(item.Label)) != 0 {
+					return nil, errors.New("invalid or duplicate capture label")
 				}
-				items[i].Values = append(items[i].Values, s)
+			case "values":
+				var values []*string
+				if item.Values != nil || dec.Decode(&values) != nil || values == nil {
+					return nil, errors.New("expected one array of capture label values")
+				}
+				item.Values = make([]string, len(values))
+				for j, v := range values {
+					if v == nil || len(validation.IsValidLabelValue(*v)) != 0 {
+						return nil, errors.New("invalid capture label value")
+					}
+					item.Values[j] = *v
+				}
+			default:
+				return nil, errors.New("unknown capture selector field")
 			}
+		}
+		if item.Label == "" {
+			return nil, errors.New("missing capture label")
 		}
 	}
 	return items, nil

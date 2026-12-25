@@ -655,7 +655,8 @@ agent:
   #   criuCaptureOptIn:
   #     - label: function-id
   #       values: ["<function id>"]
-  # An entry without values opts in every pod carrying the label, for
+  # Use a list of quoted strings for values. A null value is invalid.
+  # Omitting values or using [] opts in every pod carrying the label, for
   # example every NVCF function of the cluster:
   #     - label: function-id
   criuCaptureOptIn: []

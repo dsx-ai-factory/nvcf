@@ -267,6 +267,29 @@ assert args["--mount-prep-deadline"] == "600s" and args["--mount-prep-poll"] == 
 assert args["--l2-wait-timeout"] == "1800s" and args["--l2-wait-poll"] == "1000ms" and args["--l2-wait-max-poll"] == "20000ms"
 assert not any(e["name"] in {"NVSNAP_CRIU_CAPTURE_OPT_IN", "NVSNAP_DEFAULT_CAPTURE_PATH"} for e in agent["env"])
 ' <<<"$CAPTURE_FLAGS" || fail "capture flags lost types or values"
+for mode in false true; do
+  selectors=('--set' "agent.useCaptureFlags=$mode")
+  for selector in '{"label":"service","value":["api"]}' '{"label":"service","values":null}' \
+    '{"label":"service","values":[null]}' '{"label":"service","values":["api"],"Values":[]}' \
+    '{"label":"bad..prefix/service"}' '{"label":"Upper.example/service"}' '{"label":"a/b/c"}' \
+    '{"label":"service","values":["$(NODE_NAME)"]}' '{"label":"service","values":["bad/value"]}' \
+    '{"label":"1234567890123456789012345678901234567890123456789012345678901234"}'; do
+    if helm template "$RELEASE" "$CHART" --namespace "$NS" "${BASE[@]}" "${selectors[@]}" \
+      --set-json "agent.criuCaptureOptIn=[$selector]" >/dev/null 2>&1; then
+      fail "accepted invalid capture selector with useCaptureFlags=$mode: $selector"
+    fi
+  done
+  helm template "$RELEASE" "$CHART" --namespace "$NS" "${BASE[@]}" "${selectors[@]}" \
+    --set-json 'agent.criuCaptureOptIn=[{"Label":"apps.example/Service_1","Values":["api.v2",""]},{"LABEL":"wildcard"}]' | python3 -c '
+import json, sys, yaml
+agent = next(c for d in yaml.safe_load_all(sys.stdin) if d and d["kind"] == "DaemonSet" for c in d["spec"]["template"]["spec"]["containers"] if c["name"] == "agent")
+if sys.argv[1] == "true":
+    raw = next(a.split("=", 1)[1] for a in agent["args"] if a.startswith("--criu-capture-opt-in="))
+else:
+    raw = next(e["value"] for e in agent["env"] if e["name"] == "NVSNAP_CRIU_CAPTURE_OPT_IN")
+assert [{k.lower(): v for k,v in item.items()} for item in json.loads(raw)] == [{"label":"apps.example/Service_1","values":["api.v2",""]},{"label":"wildcard"}]
+' "$mode" || fail "legacy selector scope changed with useCaptureFlags=$mode"
+done
 for invalid in agent.useCaptureFlags=1 agent.criuV2=auto agent.disableCuda=1 agent.replayMounts=foo 'agent.replayMounts[0]=relative' \
   'agent.useCaptureFlags=true,agent.captureMethod=false' 'agent.useCaptureFlags=true,agent.criuCaptureOptIn[0].label=a,agent.criuCaptureOptIn[0].valus[0]=b' \
   'agent.rootfsDiffExclude[0]=true' webhook.mountPrepDeadlineSeconds=86401 webhook.mountPrepPollMillis=0 \
