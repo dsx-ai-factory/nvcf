@@ -69,6 +69,14 @@ func RootfsIsDefault() bool {
 	return v != "criu"
 }
 
+// RootfsIsDefault applies the per-agent override before the legacy default.
+func (c *Config) RootfsIsDefault() bool {
+	if c.CaptureMethod == "" {
+		return RootfsIsDefault()
+	}
+	return c.CaptureMethod != capturePathCRIU
+}
+
 // Per-request capture-path override values (CheckpointRequest.CapturePath).
 const (
 	capturePathAuto   = ""       // cluster default (RootfsIsDefault)

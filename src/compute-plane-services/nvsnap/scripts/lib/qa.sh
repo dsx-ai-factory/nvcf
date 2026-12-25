@@ -1,0 +1,111 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# shellcheck shell=bash
+# Shell helpers for the isolated vllm-small run. Refuse to run on a different
+# installation even if the runner's default kubectl context changes.
+qa_check_target() {
+    local uid
+    : "${NVSNAP_QA_NODE:?set the reserved QA node}" "${NVSNAP_QA_NAMESPACE_UID:?pin the nvsnap-system UID}"
+    uid=$(kubectl get namespace nvsnap-system -o jsonpath='{.metadata.uid}' --request-timeout=15s) || return 1
+    if [[ $uid != "$NVSNAP_QA_NAMESPACE_UID" ]]; then
+        echo 'Refusing to run on an unrecognized nvsnap-system namespace' >&2
+        return 1
+    fi
+}
+
+qa_node_agent() {
+    local agent
+    agent=$(kubectl get pods -n "$NAMESPACE" -l app=nvsnap-agent \
+        --field-selector "spec.nodeName=$SELECTED_NODE,status.phase=Running" \
+        --request-timeout=15s -o jsonpath='{.items[0].metadata.name}') || return 1
+    [[ -n $agent ]] || return 1
+    printf '%s\n' "$agent"
+}
+
+# A rollout can replace the agent while the workload starts. Pass this
+# exact pod name to exec so a later lookup cannot select a different build.
+qa_checked_agent() {
+    local agent image
+    qa_check_target || return 1
+    agent=$(qa_node_agent) || return 1
+    image=$(kubectl get pod "$agent" -n "$NAMESPACE" --request-timeout=15s \
+        -o jsonpath='{.spec.containers[?(@.name=="agent")].image}') || return 1
+    if [[ $image != "$EXPECTED" ]]; then
+        echo "The agent on the reserved node does not match the staged QA build" >&2
+        return 1
+    fi
+    printf '%s\n' "$agent"
+}
+
+# Pin both pods to the same version staged by the agent on the QA node.
+qa_bundle() {
+    local agent root version
+    agent=$(qa_checked_agent) || return 1
+    root=$(kubectl get pod "$agent" -n "$NAMESPACE" \
+        -o jsonpath='{.spec.volumes[?(@.name=="host-bundle")].hostPath.path}') || return 1
+    [[ $root == /* && $root != / && $root != *..* ]] || return 1
+    version=$(kubectl exec -n "$NAMESPACE" "$agent" -c agent -- cat "$root/current-bundle") || return 1
+    [[ $version =~ ^[a-zA-Z0-9_-][a-zA-Z0-9_.-]{0,127}$ ]] || return 1
+    printf '%s/versions/%s\n' "$root" "$version"
+}
+
+qa_create_pod() {
+    # A container holding CAP_SYS_ADMIN cannot pass bundleToolsOf. Keep
+    # the image's default UID and drop privileged mode in the QA copies.
+    # No apply and no shared demo selector. The name and label are unique
+    # even if two jobs run on different runners.
+    # The server cascades deletion to every row with the same hash.
+    # extractModelID reads the first MODEL_NAME. The vLLM command still
+    # names TinyLlama explicitly with --model.
+    NAME="$1" RUN_ID="$QA_RUN" SOURCE="$POD_NAME" BUNDLE="$QA_BUNDLE" yq -i '
+        .metadata.name = strenv(NAME) |
+        .metadata.annotations."nvsnap.io/gpushare" = "false" |
+        .spec.containers[0].securityContext.privileged = false |
+        del(.spec.volumes[] | select(.name == "checkpoints")) |
+        del(.spec.containers[0].volumeMounts[] | select(.name == "checkpoints")) |
+        .spec.volumes += [
+          {"name": "nvsnap-criu-bundle", "hostPath": {"path": strenv(BUNDLE), "type": "Directory"}},
+          {"name": "nvsnap-restore-work", "emptyDir": {}}
+        ] |
+        .spec.containers[0].volumeMounts += [
+          {"name": "nvsnap-criu-bundle", "mountPath": "/criu-bundle", "readOnly": true},
+          {"name": "nvsnap-restore-work", "mountPath": "/nvsnap-restore-work"}
+        ] |
+        .spec.containers[0].env = [{"name": "MODEL_NAME", "value": strenv(SOURCE)}] + (.spec.containers[0].env // []) |
+        .metadata.labels.app = strenv(NAME) |
+        .metadata.labels."nvsnap.io/qa-run" = strenv(RUN_ID) |
+        del(.metadata.labels."nvsnap.io/demo") |
+        .spec.activeDeadlineSeconds = 7200
+    ' "$2"
+    kubectl create -f "$2" -n "$NAMESPACE"
+}
+
+qa_cleanup() {
+    local endpoint agent
+    qa_check_target || return 1
+    kubectl delete pod -n "$NAMESPACE" -l "nvsnap.io/qa-run=$QA_RUN" --timeout=90s || return 1
+    if [[ -n ${QA_CAPTURE:-} ]]; then
+        # Reporting may have lost its lookup or the agent may have restarted.
+        agent=$(qa_node_agent) || return 1
+        endpoint="http://nvsnap-server.$NAMESPACE.svc.cluster.local:8080/api/v1/checkpoints/$QA_CAPTURE"
+        # The catalog may have changed since the checkpoint response. Never
+        # clean up by namespace, node, hash prefix or an unverified ID.
+        if ! kubectl exec -n "$NAMESPACE" "$agent" -c agent -- curl -fsS --max-time 20 "$endpoint" |
+            python3 -c '
+import json, re, sys
+c = json.load(sys.stdin)
+info = c.get("catalogInfo") or {}
+h = c.get("hash")
+ok = (c.get("source") == "agent" and info.get("modelID") == sys.argv[2]
+      and isinstance(h, str) and re.fullmatch("[0-9a-f]{64}", h) and info.get("hash") == h
+      and sys.argv[1].startswith(h[:32] + "__")
+      and [c.get(k) for k in ("id", "podName", "podNamespace")] == sys.argv[1:])
+sys.exit(not ok)
+' "$QA_CAPTURE" "$POD_NAME" "$NAMESPACE"; then
+            echo 'Could not verify QA checkpoint ownership, skipping deletion' >&2
+            return 1
+        fi
+        kubectl exec -n "$NAMESPACE" "$agent" -c agent -- curl -fsS --max-time 90 -X DELETE "$endpoint" >/dev/null || return 1
+    fi
+}

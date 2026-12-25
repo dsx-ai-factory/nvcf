@@ -166,7 +166,7 @@ func (a *Agent) startRootfsCapture(ctx context.Context, cfg RootfsCaptureConfig)
 		return nil, fmt.Errorf("rootfsonly: start replication: %w", err)
 	}
 
-	if criuIsDefault() {
+	if a.config.criuIsDefault() {
 		// CRIU captures the whole process; the cachedir capture watcher
 		// would only take a second, lesser capture of labeled pods (and
 		// none of an elected one: there is no election under CRIU). The

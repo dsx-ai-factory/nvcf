@@ -295,12 +295,11 @@ agent:
   # root, and restore RO-mounts the rox back here directly (no overlayfs).
   # Path consistency is what lets the engine reuse prebuilt kernels.
   #
-  # Default ON ("/opt/nvsnap"): captures the JIT/gemm caches + model into
-  # one redirected dir rather than the whole rootfs, and a restore adds a
-  # page-cache prewarm init container. Do not set it to "": the agent then
-  # refuses to start rootfs capture, since whole-rootfs capture needs the
-  # agent flag --allow-whole-rootfs, which the chart does not set
-  # (internal/agent/rootfsonly_integration.go).
+  # The default captures the JIT caches and model under /opt/nvsnap.
+  # With an empty path, startRootfsCapture in internal/agent/rootfsonly_integration.go
+  # refuses to start rootfs capture unless --allow-whole-rootfs is enabled.
+  # agent.allowWholeRootfs: true passes that flag. It is unset by default.
+  # Whole-rootfs capture can include credentials.
   podCacheDir: "/opt/nvsnap"
 
   # One downloader per cache hash for chart-shaped model workloads
@@ -613,6 +612,20 @@ agent:
   # set (modelVolume still shares the model), no cachedir capture watcher
   # and no admission election. podCacheDir and election are then unused.
   captureMethod: cachedir
+  # Set true after upgrading the agent image. Pass captureMethod and
+  # criuCaptureOptIn as flags. False preserves the older image interface.
+  useCaptureFlags: false
+  # Treat automatic requests on a CRIU-default agent as explicit CRIU
+  # requests. Default true. Explicit CRIU requests always use v2.
+  criuV2: null
+  # Skip GPU discovery and CUDA checkpointing. Default false.
+  disableCuda: null
+  # Absolute paths to replay regardless of the emptyDir size limit.
+  # Default ["/dev/shm", "/opt/nvsnap"]. [] disables the allowlist.
+  replayMounts: null
+  # Tar exclusions for the captured writable layer. Default excludes
+  # the Hugging Face hub cache. [] omits all extra exclusions.
+  rootfsDiffExclude: null
 
   # Unset fields preserve the agent defaults and any legacy environment
   # settings. Explicit values take precedence. Leave new settings unset
@@ -641,7 +654,8 @@ agent:
   #   criuCaptureOptIn:
   #     - label: function-id
   #       values: ["<function id>"]
-  # An entry without values opts in every pod carrying the label, for
+  # Use a list of quoted strings for values. A null value is invalid.
+  # Omitting values or using [] opts in every pod carrying the label, for
   # example every NVCF function of the cluster:
   #     - label: function-id
   criuCaptureOptIn: []
@@ -761,6 +775,7 @@ agent:
   # Optional keyed checks of Secret-backed environment values for CRIU.
   # An existing Secret in the release namespace with a 32-byte random
   # "key" shared only by the agents. Unset compares references only.
+  # Helm checks its presence and length when connected to the cluster.
   secretEnvKeySecret: ""
   # Optional workload namespaces mapped to the Secret names the agent
   # may read. Example: {serving: [engine-settings]}. External controllers
@@ -1109,6 +1124,13 @@ webhook:
   # to the running agent image, which already bundles /nvsnap-mount-prep.
   # Override to point at a smaller image if you build one separately.
   mountPrepInitImage: ""
+  # Optional init-container timing overrides. Upgrade the agent before
+  # enabling them. A poll interval must fit within its wait deadline.
+  mountPrepDeadlineSeconds: null  # 1 to 3600, default 900
+  mountPrepPollMillis: null       # 100 to 60000, default 500
+  l2WaitTimeoutSeconds: null      # 1 to 86400, default 900
+  l2WaitPollMillis: null          # 100 to 60000, default 2000
+  l2WaitMaxPollMillis: null       # 100 to 60000, default 30000
 
   # Port the nvsnap-mount-prep init container reaches the agent on.
   # Matches the agent DaemonSet's --listen=:8081 / hostPort. Override
@@ -1298,6 +1320,14 @@ grafana:
     repository: grafana/grafana
     tag: ""
     sha: ""
+  # Preserve the upstream selection for installations that opt in.
+  imageRenderer:
+    enabled: false
+    image:
+      registry: docker.io
+      repository: grafana/grafana-image-renderer
+      tag: latest
+      sha: ""
   testFramework:
     image:
       registry: docker.io

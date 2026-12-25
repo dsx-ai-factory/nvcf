@@ -86,6 +86,10 @@ func (m *Mutator) emitMountPrepInitContainer(
 		agentURL = strings.TrimRight(m.AgentBaseURL, "/")
 	}
 
+	deadline := MountPrepDeadline
+	if m.InitTiming.MountPrepDeadline > 0 {
+		deadline = m.InitTiming.MountPrepDeadline.String()
+	}
 	c := corev1.Container{
 		Name:            MountPrepContainerName,
 		Image:           m.MountPrepInitImage,
@@ -103,7 +107,7 @@ func (m *Mutator) emitMountPrepInitContainer(
 			{Name: "NVSNAP_AGENT_URL", Value: agentURL},
 			{Name: "NVSNAP_CAPTURE_NODE", Value: captureNode},
 			{Name: "NVSNAP_PREP_MOUNTS", Value: string(mountsJSON)},
-			{Name: "NVSNAP_PREP_DEADLINE", Value: MountPrepDeadline},
+			{Name: "NVSNAP_PREP_DEADLINE", Value: deadline},
 		},
 		Resources: corev1.ResourceRequirements{
 			Requests: corev1.ResourceList{
@@ -117,6 +121,9 @@ func (m *Mutator) emitMountPrepInitContainer(
 		},
 	}
 
+	if m.InitTiming.MountPrepPoll > 0 {
+		c.Env = append(c.Env, corev1.EnvVar{Name: "NVSNAP_PREP_POLL", Value: m.InitTiming.MountPrepPoll.String()})
+	}
 	if m.SignMountPrep != nil {
 		token, err := m.SignMountPrep(pod, podUID, captureHash, captureNode, initMounts)
 		if err != nil {

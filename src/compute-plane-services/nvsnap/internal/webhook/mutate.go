@@ -26,6 +26,7 @@ limitations under the License.
 package webhook
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -302,6 +303,26 @@ func mergePatchPlan(patches []PatchOp) []PatchOp {
 	return out
 }
 
+// InitTiming controls the polling helpers injected at admission. A zero
+// field preserves the environment supplied to existing helper images.
+type InitTiming struct {
+	MountPrepDeadline time.Duration
+	MountPrepPoll     time.Duration
+	L2WaitTimeout     time.Duration
+	L2WaitPoll        time.Duration
+	L2WaitMaxPoll     time.Duration
+}
+
+// Effective reports the helper defaults for validation and the startup log.
+func (v InitTiming) Effective() InitTiming {
+	v.MountPrepDeadline = cmp.Or(v.MountPrepDeadline, 15*time.Minute)
+	v.MountPrepPoll = cmp.Or(v.MountPrepPoll, 500*time.Millisecond)
+	v.L2WaitTimeout = cmp.Or(v.L2WaitTimeout, 15*time.Minute)
+	v.L2WaitPoll = cmp.Or(v.L2WaitPoll, 2*time.Second)
+	v.L2WaitMaxPoll = cmp.Or(v.L2WaitMaxPoll, 30*time.Second)
+	return v
+}
+
 // Mutator decides what to inject into a pod based on its
 // nvsnap.io/restore-from annotation.
 //
@@ -461,11 +482,7 @@ type Mutator struct {
 	// disables the L2 wait inject (paired with empty L2WaitImage).
 	NvSnapServerURL string
 
-	// L2WaitTimeout caps the nvsnap-l2-wait deadline. Empty defaults
-	// to the binary's own 15 min default. Operators bump this for
-	// very large checkpoints (~200 GiB+ on the slow default
-	// snapshot class — not the hdml-images one).
-	L2WaitTimeout string
+	InitTiming InitTiming
 
 	// HostBundleRoot is the on-host directory where the nvsnap-agent
 	// DaemonSet stages the restore bundle. Function pods mount

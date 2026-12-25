@@ -21,7 +21,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"flag"
 	"fmt"
 	"os"
@@ -129,6 +128,7 @@ func main() {
 	// The data and tool log paths (registerPathFlags).
 	registerPathFlags(flag.CommandLine, &config, os.Getenv)
 	peerWorkers, treeWorkers := registerCopyFlags(flag.CommandLine, &config)
+	validateCaptureFlags := registerCaptureFlags(flag.CommandLine, &config)
 	flag.StringVar(&config.CRIUPath, "criu-path", "/usr/local/sbin/criu", "Path to CRIU binary (on host filesystem)")
 	flag.StringVar(&config.CudaCheckpointPath, "cuda-checkpoint-path", "/usr/local/bin/cuda-checkpoint", "Path to cuda-checkpoint binary (on host filesystem)")
 	flag.StringVar(&config.ContainerdSocket, "containerd-socket", "/run/containerd/containerd.sock", "containerd socket path")
@@ -362,6 +362,9 @@ func main() {
 		"Run even if nvsnap data is on the container runtime's image filesystem; env NVSNAP_ALLOW_DATA_ON_IMAGE_FS=true. For dev setups only: filling that filesystem puts the node in DiskPressure, which evicts the agent.")
 
 	flag.Parse()
+	if err := validateCaptureFlags(); err != nil {
+		logrus.WithError(err).Fatal("invalid capture settings")
+	}
 	if err := checkAgentEnvironment(os.Environ(), logrus.StandardLogger()); err != nil {
 		logrus.WithError(err).Fatal("invalid agent environment")
 	}
@@ -387,10 +390,12 @@ func main() {
 		logrus.WithError(err).Fatal("invalid rails configuration")
 	}
 	agent.KubeClientQPS = float32(*kubeQPS)
-	if raw := os.Getenv("NVSNAP_CRIU_CAPTURE_OPT_IN"); raw != "" {
-		if err := json.Unmarshal([]byte(raw), &config.CaptureOptIn); err != nil {
-			fmt.Fprintln(redact.Writer(os.Stderr), "NVSNAP_CRIU_CAPTURE_OPT_IN is not a valid opt-in list; ignoring it:", err)
-			config.CaptureOptIn = nil
+	if raw := os.Getenv("NVSNAP_CRIU_CAPTURE_OPT_IN"); config.CaptureOptIn == nil && raw != "" {
+		items, err := parseCaptureSelectors(raw)
+		if err != nil {
+			_, _ = fmt.Fprintln(redact.Writer(os.Stderr), "ignoring invalid NVSNAP_CRIU_CAPTURE_OPT_IN list")
+		} else {
+			config.CaptureOptIn = items
 		}
 	}
 

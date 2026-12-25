@@ -20,8 +20,20 @@ set -euo pipefail
 SCRIPT_DIR="$(dirname "$(readlink -f "$0")")"
 PROJECT_ROOT="$(dirname "$SCRIPT_DIR")"
 
-# Ensure all manifests use the current agent version before testing
-"$SCRIPT_DIR/sync-versions.sh" >/dev/null 2>&1 || true
+QA_RUN=""
+if [[ ${1:-} == --qa ]]; then
+    [[ $# == 2 && $2 == vllm-small ]] || exit 2
+    shift
+    source "$SCRIPT_DIR/lib/qa.sh"
+    : "${NVSNAP_REGISTRY:?pin the QA registry}" "${NVSNAP_APP_VERSION:?pin the QA agent version}"
+    qa_check_target
+    QA_RUN=$(python3 -c 'import secrets; print(secrets.token_hex(10))')
+    CAPTURE_PATH=criu-v2
+    QA_CAPTURE=""
+else
+    # Ensure all manifests use the current agent version before testing
+    "$SCRIPT_DIR/sync-versions.sh" >/dev/null 2>&1 || true
+fi
 
 # Verify cluster connectivity before starting (catches expired tsh creds early)
 if ! kubectl get nodes --no-headers --request-timeout=5s >/dev/null 2>&1; then
@@ -295,6 +307,10 @@ esac
 
 # General configuration
 NAMESPACE="nvsnap-system"
+if [[ -n $QA_RUN ]]; then
+    POD_NAME="nvsnap-qa-$QA_RUN"
+    RESTORE_POD_NAME="$POD_NAME-restored"
+fi
 
 # Readiness is progress-based, not deadline-based: see scripts/lib/wait-progress.sh.
 # There is deliberately no per-workload timeout table here. The old one keyed
@@ -476,20 +492,22 @@ log_info "=========================================="
 echo ""
 
 # ─── Step 1: Clean up ────────────────────────────────────────────────────────
-# Delete every prior nvsnap demo pod, not just this workload's pair. Without
-# this, *-restored pods from earlier runs keep holding GPUs and the next
-# test fails with "Allocate failed ... Requested: N, Available: 0" even
-# though the rest of the cluster has free H100s. nvsnap.io/demo=true is set
-# on every source manifest; restored pods inherit it.
-log_info "Step 1: Cleaning up existing pods..."
-kubectl delete pod -l nvsnap.io/demo=true -n $NAMESPACE --ignore-not-found --wait=false
-# Fallback by name (covers any pod started outside the demo-label flow).
-kubectl delete pod $POD_NAME $RESTORE_POD_NAME -n $NAMESPACE --ignore-not-found --wait=false
-# Wait for terminating GPU pods to actually release the device. kubelet's
-# device-plugin accounting takes a few seconds after the pod transitions
-# to Terminating; if we skip this we'll hit the same allocation race.
-kubectl wait --for=delete pod -l nvsnap.io/demo=true -n $NAMESPACE --timeout=60s 2>/dev/null || true
-sleep 3
+if [[ -z $QA_RUN ]]; then
+    # Delete every prior nvsnap demo pod, not just this workload's pair. Without
+    # this, *-restored pods from earlier runs keep holding GPUs and the next
+    # test fails with "Allocate failed ... Requested: N, Available: 0" even
+    # though the rest of the cluster has free H100s. nvsnap.io/demo=true is set
+    # on every source manifest; restored pods inherit it.
+    log_info "Step 1: Cleaning up existing pods..."
+    kubectl delete pod -l nvsnap.io/demo=true -n $NAMESPACE --ignore-not-found --wait=false
+    # Fallback by name (covers any pod started outside the demo-label flow).
+    kubectl delete pod $POD_NAME $RESTORE_POD_NAME -n $NAMESPACE --ignore-not-found --wait=false
+    # Wait for terminating GPU pods to actually release the device. kubelet's
+    # device-plugin accounting takes a few seconds after the pod transitions
+    # to Terminating; if we skip this we'll hit the same allocation race.
+    kubectl wait --for=delete pod -l nvsnap.io/demo=true -n $NAMESPACE --timeout=60s 2>/dev/null || true
+    sleep 3
+fi
 
 # ─── Pre-flight: pick a GPU node with capacity ───────────────────────────────
 # The scheduler's `nvidia.com/gpu.allocatable` count does NOT subtract live
@@ -498,13 +516,15 @@ sleep 3
 # N, Available: 0` admission errors. Compute free GPUs per node ourselves
 # from live pod requests and pin the source pod to the first node that fits.
 GPU_REQ=$(yq -r '.spec.containers[0].resources.requests."nvidia.com/gpu" // "1"' "$SOURCE_MANIFEST")
-SELECTED_NODE=$(python3 - "$GPU_REQ" <<'PY'
+SELECTED_NODE=$(python3 - "$GPU_REQ" "${QA_RUN:+$NVSNAP_QA_NODE}" <<'PY'
 import json, subprocess, sys
 need = int(sys.argv[1])
 nodes = json.loads(subprocess.check_output(["kubectl","get","nodes","-o","json"]))["items"]
 pods  = json.loads(subprocess.check_output(["kubectl","get","pods","-A","-o","json"]))["items"]
 candidates = []
 for n in nodes:
+    if sys.argv[2] and n["metadata"]["name"] != sys.argv[2]:
+        continue
     if n["spec"].get("unschedulable"):
         continue  # skip cordoned nodes — pods with nodeName bypass the scheduler but cordon usually signals "do not place here"
     alloc_str = n["status"].get("allocatable",{}).get("nvidia.com/gpu","")
@@ -565,7 +585,15 @@ log_info "Step 2: Deploying $WORKLOAD pod..."
 # Inject nodeName into a temp copy of the source manifest so we don't
 # mutate the checked-in file.
 SOURCE_RENDERED=$(mktemp --suffix=.yaml)
-trap "rm -f $SOURCE_RENDERED" EXIT
+RESTORE_MANIFEST=""
+cleanup_run() {
+    local rc=$?
+    rm -f -- "$SOURCE_RENDERED"
+    if [[ -n $RESTORE_MANIFEST ]]; then rm -f -- "$RESTORE_MANIFEST"; fi
+    if [[ -n $QA_RUN ]]; then qa_cleanup || exit 1; fi
+    exit "$rc"
+}
+trap cleanup_run EXIT
 yq ".spec.nodeName = \"$SELECTED_NODE\"" "$SOURCE_MANIFEST" > "$SOURCE_RENDERED"
 # Rootfs path: the pod must carry nvsnap.io/capture=true at CREATE so the
 # mutating webhook injects the cachedir volume (/opt/nvsnap) — the
@@ -574,7 +602,12 @@ yq ".spec.nodeName = \"$SELECTED_NODE\"" "$SOURCE_MANIFEST" > "$SOURCE_RENDERED"
 if [ "$CAPTURE_PATH" = "rootfs" ]; then
     yq -i '.metadata.labels."nvsnap.io/capture" = "true"' "$SOURCE_RENDERED"
 fi
-kubectl apply -f "$SOURCE_RENDERED"
+if [[ -n $QA_RUN ]]; then
+    QA_BUNDLE=$(qa_bundle)
+    qa_create_pod "$POD_NAME" "$SOURCE_RENDERED"
+else
+    kubectl apply -f "$SOURCE_RENDERED"
+fi
 
 # ─── Step 3: Wait for pod ready (readiness probe checks /v1/models) ──────────
 step_start
@@ -708,7 +741,11 @@ else
     # command substitution kills the whole script before any diagnostics
     # below can print (first criu-v2 run died silently this way).
     CHECKPOINT_RC=0
-    if [ "$CAPTURE_PATH" = "criu-v2" ]; then
+    if [[ -n $QA_RUN ]]; then
+        [[ $POD_NODE == "$SELECTED_NODE" ]] || fail "Isolated checkpoint node"
+        AGENT_POD=$(qa_checked_agent) || fail "Isolated checkpoint agent"
+        CHECKPOINT_OUTPUT=$(NVSNAP_CAPTURE_PATH=criu-v2 "$SCRIPT_DIR/checkpoint.sh" create-isolated "$POD_NAME" "$CONTAINER_NAME" "$NAMESPACE" "$AGENT_POD") || CHECKPOINT_RC=$?
+    elif [ "$CAPTURE_PATH" = "criu-v2" ]; then
         CHECKPOINT_OUTPUT=$(NVSNAP_CAPTURE_PATH=criu-v2 ${SCRIPT_DIR}/checkpoint.sh create $POD_NAME $CONTAINER_NAME $NAMESPACE 2>&1) || CHECKPOINT_RC=$?
     else
         CHECKPOINT_OUTPUT=$(${SCRIPT_DIR}/checkpoint.sh create $POD_NAME $CONTAINER_NAME $NAMESPACE 2>&1) || CHECKPOINT_RC=$?
@@ -733,13 +770,22 @@ else
         echo "$CHECKPOINT_OUTPUT"
         fail "Checkpoint"
     fi
+    # The EXIT trap needs the ID even if the reporting lookup below fails.
+    if [[ -n $QA_RUN ]]; then
+        QA_CAPTURE="$CHECKPOINT_ID"
+        if (( CHECKPOINT_RC != 0 )); then fail "Isolated checkpoint"; fi
+    fi
     log_info "Checkpoint: $CHECKPOINT_ID"
     step_done "Checkpoint" "OK"
 
     # Capture checkpoint size on disk
-    AGENT_POD=$(kubectl get pods -n "$NAMESPACE" -l app=nvsnap-agent \
-        --field-selector "spec.nodeName=$POD_NODE" \
-        -o jsonpath='{.items[0].metadata.name}' 2>/dev/null)
+    if [[ -n $QA_RUN ]]; then
+        AGENT_POD=$(qa_node_agent)
+    else
+        AGENT_POD=$(kubectl get pods -n "$NAMESPACE" -l app=nvsnap-agent \
+            --field-selector "spec.nodeName=$POD_NODE" \
+            -o jsonpath='{.items[0].metadata.name}' 2>/dev/null)
+    fi
     CHECKPOINT_SIZE=""
     if [ -n "$AGENT_POD" ]; then
         CHECKPOINT_SIZE=$(kubectl exec -n "$NAMESPACE" "$AGENT_POD" -- \
@@ -764,14 +810,17 @@ fi
 
 # ─── Step 8: Delete original pod ─────────────────────────────────────────────
 log_info "Step 8: Deleting original pod..."
-kubectl delete pod $POD_NAME -n $NAMESPACE --wait=false
+if [[ -n $QA_RUN ]]; then
+    kubectl delete pod -n "$NAMESPACE" -l "nvsnap.io/qa-run=$QA_RUN" --timeout=90s
+else
+    kubectl delete pod $POD_NAME -n $NAMESPACE --wait=false
+fi
 sleep 5
 
 # ─── Step 9: Restore from checkpoint ─────────────────────────────────────────
 step_start
 log_info "Step 9: Restoring on node $POD_NODE..."
 RESTORE_MANIFEST=$(mktemp)
-trap "rm -f $RESTORE_MANIFEST" EXIT
 
 render_restore_manifest "$CAPTURE_PATH" "$CHECKPOINT_ID" "$POD_NODE" "$RESTORE_MANIFEST_TEMPLATE" > "$RESTORE_MANIFEST"
 
@@ -785,7 +834,11 @@ assert_no_placeholders "$RESTORE_MANIFEST" || exit 1
 # /checkpoints). The gpdrox PVC patching block lived here previously
 # and was removed when 5d landed peer-fanout + nvsnap-blobstore.
 
-kubectl apply -f "$RESTORE_MANIFEST"
+if [[ -n $QA_RUN ]]; then
+    qa_create_pod "$RESTORE_POD_NAME" "$RESTORE_MANIFEST"
+else
+    kubectl apply -f "$RESTORE_MANIFEST"
+fi
 
 # criu-v2: the restore pod is a dumb reaper placeholder — the agent drives
 # the restore. Wait for Running (never Ready on its own), then POST
@@ -795,18 +848,26 @@ if [ "$CAPTURE_PATH" = "criu-v2" ]; then
     log_info "criu-v2: waiting for placeholder pod Running..."
     kubectl wait --for=jsonpath='{.status.phase}'=Running \
         pod/$RESTORE_POD_NAME -n $NAMESPACE --timeout=600s || fail "criu-v2 placeholder Running"
-    AGENT_POD=$(kubectl get pods -n $NAMESPACE -l app=nvsnap-agent \
-        --field-selector "spec.nodeName=$POD_NODE" -o jsonpath='{.items[0].metadata.name}')
+    if [[ -n $QA_RUN ]]; then
+        AGENT_POD=$(qa_checked_agent) || fail "Isolated restore agent"
+    else
+        AGENT_POD=$(kubectl get pods -n $NAMESPACE -l app=nvsnap-agent \
+            --field-selector "spec.nodeName=$POD_NODE" -o jsonpath='{.items[0].metadata.name}')
+    fi
     [ -n "$AGENT_POD" ] || fail "criu-v2 restore (no agent pod on $POD_NODE)"
     log_info "criu-v2: agent-driven restore via $AGENT_POD (synchronous, up to 21min)..."
     # curl runs in the pod and reads the token from the Secret on stdin, so
     # it is on no command line here or in the pod. Empty unless auth is
     # enabled.
-    RESTORE_RESP=$(nvsnap_agent_exec_curl "$NAMESPACE" "$AGENT_POD" agent \
-        -s --max-time 1260 -X POST "http://localhost:8081/v1/restore" \
+    if ! RESTORE_RESP=$(nvsnap_agent_exec_curl "$NAMESPACE" "$AGENT_POD" agent \
+        -fsS --max-time 1260 -X POST "http://localhost:8081/v1/restore" \
         -H 'Content-Type: application/json' \
-        -d "{\"checkpointId\":\"$CHECKPOINT_ID\",\"placeholderPodName\":\"$RESTORE_POD_NAME\",\"placeholderNamespace\":\"$NAMESPACE\"}") || true
-    if ! printf '%s' "$RESTORE_RESP" | grep -q '"newContainerId"'; then
+        -d "{\"checkpointId\":\"$CHECKPOINT_ID\",\"placeholderPodName\":\"$RESTORE_POD_NAME\",\"placeholderNamespace\":\"$NAMESPACE\"}") ||
+        ! python3 -c '
+import json, sys
+value = json.load(sys.stdin).get("newContainerId")
+sys.exit(not (isinstance(value, str) and value.strip()))
+' <<< "$RESTORE_RESP"; then
         log_error "agent /v1/restore failed: $RESTORE_RESP"
         kubectl logs -n $NAMESPACE "$AGENT_POD" -c agent --tail=40 || true
         fail "criu-v2 agent restore"
@@ -882,10 +943,13 @@ if print_summary; then
     log_info "TEST PASSED: $WORKLOAD"
 else
     log_error "TEST FAILED: $WORKLOAD"
+    exit 1
 fi
 log_info "=========================================="
 echo ""
 log_info "Checkpoint: ${CHECKPOINT_ID:-<none>}"
 log_info "Checkpoint size: ${CHECKPOINT_SIZE:-unknown}"
 log_info "Restored pod: $RESTORE_POD_NAME"
-log_info "Cleanup: kubectl delete pod $RESTORE_POD_NAME -n $NAMESPACE"
+if [[ -z $QA_RUN ]]; then
+    log_info "Cleanup: kubectl delete pod $RESTORE_POD_NAME -n $NAMESPACE"
+fi

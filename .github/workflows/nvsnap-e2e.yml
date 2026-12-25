@@ -17,12 +17,15 @@ on:
     branches: [main, 'release-**']
     paths: *paths
   workflow_dispatch:
+  schedule:
+    - cron: '23 9 * * *'
 
 permissions:
   contents: read
 
 jobs:
   shell-tests:
+    if: github.event_name != 'schedule'
     name: Check the nvsnap e2e scripts without a cluster
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -30,6 +33,18 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
+      - name: Install yq for the pod manifest fixtures
+        env:
+          YQ_VERSION: "4.47.1"
+          YQ_SHA256: "0fb28c6680193c41b364193d0c0fc4a03177aecde51cfc04d506b1517158c2fb"
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          mkdir -p qa-bin
+          curl -fsSL --retry 3 "https://github.com/mikefarah/yq/releases/download/v${YQ_VERSION}/yq_linux_amd64" -o qa-bin/yq
+          echo "$YQ_SHA256  qa-bin/yq" | sha256sum -c -
+          chmod +x qa-bin/yq
+          echo "$RUNNER_TEMP/qa-bin" >> "$GITHUB_PATH"
       - name: Check syntax and run shell fixtures
         working-directory: src/compute-plane-services/nvsnap/scripts
         shell: bash
@@ -40,3 +55,34 @@ jobs:
           for test_script in lib/*-test.sh; do
             bash "$test_script"
           done
+
+  nightly:
+    name: Check vllm-small on a reserved GPU
+    if: >-
+      github.event_name == 'schedule' && github.ref == 'refs/heads/main' &&
+      vars.NVSNAP_GPU_QA_ENABLED == 'true'
+    environment: nvsnap-gpu-qa
+    runs-on:
+      group: nvsnap-gpu-qa
+    concurrency:
+      group: nvsnap-gpu-qa
+      cancel-in-progress: false
+    timeout-minutes: 130
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Capture, restore and verify inference
+        working-directory: src/compute-plane-services/nvsnap
+        env:
+          NVSNAP_QA_NAMESPACE_UID: ${{ vars.NVSNAP_QA_NAMESPACE_UID }}
+          NVSNAP_QA_NODE: ${{ vars.NVSNAP_QA_NODE }}
+          NVSNAP_REGISTRY: ${{ vars.NVSNAP_REGISTRY }}
+          NVSNAP_APP_VERSION: ${{ vars.NVSNAP_APP_VERSION }}
+        shell: bash
+        run: |
+          # Keep workload, agent and cluster logs out of the build log.
+          if ! timeout --kill-after=150s 120m bash scripts/test-e2e.sh --qa vllm-small >/dev/null 2>&1; then
+            echo "::error::GPU smoke test or cleanup failed. Check the QA installation and agent logs."
+            exit 1
+          fi

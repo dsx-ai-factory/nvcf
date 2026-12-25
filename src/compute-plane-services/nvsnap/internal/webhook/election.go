@@ -155,7 +155,7 @@ func (m *Mutator) electionPatches(ctx context.Context, pod *corev1.Pod) ([]Patch
 		patches = append(patches, restore...)
 		patches = append(patches, gatePatch(pod))
 		if m.L2WaitImage != "" {
-			patches = prependInit(pod, patches, buildL2WaitContainer(m.L2WaitImage, m.NvSnapServerURL, hash, m.L2WaitTimeout))
+			patches = prependInit(pod, patches, buildL2WaitContainer(m.L2WaitImage, m.NvSnapServerURL, hash, m.InitTiming))
 		}
 		log.WithField("claim", pm.Volume.PersistentVolumeClaim.ClaimName).Info("election: follower; gated until the capture is promoted")
 		return patches, nil

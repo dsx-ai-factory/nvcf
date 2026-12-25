@@ -271,7 +271,7 @@ func (a *Agent) dumpBytes(procBase string, initPID int, pids []int, limit int64)
 			mountPoints = append(mountPoints, m.MountPoint)
 		}
 	}
-	allowlist := ReplayMountAllowlist()
+	allowlist := a.config.ReplayMountAllowlist()
 	for _, m := range mounts {
 		switch {
 		case m.MountPoint == "/":
@@ -304,7 +304,7 @@ func (a *Agent) dumpBytes(procBase string, initPID int, pids []int, limit int64)
 		return 0, fmt.Errorf("cannot find the container's rootfs diff: %w", err)
 	}
 	if upper != "" {
-		exclude := append(tarPatternsForMountpoints(append(mountPoints, v2BinDirInContainer, v2ImagesDirInContainer)), rootfsDiffExcludeGlobs()...)
+		exclude := append(tarPatternsForMountpoints(append(mountPoints, v2BinDirInContainer, v2ImagesDirInContainer)), a.config.RootfsDiffExcludeGlobs()...)
 		b, err := upperdirArchiveBytes(upper, exclude, limit-n)
 		if err != nil {
 			return 0, fmt.Errorf("cannot size the rootfs diff: %w", err)

@@ -25,6 +25,8 @@ for script in scripts/lib/*-test.sh; do bash "$script" || exit 1; done
 ## Key files
 
 - `agent-auth.sh` gives curl the agent's bearer token as a config on stdin.
+- `qa.sh` verifies the QA installation and scopes pod and checkpoint cleanup
+  to one run of `test-e2e.sh --qa vllm-small`.
 - `e2e.sh` selects the capture path and restore template, parses checkpoint
   IDs, fills in restore manifests and checks inference results.
 - `restore-guard.sh` stops a restore test from reporting a cold start as

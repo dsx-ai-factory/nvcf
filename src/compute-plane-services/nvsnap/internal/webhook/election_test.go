@@ -8,6 +8,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -217,6 +218,7 @@ func TestElection_LeaderGetsCaptureDecoration(t *testing.T) {
 func TestElection_FollowerIsGatedOnThePendingClaim(t *testing.T) {
 	el := &fakeElector{role: election.RoleFollower}
 	m := electionMutator(t, el, &pendingStub{pendingOK: true})
+	m.InitTiming = InitTiming{L2WaitTimeout: 25 * time.Minute, L2WaitPoll: 3 * time.Second, L2WaitMaxPoll: 50 * time.Second}
 	pod := dynamoWorker()
 	patches, err := m.Mutate(context.Background(), pod)
 	if err != nil {
@@ -235,6 +237,13 @@ func TestElection_FollowerIsGatedOnThePendingClaim(t *testing.T) {
 	}
 	if len(v.inits) < 3 || v.inits[0] != "nvsnap-l2-wait" || v.inits[1] != "nvsnap-seed-cache" || v.inits[2] != "nvsnap-prewarm" {
 		t.Errorf("follower inits = %v, want [nvsnap-l2-wait nvsnap-seed-cache nvsnap-prewarm]", v.inits)
+	}
+	got := map[string]string{}
+	for _, e := range applyPatches(t, pod, patches).Spec.InitContainers[0].Env {
+		got[e.Name] = e.Value
+	}
+	if got["NVSNAP_WAIT_TIMEOUT"] != "25m0s" || got["NVSNAP_POLL_INTERVAL"] != "3s" || got["NVSNAP_MAX_POLL_INTERVAL"] != "50s" {
+		t.Fatal("L2 wait timing did not reach the follower")
 	}
 	if v.labels[CaptureLabel] != "" {
 		t.Error("follower must not be a capture source")
