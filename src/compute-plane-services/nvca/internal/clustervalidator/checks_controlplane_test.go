@@ -751,9 +751,10 @@ func TestCheckTier2StatefulSets_BelowQuorumFails(t *testing.T) {
 }
 
 // Two peers on one node means a single node loss takes out the quorum, which is
-// the whole point of the placement half of this check.
+// the whole point of the placement half of this check. A required anti-affinity
+// term asks for distinct nodes outright, so without an HA mode it fails.
 func TestCheckTier2StatefulSets_CoLocatedPeersFail(t *testing.T) {
-	objs := makeQuorumSTS("cassandra", "cassandra-system", 3, 3, []string{"node-1", "node-1", "node-2"})
+	objs := requireSpread(makeQuorumSTS("cassandra", "cassandra-system", 3, 3, []string{"node-1", "node-1", "node-2"}))
 	client := fake.NewSimpleClientset(objs...)
 	state := &ValidationState{Log: testLog()}
 	checkTier2StatefulSets(context.Background(), client, state)
@@ -3327,11 +3328,20 @@ func TestCheckTier2StatefulSets_StartingRolloutPodIsTolerated(t *testing.T) {
 }
 
 // A tolerated rollout still gets the placement scan: the two Ready peers on one
-// node are one node loss from losing quorum, as they would be at 3/3.
+// node are one node loss from losing quorum, as they would be at 3/3. Under a
+// required term that fails; under a preferred one it is a failover risk beside
+// the rollout.
 func TestCheckTier2StatefulSets_TolerateRolloutStillChecksPlacement(t *testing.T) {
-	state := runTier2(rollingNATSWithDownPod([]string{"node-1", "node-1"}, "nats-r2", nil))
+	state := runTier2(requireSpread(rollingNATSWithDownPod([]string{"node-1", "node-1"}, "nats-r2", nil)))
 	require.NotNil(t, state.Tier2StatefulSetsOK)
 	assert.False(t, *state.Tier2StatefulSetsOK)
+
+	state = runTier2(rollingNATSWithDownPod([]string{"node-1", "node-1"}, "nats-r2", nil))
+	require.NotNil(t, state.Tier2StatefulSetsOK)
+	assert.True(t, *state.Tier2StatefulSetsOK)
+	joined := strings.Join(state.Warnings, "; ")
+	assert.Contains(t, joined, "failover risk: nats-system/nats pods nats-0 and nats-1 share node node-1")
+	assert.Contains(t, joined, "nats-system/nats: rolling update in progress (ready: 2/3)")
 }
 
 // A rollout staged with a partition stops once it has updated the pods at and
@@ -3349,6 +3359,10 @@ func TestCheckTier2StatefulSets_RolloutHeldAtPartitionIsSettled(t *testing.T) {
 		}
 		sts.Status.UpdateRevision = "nats-r2"
 		sts.Status.UpdatedReplicas = updated
+		if updated > 0 {
+			// The member at the partition is the one updated.
+			podNamed(objs, "nats-2").Labels[appsv1.ControllerRevisionHashLabelKey] = "nats-r2"
+		}
 		return objs
 	}
 	state := runTier2(held(1))
@@ -4414,7 +4428,7 @@ func TestEnvoyRows_NonEnvoyGatewayIsOutOfScope(t *testing.T) {
 	state.ControlPlaneHealthy, state.WebhooksSupported, state.NetworkPoliciesSupported = true, true, true
 	state.NodesAllReady = true
 	state.DefaultStorageClassOK, state.GatewayAPICRDsOK = &ok, &ok
-	state.NodeToNodeOK, state.Tier2StatefulSetsOK = &ok, &ok
+	state.NodeToNodeOK, state.Tier2StatefulSetsOK, state.HAGuaranteeOK = &ok, &ok, &ok
 	assert.NoError(t, printSummary(state), "rows that are not critical do not block the verdict")
 
 	// The same Gateway on an Envoy class with no controller anywhere still
@@ -4552,4 +4566,35 @@ func TestCheckExternalLoadBalancer_PendingSurvivesAListFailure(t *testing.T) {
 	warnings := strings.Join(state.Warnings, "; ")
 	assert.Contains(t, warnings, envoyGatewayNamespace+"/envoy-shared")
 	assert.NotContains(t, warnings, "no proxy Service found", "api-gw is unknown, not missing")
+}
+
+// The count of updated pods can be met by a member below the partition while
+// the one at it is still on the old revision: that rollout is not held, it
+// is still to finish.
+func TestCheckTier2StatefulSets_UpdatedPodBelowPartitionIsNoHold(t *testing.T) {
+	objs := makeQuorumSTS("nats", "nats-system", 3, 3, []string{"node-1", "node-2", "node-3"})
+	sts := objs[0].(*appsv1.StatefulSet)
+	partition := int32(2)
+	sts.Spec.UpdateStrategy = appsv1.StatefulSetUpdateStrategy{Type: appsv1.RollingUpdateStatefulSetStrategyType,
+		RollingUpdate: &appsv1.RollingUpdateStatefulSetStrategy{Partition: &partition}}
+	sts.Status.UpdateRevision, sts.Status.UpdatedReplicas = "nats-r2", 1
+	podNamed(objs, "nats-0").Labels[appsv1.ControllerRevisionHashLabelKey] = "nats-r2"
+	state := runTier2(objs)
+	require.NotNil(t, state.Tier2StatefulSetsOK)
+	assert.Contains(t, strings.Join(state.Warnings, "; "), "rolling update in progress")
+}
+
+// A member at or above the partition with no revision label is not on the
+// update revision, so the rollout is not held.
+func TestCheckTier2StatefulSets_MissingRevisionLabelIsNoHold(t *testing.T) {
+	objs := makeQuorumSTS("nats", "nats-system", 3, 3, []string{"node-1", "node-2", "node-3"})
+	sts := objs[0].(*appsv1.StatefulSet)
+	partition := int32(2)
+	sts.Spec.UpdateStrategy = appsv1.StatefulSetUpdateStrategy{Type: appsv1.RollingUpdateStatefulSetStrategyType,
+		RollingUpdate: &appsv1.RollingUpdateStatefulSetStrategy{Partition: &partition}}
+	sts.Status.UpdateRevision, sts.Status.UpdatedReplicas = "nats-r2", 1
+	delete(podNamed(objs, "nats-2").Labels, appsv1.ControllerRevisionHashLabelKey)
+	state := runTier2(objs)
+	require.NotNil(t, state.Tier2StatefulSetsOK)
+	assert.Contains(t, strings.Join(state.Warnings, "; "), "rolling update in progress")
 }
