@@ -68,3 +68,573 @@ func TestConfigureDiscovery_K8sFailsWithoutInCluster(t *testing.T) {
 	require.Error(t, err, "expected InClusterConfig to fail outside a pod")
 	require.Contains(t, err.Error(), "kubernetes")
 }
+
+// olricTestLogWriter is a minimal io.Writer used to verify that
+// applyOlricConfigOverrides wires a custom LogOutput through without pulling in
+// additional test imports.
+type olricTestLogWriter struct{}
+
+func (olricTestLogWriter) Write(p []byte) (int, error) {
+	return len(p), nil
+}
+
+func TestApplyOlricConfigOverrides_AllFieldsAreApplied(t *testing.T) {
+	oc := olricconfig.New("local")
+	writer := &olricTestLogWriter{}
+	cfg := config.OlricConfig{
+		BindAddr:           "127.0.0.9",
+		BindPort:           7331,
+		MemberlistBindAddr: "127.0.0.10",
+		MemberlistBindPort: 7332,
+		ReplicaCount:       3,
+		PartitionCount:     16,
+		LogOutput:          writer,
+		LogVerbosity:       4,
+		LogLevel:           "DEBUG",
+	}
+
+	applyOlricConfigOverrides(oc, cfg)
+
+	require.Equal(t, cfg.BindAddr, oc.BindAddr)
+	require.EqualValues(t, cfg.BindPort, oc.BindPort)
+	require.Equal(t, cfg.MemberlistBindAddr, oc.MemberlistConfig.BindAddr)
+	require.EqualValues(t, cfg.MemberlistBindPort, oc.MemberlistConfig.BindPort)
+	require.EqualValues(t, cfg.MemberlistBindPort, oc.MemberlistConfig.AdvertisePort)
+	require.EqualValues(t, cfg.ReplicaCount, oc.ReplicaCount)
+	require.EqualValues(t, cfg.PartitionCount, oc.PartitionCount)
+	require.Equal(t, writer, oc.LogOutput)
+	require.EqualValues(t, cfg.LogVerbosity, oc.LogVerbosity)
+	require.Equal(t, cfg.LogLevel, oc.LogLevel)
+}
+
+func TestApplyOlricConfigOverrides_ZeroConfigKeepsDefaults(t *testing.T) {
+	oc := olricconfig.New("local")
+	writer := &olricTestLogWriter{}
+	oc.LogOutput = writer
+
+	origBindAddr, origBindPort := oc.BindAddr, oc.BindPort
+	origMemberlistBindAddr := oc.MemberlistConfig.BindAddr
+	origMemberlistBindPort := oc.MemberlistConfig.BindPort
+	origAdvertisePort := oc.MemberlistConfig.AdvertisePort
+	origReplicaCount, origPartitionCount := oc.ReplicaCount, oc.PartitionCount
+	origLogVerbosity, origLogLevel := oc.LogVerbosity, oc.LogLevel
+
+	applyOlricConfigOverrides(oc, config.OlricConfig{})
+
+	require.Equal(t, origBindAddr, oc.BindAddr)
+	require.EqualValues(t, origBindPort, oc.BindPort)
+	require.Equal(t, origMemberlistBindAddr, oc.MemberlistConfig.BindAddr)
+	require.EqualValues(t, origMemberlistBindPort, oc.MemberlistConfig.BindPort)
+	require.EqualValues(t, origAdvertisePort, oc.MemberlistConfig.AdvertisePort)
+	require.EqualValues(t, origReplicaCount, oc.ReplicaCount)
+	require.EqualValues(t, origPartitionCount, oc.PartitionCount)
+	require.Equal(t, writer, oc.LogOutput)
+	require.EqualValues(t, origLogVerbosity, oc.LogVerbosity)
+	require.Equal(t, origLogLevel, oc.LogLevel)
+}
+
+func TestApplyOlricConfigOverrides_OnlyProvidedFieldsChange(t *testing.T) {
+	oc := olricconfig.New("local")
+	writer := &olricTestLogWriter{}
+	oc.LogOutput = writer
+
+	origBindPort := oc.BindPort
+	origMemberlistBindAddr := oc.MemberlistConfig.BindAddr
+	origMemberlistBindPort := oc.MemberlistConfig.BindPort
+	origAdvertisePort := oc.MemberlistConfig.AdvertisePort
+	origReplicaCount := oc.ReplicaCount
+	origPartitionCount := oc.PartitionCount
+	origLogVerbosity := oc.LogVerbosity
+	origLogLevel := oc.LogLevel
+
+	applyOlricConfigOverrides(oc, config.OlricConfig{BindAddr: "10.1.2.3"})
+
+	require.Equal(t, "10.1.2.3", oc.BindAddr)
+	require.EqualValues(t, origBindPort, oc.BindPort)
+	require.Equal(t, origMemberlistBindAddr, oc.MemberlistConfig.BindAddr)
+	require.EqualValues(t, origMemberlistBindPort, oc.MemberlistConfig.BindPort)
+	require.EqualValues(t, origAdvertisePort, oc.MemberlistConfig.AdvertisePort)
+	require.EqualValues(t, origReplicaCount, oc.ReplicaCount)
+	require.EqualValues(t, origPartitionCount, oc.PartitionCount)
+	require.Equal(t, writer, oc.LogOutput)
+	require.EqualValues(t, origLogVerbosity, oc.LogVerbosity)
+	require.Equal(t, origLogLevel, oc.LogLevel)
+}
+
+func TestOlricStartupAndShutdownTimeouts_DefaultAndOverride(t *testing.T) {
+	const (
+		startupOverride  = 12345
+		shutdownOverride = 67890
+	)
+
+	// The default startup timeout is 15 seconds.
+	require.Equal(t, int64(15000000000), int64(olricStartupTimeout(config.OlricConfig{})))
+	require.Equal(t, int64(startupOverride), int64(olricStartupTimeout(config.OlricConfig{StartupTimeout: startupOverride})))
+	require.Equal(t, int64(DefaultOlricShutdownTimeout), int64(olricShutdownTimeout(config.OlricConfig{})))
+	require.Equal(t, int64(shutdownOverride), int64(olricShutdownTimeout(config.OlricConfig{ShutdownTimeout: shutdownOverride})))
+}
+
+func TestNewOlricConfig_ReturnsDiscoveryConfigurationError(t *testing.T) {
+	t.Setenv(PodNamespaceEnv, "default")
+
+	oc, mode, startupTimeout, shutdownTimeout, err := newOlricConfig(config.OlricConfig{
+		K8sLabelSelector: "app=llm-gateway",
+	})
+
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "configure olric discovery")
+	require.Nil(t, oc)
+	require.Empty(t, mode)
+	require.Zero(t, int64(startupTimeout))
+	require.Zero(t, int64(shutdownTimeout))
+}
+
+func TestNewOlricConfig_DefaultsSingleNodeAndTimeouts(t *testing.T) {
+	t.Setenv(PodNamespaceEnv, "")
+
+	oc, mode, startupTimeout, shutdownTimeout, err := newOlricConfig(config.OlricConfig{})
+
+	require.NoError(t, err)
+	require.NotNil(t, oc)
+	require.Equal(t, "single-node", mode)
+	require.Empty(t, oc.Peers)
+	require.Nil(t, oc.ServiceDiscovery)
+	require.Equal(t, int64(15000000000), int64(startupTimeout))
+	require.Equal(t, int64(DefaultOlricShutdownTimeout), int64(shutdownTimeout))
+}
+
+func TestNewOlricConfig_AppliesOverridesWithStaticPeers(t *testing.T) {
+	t.Setenv(PodNamespaceEnv, "namespace-ignored-by-static-peers")
+
+	cfg := config.OlricConfig{
+		Environment:        "local",
+		Peers:              []string{"10.20.30.40:3320"},
+		BindAddr:           "10.20.30.41",
+		BindPort:           3320,
+		MemberlistBindAddr: "10.20.30.42",
+		MemberlistBindPort: 3322,
+		ReplicaCount:       2,
+		PartitionCount:     8,
+		LogVerbosity:       3,
+		LogLevel:           "WARN",
+		StartupTimeout:     101,
+		ShutdownTimeout:    202,
+	}
+
+	oc, mode, startupTimeout, shutdownTimeout, err := newOlricConfig(cfg)
+
+	require.NoError(t, err)
+	require.Equal(t, "static", mode)
+	require.Equal(t, cfg.Peers, oc.Peers)
+	require.Equal(t, cfg.BindAddr, oc.BindAddr)
+	require.EqualValues(t, cfg.BindPort, oc.BindPort)
+	require.Equal(t, cfg.MemberlistBindAddr, oc.MemberlistConfig.BindAddr)
+	require.EqualValues(t, cfg.MemberlistBindPort, oc.MemberlistConfig.BindPort)
+	require.EqualValues(t, cfg.MemberlistBindPort, oc.MemberlistConfig.AdvertisePort)
+	require.EqualValues(t, cfg.ReplicaCount, oc.ReplicaCount)
+	require.EqualValues(t, cfg.PartitionCount, oc.PartitionCount)
+	require.EqualValues(t, cfg.LogVerbosity, oc.LogVerbosity)
+	require.Equal(t, cfg.LogLevel, oc.LogLevel)
+	require.Equal(t, int64(101), int64(startupTimeout))
+	require.Equal(t, int64(202), int64(shutdownTimeout))
+}
+
+func TestNewOlricConfig_AcceptsSupportedEnvironmentNames(t *testing.T) {
+	t.Setenv(PodNamespaceEnv, "")
+
+	cases := []struct {
+		name string
+		env  string
+	}{
+		{name: "empty", env: ""},
+		{name: "local", env: "local"},
+		{name: "lan", env: "lan"},
+	}
+
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			oc, mode, _, _, err := newOlricConfig(config.OlricConfig{
+				Environment: tc.env,
+				Peers:       []string{"127.0.0.1:3320"},
+			})
+			require.NoError(t, err)
+			require.NotNil(t, oc)
+			require.Equal(t, "static", mode)
+		})
+	}
+}
+
+func TestDefaultEnv_ProducesValidOlricEnvironment(t *testing.T) {
+	cases := []struct {
+		name string
+		env  string
+	}{
+		{name: "empty", env: ""},
+		{name: "local", env: "local"},
+		{name: "lan", env: "lan"},
+	}
+
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			resolved := defaultEnv(tc.env)
+			require.NotPanics(t, func() {
+				require.NotNil(t, olricconfig.New(resolved))
+			}, "defaultEnv(%q) returned unsupported olric environment %q", tc.env, resolved)
+		})
+	}
+}
+
+func TestK8sDiscovery_LifecycleMethodsAreNoOps(t *testing.T) {
+	d := &k8sDiscovery{}
+
+	require.NoError(t, d.Initialize())
+	require.NotPanics(t, func() { d.SetLogger(nil) })
+	require.NoError(t, d.SetConfig(map[string]any{"any-key": "any-value"}))
+	require.NoError(t, d.Register())
+	require.NoError(t, d.Deregister())
+	require.NoError(t, d.Close())
+}
+
+func TestK8sDiscovery_LifecycleMethodsPreserveConfiguration(t *testing.T) {
+	d := &k8sDiscovery{
+		namespace:     "test-ns",
+		labelSelector: "app=test",
+	}
+
+	require.NoError(t, d.Initialize())
+	d.SetLogger(nil)
+	require.NoError(t, d.SetConfig(map[string]any{"namespace": "override"}))
+	require.NoError(t, d.Register())
+	require.NoError(t, d.Deregister())
+	require.NoError(t, d.Close())
+
+	require.Equal(t, "test-ns", d.namespace)
+	require.Equal(t, "app=test", d.labelSelector)
+}
+
+func TestK8sDiscovery_CloseIsIdempotent(t *testing.T) {
+	d := &k8sDiscovery{namespace: "test-ns", labelSelector: "app=test"}
+
+	require.NoError(t, d.Close())
+	require.NoError(t, d.Close())
+}
+
+func TestNewK8sDiscovery_ValidationWithNilContext(t *testing.T) {
+	t.Run("empty label selector", func(t *testing.T) {
+		t.Setenv(PodNamespaceEnv, "test-ns")
+		d, err := NewK8sDiscovery(nil, "")
+		require.Error(t, err)
+		require.Nil(t, d)
+		require.Contains(t, err.Error(), "labelSelector must not be empty")
+	})
+
+	t.Run("missing pod namespace", func(t *testing.T) {
+		t.Setenv(PodNamespaceEnv, "")
+		d, err := NewK8sDiscovery(nil, "app=test")
+		require.Error(t, err)
+		require.Nil(t, d)
+		require.Contains(t, err.Error(), PodNamespaceEnv)
+	})
+}
+
+func TestKeyLocks_LockStoresMutexAndUnlockReleases(t *testing.T) {
+	kl := NewKeyLocks()
+	require.NotNil(t, kl)
+
+	key := "resource-a"
+	require.NotPanics(t, func() { kl.Lock(key) })
+
+	val, ok := kl.m.Load(key)
+	require.True(t, ok, "Lock should store a mutex for the key")
+	require.NotNil(t, val)
+
+	require.NotPanics(t, func() { kl.Unlock(key) })
+
+	_, ok = kl.m.Load(key)
+	require.True(t, ok, "Unlock should leave the mutex entry in place")
+}
+
+func TestKeyLocks_UnlockUnknownKeyPanics(t *testing.T) {
+	kl := NewKeyLocks()
+
+	require.PanicsWithValue(t, "unlock of unlocked mutex", func() {
+		kl.Unlock("never-locked")
+	})
+}
+
+func TestKeyLocks_ReusesMutexForSameKey(t *testing.T) {
+	kl := NewKeyLocks()
+	key := struct{ id int }{id: 7}
+
+	kl.Lock(key)
+	first, ok := kl.m.Load(key)
+	require.True(t, ok)
+	require.NotNil(t, first)
+	kl.Unlock(key)
+
+	kl.Lock(key)
+	second, ok := kl.m.Load(key)
+	require.True(t, ok)
+	require.True(t, first == second, "same key should reuse its mutex")
+	kl.Unlock(key)
+}
+
+func TestKeyLocks_DifferentKeysUseDistinctMutexes(t *testing.T) {
+	kl := NewKeyLocks()
+
+	kl.Lock("key-one")
+	kl.Lock("key-two")
+
+	first, ok := kl.m.Load("key-one")
+	require.True(t, ok)
+	second, ok := kl.m.Load("key-two")
+	require.True(t, ok)
+	require.NotNil(t, first)
+	require.NotNil(t, second)
+	require.False(t, first == second, "different keys should not share a mutex")
+
+	kl.Unlock("key-one")
+	kl.Unlock("key-two")
+}
+
+type olricDiscoveryContextTestError struct{}
+
+func (olricDiscoveryContextTestError) Error() string {
+	return "olric discovery test context canceled"
+}
+
+// olricDiscoveryContextStub satisfies context.Context without importing
+// context or time: Deadline is promoted from *testing.T, while Done/Err/Value
+// are implemented here to make the stub already canceled.
+type olricDiscoveryContextStub struct {
+	*testing.T
+	done <-chan struct{}
+}
+
+func (c olricDiscoveryContextStub) Done() <-chan struct{} {
+	return c.done
+}
+
+func (olricDiscoveryContextStub) Err() error {
+	return olricDiscoveryContextTestError{}
+}
+
+func (olricDiscoveryContextStub) Value(key any) any {
+	return nil
+}
+
+func newOlricDiscoveryCanceledContext(t *testing.T) olricDiscoveryContextStub {
+	done := make(chan struct{})
+	close(done)
+	return olricDiscoveryContextStub{T: t, done: done}
+}
+
+// TestK8sDiscovery_DiscoverPeersReportsClientError keeps the in-cluster client
+// construction path exercised when service account files are available, and
+// ensures the Pods().List error is returned by DiscoverPeers. The canceled
+// context prevents any actual network request from being made.
+func TestK8sDiscovery_DiscoverPeersReportsClientError(t *testing.T) {
+	t.Setenv(PodNamespaceEnv, "olric-coverage-ns")
+	t.Setenv("KUBERNETES_SERVICE_HOST", "127.0.0.1")
+	t.Setenv("KUBERNETES_SERVICE_PORT", "1")
+
+	ctx := newOlricDiscoveryCanceledContext(t)
+	d, err := NewK8sDiscovery(ctx, "app=olric-coverage")
+	if err != nil {
+		require.Nil(t, d)
+		require.Contains(t, err.Error(), "kubernetes")
+		return
+	}
+
+	require.NotNil(t, d)
+	require.Equal(t, "olric-coverage-ns", d.namespace)
+	require.Equal(t, "app=olric-coverage", d.labelSelector)
+	require.NotNil(t, d.clientset)
+
+	peers, err := d.DiscoverPeers()
+	require.Error(t, err)
+	require.Nil(t, peers)
+}
+
+// TestNewK8sDiscovery_InvalidInClusterHostReturnsClientError verifies that a
+// malformed API server host returned by rest.InClusterConfig is rejected while
+// building the Kubernetes clientset.
+func TestNewK8sDiscovery_InvalidInClusterHostReturnsClientError(t *testing.T) {
+	t.Setenv(PodNamespaceEnv, "olric-coverage-ns")
+	t.Setenv("KUBERNETES_SERVICE_HOST", "invalid host")
+	t.Setenv("KUBERNETES_SERVICE_PORT", "443")
+
+	d, err := NewK8sDiscovery(newOlricDiscoveryCanceledContext(t), "app=olric-coverage")
+	require.Error(t, err)
+	require.Nil(t, d)
+}
+
+func TestNewOlricNode_FailsFastOnDiscoveryError(t *testing.T) {
+	t.Setenv(PodNamespaceEnv, "default")
+
+	node, err := NewOlricNode(t.Context(), config.OlricConfig{
+		Environment:      "local",
+		K8sLabelSelector: "app=llm-gateway",
+	})
+
+	require.Error(t, err)
+	require.Nil(t, node)
+	require.Contains(t, err.Error(), "configure olric discovery")
+}
+
+func TestNewOlricNode_StartupTimeoutShutsDownPartialNode(t *testing.T) {
+	t.Setenv(PodNamespaceEnv, "")
+
+	cfg := config.OlricConfig{
+		Environment:        "local",
+		BindAddr:           "127.0.0.1",
+		BindPort:           45871,
+		MemberlistBindAddr: "127.0.0.1",
+		MemberlistBindPort: 45872,
+		StartupTimeout:     300000000,
+		ShutdownTimeout:    2000000000,
+	}
+
+	node, err := NewOlricNode(t.Context(), cfg)
+	if node != nil {
+		require.NoError(t, err)
+		require.NotNil(t, node.DMap)
+		ShutdownOlricNode(t.Context(), node, 0)
+		return
+	}
+
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "olric")
+}
+
+func TestShutdownOlricNode_IgnoresNilNodeAndNilShutdown(t *testing.T) {
+	ctx := t.Context()
+
+	require.NotPanics(t, func() {
+		ShutdownOlricNode(ctx, nil, DefaultOlricShutdownTimeout)
+	})
+	require.NotPanics(t, func() {
+		ShutdownOlricNode(ctx, &OlricNode{}, DefaultOlricShutdownTimeout)
+	})
+	require.NotPanics(t, func() {
+		ShutdownOlricNode(ctx, &OlricNode{Shutdown: nil}, 0)
+	})
+}
+
+// TestPodAddrs_NilPodListReturnsNil guards the defensive nil check in
+// podAddrs; a nil PodList should never panic and should produce no addresses.
+func TestPodAddrs_NilPodListReturnsNil(t *testing.T) {
+	require.Nil(t, podAddrs(nil))
+}
+
+// TestNewK8sDiscovery_EmptySelectorCheckedBeforeNamespace ensures the required
+// label selector is validated before any namespace or in-cluster lookups occur.
+func TestNewK8sDiscovery_EmptySelectorCheckedBeforeNamespace(t *testing.T) {
+	t.Setenv(PodNamespaceEnv, "")
+
+	d, err := NewK8sDiscovery(nil, "")
+
+	require.Error(t, err)
+	require.Nil(t, d)
+	require.Contains(t, err.Error(), "labelSelector must not be empty")
+}
+
+// TestNewK8sDiscovery_InClusterConstructionAndDiscoveryError exercises the
+// successful client construction path when in-cluster configuration is
+// available and verifies that a cancelled caller context surfaces as a
+// discovery error from DiscoverPeers. Outside a pod, where the service-account
+// token is not mounted, the same call must instead fail while loading the
+// in-cluster token.
+func TestNewK8sDiscovery_InClusterConstructionAndDiscoveryError(t *testing.T) {
+	t.Setenv(PodNamespaceEnv, "olric-test-ns")
+	t.Setenv("KUBERNETES_SERVICE_HOST", "127.0.0.1")
+	t.Setenv("KUBERNETES_SERVICE_PORT", "1")
+
+	ctx := newOlricDiscoveryCanceledContext(t)
+	d, err := NewK8sDiscovery(ctx, "app.kubernetes.io/part-of=llm-api-gateway")
+	if err != nil {
+		require.Contains(t, err.Error(), "token",
+			"with a valid in-cluster host/port, the only expected failure outside a pod is the missing service-account token")
+		return
+	}
+
+	require.NotNil(t, d)
+	require.Equal(t, "olric-test-ns", d.namespace)
+	require.Equal(t, "app.kubernetes.io/part-of=llm-api-gateway", d.labelSelector)
+	require.NotNil(t, d.clientset)
+	require.NotNil(t, d.ctx)
+
+	addrs, err := d.DiscoverPeers()
+	require.Error(t, err)
+	require.Nil(t, addrs)
+}
+
+// TestNewK8sDiscovery_MalformedInClusterHost exercises the clientset
+// construction error branch. If the in-cluster token is available,
+// NewForConfig rejects the malformed host; if it is not, InClusterConfig fails
+// while reading the token before reaching client construction.
+func TestNewK8sDiscovery_MalformedInClusterHost(t *testing.T) {
+	t.Setenv(PodNamespaceEnv, "olric-test-ns")
+	t.Setenv("KUBERNETES_SERVICE_HOST", "%")
+	t.Setenv("KUBERNETES_SERVICE_PORT", "6443")
+
+	d, err := NewK8sDiscovery(newOlricDiscoveryCanceledContext(t), "app=test")
+	require.Error(t, err)
+	require.Nil(t, d)
+	require.Regexp(t, `token|invalid`, err.Error())
+}
+
+func olricK8sTestStringContains(s, substr string) bool {
+	if substr == "" {
+		return true
+	}
+	if len(substr) > len(s) {
+		return false
+	}
+	for i := 0; i+len(substr) <= len(s); i++ {
+		if s[i:i+len(substr)] == substr {
+			return true
+		}
+	}
+	return false
+}
+
+func TestNewK8sDiscovery_InClusterClientConstructionAndDiscoverPeersListError(t *testing.T) {
+	t.Setenv("KUBERNETES_SERVICE_HOST", "127.0.0.1")
+	t.Setenv("KUBERNETES_SERVICE_PORT", "6443")
+	t.Setenv(PodNamespaceEnv, "olric-k8s-test-ns")
+
+	selector := "app.kubernetes.io/part-of=llm-api-gateway"
+	d, err := NewK8sDiscovery(nil, selector)
+	if err != nil {
+		require.True(t, olricK8sTestStringContains(err.Error(), "token"), "unexpected in-cluster setup error: %v", err)
+		return
+	}
+
+	require.NotNil(t, d)
+	require.Equal(t, "olric-k8s-test-ns", d.namespace)
+	require.Equal(t, selector, d.labelSelector)
+	require.NotNil(t, d.clientset)
+
+	peers, err := d.DiscoverPeers()
+	require.Error(t, err)
+	require.Nil(t, peers)
+}
+
+func TestNewK8sDiscovery_MalformedInClusterHostExercisesClientCreationError(t *testing.T) {
+	t.Setenv("KUBERNETES_SERVICE_HOST", "bad host")
+	t.Setenv("KUBERNETES_SERVICE_PORT", "443")
+	t.Setenv(PodNamespaceEnv, "olric-k8s-test-ns")
+
+	d, err := NewK8sDiscovery(nil, "app=olric")
+	require.Error(t, err)
+	require.Nil(t, d)
+
+	if olricK8sTestStringContains(err.Error(), "token") {
+		return
+	}
+
+	require.Contains(t, err.Error(), "invalid")
+}

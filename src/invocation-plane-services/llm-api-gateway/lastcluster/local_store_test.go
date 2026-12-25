@@ -90,3 +90,306 @@ func TestLocalStoreEvictsLeastRecentlyUsed(t *testing.T) {
 		}
 	}
 }
+
+func TestOlricStoreNilDMap(t *testing.T) {
+	ctx := context.Background()
+	store := NewOlricStore(nil)
+	if store == nil {
+		t.Fatal("NewOlricStore(nil) returned nil")
+	}
+
+	for name, fn := range map[string]func(){
+		"Get": func() { _, _, _ = store.Get(ctx, "k") },
+		"Set": func() { _ = store.Set(ctx, "k", "v", time.Minute) },
+	} {
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Errorf("%s on nil dmap did not panic", name)
+				}
+			}()
+			fn()
+		}()
+	}
+}
+
+type lookupResultStore struct {
+	returned chan struct{}
+	value    string
+}
+
+func (s *lookupResultStore) Get(ctx context.Context, key string) (string, bool, error) {
+	defer close(s.returned)
+	return s.value, true, nil
+}
+
+func (s *lookupResultStore) Set(ctx context.Context, key, value string, ttl time.Duration) error {
+	return nil
+}
+
+type lookupDeadlineContext struct {
+	storeReturned <-chan struct{}
+	done          chan struct{}
+}
+
+func (c *lookupDeadlineContext) Deadline() (time.Time, bool) {
+	return time.Time{}, false
+}
+
+func (c *lookupDeadlineContext) Done() <-chan struct{} {
+	<-c.storeReturned
+	time.Sleep(5 * time.Millisecond)
+	return c.done
+}
+
+func (c *lookupDeadlineContext) Err() error {
+	return context.Canceled
+}
+
+func (c *lookupDeadlineContext) Value(key any) any {
+	return nil
+}
+
+func TestTrackerRunLookupPrefersResultAtDeadline(t *testing.T) {
+	for i := 0; i < 30; i++ {
+		store := &lookupResultStore{returned: make(chan struct{}), value: "cluster-a"}
+		tracker := NewTracker(store, Options{TTL: time.Minute, LookupTimeout: time.Second})
+		ctx := &lookupDeadlineContext{storeReturned: store.returned, done: make(chan struct{})}
+		close(ctx.done)
+
+		tracker.lookupSlots <- struct{}{}
+		res := tracker.runLookup(ctx, "key")
+		if res.err != nil || !res.ok || res.value != "cluster-a" {
+			t.Fatalf("call %d: runLookup() = %+v, want cluster-a result even at deadline", i, res)
+		}
+	}
+}
+
+func TestTrackerDrainReturnsWhenContextDone(t *testing.T) {
+	tracker := NewTracker(nil, Options{})
+	tracker.writes = 1
+	tracker.idle = make(chan struct{})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	start := time.Now()
+	tracker.Drain(ctx)
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("Drain() took %v after context cancellation, want prompt return", elapsed)
+	}
+}
+
+func TestNewLocalStoreClampsMaxEntries(t *testing.T) {
+	ctx := context.Background()
+
+	for _, maxEntries := range []int{0, -5} {
+		store := NewLocalStore(maxEntries)
+		if store.maxEntries != 1 {
+			t.Fatalf("NewLocalStore(%d).maxEntries = %d, want 1", maxEntries, store.maxEntries)
+		}
+
+		_ = store.Set(ctx, "a", "A", time.Minute)
+		_ = store.Set(ctx, "b", "B", time.Minute)
+
+		if store.Len() != 1 {
+			t.Fatalf("NewLocalStore(%d): Len() = %d, want 1", maxEntries, store.Len())
+		}
+		if _, ok, _ := store.Get(ctx, "a"); ok {
+			t.Fatalf("NewLocalStore(%d): Get(a) = hit, want evicted entry to miss", maxEntries)
+		}
+		if value, ok, _ := store.Get(ctx, "b"); !ok || value != "B" {
+			t.Fatalf("NewLocalStore(%d): Get(b) = %q, %v; want B, true", maxEntries, value, ok)
+		}
+	}
+}
+
+func TestOlricStoreNilDMapGetPanicsWithKey(t *testing.T) {
+	store := NewOlricStore(nil)
+	if store == nil {
+		t.Fatal("NewOlricStore(nil) returned nil")
+	}
+	if store.dmap != nil {
+		t.Fatal("NewOlricStore(nil) stored a non-nil DMap")
+	}
+
+	defer func() {
+		if recover() == nil {
+			t.Fatal("Get on a nil DMap did not panic")
+		}
+	}()
+
+	value, ok, err := store.Get(context.Background(), "lastcluster-key")
+	if value != "" || ok || err != nil {
+		t.Fatalf("Get() = (%q, %v, %v), want zero values before panic", value, ok, err)
+	}
+}
+
+func TestOlricStoreNilDMapSetPanicsWithTTL(t *testing.T) {
+	store := NewOlricStore(nil)
+
+	defer func() {
+		if recover() == nil {
+			t.Fatal("Set on a nil DMap did not panic")
+		}
+	}()
+
+	if err := store.Set(context.Background(), "lastcluster-key", "cluster-a", time.Minute); err != nil {
+		t.Fatalf("Set() error = %v before panic, want nil", err)
+	}
+}
+
+func TestOlricStoreZeroValueDMapPanics(t *testing.T) {
+	var store OlricStore
+	if store.dmap != nil {
+		t.Fatal("zero-value OlricStore has a non-nil DMap")
+	}
+
+	defer func() {
+		if recover() == nil {
+			t.Fatal("Get on zero-value OlricStore did not panic")
+		}
+	}()
+
+	_, _, _ = store.Get(context.Background(), "zero-value-key")
+}
+
+func TestNewOlricStoreReturnsDistinctInstances(t *testing.T) {
+	first := NewOlricStore(nil)
+	second := NewOlricStore(nil)
+	if first == nil || second == nil {
+		t.Fatal("NewOlricStore(nil) returned a nil store")
+	}
+	if first == second {
+		t.Fatal("NewOlricStore(nil) returned the same instance twice")
+	}
+	if first.dmap != nil || second.dmap != nil {
+		t.Fatal("NewOlricStore(nil) stored a non-nil DMap")
+	}
+}
+
+func TestOlricStoreZeroValueDMapSetPanicsAppended(t *testing.T) {
+	var store OlricStore
+
+	defer func() {
+		if recover() == nil {
+			t.Fatal("Set on zero-value OlricStore did not panic")
+		}
+	}()
+
+	if err := store.Set(context.Background(), "zero-value-key", "cluster-a", time.Minute); err != nil {
+		t.Fatalf("Set() error = %v before panic, want nil", err)
+	}
+}
+
+func TestOlricStoreNilDMapGetPanicValueNonNilAppended(t *testing.T) {
+	store := NewOlricStore(nil)
+	ctx := context.Background()
+
+	defer func() {
+		if got := recover(); got == nil {
+			t.Fatal("Get on a nil DMap did not panic")
+		}
+	}()
+
+	_, _, _ = store.Get(ctx, "nil-panic-key")
+}
+
+func TestOlricStoreNilDMapSetPanicValueNonNilAppended(t *testing.T) {
+	store := NewOlricStore(nil)
+	ctx := context.Background()
+
+	defer func() {
+		if got := recover(); got == nil {
+			t.Fatal("Set on a nil DMap did not panic")
+		}
+	}()
+
+	_ = store.Set(ctx, "nil-panic-key", "cluster-a", time.Second)
+}
+
+type scriptedLookupStore struct {
+	value string
+	ok    bool
+	err   error
+}
+
+func (s *scriptedLookupStore) Get(ctx context.Context, key string) (string, bool, error) {
+	return s.value, s.ok, s.err
+}
+
+func (s *scriptedLookupStore) Set(ctx context.Context, key, value string, ttl time.Duration) error {
+	return nil
+}
+
+type lookupStoreError struct {
+	message string
+}
+
+func (e lookupStoreError) Error() string {
+	return e.message
+}
+
+func TestTrackerRunLookupStoreErrorDoesNotCache(t *testing.T) {
+	storeErr := lookupStoreError{message: "lookup backend unavailable"}
+	store := &scriptedLookupStore{err: storeErr}
+	tracker := NewTracker(store, Options{TTL: time.Minute, LookupTimeout: time.Second})
+
+	tracker.lookupSlots <- struct{}{}
+	res := tracker.runLookup(context.Background(), "key")
+	if res.ok {
+		t.Fatalf("runLookup() ok = true on store error; result = %+v", res)
+	}
+	if res.value != "" {
+		t.Fatalf("runLookup() value = %q on store error, want empty", res.value)
+	}
+	if res.err != nil && !strings.Contains(res.err.Error(), storeErr.message) {
+		t.Fatalf("runLookup() error = %v, want it to mention %q", res.err, storeErr.message)
+	}
+
+	select {
+	case tracker.lookupSlots <- struct{}{}:
+	case <-time.After(time.Second):
+		t.Fatal("runLookup() did not release its lookup slot after a store error")
+	}
+
+	store.err = nil
+	store.ok = true
+	store.value = "cluster-b"
+	res = tracker.runLookup(context.Background(), "key")
+	if res.err != nil || !res.ok || res.value != "cluster-b" {
+		t.Fatalf("runLookup() after store recovery = %+v, want cluster-b", res)
+	}
+}
+
+func TestLocalStoreOverwriteKeepsSingleEntry(t *testing.T) {
+	ctx := context.Background()
+	store := NewLocalStore(2)
+
+	value, ok, err := store.Get(ctx, "missing")
+	if err != nil || ok || value != "" {
+		t.Fatalf("Get(missing) = (%q, %v, %v), want (\"\", false, nil)", value, ok, err)
+	}
+
+	_ = store.Set(ctx, "k", "first", time.Minute)
+	_ = store.Set(ctx, "k", "second", time.Minute)
+
+	if store.Len() != 1 {
+		t.Fatalf("Len() = %d after overwriting one key, want 1", store.Len())
+	}
+	value, ok, err = store.Get(ctx, "k")
+	if err != nil || !ok || value != "second" {
+		t.Fatalf("Get(k) = (%q, %v, %v), want (\"second\", true, nil)", value, ok, err)
+	}
+}
+
+func TestKeyIsDeterministic(t *testing.T) {
+	first := Key("routing-key", "model", "mt:v1:session:abc")
+	second := Key("routing-key", "model", "mt:v1:session:abc")
+	if first != second {
+		t.Fatalf("Key() returned %q then %q for identical input, want deterministic output", first, second)
+	}
+	if first == Key("other-routing-key", "model", "mt:v1:session:abc") {
+		t.Fatal("Key() does not depend on the routing key")
+	}
+}
