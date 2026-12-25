@@ -226,7 +226,7 @@ spec:
             {{- end }}
             - --replay-emptydir-max-bytes={{ $bytes }}
             {{- end }}
-            {{- range $key, $flag := dict "prewarm" "prewarm" "allowWholeRootfs" "allow-whole-rootfs" }}
+            {{- range $key, $flag := dict "prewarm" "prewarm" "allowWholeRootfs" "allow-whole-rootfs" "criuV2" "criu-v2" "disableCuda" "disable-cuda" }}
             {{- $value := index $.Values.agent $key }}
             {{- if ne $value nil }}
             {{- if not (kindIs "bool" $value) }}
@@ -235,6 +235,60 @@ spec:
             - --{{ $flag }}={{ $value }}
             {{- end }}
             {{- end }}
+            {{- $method := .Values.agent.captureMethod | default "cachedir" }}
+            {{- if and .Values.agent.useCaptureFlags (ne .Values.agent.captureMethod nil) }}
+            {{- $method = .Values.agent.captureMethod }}
+            {{- end }}
+            {{- if not (has $method (list "criu" "cachedir")) }}
+            {{- fail "agent.captureMethod must be criu or cachedir" }}
+            {{- end }}
+            {{- if and (ne .Values.agent.useCaptureFlags nil) (not (kindIs "bool" .Values.agent.useCaptureFlags)) }}
+            {{- fail "agent.useCaptureFlags must be a boolean" }}
+            {{- end }}
+            {{- if .Values.agent.useCaptureFlags }}
+            - --capture-method={{ $method }}
+            {{- $selectors := .Values.agent.criuCaptureOptIn }}
+            {{- if ne $selectors nil }}
+            {{- if not (kindIs "slice" $selectors) }}
+            {{- fail "agent.criuCaptureOptIn must be an array of label selectors" }}
+            {{- end }}
+            {{- range $selector := $selectors }}
+            {{- if or (not (kindIs "map" $selector)) (not (kindIs "string" $selector.label)) (empty $selector.label) (not (empty (omit $selector "label" "values"))) }}
+            {{- fail "agent.criuCaptureOptIn requires a label and optional values" }}
+            {{- end }}
+            {{- if hasKey $selector "values" }}
+            {{- if not (kindIs "slice" $selector.values) }}
+            {{- fail "agent.criuCaptureOptIn values must be an array" }}
+            {{- end }}
+            {{- range $v := $selector.values }}
+            {{- if not (kindIs "string" $v) }}
+            {{- fail "agent.criuCaptureOptIn values must be strings" }}
+            {{- end }}
+            {{- end }}
+            {{- end }}
+            {{- end }}
+            - {{ printf "--criu-capture-opt-in=%s" (mustToJson $selectors | replace "$" "\\u0024") | quote }}
+            {{- end }}
+            {{- end }}
+            {{- range $key, $flag := dict "replayMounts" "replay-mounts" "rootfsDiffExclude" "rootfs-diff-exclude" }}
+            {{- $entries := index $.Values.agent $key }}
+            {{- if ne $entries nil }}
+            {{- if not (kindIs "slice" $entries) }}
+            {{- fail (printf "agent.%s must be an array of strings" $key) }}
+            {{- end }}
+            {{- range $entry := $entries }}
+            {{- if or (not (kindIs "string" $entry)) (empty (trim $entry)) (contains "\x00" $entry) }}
+            {{- fail (printf "agent.%s requires nonempty strings without NUL" $key) }}
+            {{- end }}
+            {{- if and (eq $key "replayMounts") (or (not (isAbs $entry)) (eq $entry "/") (ne (clean $entry) $entry)) }}
+            {{- fail "agent.replayMounts requires clean absolute paths below /" }}
+            {{- end }}
+            {{- end }}
+            {{- /* The kubelet expands $(NAME) in arguments. Preserve literal dollar signs. */}}
+            - {{ printf "--%s=%s" $flag (mustToJson $entries | replace "$" "\\u0024") | quote }}
+            {{- end }}
+            {{- end }}
+            {{- include "nvsnap.agent.initTiming" . | nindent 12 }}
             - --rootfs-capture
             - --rootfs-cache-dir={{ include "nvsnap.agent.cachePath" . }}
             {{- if .Values.agent.podCacheDir }}
@@ -519,15 +573,13 @@ spec:
               value: {{ $prevDirs | join "," | quote }}
             - name: PATH
               value: "/criu-bundle:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-            {{- $method := .Values.agent.captureMethod | default "cachedir" }}
-            {{- if not (has $method (list "criu" "cachedir")) }}
-            {{- fail (printf "agent.captureMethod must be criu or cachedir, got %q" $method) }}
-            {{- end }}
+            {{- if not .Values.agent.useCaptureFlags }}
             - name: NVSNAP_DEFAULT_CAPTURE_PATH
               value: {{ $method | quote }}
             {{- with .Values.agent.criuCaptureOptIn }}
             - name: NVSNAP_CRIU_CAPTURE_OPT_IN
               value: {{ toJson . | quote }}
+            {{- end }}
             {{- end }}
             {{- with .Values.webhook.debugEnv }}
             - name: NVSNAP_WEBHOOK_DEBUG_ENV

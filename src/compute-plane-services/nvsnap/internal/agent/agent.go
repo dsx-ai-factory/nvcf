@@ -97,6 +97,13 @@ type Config struct {
 	// CRIUMinDriverMajor is the oldest NVIDIA driver major CRIU serves on;
 	// 0 is DefaultCRIUMinDriverMajor (driver_gate.go).
 	CRIUMinDriverMajor int
+	// Empty method and nil overrides keep the legacy daemon settings.
+	// Empty lists explicitly disable the corresponding defaults.
+	CaptureMethod     string
+	CRIUV2            *bool
+	DisableCUDA       *bool
+	ReplayMounts      []string
+	RootfsDiffExclude []string
 	// RestoreCapturedAddress gives a restored pod the captured pod address
 	// on its loopback, translated at its edge, when no other pod uses it
 	// (restore_address.go).

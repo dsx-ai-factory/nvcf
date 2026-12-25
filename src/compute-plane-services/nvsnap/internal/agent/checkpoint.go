@@ -702,7 +702,7 @@ func (a *Agent) Checkpoint(ctx context.Context, req CheckpointRequest) (_ *Check
 	})
 	log.Info("Starting checkpoint")
 
-	disableCUDA := isTruthyEnv("NVSNAP_DISABLE_CUDA")
+	disableCUDA := a.config.CUDADisabled()
 
 	// Step 1: Find container via the runtime abstraction (containerd or CRI-O)
 	_, discoverSpan := tracing.Tracer().Start(ctx, "checkpoint.discover_container")
@@ -792,16 +792,16 @@ func (a *Agent) Checkpoint(ctx context.Context, req CheckpointRequest) (_ *Check
 		//    redirects unless the caller explicitly requested "criu".
 		// criu-v2 is an explicit CRIU-engine request for redirect purposes.
 		effectivePath := req.CapturePath
-		if isCRIUV2(req.CapturePath) {
+		if a.config.IsCRIUV2(req.CapturePath) {
 			effectivePath = "criu"
 		}
-		redirect, rerr := resolveCheckpointRedirect(effectivePath, backend, RootfsIsDefault())
+		redirect, rerr := resolveCheckpointRedirect(effectivePath, backend, a.config.RootfsIsDefault())
 		if rerr != nil {
 			log.WithField("requested_path", req.CapturePath).Warn(rerr.Error())
 			return nil, rerr
 		}
 		if redirect {
-			log.WithFields(logrus.Fields{"requested_path": req.CapturePath, "nvsnap_default_capture_path": os.Getenv("NVSNAP_DEFAULT_CAPTURE_PATH")}).Info("redirecting checkpoint to rootfs capture path")
+			log.WithFields(logrus.Fields{"requested_path": req.CapturePath, "rootfs_default": a.config.RootfsIsDefault()}).Info("redirecting checkpoint to rootfs capture path")
 			return nil, &BackendRedirectError{Backend: backend}
 		}
 	}
@@ -824,7 +824,7 @@ func (a *Agent) Checkpoint(ctx context.Context, req CheckpointRequest) (_ *Check
 	gpuPID := 0
 	if disableCUDA {
 		gpuDiscoverSpan.SetAttributes(attribute.String("nvsnap.cuda.state", "disabled"))
-		log.Info("CUDA disabled via NVSNAP_DISABLE_CUDA=1; skipping GPU checkpoint")
+		log.Info("CUDA disabled, skipping GPU checkpoint")
 	} else {
 		gpuPIDs, err = a.cuda.FindAllGPUPIDsForContainer(ctx, int(containerInfo.PID))
 		if err != nil {
@@ -1544,6 +1544,14 @@ func parseHexIPv6(hexIP string) string {
 	return ip.String()
 }
 
+// CUDADisabled reports whether the checkpoint skips GPU discovery.
+func (c *Config) CUDADisabled() bool {
+	if c.DisableCUDA != nil {
+		return *c.DisableCUDA
+	}
+	return isTruthyEnv("NVSNAP_DISABLE_CUDA")
+}
+
 func isTruthyEnv(key string) bool {
 	v := strings.TrimSpace(os.Getenv(key))
 	if v == "" {
@@ -1664,7 +1672,7 @@ type CompressedFile struct {
 func (a *Agent) captureReplayMounts(ctx context.Context, containerInfo *containerd.ContainerInfo, checkpointDir string, criuSaves map[string]bool, tooLarge *[]string, log *logrus.Entry) []ReplayMount {
 	var replayMounts []ReplayMount
 	_, replaySpan := tracing.Tracer().Start(ctx, "checkpoint.capture_replay_mounts")
-	allowlist := ReplayMountAllowlist()
+	allowlist := a.config.ReplayMountAllowlist()
 	mountsDir := filepath.Join(checkpointDir, "mounts")
 	mis, miErr := mountinfo.ParseMountinfo(mountinfo.ProcMountinfoPath(int(containerInfo.PID)))
 	if miErr != nil {
@@ -1755,7 +1763,7 @@ func (a *Agent) mirrorRootfsDiff(ctx context.Context, checkpointDir, sourceUpper
 	// images directory) is not the workload's state: leave it out, or
 	// a restore replays it over what the agent stages for itself.
 	diffExcludes := append(append([]string{}, sourceMountPoints...), v2BinDirInContainer, v2ImagesDirInContainer)
-	if err := archiveOverlayDir(sourceUpperdir, diffDst, diffExcludes, rootfsDiffExcludeGlobs(), log); err != nil {
+	if err := archiveOverlayDir(sourceUpperdir, diffDst, diffExcludes, a.config.RootfsDiffExcludeGlobs(), log); err != nil {
 		spanNoted(mirrorSpan, report.SafeOf(err, codeInternal))
 		return fmt.Errorf("archive the container's overlay upperdir: %w", err)
 	}

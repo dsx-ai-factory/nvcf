@@ -59,13 +59,64 @@ wrapper can use that directory until the agent discovers the workload's
 driver library directory and replaces the setting.
 
 Look for `nvsnap-agent configuration` in the startup log for the active
-capture, restore and authentication settings. It reports booleans and
-counts. Paths, credentials and workload settings stay out of that log.
+capture, restore and authentication settings. It reports booleans, counts
+and durations. Paths, credentials and workload settings stay out of that log.
 
 When adding a daemon setting, run `python3 scripts/docs/reference.py`
 from the nvsnap directory. The generator follows local Go imports from
 `cmd/agent`. Use a literal or a named constant with a getter listed in
 `ENV_GETTERS`, then check the new name in `startup_env_names.go`.
+
+### Capture settings
+
+Upgrade the agent image before enabling new flags. With
+`agent.useCaptureFlags: false` (the default), the chart still passes
+`captureMethod` and `criuCaptureOptIn` through the environment for older
+images. Set it to true to pass both as flags. The other rows emit flags
+only when set. Clear new settings and turn off `useCaptureFlags` before
+rolling back to an older image.
+
+| Chart value | Agent flag | Default | Deprecated environment fallback |
+|---|---|---|---|
+| `agent.captureMethod` | `--capture-method` | `cachedir`, also accepts `criu` | `NVSNAP_DEFAULT_CAPTURE_PATH` |
+| `agent.criuCaptureOptIn` | `--criu-capture-opt-in` | No label selectors | `NVSNAP_CRIU_CAPTURE_OPT_IN` (JSON) |
+| `agent.criuV2` | `--criu-v2` | true | `NVSNAP_CRIU_V2=0` disables automatic selection |
+| `agent.disableCuda` | `--disable-cuda` | false | `NVSNAP_DISABLE_CUDA` |
+| `agent.replayMounts` | `--replay-mounts` | `/dev/shm` and `/opt/nvsnap` | `NVSNAP_REPLAY_MOUNTS` (comma-separated) |
+| `agent.rootfsDiffExclude` | `--rootfs-diff-exclude` | `*/huggingface/hub` and `*/huggingface/hub/*` | `NVSNAP_ROOTFS_DIFF_EXCLUDE` (colon-separated) |
+
+Explicit flags win over the environment, including `=false` and `=[]`.
+The command line accepts JSON arrays for label selectors, mount paths and
+tar exclusion patterns. A selector has a Kubernetes `label` and optional
+`values`. A selector with no values matches any pod carrying that label.
+Mount paths must be clean absolute paths below `/`. An empty array clears
+the allowlist or extra exclusions. Disk-backed emptyDir capture still
+follows the size rule below. Clear the extra exclusions for workloads
+that keep files in the Hugging Face hub cache mapped into memory.
+
+On a CRIU-default agent, `--criu-v2=false` allows automatic requests
+to redirect to rootfs for Riva and Triton. An explicit CRIU request still
+selects the v2 engine and fails on those backends. Reserve
+`--disable-cuda` for CPU diagnostics. It skips CUDA discovery and the
+backend redirect check.
+
+### Init container timing
+
+The webhook passes configured durations to the init containers it adds
+to new pods. Leave a value unset to keep the existing default. The
+mount preparation credential expires one hour after admission, even
+when scheduling took part of that hour.
+Use integer chart values in the named units and Go durations on the
+agent command line. Each initial poll interval must fit within its
+deadline. The L2 maximum must be at least the initial interval.
+
+| Chart value | Agent flag | Default | Chart range | Helper environment |
+|---|---|---|---|---|
+| `webhook.mountPrepDeadlineSeconds` | `--mount-prep-deadline` | 15m | 1 to 3600 | `NVSNAP_PREP_DEADLINE` |
+| `webhook.mountPrepPollMillis` | `--mount-prep-poll` | 500ms | 100 to 60000 | `NVSNAP_PREP_POLL` |
+| `webhook.l2WaitTimeoutSeconds` | `--l2-wait-timeout` | 15m | 1 to 86400 | `NVSNAP_WAIT_TIMEOUT` |
+| `webhook.l2WaitPollMillis` | `--l2-wait-poll` | 2s | 100 to 60000 | `NVSNAP_POLL_INTERVAL` |
+| `webhook.l2WaitMaxPollMillis` | `--l2-wait-max-poll` | 30s | 100 to 60000 | `NVSNAP_MAX_POLL_INTERVAL` |
 
 ### Copy and replay settings
 

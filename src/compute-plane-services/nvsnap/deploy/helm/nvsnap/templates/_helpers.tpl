@@ -395,3 +395,33 @@ server open while the agent ran required.
 {{- end -}}
 {{- $mode -}}
 {{- end -}}
+
+{{/* Validate init helper timings before converting each integer to a Go duration. */}}
+{{- define "nvsnap.agent.initTiming" -}}
+{{- $specs := dict
+  "mountPrepDeadlineSeconds" (list "mount-prep-deadline" "s" 1 3600 900)
+  "mountPrepPollMillis" (list "mount-prep-poll" "ms" 100 60000 500)
+  "l2WaitTimeoutSeconds" (list "l2-wait-timeout" "s" 1 86400 900)
+  "l2WaitPollMillis" (list "l2-wait-poll" "ms" 100 60000 2000)
+  "l2WaitMaxPollMillis" (list "l2-wait-max-poll" "ms" 100 60000 30000) -}}
+{{- $effective := dict -}}
+{{- range $key, $spec := $specs -}}
+  {{- $value := index $.Values.webhook $key -}}
+  {{- $_ := set $effective $key (index $spec 4) -}}
+  {{- if ne $value nil -}}
+    {{- $min := index $spec 2 -}}
+    {{- $max := index $spec 3 -}}
+    {{- if or (not (regexMatch "^[1-9][0-9]{0,4}$" (mustToJson $value))) (lt (int $value) $min) (gt (int $value) $max) -}}
+      {{- fail (printf "webhook.%s must be an integer from %d to %d" $key $min $max) -}}
+    {{- end -}}
+    {{- $_ = set $effective $key (int $value) -}}
+    {{- printf "- --%s=%d%s\n" (index $spec 0) (int $value) (index $spec 1) -}}
+  {{- end -}}
+{{- end -}}
+{{- if gt $effective.mountPrepPollMillis (mul 1000 $effective.mountPrepDeadlineSeconds) -}}
+  {{- fail "mountPrepPollMillis exceeds the mount preparation deadline" -}}
+{{- end -}}
+{{- if or (gt $effective.l2WaitPollMillis $effective.l2WaitMaxPollMillis) (gt $effective.l2WaitPollMillis (mul 1000 $effective.l2WaitTimeoutSeconds)) -}}
+  {{- fail "l2WaitPollMillis exceeds the maximum interval or deadline" -}}
+{{- end -}}
+{{- end -}}

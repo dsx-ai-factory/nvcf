@@ -212,7 +212,7 @@ The daemon rejects unknown `NVSNAP_*` names in its own environment.
 | `NVSNAP_CHECKPOINT_HOST_PATH` | yes | internal/cuda/checkpoint.go |
 | `NVSNAP_CRIU_CAPTURE_OPT_IN` | yes | cmd/agent/main.go |
 | `NVSNAP_CRIU_V2` |  | internal/agent/checkpoint_v2.go |
-| `NVSNAP_DEFAULT_CAPTURE_PATH` | yes | internal/agent/checkpoint.go, internal/agent/nim_backend.go |
+| `NVSNAP_DEFAULT_CAPTURE_PATH` | yes | internal/agent/nim_backend.go |
 | `NVSNAP_DISABLE_CUDA` |  | internal/agent/checkpoint.go |
 | `NVSNAP_FSSTORE_PATH` |  | cmd/agent/main.go |
 | `NVSNAP_GPUSHARE_RESUME_DIAG` |  | internal/agent/gpushare.go |

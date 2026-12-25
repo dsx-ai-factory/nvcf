@@ -55,7 +55,7 @@ const (
 
 // criuIsDefault reports whether CRIU is this cluster's capture method
 // (chart value agent.captureMethod).
-func criuIsDefault() bool { return !RootfsIsDefault() }
+func (c *Config) criuIsDefault() bool { return !c.RootfsIsDefault() }
 
 // criuRestoreTarget returns the checkpoint and container of a pod the
 // webhook prepared for a CRIU restore, once that container runs.
@@ -154,7 +154,7 @@ type criuAutoRestorer struct {
 }
 
 func (a *Agent) startCRIUAutoRestore(ctx context.Context) error {
-	if !criuIsDefault() {
+	if !a.config.criuIsDefault() {
 		return nil
 	}
 	if a.kubeClient == nil || a.config.NodeName == "" {

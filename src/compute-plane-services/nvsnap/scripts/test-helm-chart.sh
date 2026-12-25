@@ -225,6 +225,51 @@ if alerts != want:
 pass "health alerts always render as PrometheusRule nvsnap-health beside nvsnap"
 
 # An image-only rollback must not see new flags unless an operator opts in.
+if grep -Eq -- '--(capture-method|criu-capture-opt-in|criu-v2|disable-cuda|replay-mounts|rootfs-diff-exclude|mount-prep-deadline|mount-prep-poll|l2-wait-(timeout|poll|max-poll))=' <<<"$RENDER"; then
+  fail "default chart passes new capture flags to older agent images"
+fi
+CAPTURE_FLAGS=$(helm template "$RELEASE" "$CHART" --namespace "$NS" "${BASE[@]}" -f - <<'YAML'
+agent:
+  useCaptureFlags: true
+  captureMethod: criu
+  criuV2: false
+  disableCuda: false
+  criuCaptureOptIn:
+    - label: service
+      values: ["a"]
+  replayMounts: []
+  rootfsDiffExclude: ["*/cache:*", "*/$(NODE_NAME)"]
+webhook:
+  mountPrepDeadlineSeconds: 600
+  mountPrepPollMillis: 250
+  l2WaitTimeoutSeconds: 1800
+  l2WaitPollMillis: 1000
+  l2WaitMaxPollMillis: 20000
+YAML
+)
+python3 -c '
+import json, sys, yaml
+agent = next(c for d in yaml.safe_load_all(sys.stdin) if d and d["kind"] == "DaemonSet" for c in d["spec"]["template"]["spec"]["containers"] if c["name"] == "agent")
+args = dict(a.split("=", 1) for a in agent["args"] if "=" in a)
+assert args["--capture-method"] == "criu"
+assert args["--criu-v2"] == args["--disable-cuda"] == "false"
+assert json.loads(args["--criu-capture-opt-in"]) == [{"label":"service","values":["a"]}]
+assert json.loads(args["--replay-mounts"]) == []
+assert json.loads(args["--rootfs-diff-exclude"]) == ["*/cache:*", "*/$(NODE_NAME)"]
+assert "$(" not in args["--rootfs-diff-exclude"]
+assert args["--mount-prep-deadline"] == "600s" and args["--mount-prep-poll"] == "250ms"
+assert args["--l2-wait-timeout"] == "1800s" and args["--l2-wait-poll"] == "1000ms" and args["--l2-wait-max-poll"] == "20000ms"
+assert not any(e["name"] in {"NVSNAP_CRIU_CAPTURE_OPT_IN", "NVSNAP_DEFAULT_CAPTURE_PATH"} for e in agent["env"])
+' <<<"$CAPTURE_FLAGS" || fail "capture flags lost types or values"
+for invalid in agent.useCaptureFlags=1 agent.criuV2=auto agent.disableCuda=1 agent.replayMounts=foo 'agent.replayMounts[0]=relative' \
+  'agent.useCaptureFlags=true,agent.captureMethod=false' 'agent.useCaptureFlags=true,agent.criuCaptureOptIn[0].label=a,agent.criuCaptureOptIn[0].valus[0]=b' \
+  'agent.rootfsDiffExclude[0]=true' webhook.mountPrepDeadlineSeconds=86401 webhook.mountPrepPollMillis=0 \
+  webhook.l2WaitTimeoutSeconds=-1 webhook.l2WaitPollMillis=2.5 webhook.l2WaitMaxPollMillis=100; do
+  if helm template "$RELEASE" "$CHART" --namespace "$NS" "${BASE[@]}" --set "$invalid" >/dev/null 2>&1; then
+    fail "accepted invalid capture setting $invalid"
+  fi
+done
+pass "capture flags and init timing settings"
 if grep -Eq -- '--(peer-fetch-concurrency|l2-fetch-workers|treecopy-workers|replay-emptydir-max-bytes|prewarm|allow-whole-rootfs)=' <<<"$RENDER"; then
   fail "unset agent tuning overrides the binary defaults"
 fi

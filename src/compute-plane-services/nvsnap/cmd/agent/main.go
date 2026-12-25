@@ -129,6 +129,7 @@ func main() {
 	// The data and tool log paths (registerPathFlags).
 	registerPathFlags(flag.CommandLine, &config, os.Getenv)
 	peerWorkers, treeWorkers := registerCopyFlags(flag.CommandLine, &config)
+	registerCaptureFlags(flag.CommandLine, &config)
 	flag.StringVar(&config.CRIUPath, "criu-path", "/usr/local/sbin/criu", "Path to CRIU binary (on host filesystem)")
 	flag.StringVar(&config.CudaCheckpointPath, "cuda-checkpoint-path", "/usr/local/bin/cuda-checkpoint", "Path to cuda-checkpoint binary (on host filesystem)")
 	flag.StringVar(&config.ContainerdSocket, "containerd-socket", "/run/containerd/containerd.sock", "containerd socket path")
@@ -387,9 +388,12 @@ func main() {
 		logrus.WithError(err).Fatal("invalid rails configuration")
 	}
 	agent.KubeClientQPS = float32(*kubeQPS)
-	if raw := os.Getenv("NVSNAP_CRIU_CAPTURE_OPT_IN"); raw != "" {
+	if err := validateInitTiming(&config); err != nil {
+		logrus.WithError(err).Fatal("invalid init container timing")
+	}
+	if raw := os.Getenv("NVSNAP_CRIU_CAPTURE_OPT_IN"); config.CaptureOptIn == nil && raw != "" {
 		if err := json.Unmarshal([]byte(raw), &config.CaptureOptIn); err != nil {
-			fmt.Fprintln(redact.Writer(os.Stderr), "NVSNAP_CRIU_CAPTURE_OPT_IN is not a valid opt-in list; ignoring it:", err)
+			_, _ = fmt.Fprintln(redact.Writer(os.Stderr), "ignoring invalid NVSNAP_CRIU_CAPTURE_OPT_IN list")
 			config.CaptureOptIn = nil
 		}
 	}

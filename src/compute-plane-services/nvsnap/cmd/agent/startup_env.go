@@ -4,14 +4,19 @@
 package main
 
 import (
+	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/sirupsen/logrus"
+	"k8s.io/apimachinery/pkg/util/validation"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/agent"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/treecopy"
@@ -95,9 +100,126 @@ func registerCopyFlags(fs *flag.FlagSet, cfg *agent.Config) (peerWorkers, treeWo
 	return &peer, &tree
 }
 
-// Only booleans and counts are safe. URLs, paths, selectors, tokens and
+// Nil overrides leave the legacy environment fallback in place. In
+// particular false and an empty JSON array are both explicit settings.
+func registerCaptureFlags(fs *flag.FlagSet, cfg *agent.Config) {
+	fs.Func("capture-method", "Default capture method, cachedir or criu (default cachedir)", func(value string) error {
+		if value != "cachedir" && value != "criu" {
+			return errors.New("expected cachedir or criu")
+		}
+		cfg.CaptureMethod = value
+		return nil
+	})
+	boolean := func(target **bool) func(string) error {
+		return func(value string) error {
+			v, err := strconv.ParseBool(value)
+			if err != nil {
+				return errors.New("expected a boolean")
+			}
+			*target = &v
+			return nil
+		}
+	}
+	fs.BoolFunc("criu-v2", "Treat automatic CRIU-default requests as explicit CRIU requests (default true)", boolean(&cfg.CRIUV2))
+	fs.BoolFunc("disable-cuda", "Skip GPU discovery and CUDA checkpointing (default false)", boolean(&cfg.DisableCUDA))
+	fs.Func("criu-capture-opt-in", "JSON array of capture label selectors (label and optional values)", func(value string) error {
+		items, err := parseCaptureSelectors(value)
+		if err != nil {
+			return err
+		}
+		cfg.CaptureOptIn = items
+		return nil
+	})
+	fs.Func("replay-mounts", "JSON array of absolute mount paths to replay, [] for none", func(value string) error {
+		return parseCaptureList(value, &cfg.ReplayMounts, true)
+	})
+	fs.Func("rootfs-diff-exclude", "JSON array of tar exclusion patterns for the writable layer, [] for none", func(value string) error {
+		return parseCaptureList(value, &cfg.RootfsDiffExclude, false)
+	})
+	timing := &cfg.Webhook.InitTiming
+	duration := func(target *time.Duration, minimum, maximum time.Duration) func(string) error {
+		return func(value string) error {
+			v, err := time.ParseDuration(value)
+			if err != nil || v < minimum || v > maximum {
+				return fmt.Errorf("expected a duration from %s to %s", minimum, maximum)
+			}
+			*target = v
+			return nil
+		}
+	}
+	fs.Func("mount-prep-deadline", "Mount preparation timeout (default 15m)", duration(&timing.MountPrepDeadline, time.Second, time.Hour))
+	fs.Func("mount-prep-poll", "Mount preparation polling interval (default 500ms)", duration(&timing.MountPrepPoll, 100*time.Millisecond, time.Minute))
+	fs.Func("l2-wait-timeout", "L2 promotion wait timeout (default 15m)", duration(&timing.L2WaitTimeout, time.Second, 24*time.Hour))
+	fs.Func("l2-wait-poll", "Initial L2 promotion polling interval (default 2s)", duration(&timing.L2WaitPoll, 100*time.Millisecond, time.Minute))
+	fs.Func("l2-wait-max-poll", "Maximum L2 promotion polling interval (default 30s)", duration(&timing.L2WaitMaxPoll, 100*time.Millisecond, time.Minute))
+}
+
+// Decoding null into []string silently opts in every pod with that label.
+// Accept the wildcard only if values is absent or an explicit empty array.
+func parseCaptureSelectors(value string) ([]agent.CaptureOptIn, error) {
+	var input []map[string]any
+	if err := json.Unmarshal([]byte(value), &input); err != nil || input == nil {
+		return nil, errors.New("expected an array of capture label selectors")
+	}
+	items := make([]agent.CaptureOptIn, len(input))
+	for i, fields := range input {
+		label, ok := fields["label"].(string)
+		if !ok || len(validation.IsQualifiedName(label)) != 0 {
+			return nil, errors.New("invalid capture label")
+		}
+		items[i].Label = label
+		for key, field := range fields {
+			if key == "label" {
+				continue
+			}
+			values, ok := field.([]any)
+			if key != "values" || !ok {
+				return nil, errors.New("expected a label and optional values array")
+			}
+			for _, v := range values {
+				s, ok := v.(string)
+				if !ok || len(validation.IsValidLabelValue(s)) != 0 {
+					return nil, errors.New("invalid capture label value")
+				}
+				items[i].Values = append(items[i].Values, s)
+			}
+		}
+	}
+	return items, nil
+}
+
+func parseCaptureList(value string, target *[]string, mounts bool) error {
+	var entries []string
+	if err := json.Unmarshal([]byte(value), &entries); err != nil || entries == nil {
+		return errors.New("expected a JSON array of strings")
+	}
+	for _, entry := range entries {
+		if strings.TrimSpace(entry) == "" || strings.ContainsRune(entry, 0) {
+			return errors.New("expected nonempty entries without NUL")
+		}
+		if mounts && (!filepath.IsAbs(entry) || entry == "/" || filepath.Clean(entry) != entry) {
+			return errors.New("expected clean absolute mount paths below /")
+		}
+	}
+	*target = entries
+	return nil
+}
+
+func validateInitTiming(cfg *agent.Config) error {
+	t := cfg.Webhook.InitTiming.Effective()
+	if t.MountPrepPoll > t.MountPrepDeadline {
+		return errors.New("--mount-prep-poll exceeds --mount-prep-deadline")
+	}
+	if t.L2WaitPoll > t.L2WaitMaxPoll || t.L2WaitPoll > t.L2WaitTimeout {
+		return errors.New("--l2-wait-poll exceeds --l2-wait-max-poll or --l2-wait-timeout")
+	}
+	return nil
+}
+
+// Only booleans, counts and durations are safe. URLs, paths, selectors, tokens and
 // workload settings must never be copied into startup logs.
 func logAgentConfig(log logrus.FieldLogger, cfg *agent.Config) {
+	timing := cfg.Webhook.InitTiming.Effective()
 	log.WithFields(logrus.Fields{
 		"peer_fetch_concurrency":    agent.PeerFetchConcurrency(),
 		"l2_fetch_workers":          cfg.L2Workers(),
@@ -105,7 +227,9 @@ func logAgentConfig(log logrus.FieldLogger, cfg *agent.Config) {
 		"prewarm":                   cfg.Prewarm,
 		"auth_required":             cfg.AuthMode == agent.AuthRequired,
 		"auth_permissive":           cfg.AuthMode == agent.AuthPermissive,
-		"rootfs_default":            agent.RootfsIsDefault(),
+		"rootfs_default":            cfg.RootfsIsDefault(),
+		"criu_v2_auto":              cfg.IsCRIUV2(""),
+		"disable_cuda":              cfg.CUDADisabled(),
 		"rootfs_capture":            cfg.RootfsCapture.Enabled,
 		"allow_whole_rootfs":        cfg.RootfsCapture.AllowWholeRootfs,
 		"criu_min_driver_major":     cfg.EffectiveCRIUMinDriverMajor(),
@@ -116,7 +240,13 @@ func logAgentConfig(log logrus.FieldLogger, cfg *agent.Config) {
 		"node_model_cache":          cfg.NodeModelCache.Enabled,
 		"model_volume":              cfg.ModelVolume.Enabled,
 		"webhook":                   cfg.Webhook.Enabled,
-		"replay_mounts":             len(agent.ReplayMountAllowlist()),
+		"replay_mounts":             len(cfg.ReplayMountAllowlist()),
+		"rootfs_diff_excludes":      len(cfg.RootfsDiffExcludeGlobs()),
+		"mount_prep_deadline":       timing.MountPrepDeadline,
+		"mount_prep_poll":           timing.MountPrepPoll,
+		"l2_wait_timeout":           timing.L2WaitTimeout,
+		"l2_wait_poll":              timing.L2WaitPoll,
+		"l2_wait_max_poll":          timing.L2WaitMaxPoll,
 		"replay_emptydir_max_bytes": cfg.ReplayEmptyDirMaxBytes(),
 	}).Info("nvsnap-agent configuration")
 }

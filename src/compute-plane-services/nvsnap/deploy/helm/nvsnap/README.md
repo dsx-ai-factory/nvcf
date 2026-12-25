@@ -35,6 +35,9 @@ documented in [values.yaml](values.yaml); what the components do is in
 `_helpers.tpl` holds shared template helpers and `NOTES.txt` the install
 notes.
 
+See [agent settings](../../../cmd/agent/README.md#capture-settings) for
+capture flags, init container timing, defaults and image rollback.
+
 ## Bundled image overrides
 
 The standalone chart keeps the upstream image settings in

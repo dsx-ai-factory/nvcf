@@ -196,7 +196,7 @@ func (a *Agent) startL2Backend(_ context.Context, cfg L2BackendConfig) (checkpoi
 	a.l2Profile = profile
 	// The election picks one pod to take a cachedir capture for the rest
 	// of its configuration; CRIU captures every instance whole.
-	if (a.config.Election.Enabled || a.config.ModelVolume.Enabled) && !criuIsDefault() {
+	if (a.config.Election.Enabled || a.config.ModelVolume.Enabled) && !a.config.criuIsDefault() {
 		a.elector = &election.LeaseElector{KubeClient: kc, Namespace: cfg.Namespace, Deadline: a.config.Election.Deadline}
 		a.electionScope = &election.NodeArchScope{KubeClient: kc}
 		log.WithField("deadline", a.config.Election.Deadline).Info("admission election enabled (one downloader per hash)")
@@ -214,7 +214,7 @@ func (a *Agent) startL2Backend(_ context.Context, cfg L2BackendConfig) (checkpoi
 			// another kind: same storage, same views, every mode. A CRIU
 			// restore brings the caches back with the process, so under
 			// CRIU there is no set to collect or seed.
-			if !criuIsDefault() {
+			if !a.config.criuIsDefault() {
 				ccfg := mv.Cfg
 				ccfg.Kind = modelvolume.KindCache
 				a.cacheVolume = &modelvolume.Provisioner{Kube: kc, Cfg: ccfg}
