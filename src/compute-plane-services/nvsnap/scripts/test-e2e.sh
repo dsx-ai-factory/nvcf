@@ -769,6 +769,8 @@ else
         echo "$CHECKPOINT_OUTPUT"
         fail "Checkpoint"
     fi
+    # The EXIT trap needs the ID even if the reporting lookup below fails.
+    if [[ -n $QA_RUN ]]; then QA_CAPTURE="$CHECKPOINT_ID"; fi
     log_info "Checkpoint: $CHECKPOINT_ID"
     step_done "Checkpoint" "OK"
 
@@ -776,7 +778,6 @@ else
     AGENT_POD=$(kubectl get pods -n "$NAMESPACE" -l app=nvsnap-agent \
         --field-selector "spec.nodeName=$POD_NODE" \
         -o jsonpath='{.items[0].metadata.name}' 2>/dev/null)
-    if [[ -n $QA_RUN ]]; then QA_CAPTURE="$CHECKPOINT_ID"; fi
     CHECKPOINT_SIZE=""
     if [ -n "$AGENT_POD" ]; then
         CHECKPOINT_SIZE=$(kubectl exec -n "$NAMESPACE" "$AGENT_POD" -- \

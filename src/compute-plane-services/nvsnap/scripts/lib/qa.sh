@@ -14,14 +14,21 @@ qa_check_target() {
     fi
 }
 
+qa_node_agent() {
+    local agent
+    agent=$(kubectl get pods -n "$NAMESPACE" -l app=nvsnap-agent \
+        --field-selector "spec.nodeName=$SELECTED_NODE,status.phase=Running" \
+        --request-timeout=15s -o jsonpath='{.items[0].metadata.name}') || return 1
+    [[ -n $agent ]] || return 1
+    printf '%s\n' "$agent"
+}
+
 # Pin both pods to the same version staged by the agent on the QA node.
 # A container holding CAP_SYS_ADMIN cannot pass bundleToolsOf. Keep the
 # image's default UID and drop privileged mode in the QA copies.
 qa_bundle() {
     local agent root version image
-    agent=$(kubectl get pods -n "$NAMESPACE" -l app=nvsnap-agent \
-        --field-selector "spec.nodeName=$SELECTED_NODE,status.phase=Running" -o jsonpath='{.items[0].metadata.name}') || return 1
-    [[ -n $agent ]] || return 1
+    agent=$(qa_node_agent) || return 1
     image=$(kubectl get pod "$agent" -n "$NAMESPACE" \
         -o jsonpath='{.spec.containers[?(@.name=="agent")].image}') || return 1
     if [[ $image != "$EXPECTED" ]]; then
@@ -66,14 +73,16 @@ qa_create_pod() {
 }
 
 qa_cleanup() {
-    local endpoint
+    local endpoint agent
     qa_check_target || return 1
     kubectl delete pod -n "$NAMESPACE" -l "nvsnap.io/qa-run=$QA_RUN" --timeout=90s || return 1
     if [[ -n ${QA_CAPTURE:-} ]]; then
+        # Reporting may have lost its lookup or the agent may have restarted.
+        agent=$(qa_node_agent) || return 1
         endpoint="http://nvsnap-server.$NAMESPACE.svc.cluster.local:8080/api/v1/checkpoints/$QA_CAPTURE"
         # The catalog may have changed since the checkpoint response. Never
         # clean up by namespace, node, hash prefix or an unverified ID.
-        if ! kubectl exec -n "$NAMESPACE" "$AGENT_POD" -c agent -- curl -fsS --max-time 20 "$endpoint" |
+        if ! kubectl exec -n "$NAMESPACE" "$agent" -c agent -- curl -fsS --max-time 20 "$endpoint" |
             python3 -c '
 import json, re, sys
 c = json.load(sys.stdin)
@@ -88,6 +97,6 @@ sys.exit(not ok)
             echo 'Could not verify QA checkpoint ownership, skipping deletion' >&2
             return 1
         fi
-        kubectl exec -n "$NAMESPACE" "$AGENT_POD" -c agent -- curl -fsS --max-time 90 -X DELETE "$endpoint" >/dev/null || return 1
+        kubectl exec -n "$NAMESPACE" "$agent" -c agent -- curl -fsS --max-time 90 -X DELETE "$endpoint" >/dev/null || return 1
     fi
 }

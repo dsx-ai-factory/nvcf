@@ -24,7 +24,12 @@ case "$*" in
     "get nodes --no-headers"*) ;;
     "get nodes -o json") echo '{"items":[{"metadata":{"name":"gpu1"},"spec":{},"status":{"allocatable":{"nvidia.com/gpu":"1"}}},{"metadata":{"name":"gpu2"},"spec":{},"status":{"allocatable":{"nvidia.com/gpu":"8"}}}]}' ;;
     "get pods -A "*) echo '{"items":[]}' ;;
-    "get pods "*"app=nvsnap-agent"*) echo agent ;;
+    "get pods "*"app=nvsnap-agent"*)
+        if [[ -f lookup-outage ]]; then mv lookup-outage retry; exit 1; fi
+        if [[ -f retry ]]; then
+            [[ $* == *"spec.nodeName=gpu1,status.phase=Running"* ]] || exit 1
+            echo replacement
+        else echo agent; fi ;;
     "get pod agent "*"host-bundle"*) echo /mnt/bundles ;;
     "get pod agent "*"containers"*"image"*)
         if [[ -f stale ]]; then echo registry.invalid/nvsnap-agent:old; else echo registry.invalid/nvsnap-agent:test; fi ;;
@@ -34,7 +39,10 @@ case "$*" in
     "get secret "*) ;;
     "create -f "*) cp "$3" "manifest-$(grep -c '^create ' calls)" ;;
     "delete pod "*|"wait "*|"logs "*) ;;
-    "exec -i "*"v1/checkpoint "*) cat >/dev/null; echo '{"checkpointId":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa__20261224-000000"}' ;;
+    "exec -i "*"v1/checkpoint "*)
+        cat >/dev/null
+        if [[ -f fail-after-capture ]]; then touch lookup-outage; fi
+        echo '{"checkpointId":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa__20261224-000000"}' ;;
     "exec -i "*"v1/restore "*) cat >/dev/null
         if [[ -f bad-response ]]; then echo '{"newContainerId":""}'; exit 0; fi
         echo '{"newContainerId":"restored"}'
@@ -85,6 +93,15 @@ grep -q '^  name: nvsnap-qa-.*-restored' manifest-2
 grep -q ' -X DELETE .*api/v1/checkpoints/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa__20261224-000000' calls
 grep -q '^delete pod .*nvsnap.io/qa-run=' calls
 if grep -Eq '^apply |^delete pod .*demo=|^debug |checkpoints\?limit|port-forward|^delete pod vllm' calls; then exit 1; fi
+touch fail-after-capture
+if run; then echo 'lost the reporting failure'; exit 1; fi
+grep -q ' replacement -c agent .*api/v1/checkpoints/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa__' calls
+test "$(grep -c ' replacement -c agent .* -X DELETE .*api/v1/checkpoints/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa__20261224-000000' calls)" = 1
+rm retry
+touch foreign
+if run || grep -q ' -X DELETE ' calls; then exit 1; fi
+grep -q 'Could not verify QA checkpoint ownership' output
+rm retry foreign fail-after-capture
 touch bad-inference
 if run; then exit 1; fi
 grep -q 'TEST FAILED' output
