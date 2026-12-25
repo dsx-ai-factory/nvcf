@@ -742,7 +742,9 @@ else
     # below can print (first criu-v2 run died silently this way).
     CHECKPOINT_RC=0
     if [[ -n $QA_RUN ]]; then
-        CHECKPOINT_OUTPUT=$(NVSNAP_CAPTURE_PATH=criu-v2 "$SCRIPT_DIR/checkpoint.sh" create-isolated "$POD_NAME" "$CONTAINER_NAME" "$NAMESPACE" 2>&1) || CHECKPOINT_RC=$?
+        [[ $POD_NODE == "$SELECTED_NODE" ]] || fail "Isolated checkpoint node"
+        AGENT_POD=$(qa_checked_agent) || fail "Isolated checkpoint agent"
+        CHECKPOINT_OUTPUT=$(NVSNAP_CAPTURE_PATH=criu-v2 "$SCRIPT_DIR/checkpoint.sh" create-isolated "$POD_NAME" "$CONTAINER_NAME" "$NAMESPACE" "$AGENT_POD" 2>&1) || CHECKPOINT_RC=$?
         if (( CHECKPOINT_RC != 0 )); then fail "Isolated checkpoint"; fi
     elif [ "$CAPTURE_PATH" = "criu-v2" ]; then
         CHECKPOINT_OUTPUT=$(NVSNAP_CAPTURE_PATH=criu-v2 ${SCRIPT_DIR}/checkpoint.sh create $POD_NAME $CONTAINER_NAME $NAMESPACE 2>&1) || CHECKPOINT_RC=$?
@@ -775,9 +777,13 @@ else
     step_done "Checkpoint" "OK"
 
     # Capture checkpoint size on disk
-    AGENT_POD=$(kubectl get pods -n "$NAMESPACE" -l app=nvsnap-agent \
-        --field-selector "spec.nodeName=$POD_NODE" \
-        -o jsonpath='{.items[0].metadata.name}' 2>/dev/null)
+    if [[ -n $QA_RUN ]]; then
+        AGENT_POD=$(qa_node_agent)
+    else
+        AGENT_POD=$(kubectl get pods -n "$NAMESPACE" -l app=nvsnap-agent \
+            --field-selector "spec.nodeName=$POD_NODE" \
+            -o jsonpath='{.items[0].metadata.name}' 2>/dev/null)
+    fi
     CHECKPOINT_SIZE=""
     if [ -n "$AGENT_POD" ]; then
         CHECKPOINT_SIZE=$(kubectl exec -n "$NAMESPACE" "$AGENT_POD" -- \
@@ -840,8 +846,12 @@ if [ "$CAPTURE_PATH" = "criu-v2" ]; then
     log_info "criu-v2: waiting for placeholder pod Running..."
     kubectl wait --for=jsonpath='{.status.phase}'=Running \
         pod/$RESTORE_POD_NAME -n $NAMESPACE --timeout=600s || fail "criu-v2 placeholder Running"
-    AGENT_POD=$(kubectl get pods -n $NAMESPACE -l app=nvsnap-agent \
-        --field-selector "spec.nodeName=$POD_NODE" -o jsonpath='{.items[0].metadata.name}')
+    if [[ -n $QA_RUN ]]; then
+        AGENT_POD=$(qa_checked_agent) || fail "Isolated restore agent"
+    else
+        AGENT_POD=$(kubectl get pods -n $NAMESPACE -l app=nvsnap-agent \
+            --field-selector "spec.nodeName=$POD_NODE" -o jsonpath='{.items[0].metadata.name}')
+    fi
     [ -n "$AGENT_POD" ] || fail "criu-v2 restore (no agent pod on $POD_NODE)"
     log_info "criu-v2: agent-driven restore via $AGENT_POD (synchronous, up to 21min)..."
     # curl runs in the pod and reads the token from the Secret on stdin, so

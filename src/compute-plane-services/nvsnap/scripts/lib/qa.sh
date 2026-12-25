@@ -23,18 +23,25 @@ qa_node_agent() {
     printf '%s\n' "$agent"
 }
 
-# Pin both pods to the same version staged by the agent on the QA node.
-# A container holding CAP_SYS_ADMIN cannot pass bundleToolsOf. Keep the
-# image's default UID and drop privileged mode in the QA copies.
-qa_bundle() {
-    local agent root version image
+# A rollout can replace the agent while the workload starts. Pass this
+# exact pod name to exec so a later lookup cannot select a different build.
+qa_checked_agent() {
+    local agent image
+    qa_check_target || return 1
     agent=$(qa_node_agent) || return 1
-    image=$(kubectl get pod "$agent" -n "$NAMESPACE" \
+    image=$(kubectl get pod "$agent" -n "$NAMESPACE" --request-timeout=15s \
         -o jsonpath='{.spec.containers[?(@.name=="agent")].image}') || return 1
     if [[ $image != "$EXPECTED" ]]; then
         echo "The agent on the reserved node does not match the staged QA build" >&2
         return 1
     fi
+    printf '%s\n' "$agent"
+}
+
+# Pin both pods to the same version staged by the agent on the QA node.
+qa_bundle() {
+    local agent root version
+    agent=$(qa_checked_agent) || return 1
     root=$(kubectl get pod "$agent" -n "$NAMESPACE" \
         -o jsonpath='{.spec.volumes[?(@.name=="host-bundle")].hostPath.path}') || return 1
     [[ $root == /* && $root != / && $root != *..* ]] || return 1
@@ -44,6 +51,8 @@ qa_bundle() {
 }
 
 qa_create_pod() {
+    # A container holding CAP_SYS_ADMIN cannot pass bundleToolsOf. Keep
+    # the image's default UID and drop privileged mode in the QA copies.
     # No apply and no shared demo selector. The name and label are unique
     # even if two jobs run on different runners.
     # The server cascades deletion to every row with the same hash.

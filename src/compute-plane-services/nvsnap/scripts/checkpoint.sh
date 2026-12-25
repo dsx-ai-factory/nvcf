@@ -227,10 +227,14 @@ cmd_create() {
             -o jsonpath='{.spec.containers[0].name}')
     fi
     
-    if [[ $command != create-isolated ]]; then
+    local agent
+    if [[ $command == create-isolated ]]; then
+        # The QA caller validated this pod's node and agent image.
+        agent="${4:?missing checked QA agent pod}"
+    else
         cleanup_node_checkpoints "$pod_name" "$namespace"
+        agent=$(find_agent_for_pod "$pod_name" "$namespace") || return 1
     fi
-    local agent=$(find_agent_for_pod "$pod_name" "$namespace")
 
     echo "Creating checkpoint for $pod_name/$container_name..."
     echo "Agent: $agent"

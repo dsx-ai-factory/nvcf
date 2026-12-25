@@ -32,7 +32,10 @@ case "$*" in
         else echo agent; fi ;;
     "get pod agent "*"host-bundle"*) echo /mnt/bundles ;;
     "get pod agent "*"containers"*"image"*)
-        if [[ -f stale ]]; then echo registry.invalid/nvsnap-agent:old; else echo registry.invalid/nvsnap-agent:test; fi ;;
+        if [[ -f stale ]] || { [[ -f rollout-capture ]] && grep -q '^create ' calls; } ||
+            { [[ -f rollout-restore ]] && grep -q 'v1/checkpoint ' calls; }; then
+            echo registry.invalid/nvsnap-agent:old
+        else echo registry.invalid/nvsnap-agent:test; fi ;;
     "exec "*"cat /mnt/bundles/current-bundle"*) echo release-id ;;
     "get pod "*"spec.nodeName"*) echo gpu1 ;;
     "get pod "*" -o json "*) echo '{"status":{"conditions":[{"type":"Ready","status":"True"}]}}' ;;
@@ -85,6 +88,14 @@ if grep -Eq '^(create|apply|delete|exec) ' calls; then exit 1; fi
 touch stale
 if run || grep -q '^create ' calls; then echo 'accepted a stale agent'; exit 1; fi
 rm stale
+touch rollout-capture
+if run || grep -q 'v1/checkpoint ' calls; then echo 'captured using a replacement with the wrong image'; exit 1; fi
+grep -q '^create ' calls
+rm rollout-capture
+touch rollout-restore
+if run || grep -q 'v1/restore ' calls; then echo 'restored using a replacement with the wrong image'; exit 1; fi
+grep -q ' -X DELETE ' calls
+rm rollout-restore
 run || { tail -8 output; exit 1; }
 grep -q 'TEST PASSED' output
 test "$(grep -c '^create ' calls)" = 2
