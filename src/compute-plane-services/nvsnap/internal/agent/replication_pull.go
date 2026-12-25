@@ -388,11 +388,12 @@ func (a *Agent) pullReplica(ctx context.Context, hash, namespace string, recover
 		SrcPath:    treeDir,
 		DstSubpath: "",
 	}}
-	if useRegistry {
+	switch {
+	case useRegistry:
 		err = a.publishPolledReplica(ctx, registry, registration, manifest, commit.Manifest, dest, sources)
-	} else if registry != nil && a.captureBackend == registry && src.Name() == a.objectStoreHome.Name() {
+	case registry != nil && a.captureBackend == registry && src.Name() == a.objectStoreHome.Name():
 		_, err = registry.PutHomeReplica(ctx, commit.Generation, sources, manifest)
-	} else {
+	default:
 		_, err = a.captureBackend.Put(ctx, hash, sources, manifest)
 	}
 	if err != nil {
