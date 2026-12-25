@@ -744,8 +744,7 @@ else
     if [[ -n $QA_RUN ]]; then
         [[ $POD_NODE == "$SELECTED_NODE" ]] || fail "Isolated checkpoint node"
         AGENT_POD=$(qa_checked_agent) || fail "Isolated checkpoint agent"
-        CHECKPOINT_OUTPUT=$(NVSNAP_CAPTURE_PATH=criu-v2 "$SCRIPT_DIR/checkpoint.sh" create-isolated "$POD_NAME" "$CONTAINER_NAME" "$NAMESPACE" "$AGENT_POD" 2>&1) || CHECKPOINT_RC=$?
-        if (( CHECKPOINT_RC != 0 )); then fail "Isolated checkpoint"; fi
+        CHECKPOINT_OUTPUT=$(NVSNAP_CAPTURE_PATH=criu-v2 "$SCRIPT_DIR/checkpoint.sh" create-isolated "$POD_NAME" "$CONTAINER_NAME" "$NAMESPACE" "$AGENT_POD") || CHECKPOINT_RC=$?
     elif [ "$CAPTURE_PATH" = "criu-v2" ]; then
         CHECKPOINT_OUTPUT=$(NVSNAP_CAPTURE_PATH=criu-v2 ${SCRIPT_DIR}/checkpoint.sh create $POD_NAME $CONTAINER_NAME $NAMESPACE 2>&1) || CHECKPOINT_RC=$?
     else
@@ -772,7 +771,10 @@ else
         fail "Checkpoint"
     fi
     # The EXIT trap needs the ID even if the reporting lookup below fails.
-    if [[ -n $QA_RUN ]]; then QA_CAPTURE="$CHECKPOINT_ID"; fi
+    if [[ -n $QA_RUN ]]; then
+        QA_CAPTURE="$CHECKPOINT_ID"
+        if (( CHECKPOINT_RC != 0 )); then fail "Isolated checkpoint"; fi
+    fi
     log_info "Checkpoint: $CHECKPOINT_ID"
     step_done "Checkpoint" "OK"
 

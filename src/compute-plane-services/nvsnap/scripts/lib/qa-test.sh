@@ -45,7 +45,13 @@ case "$*" in
     "exec -i "*"v1/checkpoint "*)
         cat >/dev/null
         if [[ -f fail-after-capture ]]; then touch lookup-outage; fi
-        echo '{"checkpointId":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa__20261224-000000"}' ;;
+        if [[ -f incomplete-capture ]]; then
+            echo '{"checkpointId":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa__20261224-000000"'
+            echo 'Checkpoint ID: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa__20261224-000000' >&2
+            exit 2
+        fi
+        echo '{"checkpointId":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa__20261224-000000"}'
+        if [[ -f failed-capture-exec ]]; then exit 2; fi ;;
     "exec -i "*"v1/restore "*) cat >/dev/null
         if [[ -f bad-response ]]; then echo '{"newContainerId":""}'; exit 0; fi
         echo '{"newContainerId":"restored"}'
@@ -113,6 +119,16 @@ touch foreign
 if run || grep -q ' -X DELETE ' calls; then exit 1; fi
 grep -q 'Could not verify QA checkpoint ownership' output
 rm retry foreign fail-after-capture
+touch failed-capture-exec
+if run || grep -q 'v1/restore ' calls; then echo 'restored after failed checkpoint exec'; exit 1; fi
+grep -q ' -X DELETE .*api/v1/checkpoints/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa__20261224-000000' calls
+touch foreign
+if run || grep -q ' -X DELETE ' calls; then exit 1; fi
+grep -q 'Could not verify QA checkpoint ownership' output
+rm failed-capture-exec foreign
+touch incomplete-capture
+if run || grep -Eq 'api/v1/checkpoints/|v1/restore ' calls; then echo 'trusted a truncated response'; exit 1; fi
+rm incomplete-capture
 touch bad-inference
 if run; then exit 1; fi
 grep -q 'TEST FAILED' output

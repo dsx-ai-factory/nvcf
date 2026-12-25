@@ -266,11 +266,22 @@ EOF
 
     local response
     if [[ $command == create-isolated ]]; then
+        # A failed exec can still have delivered a complete checkpoint
+        # response. Return its ID for cleanup only, preserving the failure.
+        local failed=0
         response=$(nvsnap_agent_exec_curl "$namespace" "$agent" agent -fsS --max-time 600 \
-            -X POST "http://localhost:8081/v1/checkpoint" -H "Content-Type: application/json" -d "$payload") || return 1
-    else
-        response=$(call_agent_api "$agent" "POST" "/v1/checkpoint" "$payload" "$namespace") || return 1
+            -X POST "http://localhost:8081/v1/checkpoint" -H "Content-Type: application/json" -d "$payload") || failed=1
+        python3 -c '
+import json, re, sys
+obj = json.load(sys.stdin)
+cid = obj.get("checkpointId") if isinstance(obj, dict) else None
+if not isinstance(cid, str) or not re.fullmatch("[0-9a-f]{32}__[0-9]{8}-[0-9]{6}", cid):
+    sys.exit(1)
+print("Checkpoint ID:", cid)
+' <<< "$response" || return 1
+        return "$failed"
     fi
+    response=$(call_agent_api "$agent" "POST" "/v1/checkpoint" "$payload" "$namespace") || return 1
 
     # Agent may return a structured 422-style redirect when the workload's
     # backend (Riva or Triton) requires the rootfs capture path. The JSON
