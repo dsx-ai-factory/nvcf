@@ -377,9 +377,8 @@ func agentTolerates(tolerations []corev1.Toleration, node *corev1.Node) bool {
 	return true
 }
 
-// agentArrivalWait bounds how long a capture waits for the agent of a node
-// the agent's placement covers (errAgentNotYet) before it decides none
-// will come and the instance is not captured.
+// agentArrivalWait bounds the wait for a v1 instance's agents to arrive
+// and settle before the instance is released to serve without a capture.
 const agentArrivalWait = 5 * time.Minute
 
 // ensureCompanionToolsIn makes a companion workload (host pid, under

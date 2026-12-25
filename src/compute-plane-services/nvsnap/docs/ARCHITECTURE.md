@@ -447,8 +447,15 @@ is a group record: a ConfigMap naming every member's checkpoint
    share of the record is kept as one digest (`criu_group.go`
    `recordProcessConfig`): a change still starts it cold, but the log cannot
    name the field. A record from before the stamp holds none and restores as
-   before. A change inside a ConfigMap or Secret that `env` or `envFrom`
-   names is not seen; only the reference is.
+   before. New admissions also digest each container's environment sources,
+   including the empty set. A ConfigMap contributes the selected keys or,
+   for `envFrom`, all its data. A Secret contributes its UID and resource
+   version. The agent requests metadata only. Any edit to a Secret or a
+   copy into another namespace therefore starts the pod cold. Both paths
+   compare the source digest again at capture and on restore. Missing
+   permission or a read failure prevents a new capture. Older records
+   retain their reference-only comparison. An edit reverted between the
+   admission and capture reads can escape detection for a ConfigMap.
 2. The leader's agent restores every member with one address map for the whole
    instance and its connections locked. The GPU ranks go first: each reloads
    its GPU memory, exchanging fabric handles with the others, before it reports

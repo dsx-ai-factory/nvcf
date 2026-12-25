@@ -28,6 +28,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 
 	"github.com/sirupsen/logrus"
@@ -217,6 +218,10 @@ func (a *Agent) startL2Backend(_ context.Context, cfg L2BackendConfig) (checkpoi
 				ccfg := mv.Cfg
 				ccfg.Kind = modelvolume.KindCache
 				a.cacheVolume = &modelvolume.Provisioner{Kube: kc, Cfg: ccfg}
+				ns, name, uid := os.Getenv("POD_NAMESPACE"), os.Getenv("POD_NAME"), os.Getenv("POD_UID")
+				if ns != "" && name != "" && uid != "" {
+					a.cacheVolume.Collector = ns + "/" + name + "/" + uid
+				}
 			}
 		}
 	}

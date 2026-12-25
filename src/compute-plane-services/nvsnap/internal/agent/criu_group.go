@@ -848,20 +848,22 @@ func (c *criuAutoRestorer) captureGroup(ctx context.Context, leader *corev1.Pod,
 		// what its namespace shares (identity_etcd.go).
 		companions, companionContainers, err = a.discoverCompanions(ctx, ranks, log)
 	}
-	if errors.Is(err, errAgentNotYet) {
-		// As agentsSettled below: an agent rollout ends. Bounded: an agent
-		// that does not come (a node it cannot run on for a reason the
-		// placement does not show) must not hold the instance.
+	// A single deadline covers both finding an agent and waiting for
+	// it to become ready. Successful discovery alone must not restart
+	// the clock on every event while a rollout is stuck.
+	waitForAgents := func(cause error) bool {
 		first, _ := c.agentWaitSince.LoadOrStore(leader.UID, time.Now())
 		if time.Since(first.(time.Time)) < agentArrivalWait {
-			log.WithError(err).Info("CRIU group capture: waiting for the node agents to settle")
+			log.WithError(cause).Info("CRIU group capture: waiting for the node agents to settle")
 			return true
 		}
-		c.observeRefusal(ctx, "", leader, len(ranks), report.Join(report.Msg("no nvsnap agent came after"), report.Dur(agentArrivalWait),
-			report.Msg(":"), report.SafeOf(err, codeCaptureNoAgent)), log)
+		c.observeRefusal(ctx, "", leader, len(ranks), report.Join(report.Msg("no nvsnap agent coverage for this capture after"), report.Dur(agentArrivalWait),
+			report.Msg(":"), report.SafeOf(cause, codeCaptureNoAgent)), log)
 		return false
 	}
-	c.agentWaitSince.Delete(leader.UID)
+	if errors.Is(err, errAgentNotYet) {
+		return waitForAgents(err)
+	}
 	var noAgent *companionWithoutAgentError
 	if errors.As(err, &noAgent) {
 		// Decided before anything waits on that node's agent, which does
@@ -1027,12 +1029,9 @@ func (c *criuAutoRestorer) captureGroup(ctx context.Context, leader *corev1.Pod,
 		return false
 	}
 	if serr := a.agentsSettled(ctx, members); serr != nil {
-		// A rollout of the agents restarts them one by one; a member
-		// whose agent restarts fails the capture, and the instance,
-		// stopped for it, restarts cold.
-		log.WithError(serr).Info("CRIU group capture: waiting for the node agents to settle")
-		return true
+		return waitForAgents(serr)
 	}
+	c.agentWaitSince.Delete(leader.UID)
 	// The namespace the preflight runs in, by its UID read now: a refusal
 	// is written for that namespace only (recordRefusal), not for one
 	// recreated under its name while the preflight runs.
@@ -1877,6 +1876,11 @@ const recordReplaceCooldown = 30 * time.Minute
 // companion lands in which slot, and which of its containers was
 // checkpointed, may differ from instance to instance.
 func processConfigChanged(data map[string]string, members []*corev1.Pod, ranks int, companionContainers map[string]string) []string {
+	for _, m := range members {
+		if webhook.EnvSourcesUnresolved(m.Annotations[webhook.ProcessConfigAnnotation]) {
+			return nil // no basis to replace a shared capture
+		}
+	}
 	size, _ := strconv.Atoi(data["size"])
 	if size < len(members) {
 		size = len(members)
@@ -2428,6 +2432,17 @@ func (c *criuAutoRestorer) checkpointInstance(ctx context.Context, ranks, compan
 			CaptureID: capture, Companion: true})
 	}
 	if len(reqs) == 1 {
+		// Single-member captures bypass groupCheckpoint. Recheck the
+		// stamped pod before asking its agent to freeze this UID.
+		var pod *corev1.Pod
+		if len(ranks) > 0 {
+			pod = ranks[0]
+		} else {
+			pod = companions[0]
+		}
+		if !c.a.captureEnvironmentMatches(ctx, pod, reqs[0].ContainerName) {
+			return nil, false, fmt.Errorf("capture environment changed or cannot be verified")
+		}
 		// A failed dump puts the pod back as it was.
 		r, cerr := checkpointMember(c.a, ctx, reqs[0])
 		if cerr != nil {

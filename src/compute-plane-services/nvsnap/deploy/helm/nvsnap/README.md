@@ -21,7 +21,7 @@ documented in [values.yaml](values.yaml); what the components do is in
 | `agent-servicemonitor.yaml` | Agent scrape config | `agent.enabled` and `agent.metrics.serviceMonitor.enabled` (`auto`: when the ServiceMonitor CRD exists) |
 | `prometheus-rules.yaml` | Agent alert rules | `agent.enabled` and `agent.metrics.prometheusRule.enabled` (`auto`: when the PrometheusRule CRD exists) |
 | `prometheus-rules.yaml` (`nvsnap-health`) | Agent health alerts (`files/prometheus-rules-health.yaml`) | as above |
-| `server.yaml` | The server Deployment, Service, RBAC and, with `server.persistence.enabled`, the catalog PVC and its mount | `server.enabled` |
+| `server.yaml` | The server Deployment, Service, RBAC and, with `server.persistence.enabled`, the catalog PVC. See [temporary catalog](../../../docs/operate/INSTALL.md#server-pending-after-a-node-drain). | `server.enabled` |
 | `nvsnapfunction-crd.yaml` | The `NvsnapFunction` CRD and a ClusterRole for it | `server.enabled` |
 | `webhook.yaml` | The webhook Service, certificate and, with `webhook.inject`, the MutatingWebhookConfiguration | `webhook.enabled` |
 | `ephemeral-container-policy.yaml` | A ValidatingAdmissionPolicy that keeps ephemeral containers off nvsnap volumes | `webhook.enabled` and `webhook.ephemeralContainerPolicy.enabled` |

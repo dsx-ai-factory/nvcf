@@ -13,7 +13,7 @@
   {
    "op": "add",
    "path": "/metadata/annotations/nvsnap.io~1process-config",
-   "value": "v1 engine/args=47a184577112 engine/command=74234e98afe7 engine/image=8505a4bec14c engine/workingDir=e3b0c44298fc"
+   "value": "v1 engine/args=47a184577112 engine/command=74234e98afe7 engine/envSources=74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b engine/image=8505a4bec14c engine/workingDir=e3b0c44298fc"
   },
   {
    "op": "add",
@@ -285,7 +285,7 @@
   {
    "op": "add",
    "path": "/metadata/annotations/nvsnap.io~1process-config",
-   "value": "v1 engine/args=47a184577112 engine/command=74234e98afe7 engine/image=8505a4bec14c engine/workingDir=e3b0c44298fc"
+   "value": "v1 engine/args=47a184577112 engine/command=74234e98afe7 engine/envSources=74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b engine/image=8505a4bec14c engine/workingDir=e3b0c44298fc"
   },
   {
    "op": "add",
@@ -504,7 +504,7 @@
   {
    "op": "add",
    "path": "/metadata/annotations/nvsnap.io~1process-config",
-   "value": "v1 engine/args=47a184577112 engine/command=74234e98afe7 engine/image=8505a4bec14c engine/workingDir=e3b0c44298fc"
+   "value": "v1 engine/args=47a184577112 engine/command=74234e98afe7 engine/envSources=74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b engine/image=8505a4bec14c engine/workingDir=e3b0c44298fc"
   },
   {
    "op": "add",
@@ -776,7 +776,7 @@
   {
    "op": "add",
    "path": "/metadata/annotations/nvsnap.io~1process-config",
-   "value": "v1 engine/args=47a184577112 engine/command=74234e98afe7 engine/image=8505a4bec14c engine/workingDir=e3b0c44298fc"
+   "value": "v1 engine/args=47a184577112 engine/command=74234e98afe7 engine/envSources=74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b engine/image=8505a4bec14c engine/workingDir=e3b0c44298fc"
   },
   {
    "op": "add",
@@ -886,7 +886,7 @@
   {
    "op": "add",
    "path": "/metadata/annotations/nvsnap.io~1process-config",
-   "value": "v1 engine/args=47a184577112 engine/command=74234e98afe7 engine/image=8505a4bec14c engine/workingDir=e3b0c44298fc"
+   "value": "v1 engine/args=47a184577112 engine/command=74234e98afe7 engine/envSources=74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b engine/image=8505a4bec14c engine/workingDir=e3b0c44298fc"
   },
   {
    "op": "add",
@@ -1221,7 +1221,7 @@
   {
    "op": "add",
    "path": "/metadata/annotations/nvsnap.io~1process-config",
-   "value": "v1 engine/args=47a184577112 engine/command=74234e98afe7 engine/image=8505a4bec14c engine/workingDir=e3b0c44298fc proxy/args=74234e98afe7 proxy/command=74234e98afe7 proxy/image=573d80411b87 proxy/workingDir=e3b0c44298fc"
+   "value": "v1 engine/args=47a184577112 engine/command=74234e98afe7 engine/envSources=74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b engine/image=8505a4bec14c engine/workingDir=e3b0c44298fc proxy/args=74234e98afe7 proxy/command=74234e98afe7 proxy/envSources=74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b proxy/image=573d80411b87 proxy/workingDir=e3b0c44298fc"
   },
   {
    "op": "add",
@@ -1566,7 +1566,7 @@
   {
    "op": "add",
    "path": "/metadata/annotations/nvsnap.io~1process-config",
-   "value": "v1 kimi-k3/args=74234e98afe7 kimi-k3/command=dec9ca4a9549 kimi-k3/env/HF_HUB_OFFLINE=6b86b273ff34 kimi-k3/env/MODEL_PATH=d9428b8f9f02 kimi-k3/image=d37e00b2d9ed kimi-k3/workingDir=e3b0c44298fc"
+   "value": "v1 kimi-k3/args=74234e98afe7 kimi-k3/command=dec9ca4a9549 kimi-k3/env/HF_HUB_OFFLINE=6b86b273ff34 kimi-k3/env/MODEL_PATH=d9428b8f9f02 kimi-k3/envSources=74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b kimi-k3/image=d37e00b2d9ed kimi-k3/workingDir=e3b0c44298fc"
   },
   {
    "op": "add",
@@ -1816,7 +1816,7 @@
   {
    "op": "add",
    "path": "/metadata/annotations/nvsnap.io~1process-config",
-   "value": "v1 kimi-k3/args=74234e98afe7 kimi-k3/command=dec9ca4a9549 kimi-k3/env/HF_HUB_OFFLINE=6b86b273ff34 kimi-k3/env/MODEL_PATH=d9428b8f9f02 kimi-k3/image=d37e00b2d9ed kimi-k3/workingDir=e3b0c44298fc"
+   "value": "v1 kimi-k3/args=74234e98afe7 kimi-k3/command=dec9ca4a9549 kimi-k3/env/HF_HUB_OFFLINE=6b86b273ff34 kimi-k3/env/MODEL_PATH=d9428b8f9f02 kimi-k3/envSources=74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b kimi-k3/image=d37e00b2d9ed kimi-k3/workingDir=e3b0c44298fc"
   },
   {
    "op": "add",
@@ -2170,7 +2170,7 @@
   {
    "op": "add",
    "path": "/metadata/annotations/nvsnap.io~1process-config",
-   "value": "v1 kimi-k3/args=74234e98afe7 kimi-k3/command=dec9ca4a9549 kimi-k3/env/HF_HUB_OFFLINE=6b86b273ff34 kimi-k3/env/MODEL_PATH=d9428b8f9f02 kimi-k3/image=d37e00b2d9ed kimi-k3/workingDir=e3b0c44298fc"
+   "value": "v1 kimi-k3/args=74234e98afe7 kimi-k3/command=dec9ca4a9549 kimi-k3/env/HF_HUB_OFFLINE=6b86b273ff34 kimi-k3/env/MODEL_PATH=d9428b8f9f02 kimi-k3/envSources=74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b kimi-k3/image=d37e00b2d9ed kimi-k3/workingDir=e3b0c44298fc"
   },
   {
    "op": "add",
@@ -2520,7 +2520,7 @@
   {
    "op": "add",
    "path": "/metadata/annotations/nvsnap.io~1process-config",
-   "value": "v1 kimi-k3/args=74234e98afe7 kimi-k3/command=dec9ca4a9549 kimi-k3/env/HF_HUB_OFFLINE=6b86b273ff34 kimi-k3/env/MODEL_PATH=d9428b8f9f02 kimi-k3/image=d37e00b2d9ed kimi-k3/workingDir=e3b0c44298fc"
+   "value": "v1 kimi-k3/args=74234e98afe7 kimi-k3/command=dec9ca4a9549 kimi-k3/env/HF_HUB_OFFLINE=6b86b273ff34 kimi-k3/env/MODEL_PATH=d9428b8f9f02 kimi-k3/envSources=74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b kimi-k3/image=d37e00b2d9ed kimi-k3/workingDir=e3b0c44298fc"
   },
   {
    "op": "add",
@@ -2974,7 +2974,7 @@
   {
    "op": "add",
    "path": "/metadata/annotations/nvsnap.io~1process-config",
-   "value": "v1 main/args=74234e98afe7 main/command=4669c1abecb9 main/image=99c9415fcb14 main/workingDir=e3b0c44298fc"
+   "value": "v1 main/args=74234e98afe7 main/command=4669c1abecb9 main/envSources=74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b main/image=99c9415fcb14 main/workingDir=e3b0c44298fc"
   },
   {
    "op": "add",
@@ -2996,7 +2996,7 @@
   {
    "op": "add",
    "path": "/metadata/annotations/nvsnap.io~1process-config",
-   "value": "v1 main/args=74234e98afe7 main/command=4669c1abecb9 main/image=99c9415fcb14 main/workingDir=e3b0c44298fc"
+   "value": "v1 main/args=74234e98afe7 main/command=4669c1abecb9 main/envSources=74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b main/image=99c9415fcb14 main/workingDir=e3b0c44298fc"
   },
   {
    "op": "add",
@@ -3111,7 +3111,7 @@
   {
    "op": "add",
    "path": "/metadata/annotations/nvsnap.io~1process-config",
-   "value": "v1 main/args=74234e98afe7 main/command=4669c1abecb9 main/image=99c9415fcb14 main/workingDir=e3b0c44298fc"
+   "value": "v1 main/args=74234e98afe7 main/command=4669c1abecb9 main/envSources=74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b main/image=99c9415fcb14 main/workingDir=e3b0c44298fc"
   },
   {
    "op": "add",
@@ -3226,7 +3226,7 @@
   {
    "op": "add",
    "path": "/metadata/annotations/nvsnap.io~1process-config",
-   "value": "v1 main/args=74234e98afe7 main/command=4669c1abecb9 main/image=99c9415fcb14 main/workingDir=e3b0c44298fc"
+   "value": "v1 main/args=74234e98afe7 main/command=4669c1abecb9 main/envSources=74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b main/image=99c9415fcb14 main/workingDir=e3b0c44298fc"
   },
   {
    "op": "add",
@@ -3503,7 +3503,7 @@
   {
    "op": "add",
    "path": "/metadata/annotations/nvsnap.io~1process-config",
-   "value": "v1 main/args=74234e98afe7 main/command=4669c1abecb9 main/image=99c9415fcb14 main/workingDir=e3b0c44298fc"
+   "value": "v1 main/args=74234e98afe7 main/command=4669c1abecb9 main/envSources=74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b main/image=99c9415fcb14 main/workingDir=e3b0c44298fc"
   },
   {
    "op": "replace",
@@ -3670,7 +3670,7 @@
   {
    "op": "add",
    "path": "/metadata/annotations/nvsnap.io~1process-config",
-   "value": "v1 main/args=74234e98afe7 main/command=4669c1abecb9 main/image=99c9415fcb14 main/workingDir=e3b0c44298fc"
+   "value": "v1 main/args=74234e98afe7 main/command=4669c1abecb9 main/envSources=74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b main/image=99c9415fcb14 main/workingDir=e3b0c44298fc"
   },
   {
    "op": "replace",
@@ -3866,7 +3866,7 @@
   {
    "op": "add",
    "path": "/metadata/annotations/nvsnap.io~1process-config",
-   "value": "v1 main/args=74234e98afe7 main/command=4669c1abecb9 main/image=99c9415fcb14 main/workingDir=e3b0c44298fc"
+   "value": "v1 main/args=74234e98afe7 main/command=4669c1abecb9 main/envSources=74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b main/image=99c9415fcb14 main/workingDir=e3b0c44298fc"
   },
   {
    "op": "replace",

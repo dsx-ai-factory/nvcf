@@ -27,6 +27,62 @@ import (
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
 
+func TestSecretEnvironmentStartupWarning(t *testing.T) {
+	for _, tc := range []struct {
+		criu, keyed, warn bool
+	}{{true, false, true}, {true, true, false}, {false, false, false}} {
+		var logs bytes.Buffer
+		logger := logrus.New()
+		logger.SetOutput(&logs)
+		a := &Agent{kubeClient: fake.NewSimpleClientset(), log: logger}
+		if tc.keyed {
+			a.config.SecretEnvKey = bytes.Repeat([]byte("z"), 32)
+		}
+		a.wireCRIUAdmission(&webhook.Mutator{CRIUCapture: tc.criu})
+		if strings.Contains(logs.String(), "Secret rotations") != tc.warn || strings.Contains(logs.String(), "zzzz") {
+			t.Errorf("wrong Secret verification warning, CRIU %t keyed %t", tc.criu, tc.keyed)
+		}
+	}
+}
+
+func TestSecretEnvironmentRecheckedAtCapture(t *testing.T) {
+	ctx := t.Context()
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "sr-one", UID: "ns-1", Labels: map[string]string{"function-version-id": "version"}}}
+	s := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "settings", Namespace: ns.Name}, Data: map[string][]byte{"token": []byte("first")}}
+	p := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "worker", Namespace: ns.Name, UID: "pod-1", Annotations: map[string]string{"test": "1"}}}
+	p.Spec.Containers = []corev1.Container{{Name: "main", Image: "example", EnvFrom: []corev1.EnvFromSource{{SecretRef: &corev1.SecretEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: s.Name}}}}}}
+	kc := fake.NewSimpleClientset(ns, s)
+	a := &Agent{kubeClient: kc, log: quietLog(), config: Config{SecretEnvKey: []byte(strings.Repeat("k", 32))}}
+	m := &webhook.Mutator{Backend: scopedBackend{ns: ns.Name}, Kube: kc, CRIUCapture: true, Log: a.log, Composer: &rootfsonly.HashInputComposer{CUDADriverMajor: 610}}
+	a.wireCRIUAdmission(m)
+	ops, err := m.Mutate(ctx, p.DeepCopy())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, op := range ops {
+		if op.Path == "/metadata/annotations/nvsnap.io~1process-config" {
+			p.Annotations[webhook.ProcessConfigAnnotation] = op.Value.(string)
+		}
+	}
+	if p.Annotations[webhook.ProcessConfigAnnotation] == "" {
+		t.Fatal("missing admission stamp")
+	}
+	if _, err := kc.CoreV1().Pods(ns.Name).Create(ctx, p, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	req := CheckpointRequest{Namespace: ns.Name, PodName: p.Name, SourcePodUID: string(p.UID), ContainerName: "main"}
+	if _, _, err := a.criuCaptureScope(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	s.Data["token"] = []byte("second")
+	if _, err := kc.CoreV1().Secrets(ns.Name).Update(ctx, s, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := a.criuCaptureScope(ctx, req); err == nil || !strings.Contains(err.Error(), "environment changed") {
+		t.Fatalf("capture should refuse a changed Secret, got %v", err)
+	}
+}
+
 func TestSameRestoreTenant(t *testing.T) {
 	ns := func(name string, labels map[string]string) *corev1.Namespace {
 		return &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: name, UID: types.UID(name + "-uid"), Labels: labels}}

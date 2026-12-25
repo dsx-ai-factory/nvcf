@@ -183,7 +183,7 @@ func TestModelVolumeController_RankOutsideTheEmptyDirIsNotServed(t *testing.T) {
 	if w.Code != http.StatusForbidden {
 		t.Errorf("a rank outside its emptyDir is refused, got %d", w.Code)
 	}
-	if ranks, _, _, ok, err := c.groupRanks(context.Background(), testCacheURI); err != nil || ok || len(ranks) != 0 {
+	if ranks, _, _, ok, err := c.groupRanks(context.Background(), testCacheURI, time.Time{}); err != nil || ok || len(ranks) != 0 {
 		t.Errorf("the rank is not a collection source: %v %v %v", ranks, ok, err)
 	}
 }
@@ -268,7 +268,7 @@ func TestModelVolumeController_CacheRanksRecheckTenant(t *testing.T) {
 		if _, err := kc.CoreV1().Pods(p.Namespace).Update(ctx, p, metav1.UpdateOptions{}); err != nil {
 			t.Fatal(err)
 		}
-		if _, _, _, ok, err := c.groupRanks(ctx, uri); err != nil || ok != allowed {
+		if _, _, _, ok, err := c.groupRanks(ctx, uri, time.Time{}); err != nil || ok != allowed {
 			t.Errorf("group ranks allowed=%t want=%t err=%v", ok, allowed, err)
 		}
 		if !allowed {

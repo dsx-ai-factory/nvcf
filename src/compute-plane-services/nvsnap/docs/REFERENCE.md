@@ -30,7 +30,10 @@ where the files column says.
 | `nvsnap.io/admitted-config` | `AdmittedConfigAnnotation` (internal/webhook/admitted_config.go) | Is the configuration identity (cacheURI) of a pod as admission received it, before the webhook's own patches. |
 | `nvsnap.io/attempt-record` | `attemptRecordLabel` (internal/agent/restore_claim.go) | Marks an attempt record: the attempt entry and lease of a restore whose instance has no group record it may act under. |
 | `nvsnap.io/cache` | `CacheLabel` (internal/modelvolume/modelvolume.go) | Is the identity key of a compile-cache volume (KindCache). |
+| `nvsnap.io/cache-attach-failed` | `CacheAttachFailedAnnotation` (internal/modelvolume/modelvolume.go) | Fences one unusable generation without taking the retained primary away from existing readers. |
+| `nvsnap.io/cache-attach-failed-at` | `CacheAttachFailedAtAnnotation` (internal/modelvolume/modelvolume.go) | Starts the cooldown for collecting a replacement. |
 | `nvsnap.io/cache-capture` | `CacheCaptureLabel` (internal/webhook/cache_volume.go)<br>`cacheCaptureLabel` (internal/agent/modelvolume_controller.go) | Opts the pod into capture. |
+| `nvsnap.io/cache-collector` | `CacheCollectorAnnotation` (internal/modelvolume/modelvolume.go) | Identifies the agent pod that won the collection election, including a refresh of a later generation. |
 | `nvsnap.io/cache-delta-fingerprint` | `DeltaFingerprintAnnotation` (internal/modelvolume/modelvolume.go) | Records the delta that produced a generation; the same delta proposed again means the engine rewrites those files every start, and the set is marked stable instead. |
 | `nvsnap.io/cache-generation` | `GenerationAnnotation` (internal/modelvolume/modelvolume.go) | On a complete set primary counts refreshes; absent means 1. |
 | `nvsnap.io/cache-group-size` | `CacheGroupSizeAnnotation` (internal/modelvolume/modelvolume.go) | Is how many ranks the set must contain. |
@@ -265,9 +268,9 @@ The daemon rejects unknown `NVSNAP_*` names in its own environment.
 | `OTEL_TRACE_PARENT` |  | internal/tracing/tracing.go |
 | `OTEL_TRACE_STATE` |  | internal/tracing/tracing.go |
 | `POD_IP` | yes | cmd/agent/main.go |
-| `POD_NAME` | yes | cmd/agent/main.go |
-| `POD_NAMESPACE` | yes | cmd/agent/main.go |
-| `POD_UID` | yes | cmd/agent/main.go |
+| `POD_NAME` | yes | cmd/agent/main.go, internal/agent/l2_integration.go |
+| `POD_NAMESPACE` | yes | cmd/agent/main.go, internal/agent/l2_integration.go |
+| `POD_UID` | yes | cmd/agent/main.go, internal/agent/l2_integration.go |
 
 ## Agent HTTP API
 

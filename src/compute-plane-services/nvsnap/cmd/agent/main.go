@@ -338,6 +338,7 @@ func main() {
 		"Override: label selector of the Services that front a captured namespace; the pods they select are its edge, held out of service until captured. Empty: the Service the NVCF worker health-checks (HELM_CHART_INFERENCE_SERVICE_NAME or INFERENCE_SERVICE_NAME), or the worker's own pod when it names none.")
 	flag.StringVar(&config.NamespaceCapture.ExcludeSelector, "namespace-capture-exclude-selector", "",
 		"Label selector of pods left out of a namespace capture, besides the nvsnap.io/exclude label and the platform's own pods.")
+	secretEnvKeyFile := flag.String("secret-env-key-file", "", "File containing a 32-byte random key for comparing Secret-backed environment values. Unset compares only references.")
 	nsIndexLabels := flag.String("namespace-capture-index-labels", "",
 		"Comma-separated pod labels that carry a pod's index under its controller, first match wins. Empty: the built-in list.")
 	flag.DurationVar(&config.NamespaceCapture.WarmFor, "namespace-capture-warm-for", 0,
@@ -371,6 +372,13 @@ func main() {
 		if s = strings.TrimSpace(s); s != "" {
 			config.Rails.PullSecrets = append(config.Rails.PullSecrets, s)
 		}
+	}
+	if *secretEnvKeyFile != "" {
+		key, err := os.ReadFile(*secretEnvKeyFile)
+		if err != nil || len(key) != 32 {
+			logrus.Fatal("--secret-env-key-file requires a readable 32-byte key")
+		}
+		config.SecretEnvKey = key
 	}
 	if config.Rails.Namespace == "" {
 		config.Rails.Namespace = "nvsnap-system"

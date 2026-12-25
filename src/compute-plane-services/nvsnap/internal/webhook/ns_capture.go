@@ -129,7 +129,7 @@ func (m *Mutator) nsCaptureAdmission(ctx context.Context, pod *corev1.Pod) nsAdm
 		// The pod starts cold; a GPU pod gets the cachedir (criuFallback).
 		return nsAdmission{owned: true, patches: stamp, cold: true}
 	}
-	if n.holdGated(ctx, log) {
+	if EnvSourcesUnresolved(admissionProcess(ctx, pod)) || n.holdGated(ctx, log) {
 		// An incomplete report alone cannot justify dropping gpushare
 		// or moving an offline model into a new, empty cache.
 		return nsAdmission{owned: true, patches: stamp, cold: true}
@@ -318,6 +318,18 @@ func (m *Mutator) nsPlaceholder(ctx context.Context, pod *corev1.Pod, rec nscapt
 // also gets the model landing and process configuration its captured pod
 // had.
 func (m *Mutator) nsPlaceholderPatches(ctx context.Context, pod *corev1.Pod, rec nscapture.Record, i int, session string) ([]PatchOp, error) {
+	// The slot fingerprint deliberately omits namespace-specific values.
+	// Compare the captured container's referenced environment in every namespace.
+	var saved, name string
+	if i < len(rec.Identity) {
+		saved = rec.Identity[i][ProcessConfigAnnotation]
+	}
+	if i < len(rec.Containers) {
+		name = rec.Containers[i]
+	}
+	if nscapture.EnvSourceDrift(saved, admissionProcess(ctx, pod), name) {
+		return nil, fmt.Errorf("the captured container's referenced environment changed or cannot be verified")
+	}
 	gpu := i < len(rec.GPU) && rec.GPU[i]
 	man := checkpointstore.Manifest{SourcePodMeta: map[string]string{}}
 	man.SourcePodMeta["gpushare"] = strconv.FormatBool(rec.GPUShare && gpu)

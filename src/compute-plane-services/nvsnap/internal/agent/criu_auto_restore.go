@@ -96,8 +96,8 @@ type criuAutoRestorer struct {
 	// bundleWaitSince: leader pod UID -> when its capture first found a
 	// companion's node bundle missing (companionBundlesPending).
 	bundleWaitSince sync.Map
-	// agentWaitSince: leader pod UID -> when its capture first found a
-	// node of the instance whose agent is not running yet.
+	// agentWaitSince maps a leader UID to the first time this capture
+	// waited for agent discovery, readiness or a rollout.
 	agentWaitSince sync.Map
 	// attemptsFullSince: leader pod UID -> when its group restore first
 	// found the record's attempts full (errAttemptsFull).

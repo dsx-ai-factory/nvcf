@@ -758,6 +758,15 @@ agent:
       pollInterval: 30s   # auto-pull poller cadence; 0 disables the poller
       serviceAccount: ""  # GCP Workload-Identity SA email (gcs provider)
 
+  # Optional keyed checks of Secret-backed environment values for CRIU.
+  # An existing Secret in the release namespace with a 32-byte random
+  # "key" shared only by the agents. Unset compares references only.
+  secretEnvKeySecret: ""
+  # Optional workload namespaces mapped to the Secret names the agent
+  # may read. Example: {serving: [engine-settings]}. External controllers
+  # may instead grant get on those names as they create each namespace.
+  secretEnvGrants: {}
+
   # The capture and restore history (docs/operate/METRICS.md): the agents'
   # /metrics, scraped by the cluster's Prometheus so it outlives the agents.
   metrics:
@@ -922,7 +931,12 @@ server:
 
   # SQLite DB persistence.
   persistence:
+    # Manages the catalog PVC. Disabling this on upgrade removes the claim.
     enabled: true
+    # To run in another zone during an outage, leave enabled true and
+    # set useEmptyDir true. The server starts with a temporary catalog.
+    # The existing PVC stays intact. No temporary history is copied back.
+    useEmptyDir: false
     size: 1Gi
     # Storage class. Leave empty to use the cluster default.
     storageClassName: ""
@@ -1033,8 +1047,10 @@ webhook:
   # restored replacement serves. The first instance of a configuration
   # becomes Ready later by the warmup and the capture; any other pod is
   # released as soon as its containers are Ready. A pod whose node agent
-  # is down stays held until the agent is back. false: pods serve as soon
-  # as they are Ready, and a capture may stop an instance that serves.
+  # is down stays held until the agent is back. A v1 capture needs
+  # ready agents only on member nodes. It waits up to five minutes for
+  # those agents or a rollout, then releases the instance without capture.
+  # When false, pods can serve before a capture stops the instance.
   captureHold: true
 
   # Capture disaggregated vLLM pods whose KV transfer is NIXL over RDMA

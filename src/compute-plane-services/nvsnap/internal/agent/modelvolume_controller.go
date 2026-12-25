@@ -34,6 +34,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes"
@@ -113,7 +114,8 @@ type ModelVolumeController struct {
 	StagingAttempts int
 	// Cache is the KindCache provisioner for compile-cache volumes
 	// captured from Ready pods; nil disables.
-	Cache *modelvolume.Provisioner
+	Cache    *modelvolume.Provisioner
+	podEvent func(*corev1.Pod, bool, report.Code, ...report.Safe)
 	// CacheWarmup is the wait after a pod is Ready before its cachedir is
 	// looked at. Zero means 30 seconds.
 	CacheWarmup time.Duration
@@ -200,7 +202,19 @@ func (c *ModelVolumeController) Run(ctx context.Context) error {
 	if c.Provisioner.Cfg.ReaderMode() == modelvolume.ReaderHostPath {
 		go c.runBindRelease(ctx)
 	}
-	<-ctx.Done()
+	if c.Cache != nil {
+		ticker := time.NewTicker(time.Minute)
+		defer ticker.Stop()
+		for ctx.Err() == nil {
+			c.recoverCacheCollections(ctx)
+			select {
+			case <-ctx.Done():
+			case <-ticker.C:
+			}
+		}
+	} else {
+		<-ctx.Done()
+	}
 	return nil
 }
 
@@ -294,6 +308,14 @@ func (c *ModelVolumeController) handle(ctx context.Context, obj any) {
 		}
 		return
 	}
+	// A pod that downloads the model itself can still be a reader of
+	// an earlier compile-cache set. Check it before the model-only return.
+	cacheRank := c.trustedCacheRank(ctx, pod)
+	if cacheRank && pod.Labels[cacheCaptureLabel] != "true" && pod.Spec.NodeName == c.NodeName && pod.Status.Phase == corev1.PodPending {
+		if err := c.checkCacheAttachment(ctx, pod, pod.Annotations[cacheURIAnnotation]); err != nil {
+			c.log().WithError(err).WithField("pod", pod.Namespace+"/"+pod.Name).Warn("cache volume: check reader attachment failed")
+		}
+	}
 	if pod.Labels[modelvolume.CaptureLabel] == "true" && !restoring {
 		// The engine downloaded the model itself into a pod volume; once
 		// the pod is Ready the tree is final and this node's agent copies
@@ -303,7 +325,6 @@ func (c *ModelVolumeController) handle(ctx context.Context, obj any) {
 		}
 		return
 	}
-	cacheRank := c.trustedCacheRank(ctx, pod)
 	if cacheRank && pod.Labels[cacheCaptureLabel] != "true" {
 		// A warm rank seeded from a complete set. Once Ready and settled
 		// its cachedir is compared with the seed index; a rank that gained
@@ -975,7 +996,7 @@ func (c *ModelVolumeController) captureCache(ctx context.Context, pod *corev1.Po
 			log.WithFields(logrus.Fields{"bytes": bytes, "bytes_after": again, "files": files, "files_after": filesAgain}).Info("cache volume: tree still changing; retrying on the next event")
 			return
 		}
-		patch := fmt.Sprintf(`{"metadata":{"annotations":{%q:"true",%q:%q}}}`, modelvolume.CacheRankReadyAnnotation, modelvolume.CacheRankBytesAnnotation, strconv.FormatInt(bytes, 10))
+		patch := fmt.Sprintf(`{"metadata":{"uid":%q,"annotations":{%q:"true",%q:%q}}}`, pod.UID, modelvolume.CacheRankReadyAnnotation, modelvolume.CacheRankBytesAnnotation, strconv.FormatInt(bytes, 10))
 		if _, err := c.Kube.CoreV1().Pods(pod.Namespace).Patch(ctx, pod.Name, types.MergePatchType, []byte(patch), metav1.PatchOptions{}); err != nil {
 			log.WithError(err).Warn("cache volume: mark rank ready failed")
 			return
@@ -987,16 +1008,25 @@ func (c *ModelVolumeController) captureCache(ctx context.Context, pod *corev1.Po
 
 // rankSource is one ready rank of a group: where its tree lives.
 type rankSource struct {
-	ordinal int
-	pod     *corev1.Pod
-	bytes   int64
-	src     string // host path of the cache subtree
+	ordinal     int
+	pod         *corev1.Pod
+	bytes       int64
+	src         string // host path of the cache subtree
+	requiredUID string // require the peer to confirm a generation-specific source
 }
 
 // groupRanks lists the group's ready ranks, how many are ready, and the
 // group size. ok is false until every ordinal 0..size-1 is ready.
-func (c *ModelVolumeController) groupRanks(ctx context.Context, uri string) ([]rankSource, int, int, bool, error) {
-	return c.groupRanksWhere(ctx, uri, nil)
+func (c *ModelVolumeController) groupRanks(ctx context.Context, uri string, after time.Time) (ranks []rankSource, ready, size int, ok bool, err error) {
+	if after.IsZero() {
+		return c.groupRanksWhere(ctx, uri, nil)
+	}
+	// During recovery, exclude readers still using the failed volume
+	// and cold ranks from an earlier collection of this configuration.
+	return c.groupRanksWhere(ctx, uri, func(p *corev1.Pod) bool {
+		return !p.CreationTimestamp.Time.Before(after) &&
+			p.Labels[cacheCaptureLabel] == "true" && p.Annotations[modelvolume.CacheSeedGenerationAnnotation] == ""
+	})
 }
 
 // groupRanksWhere is groupRanks over the pods keep accepts (nil: all).
@@ -1045,8 +1075,13 @@ func (c *ModelVolumeController) groupRanksWhere(ctx context.Context, uri string,
 	ranks := make([]rankSource, 0, size)
 	for o := 0; o < size; o++ {
 		r, ok := byOrdinal[o]
-		if !ok {
+		if !ok || (keep != nil && r.pod.UID == "") {
 			return nil, len(byOrdinal), size, false, nil
+		}
+		if keep != nil {
+			// Recovery and warm refresh select a particular generation.
+			// A different pod of this ordinal may still be serving.
+			r.requiredUID = string(r.pod.UID)
 		}
 		ranks = append(ranks, r)
 	}
@@ -1058,10 +1093,11 @@ func (c *ModelVolumeController) groupRanksWhere(ctx context.Context, uri string,
 func (c *ModelVolumeController) tryCollect(ctx context.Context, uri string, log logrus.FieldLogger) {
 	key := "set:" + uri
 	c.mu.Lock()
-	if c.inflight[key] || c.attempts[key] >= c.StagingAttempts {
+	if c.inflight[key] || time.Since(c.checked[key]) < modelvolume.FailureTTL {
 		c.mu.Unlock()
 		return
 	}
+	delete(c.checked, key)
 	c.inflight[key] = true
 	c.mu.Unlock()
 	go func() {
@@ -1074,7 +1110,7 @@ func (c *ModelVolumeController) tryCollect(ctx context.Context, uri string, log 
 		if err != nil || st.Complete || st.Failed {
 			return
 		}
-		ranks, ready, size, ok, err := c.groupRanks(ctx, uri)
+		ranks, ready, size, ok, err := c.groupRanks(ctx, uri, st.RecollectAfter)
 		if err != nil {
 			log.WithError(err).Warn("cache volume: list group failed")
 			return
@@ -1083,9 +1119,14 @@ func (c *ModelVolumeController) tryCollect(ctx context.Context, uri string, log 
 			log.WithFields(logrus.Fields{"ready": ready, "group_size": size}).Info("cache volume: waiting for the rest of the group")
 			return
 		}
-		total := c.measureRanks(ctx, uri, ranks, log)
+		total, ok := c.measureRanks(ctx, uri, ranks, log)
+		if !ok {
+			return
+		}
 		sysNS := c.Cache.Cfg.SystemNamespace()
-		claim, created, err := c.Cache.ClaimSizedClaim(ctx, uri, sysNS, c.Cache.Cfg.VolumeSize(total))
+		gen := st.Generation + 1
+		claim := c.Cache.Cfg.GenerationClaimName(uri, gen)
+		_, created, err := c.Cache.ClaimSizedClaimNamed(ctx, claim, uri, sysNS, c.Cache.Cfg.VolumeSize(total))
 		if err != nil {
 			log.WithError(err).Warn("cache volume: claim failed")
 			return
@@ -1094,22 +1135,44 @@ func (c *ModelVolumeController) tryCollect(ctx context.Context, uri string, log 
 			return // another agent collects this set
 		}
 		start := time.Now()
-		if err := c.collectSet(ctx, uri, sysNS, claim, ranks, nil, log); err != nil {
+		var meta map[string]string
+		if gen > 1 {
+			meta = map[string]string{modelvolume.GenerationAnnotation: strconv.Itoa(gen), modelvolume.RefreshedFromAnnotation: st.PrimaryPV}
+		}
+		if err := c.collectSet(ctx, uri, sysNS, claim, ranks, meta, log); err != nil {
+			if derr := c.releaseCacheWriter(ctx, uri, claim); derr != nil {
+				log.WithError(derr).Warn("cache volume: delete claim after failure failed")
+			}
+			if errors.Is(err, errUnconfirmedRank) {
+				return // reselect ranks without spending a collection retry
+			}
 			c.mu.Lock()
 			c.attempts[key]++
 			n := c.attempts[key]
 			c.mu.Unlock()
 			log.WithError(err).WithField("attempt", n).Warn("cache volume: collection failed")
-			if derr := c.Kube.CoreV1().PersistentVolumeClaims(sysNS).Delete(ctx, claim, metav1.DeleteOptions{}); derr != nil && !apierrors.IsNotFound(derr) {
-				log.WithError(derr).Warn("cache volume: delete claim after failure failed")
-			}
 			if n >= c.StagingAttempts {
-				if rerr := c.Cache.RecordFailure(ctx, uri, modelFailureReason(ctx, uri, codeCacheCollectFailed, err.Error())); rerr != nil {
+				rerr := c.Cache.RecordFailure(ctx, uri, modelFailureReason(ctx, uri, codeCacheCollectFailed, err.Error()))
+				// Lookup enforces the shared cooldown. If recording
+				// failed, use the same bounded cooldown on this agent.
+				c.mu.Lock()
+				delete(c.attempts, key)
+				if rerr != nil {
+					if c.checked == nil {
+						c.checked = map[string]time.Time{}
+					}
+					c.checked[key] = time.Now()
+				}
+				c.mu.Unlock()
+				if rerr != nil {
 					log.WithError(rerr).Warn("cache volume: record failure failed")
 				}
 			}
 			return
 		}
+		c.mu.Lock()
+		delete(c.attempts, key)
+		c.mu.Unlock()
 		log.WithFields(logrus.Fields{"ranks": len(ranks), "bytes": total, "claim": sysNS + "/" + claim, "elapsed": time.Since(start).Round(time.Second).String()}).Info("cache volume: set collected; later pods of this configuration seed from it")
 	}()
 }
@@ -1239,6 +1302,10 @@ func (c *ModelVolumeController) collectSet(ctx context.Context, uri, sysNS, clai
 	return c.Cache.ClearFailure(ctx, uri)
 }
 
+func collectHolderName(p *modelvolume.Provisioner, uri, claim, node string) string {
+	return "nvsnap-cache-collect-" + modelvolume.Key(uri) + strings.TrimPrefix(claim, p.Cfg.ClaimName(uri)) + "-" + shortNode(node)
+}
+
 // holderAttach returns an attach that mounts a claim of p through a
 // mount-holder on this node and waits for the detach on release, so the
 // volume can be attached read-only elsewhere afterwards. p is the
@@ -1252,15 +1319,18 @@ func (c *ModelVolumeController) holderAttach(p *modelvolume.Provisioner) func(co
 }
 
 func (c *ModelVolumeController) holderAttachWith(ctx context.Context, p *modelvolume.Provisioner, uri, sysNS, claim string) (string, func(context.Context) error, error) {
-	pvc, err := c.Kube.CoreV1().PersistentVolumeClaims(sysNS).Get(ctx, claim, metav1.GetOptions{})
-	if err != nil {
-		return "", nil, fmt.Errorf("get claim %s/%s: %w", sysNS, claim, err)
+	pvc, getErr := c.Kube.CoreV1().PersistentVolumeClaims(sysNS).Get(ctx, claim, metav1.GetOptions{})
+	if getErr != nil {
+		return "", nil, fmt.Errorf("get claim %s/%s: %w", sysNS, claim, getErr)
+	}
+	if p.Cfg.Kind == modelvolume.KindCache && (!p.IsCacheWriter(pvc, uri) || pvc.Annotations[modelvolume.CacheCollectorAnnotation] != p.Collector || pvc.DeletionTimestamp != nil) {
+		return "", nil, fmt.Errorf("cache writer changed for claim %s/%s", sysNS, claim)
 	}
 	entry, _ := c.log().(*logrus.Entry)
 	if entry == nil {
 		entry = logrus.NewEntry(redact.NewLogger())
 	}
-	name := "nvsnap-cache-collect-" + modelvolume.Key(uri) + strings.TrimPrefix(claim, p.Cfg.ClaimName(uri)) + "-" + shortNode(c.NodeName)
+	name := collectHolderName(p, uri, claim, c.NodeName)
 	h := checkpointstore.NewMountHolder(c.Kube, entry, sysNS, name, c.NodeName, claim, pvc.UID, c.HolderImage, c.HostFSRoot, c.HolderPullSecrets)
 	if err := h.Create(ctx); err != nil {
 		return "", nil, fmt.Errorf("create collect holder: %w", err)
@@ -1269,14 +1339,7 @@ func (c *ModelVolumeController) holderAttachWith(ctx context.Context, p *modelvo
 		if err := h.Delete(rctx); err != nil {
 			return err
 		}
-		deadline := time.Now().Add(stagingDetachTimeout)
-		for {
-			detached, err := p.Detached(rctx, pvc.Spec.VolumeName)
-			if err != nil || detached || time.Now().After(deadline) {
-				return err
-			}
-			time.Sleep(2 * time.Second)
-		}
+		return waitCacheDetach(rctx, p, pvc.Spec.VolumeName, stagingDetachTimeout)
 	}
 	if err := h.WaitRunning(ctx); err != nil {
 		_ = release(ctx)
@@ -1300,8 +1363,8 @@ func (c *ModelVolumeController) fetchRank(ctx context.Context, uri string, r ran
 	}
 	var err error
 	for attempt := 1; attempt <= 3; attempt++ {
-		if err = fetch(ctx, uri, r, dst); err == nil {
-			return nil
+		if err = fetch(ctx, uri, r, dst); err == nil || errors.Is(err, errUnconfirmedRank) {
+			return err
 		}
 		select {
 		case <-time.After(time.Duration(attempt) * 5 * time.Second):
@@ -1323,24 +1386,50 @@ func (c *ModelVolumeController) rankURL(ctx context.Context, uri string, r rankS
 	return fmt.Sprintf("%s/v1/cache-rank/%s/%d", base, modelvolume.Key(uri), r.ordinal), nil
 }
 
-func (c *ModelVolumeController) fetchRankHTTP(ctx context.Context, uri string, r rankSource, dst string) error {
+// A peer running older code may serve a different pod of this ordinal.
+const cacheRankUIDHeader = "X-Nvsnap-Cache-Rank-Uid"
+
+var errUnconfirmedRank = errors.New("peer did not confirm the selected cache rank UID")
+
+func (c *ModelVolumeController) requestRank(ctx context.Context, uri string, r rankSource, query string) (*http.Response, error) {
 	u, err := c.rankURL(ctx, uri, r)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, http.NoBody)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u+query, http.NoBody)
 	if err != nil {
-		return err
+		return nil, err
+	}
+	if r.requiredUID != "" {
+		req.Header.Set(cacheRankUIDHeader, r.requiredUID)
 	}
 	resp, err := peerHTTPClient.Do(req)
 	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		defer func() { _ = resp.Body.Close() }()
+		// The selected pod may disappear before stat or between stat
+		// and fetch. Retrying its UID cannot find its replacement.
+		if r.requiredUID != "" && (resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusGone) {
+			return nil, errUnconfirmedRank
+		}
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return nil, fmt.Errorf("peer returned %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	if r.requiredUID != "" && resp.Header.Get(cacheRankUIDHeader) != r.requiredUID {
+		_ = resp.Body.Close()
+		return nil, errUnconfirmedRank
+	}
+	return resp, nil
+}
+
+func (c *ModelVolumeController) fetchRankHTTP(ctx context.Context, uri string, r rankSource, dst string) error {
+	resp, err := c.requestRank(ctx, uri, r, "")
+	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return fmt.Errorf("peer returned %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
-	}
+	defer func() { _ = resp.Body.Close() }()
 	// Every attempt extracts into a fresh staging tree published only when
 	// complete: a retry must not extract over what an interrupted attempt
 	// left behind.
@@ -1357,6 +1446,7 @@ func (c *ModelVolumeController) ServeRank(w http.ResponseWriter, r *http.Request
 	}
 	vars := mux.Vars(r)
 	key, ordinal := vars["key"], vars["ordinal"]
+	requiredUID := r.Header.Get(cacheRankUIDHeader)
 	pods, err := c.Kube.CoreV1().Pods("").List(r.Context(), metav1.ListOptions{LabelSelector: modelvolume.CacheKeyLabel + "=" + key, FieldSelector: "spec.nodeName=" + c.NodeName})
 	if err != nil {
 		failErr(w, http.StatusInternalServerError, err, codeInternal)
@@ -1365,6 +1455,7 @@ func (c *ModelVolumeController) ServeRank(w http.ResponseWriter, r *http.Request
 	for i := range pods.Items {
 		p := &pods.Items[i]
 		if p.Spec.NodeName != c.NodeName || p.Labels[modelvolume.CacheKeyLabel] != key ||
+			(requiredUID != "" && string(p.UID) != requiredUID) ||
 			p.Annotations[modelvolume.CacheOrdinalAnnotation] != ordinal || p.Annotations[modelvolume.CacheRankReadyAnnotation] != "true" ||
 			!c.trustedCacheRank(r.Context(), p) {
 			continue
@@ -1375,6 +1466,9 @@ func (c *ModelVolumeController) ServeRank(w http.ResponseWriter, r *http.Request
 			return
 		}
 		src := filepath.Join(c.HostFSRoot, tree)
+		if requiredUID != "" {
+			w.Header().Set(cacheRankUIDHeader, string(p.UID))
+		}
 		if r.URL.Query().Get("stat") == "1" {
 			// The collector sizes the set from what the ranks hold now,
 			// not from the stamp made when the rank first reported Ready.
@@ -1878,7 +1972,7 @@ func (c *ModelVolumeController) scanWarmRank(ctx context.Context, pod *corev1.Po
 			ann[modelvolume.CacheRankDeltaBytesAnnotation] = strconv.FormatInt(newBytes, 10)
 			ann[modelvolume.CacheRankDeltaFingerprintAnnotation] = fp
 		}
-		body, _ := json.Marshal(map[string]any{"metadata": map[string]any{"annotations": ann}})
+		body, _ := json.Marshal(map[string]any{"metadata": map[string]any{"uid": pod.UID, "annotations": ann}})
 		if _, err := c.Kube.CoreV1().Pods(pod.Namespace).Patch(ctx, pod.Name, types.MergePatchType, body, metav1.PatchOptions{}); err != nil {
 			log.WithError(err).Warn("cache volume: mark warm rank failed")
 			return
@@ -2047,7 +2141,10 @@ func (c *ModelVolumeController) tryRefresh(ctx context.Context, uri string, log 
 			return
 		}
 		deltas := map[int]string{}
-		total := c.measureRanks(ctx, uri, ranks, log)
+		total, ok := c.measureRanks(ctx, uri, ranks, log)
+		if !ok {
+			return
+		}
 		for _, r := range ranks {
 			if r.pod.Annotations[modelvolume.CacheRankDeltaAnnotation] == "true" {
 				deltas[r.ordinal] = r.pod.Annotations[modelvolume.CacheRankDeltaFingerprintAnnotation]
@@ -2078,13 +2175,16 @@ func (c *ModelVolumeController) tryRefresh(ctx context.Context, uri string, log 
 		meta := map[string]string{modelvolume.GenerationAnnotation: strconv.Itoa(gen), modelvolume.RefreshedFromAnnotation: st.PrimaryPV, modelvolume.DeltaFingerprintAnnotation: fp}
 		start := time.Now()
 		if err := c.collectSet(ctx, uri, sysNS, claim, ranks, meta, log); err != nil {
+			if derr := c.releaseCacheWriter(ctx, uri, claim); derr != nil {
+				log.WithError(derr).Warn("cache volume: delete refresh claim after failure failed")
+			}
+			if errors.Is(err, errUnconfirmedRank) {
+				return // the next refresh can select the replacement pod
+			}
 			c.mu.Lock()
 			c.attempts[key]++
 			c.mu.Unlock()
 			log.WithError(err).Warn("cache volume: refresh collection failed")
-			if derr := c.Kube.CoreV1().PersistentVolumeClaims(sysNS).Delete(ctx, claim, metav1.DeleteOptions{}); derr != nil && !apierrors.IsNotFound(derr) {
-				log.WithError(derr).Warn("cache volume: delete refresh claim after failure failed")
-			}
 			return
 		}
 		log.WithFields(logrus.Fields{"generation": gen, "ranks": len(ranks), "bytes": total, "claim": sysNS + "/" + claim, "fingerprint": fp, "elapsed": time.Since(start).Round(time.Second).String()}).Info("cache volume: set refreshed; later pods of this configuration seed from the new generation")
@@ -2111,7 +2211,9 @@ func refreshFingerprint(deltas map[int]string) string {
 // set claim was sized at 1Gi for 1.27 GB of content). Local ranks are
 // measured directly, remote ranks through the peer agent; a measurement
 // that fails or comes back smaller than the stamp keeps the stamp.
-func (c *ModelVolumeController) measureRanks(ctx context.Context, uri string, ranks []rankSource, log logrus.FieldLogger) int64 {
+// A missing pod or older peer cannot confirm the selected UID.
+// Defer the election without spending a collection retry.
+func (c *ModelVolumeController) measureRanks(ctx context.Context, uri string, ranks []rankSource, log logrus.FieldLogger) (int64, bool) {
 	var total int64
 	for _, r := range ranks {
 		size := r.bytes
@@ -2127,6 +2229,9 @@ func (c *ModelVolumeController) measureRanks(ctx context.Context, uri string, ra
 			fresh, err = measure(ctx, uri, r)
 		}
 		switch {
+		case errors.Is(err, errUnconfirmedRank):
+			log.WithError(err).WithField("ordinal", r.ordinal).Warn("cache volume: waiting for peer rank confirmation")
+			return 0, false
 		case err != nil:
 			log.WithError(err).WithField("ordinal", r.ordinal).Warn("cache volume: rank measurement failed; sizing from its stamp")
 		case fresh > size:
@@ -2134,27 +2239,15 @@ func (c *ModelVolumeController) measureRanks(ctx context.Context, uri string, ra
 		}
 		total += size
 	}
-	return total
+	return total, true
 }
 
 func (c *ModelVolumeController) rankSizeHTTP(ctx context.Context, uri string, r rankSource) (int64, error) {
-	u, err := c.rankURL(ctx, uri, r)
-	if err != nil {
-		return 0, err
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u+"?stat=1", http.NoBody)
-	if err != nil {
-		return 0, err
-	}
-	resp, err := peerHTTPClient.Do(req)
+	resp, err := c.requestRank(ctx, uri, r, "?stat=1")
 	if err != nil {
 		return 0, err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return 0, fmt.Errorf("peer returned %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
-	}
 	var out struct {
 		Bytes int64 `json:"bytes"`
 	}
@@ -2162,4 +2255,426 @@ func (c *ModelVolumeController) rankSizeHTTP(ctx context.Context, uri string, r 
 		return 0, err
 	}
 	return out.Bytes, nil
+}
+
+// A successful holder deletion alone does not mean the CSI driver has
+// detached its writer. A timeout is a failed collection.
+func waitCacheDetach(ctx context.Context, p *modelvolume.Provisioner, pv string, timeout time.Duration) error {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	for {
+		detached, err := p.Detached(ctx, pv)
+		if err != nil || detached {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("waiting for writer volume %s to detach: %w", pv, ctx.Err())
+		case <-time.After(2 * time.Second):
+		}
+	}
+}
+
+const cacheAttachDeadline = 5 * time.Minute
+
+// Pending also covers init containers that are running or have already
+// completed. Never replace a reader after any of its containers started.
+func waitingForCache(pod *corev1.Pod, claim string) bool {
+	if pod.UID == "" || pod.ResourceVersion == "" || pod.DeletionTimestamp != nil || pod.Status.Phase != corev1.PodPending {
+		return false
+	}
+	for _, statuses := range [][]corev1.ContainerStatus{pod.Status.InitContainerStatuses, pod.Status.ContainerStatuses, pod.Status.EphemeralContainerStatuses} {
+		for i := range statuses {
+			s := &statuses[i]
+			if s.ContainerID != "" || s.RestartCount != 0 || s.State.Running != nil || s.State.Terminated != nil || s.LastTerminationState.Terminated != nil {
+				return false
+			}
+		}
+	}
+	scheduled := false
+	for _, cond := range pod.Status.Conditions {
+		if cond.Type == corev1.PodScheduled && cond.Status == corev1.ConditionTrue && !cond.LastTransitionTime.IsZero() && time.Since(cond.LastTransitionTime.Time) >= cacheAttachDeadline {
+			scheduled = true
+		}
+	}
+	if !scheduled {
+		return false
+	}
+	for i := range pod.Spec.Volumes {
+		v := &pod.Spec.Volumes[i]
+		if v.Name != "nvsnap-cache-seed" || v.PersistentVolumeClaim == nil || !v.PersistentVolumeClaim.ReadOnly || v.PersistentVolumeClaim.ClaimName != claim {
+			continue
+		}
+		for j := range pod.Spec.InitContainers {
+			init := &pod.Spec.InitContainers[j]
+			if init.Name == "nvsnap-seed-cache" {
+				for _, m := range init.VolumeMounts {
+					if m.Name == v.Name && m.ReadOnly {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+// Failing one attachment must not invalidate another generation, another
+// tenant's set or even the model mounted by this same pod. Require a
+// matching attachment for the actual, bound cache view on this node.
+func (c *ModelVolumeController) checkCacheAttachment(ctx context.Context, pod *corev1.Pod, uri string) error {
+	gen, err := strconv.Atoi(pod.Annotations[modelvolume.CacheSeedGenerationAnnotation])
+	if err != nil || gen < 1 || c.Cache.Cfg.Mode != modelvolume.ModeBlock {
+		return nil
+	}
+	claim := c.Cache.Cfg.GenerationReadOnlyClaimName(uri, gen)
+	if !waitingForCache(pod, claim) {
+		return nil
+	}
+	viewName := c.Cache.Cfg.GenerationReadOnlyPVName(uri, pod.Namespace, gen)
+	k := c.Kube.CoreV1()
+	view, err := k.PersistentVolumes().Get(ctx, viewName, metav1.GetOptions{})
+	if err != nil {
+		return err
+	}
+	ref, source := view.Spec.ClaimRef, view.Labels[modelvolume.SourcePVLabel]
+	key := modelvolume.Key(uri)
+	if view.DeletionTimestamp != nil || view.Status.Phase != corev1.VolumeBound || view.Spec.CSI == nil || !view.Spec.CSI.ReadOnly ||
+		view.Labels[modelvolume.CacheLabel] != key || view.Labels[modelvolume.ViewRoleLabel] != modelvolume.ViewRoleReader ||
+		view.Labels["app.kubernetes.io/managed-by"] != "nvsnap" || source == "" || ref == nil || ref.Namespace != pod.Namespace || ref.Name != claim || ref.UID == "" {
+		return nil
+	}
+	pvc, err := k.PersistentVolumeClaims(pod.Namespace).Get(ctx, claim, metav1.GetOptions{})
+	if err != nil {
+		return err
+	}
+	if pvc.UID != ref.UID || pvc.Spec.VolumeName != view.Name || pvc.Status.Phase != corev1.ClaimBound || pvc.DeletionTimestamp != nil || pvc.Labels[modelvolume.CacheLabel] != key {
+		return nil
+	}
+	attachments, err := c.Kube.StorageV1().VolumeAttachments().List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return err
+	}
+	var timedOut *metav1.ObjectMeta
+	for i := range attachments.Items {
+		va := &attachments.Items[i]
+		src := va.Spec.Source.PersistentVolumeName
+		if src == nil || *src != view.Name || va.Spec.NodeName != pod.Spec.NodeName || va.Spec.Attacher != view.Spec.CSI.Driver {
+			continue
+		}
+		if va.Status.Attached || va.DeletionTimestamp != nil || va.CreationTimestamp.IsZero() || va.CreationTimestamp.Before(&view.CreationTimestamp) || time.Since(va.CreationTimestamp.Time) < cacheAttachDeadline {
+			return nil
+		}
+		if timedOut != nil || va.UID == "" || va.ResourceVersion == "" {
+			return nil
+		}
+		timedOut = &va.ObjectMeta
+	}
+	if timedOut == nil {
+		return nil
+	}
+	primary, err := k.PersistentVolumes().Get(ctx, source, metav1.GetOptions{})
+	if err != nil {
+		return err
+	}
+	if primary.DeletionTimestamp != nil || primary.CreationTimestamp.After(view.CreationTimestamp.Time) || modelvolume.IsViewPV(primary) ||
+		!c.Minter.Attaches(view, primary) || primary.Spec.PersistentVolumeReclaimPolicy != corev1.PersistentVolumeReclaimRetain ||
+		primary.Annotations[modelvolume.IdentityAnnotation] != uri || primary.Labels[modelvolume.CacheLabel] != key || primary.Labels[modelvolume.CompleteLabel] != "true" || modelvolume.Generation(primary) != gen {
+		return nil
+	}
+	pods := k.Pods(pod.Namespace)
+	live, err := pods.Get(ctx, pod.Name, metav1.GetOptions{})
+	if err != nil {
+		return err
+	}
+	if live.UID != pod.UID || live.ResourceVersion != pod.ResourceVersion {
+		return nil
+	}
+	// A delayed list can predate a successful attach. Require the same
+	// pending attachment just before fencing this generation.
+	current, err := c.Kube.StorageV1().VolumeAttachments().Get(ctx, timedOut.Name, metav1.GetOptions{})
+	if err != nil {
+		return err
+	}
+	if current.UID != timedOut.UID || current.ResourceVersion != timedOut.ResourceVersion || current.Status.Attached || current.DeletionTimestamp != nil {
+		return nil
+	}
+	if primary.Annotations[modelvolume.CacheAttachFailedAnnotation] != "true" {
+		// Persist before requesting replacement. The webhook must see the
+		// fence even if this agent exits between the two calls.
+		primary.Annotations[modelvolume.CacheAttachFailedAnnotation] = "true"
+		primary.Annotations[modelvolume.CacheAttachFailedAtAnnotation] = time.Now().UTC().Format(time.RFC3339)
+		if _, err := k.PersistentVolumes().Update(ctx, primary, metav1.UpdateOptions{}); err != nil {
+			return err
+		}
+		c.log().WithFields(logrus.Fields{"cache": key, "generation": gen, "node": c.NodeName}).Warn("cache view failed to attach, later readers compile locally")
+		if c.podEvent != nil {
+			c.podEvent(pod, true, eventCacheAttachFailed, report.Msg("cache set"), report.Name(key), report.Msg("generation"), report.Int(gen), report.Msg("failed to attach, later readers compile locally"))
+		}
+	}
+	if ok, ownerErr := c.cacheReaderReplaceable(ctx, live); !ok {
+		return ownerErr
+	}
+	return pods.Delete(ctx, pod.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &pod.UID, ResourceVersion: &pod.ResourceVersion}})
+}
+
+// Recover independently of rank events. A failed collector may have
+// disappeared with every pod that originally triggered the election.
+func (c *ModelVolumeController) recoverCacheCollections(ctx context.Context) {
+	ns := c.Cache.Cfg.SystemNamespace()
+	claims, err := c.Kube.CoreV1().PersistentVolumeClaims(ns).List(ctx, metav1.ListOptions{LabelSelector: modelvolume.CacheLabel + ",app.kubernetes.io/managed-by=nvsnap"})
+	if err != nil {
+		c.log().WithError(err).Warn("cache volume: list writers failed")
+		return
+	}
+	for i := range claims.Items {
+		pvc := &claims.Items[i]
+		uri := pvc.Annotations[modelvolume.IdentityAnnotation]
+		if !c.Cache.IsCacheWriter(pvc, uri) || pvc.UID == "" || pvc.ResourceVersion == "" {
+			continue
+		}
+		if err := c.recoverCacheWriter(ctx, pvc, uri); err != nil {
+			c.log().WithError(err).WithField("claim", pvc.Name).Warn("cache volume: recover writer failed")
+		}
+	}
+}
+
+func (c *ModelVolumeController) recoverCacheWriter(ctx context.Context, pvc *corev1.PersistentVolumeClaim, uri string) error {
+	collector := pvc.Annotations[modelvolume.CacheCollectorAnnotation]
+	owner := strings.Split(collector, "/")
+	if len(owner) != 3 || owner[0] == "" || owner[1] == "" || owner[2] == "" {
+		// A legacy writer with no provable owner is left alone.
+		return nil
+	}
+	if collector == c.Cache.Collector {
+		// Only this pod can tell whether a writer from the same pod UID
+		// survived a container restart. Both elections enter inflight
+		// before creating the claim and leave after releasing it.
+		c.mu.Lock()
+		active := c.inflight["set:"+uri] || c.inflight["refresh:"+uri]
+		c.mu.Unlock()
+		if active {
+			return nil
+		}
+	} else {
+		pod, err := c.Kube.CoreV1().Pods(owner[0]).Get(ctx, owner[1], metav1.GetOptions{})
+		if err == nil && (pod.UID == "" || string(pod.UID) == owner[2]) {
+			return nil
+		}
+		if err != nil && !apierrors.IsNotFound(err) {
+			return err
+		}
+	}
+	k := c.Kube.CoreV1()
+	current, err := k.PersistentVolumeClaims(pvc.Namespace).Get(ctx, pvc.Name, metav1.GetOptions{})
+	if err != nil {
+		return err
+	}
+	if current.UID != pvc.UID || current.ResourceVersion != pvc.ResourceVersion {
+		return nil
+	}
+	complete := false
+	if pvc.Spec.VolumeName != "" {
+		pv, err := k.PersistentVolumes().Get(ctx, pvc.Spec.VolumeName, metav1.GetOptions{})
+		if err != nil {
+			return err
+		}
+		ref := pv.Spec.ClaimRef
+		if ref == nil || ref.UID != pvc.UID || ref.Namespace != pvc.Namespace || ref.Name != pvc.Name || modelvolume.IsViewPV(pv) {
+			return nil
+		}
+		if pv.Labels[modelvolume.CompleteLabel] == "true" {
+			if pv.Labels[modelvolume.CacheLabel] != modelvolume.Key(uri) || pv.Annotations[modelvolume.IdentityAnnotation] != uri ||
+				pv.Spec.PersistentVolumeReclaimPolicy != corev1.PersistentVolumeReclaimRetain ||
+				pvc.Name != c.Cache.Cfg.GenerationClaimName(uri, modelvolume.Generation(pv)) {
+				return nil
+			}
+			complete = true
+		}
+	}
+	// A refresh that died before publication leaves the previous
+	// generation available. A finished, retained copy is safe to release.
+	if !complete && pvc.Name == c.Cache.Cfg.ClaimName(uri) {
+		if err := c.Cache.RecordFailure(ctx, uri, report.Msg("cache collection interrupted")); err != nil {
+			return err
+		}
+	}
+	if err := c.removeCacheHolders(ctx, pvc, uri); err != nil {
+		return err
+	}
+	if err := c.deleteCacheWriter(ctx, pvc); err != nil {
+		return err
+	}
+	c.log().WithFields(logrus.Fields{"claim": pvc.Name, "complete": complete}).Info("cache volume: released abandoned writer")
+	return nil
+}
+
+// PVC protection waits for the holder, while garbage collection of the
+// holder waits for the PVC. Remove only this writer's mount holder first.
+func (c *ModelVolumeController) removeCacheHolders(ctx context.Context, pvc *corev1.PersistentVolumeClaim, uri string) error {
+	pods := c.Kube.CoreV1().Pods(pvc.Namespace)
+	list, err := pods.List(ctx, metav1.ListOptions{LabelSelector: "nvsnap.io/mount-holder=" + pvc.Name + ",app.kubernetes.io/managed-by=nvsnap-agent,app.kubernetes.io/component=mount-holder"})
+	if err != nil {
+		return err
+	}
+	for i := range list.Items {
+		pod := &list.Items[i]
+		node := pod.Spec.NodeSelector["kubernetes.io/hostname"]
+		want := collectHolderName(c.Cache, uri, pvc.Name, node)
+		owner := metav1.GetControllerOf(pod)
+		if node == "" || pod.Name != want || pod.UID == "" || pod.ResourceVersion == "" || owner == nil || owner.Kind != "PersistentVolumeClaim" || owner.UID != pvc.UID || owner.Name != pvc.Name {
+			continue
+		}
+		opts := metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &pod.UID, ResourceVersion: &pod.ResourceVersion}}
+		if err := pods.Delete(ctx, pod.Name, opts); err != nil && !apierrors.IsNotFound(err) {
+			return err
+		}
+	}
+	return nil
+}
+
+func (c *ModelVolumeController) releaseCacheWriter(ctx context.Context, uri, claim string) error {
+	pvc, err := c.Kube.CoreV1().PersistentVolumeClaims(c.Cache.Cfg.SystemNamespace()).Get(ctx, claim, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !c.Cache.IsCacheWriter(pvc, uri) || pvc.Annotations[modelvolume.CacheCollectorAnnotation] != c.Cache.Collector {
+		return nil
+	}
+	return c.deleteCacheWriter(ctx, pvc)
+}
+
+func (c *ModelVolumeController) deleteCacheWriter(ctx context.Context, pvc *corev1.PersistentVolumeClaim) error {
+	opts := metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &pvc.UID, ResourceVersion: &pvc.ResourceVersion}}
+	err := c.Kube.CoreV1().PersistentVolumeClaims(pvc.Namespace).Delete(ctx, pvc.Name, opts)
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	return err
+}
+
+// An owner reference on a pending reader can be stale or supplied by the
+// tenant. Confirm both the live controller and its intent to replace the
+// pod. An unknown controller, a scale-down or an API error leaves it alone.
+func (c *ModelVolumeController) cacheReaderReplaceable(ctx context.Context, pod *corev1.Pod) (bool, error) {
+	ref := metav1.GetControllerOf(pod)
+	if ref == nil || ref.Name == "" || ref.UID == "" {
+		return false, nil
+	}
+	var selector *metav1.LabelSelector
+	switch {
+	case ref.APIVersion == "apps/v1" && ref.Kind == "StatefulSet":
+		sts, err := c.Kube.AppsV1().StatefulSets(pod.Namespace).Get(ctx, ref.Name, metav1.GetOptions{})
+		if err != nil {
+			return false, err
+		}
+		if sts.UID != ref.UID || sts.DeletionTimestamp != nil || sts.Spec.Replicas == nil {
+			return false, nil
+		}
+		first := int64(0)
+		if sts.Spec.Ordinals != nil {
+			first = int64(sts.Spec.Ordinals.Start)
+		}
+		ordinal, err := strconv.ParseInt(strings.TrimPrefix(pod.Name, sts.Name+"-"), 10, 32)
+		if err != nil || pod.Name != sts.Name+"-"+strconv.FormatInt(ordinal, 10) || ordinal < first || ordinal >= first+int64(*sts.Spec.Replicas) {
+			return false, nil
+		}
+		selector = sts.Spec.Selector
+	case ref.APIVersion == "apps/v1" && ref.Kind == "ReplicaSet":
+		rs, err := c.Kube.AppsV1().ReplicaSets(pod.Namespace).Get(ctx, ref.Name, metav1.GetOptions{})
+		if err != nil {
+			return false, err
+		}
+		if rs.UID != ref.UID || rs.DeletionTimestamp != nil || rs.Spec.Replicas == nil || *rs.Spec.Replicas < 1 {
+			return false, nil
+		}
+		selector = rs.Spec.Selector
+	case ref.APIVersion == "batch/v1" && ref.Kind == "Job":
+		job, err := c.Kube.BatchV1().Jobs(pod.Namespace).Get(ctx, ref.Name, metav1.GetOptions{})
+		if err != nil {
+			return false, err
+		}
+		if job.UID != ref.UID || job.DeletionTimestamp != nil || !cacheJobCanRetry(job, pod) {
+			return false, nil
+		}
+		selector = job.Spec.Selector
+	default:
+		return false, nil
+	}
+	sel, err := metav1.LabelSelectorAsSelector(selector)
+	return err == nil && !sel.Empty() && sel.Matches(labels.Set(pod.Labels)), err
+}
+
+// Deleting a Pending pod can count as a failure. Only request replacement
+// when the built-in controller can retry under both applicable limits.
+// Leave custom success and failure decisions to the Job's owner.
+func cacheJobCanRetry(job *batchv1.Job, pod *corev1.Pod) bool {
+	spec, status := &job.Spec, &job.Status
+	if (spec.ManagedBy != nil && *spec.ManagedBy != batchv1.JobControllerName) ||
+		spec.PodFailurePolicy != nil || spec.SuccessPolicy != nil ||
+		spec.Parallelism == nil || *spec.Parallelism < 1 || status.Active > *spec.Parallelism ||
+		(spec.Suspend != nil && *spec.Suspend) || status.CompletionTime != nil {
+		return false
+	}
+	if limit := spec.ActiveDeadlineSeconds; limit != nil && (status.StartTime == nil || int64(time.Since(status.StartTime.Time)/time.Second) >= *limit) {
+		return false
+	}
+	for _, cond := range status.Conditions {
+		if cond.Status == corev1.ConditionTrue {
+			switch cond.Type {
+			case batchv1.JobComplete, batchv1.JobFailed, batchv1.JobFailureTarget, batchv1.JobSuccessCriteriaMet, batchv1.JobSuspended:
+				return false
+			}
+		}
+	}
+
+	// Several readers can time out together before Active catches up.
+	// Reserve a retry for each possible concurrent reader and account
+	// for terminations still missing from Failed.
+	failed, succeeded := int64(status.Failed), int64(status.Succeeded)
+	if u := status.UncountedTerminatedPods; u != nil {
+		failed += int64(len(u.Failed))
+		succeeded += int64(len(u.Succeeded))
+	}
+	if status.Terminating != nil {
+		failed += int64(*status.Terminating)
+	}
+	active := int64(max(status.Active, 1))
+	budget := int64(6) // ordinary Job default when the API has not populated it
+	if spec.BackoffLimit != nil {
+		budget = int64(*spec.BackoffLimit)
+	}
+	reserve := int64(*spec.Parallelism)
+	if spec.Completions == nil {
+		// A work queue stops replacing pods after the first success.
+		if succeeded > 0 {
+			return false
+		}
+	} else {
+		reserve = min(reserve, int64(*spec.Completions)-succeeded)
+	}
+	if active > reserve || failed+reserve > budget {
+		return false
+	}
+	if spec.CompletionMode == nil || *spec.CompletionMode == batchv1.NonIndexedCompletion {
+		return spec.BackoffLimitPerIndex == nil
+	}
+	// Once an index has finished, a parallel job's aggregate counts
+	// cannot prove this particular index is still wanted.
+	if *spec.CompletionMode != batchv1.IndexedCompletion || spec.Completions == nil ||
+		succeeded != 0 || status.CompletedIndexes != "" || (status.FailedIndexes != nil && *status.FailedIndexes != "") {
+		return false
+	}
+	index, err := strconv.ParseInt(pod.Annotations[batchv1.JobCompletionIndexAnnotation], 10, 32)
+	if err != nil || index < 0 || index >= int64(*spec.Completions) {
+		return false
+	}
+	if limit := spec.BackoffLimitPerIndex; limit != nil {
+		prior, err := strconv.ParseInt(pod.Annotations[batchv1.JobIndexFailureCountAnnotation], 10, 32)
+		return err == nil && prior >= 0 && prior < int64(*limit)
+	}
+	return true
 }

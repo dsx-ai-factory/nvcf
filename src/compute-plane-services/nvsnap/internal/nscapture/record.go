@@ -532,6 +532,149 @@ func (r Record) For(ns string) (Record, bool, string) {
 	return v, true, ""
 }
 
+// EnvSourceField is the optional per-container environment-source digest in a
+// process-config stamp. Older captures recorded only the reference.
+const EnvSourceField = "/envSources="
+
+// ProcessStampFields returns the version followed by complete name=digest
+// items. An environment name can contain spaces, but never '='. Only
+// the space after a digest separates items.
+func ProcessStampFields(pc string) []string {
+	if pc == "" {
+		return nil
+	}
+	version, rest, _ := strings.Cut(pc, " ")
+	fields := []string{version}
+	for rest != "" {
+		key, suffix, ok := strings.Cut(rest, "=")
+		if !ok {
+			return append(fields, rest)
+		}
+		digest, next, _ := strings.Cut(suffix, " ")
+		fields = append(fields, rest[:len(key)+1+len(digest)])
+		rest = next
+	}
+	return fields
+}
+
+// Only the first slash separates the container and field. An ordinary
+// variable named envSources produces "engine/env/envSources=...".
+func envSourceItem(field string) (name, value string, ok bool) {
+	name, item, _ := strings.Cut(field, "/")
+	value, ok = strings.CutPrefix(item, EnvSourceField[1:])
+	return
+}
+
+// KeyedEnvPrefix marks containers requiring Secret verification. An older
+// capture with reference names alone cannot establish their original values.
+const KeyedEnvPrefix = "keyed-"
+
+// HasEnvSources distinguishes current process stamps from legacy records.
+func HasEnvSources(pc string) bool {
+	if !strings.Contains(pc, EnvSourceField) {
+		return false
+	}
+	for _, field := range ProcessStampFields(pc) {
+		if _, _, ok := envSourceItem(field); ok {
+			return true
+		}
+	}
+	return false
+}
+
+// EnvSourceDrift checks the captured container even across namespaces.
+// A pre-upgrade record has no source digest. A pre-upgrade placeholder
+// cannot stand in for a member captured with a source digest.
+func EnvSourceDrift(recorded, current, container string) bool {
+	if !HasEnvSources(recorded) {
+		if strings.Contains(current, EnvSourceField+KeyedEnvPrefix) {
+			for _, field := range ProcessStampFields(current) {
+				name, v, ok := envSourceItem(field)
+				if ok && (container == "" || name == container) && strings.HasPrefix(v, KeyedEnvPrefix) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	// Pod-only checkpoint requests name no container and record all of
+	// them. Index once to keep the comparison linear in the stamp size.
+	digests := func(pc string) map[string]string {
+		out := make(map[string]string)
+		for _, field := range ProcessStampFields(pc) {
+			name, v, ok := envSourceItem(field)
+			if !ok || container != "" && name != container {
+				continue
+			}
+			if _, dup := out[name]; dup || len(strings.TrimPrefix(v, KeyedEnvPrefix)) != sha256.Size*2 || name == "" {
+				return nil
+			}
+			out[name] = v
+		}
+		return out
+	}
+	want, got := digests(recorded), digests(current)
+	if len(want) == 0 {
+		return true
+	}
+	for name, v := range want {
+		if got[name] != v {
+			return true
+		}
+	}
+	return false
+}
+
+// CompactProcessBase is the v1 encoding of one container's process fields
+// without its separate environment-source digest. Admission and verification
+// must use the same encoding when a new field pushes a stamp over its limit.
+func CompactProcessBase(name string, items []string) string {
+	prefix := name + "/*="
+	if len(items) == 1 && strings.HasPrefix(items[0], prefix) {
+		return items[0]
+	}
+	fields := slices.Clone(items)
+	sort.Strings(fields)
+	sum := sha256.Sum256([]byte(strings.Join(fields, " ")))
+	return prefix + hex.EncodeToString(sum[:6])
+}
+
+func identityChanged(key, recorded, current string) bool {
+	if key != "nvsnap.io/process-config" || HasEnvSources(recorded) || !HasEnvSources(current) {
+		return recorded != current
+	}
+	// Verify every field the old build could record. If one side crossed
+	// the size limit, compare the same per-container base digests on both.
+	compact := strings.Contains(recorded, "/*=") || strings.Contains(current, "/*=")
+	base := func(pc string) string {
+		fields := ProcessStampFields(pc)
+		if len(fields) == 0 {
+			return ""
+		}
+		items := map[string][]string{}
+		out := []string{fields[0]}
+		for _, field := range fields[1:] {
+			name, _, source := envSourceItem(field)
+			if source {
+				continue
+			}
+			if compact {
+				items[name] = append(items[name], field)
+			} else {
+				out = append(out, field)
+			}
+		}
+		for name, fields := range items {
+			out = append(out, CompactProcessBase(name, fields))
+		}
+		if compact {
+			sort.Strings(out[1:])
+		}
+		return strings.Join(out, " ")
+	}
+	return base(recorded) != base(current)
+}
+
 // IdentityDrift says why placeholders (by slot, Placeholders) do not carry
 // their members' admission identity as the capture recorded it, "" when
 // they do. A placeholder that lacks a recorded annotation is drift in any
@@ -560,10 +703,19 @@ func IdentityDrift(rec Record, ns string, byValue []string, placeholders []*core
 		for _, k := range keys {
 			want := rec.Identity[i][k]
 			got, ok := p.Annotations[k]
+			if k == "nvsnap.io/process-config" {
+				container := ""
+				if i < len(rec.Containers) {
+					container = rec.Containers[i]
+				}
+				if EnvSourceDrift(want, got, container) {
+					return fmt.Sprintf("slot %d has different or unverifiable environment sources", i)
+				}
+			}
 			switch {
 			case !ok:
 				return fmt.Sprintf("placeholder %s of slot %d lacks %s, which its captured member carried (%q): it would not start as the captured member did", p.Name, i, k, want)
-			case verify && compared[k] && got != want:
+			case verify && compared[k] && identityChanged(k, want, got):
 				return fmt.Sprintf("placeholder %s of slot %d has %s=%q, its captured member had %q", p.Name, i, k, got, want)
 			}
 		}

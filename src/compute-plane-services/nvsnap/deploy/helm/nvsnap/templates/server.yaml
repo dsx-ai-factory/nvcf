@@ -231,17 +231,20 @@ spec:
             periodSeconds: 10
           resources:
             {{- toYaml .Values.server.resources | nindent 12 }}
-          {{- if .Values.server.persistence.enabled }}
           volumeMounts:
             - name: db-storage
               mountPath: /data
-          {{- end }}
-      {{- if .Values.server.persistence.enabled }}
       volumes:
         - name: db-storage
+          {{- if and (hasKey .Values.server.persistence "useEmptyDir") (not (kindIs "bool" .Values.server.persistence.useEmptyDir)) }}
+          {{- fail "server.persistence.useEmptyDir must be a boolean" }}
+          {{- end }}
+          {{- if and .Values.server.persistence.enabled (not .Values.server.persistence.useEmptyDir) }}
           persistentVolumeClaim:
             claimName: nvsnap-server-db
-      {{- end }}
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
 ---
 apiVersion: v1
 kind: Service

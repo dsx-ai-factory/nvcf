@@ -133,6 +133,8 @@ type Config struct {
 	// agent API. Sourced from a Secret rather than a flag so it does not
 	// land in the pod spec or in `ps` output. Empty disables the check.
 	AuthToken string
+	// SecretEnvKey is dedicated to comparing Secret-backed inputs across deployments.
+	SecretEnvKey []byte `json:"-"`
 	// AuthMode is disabled (default), permissive, or required. See auth.go
 	// for why the rollout needs a permissive state.
 	AuthMode   AuthMode
@@ -827,6 +829,7 @@ func (a *Agent) Run(ctx context.Context) error {
 			HolderPullSecrets: l2PullSecrets(a.config.L2),
 			Copier:            NewAgentCopier("/host", a.log.WithField("subsys", "modelvolume.copy")),
 			Cache:             a.cacheVolume,
+			podEvent:          a.podEvent,
 			RefreshDisabled:   a.config.ModelVolume.RefreshDisabled,
 			RefreshCooldown:   a.config.ModelVolume.RefreshCooldown,
 			Log:               a.log.WithField("subsys", "modelvolume"),

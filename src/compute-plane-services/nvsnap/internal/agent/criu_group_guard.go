@@ -149,9 +149,8 @@ func freezeTolerated(members []*corev1.Pod, livenessBudget int) error {
 // agentLabelSelector selects the node agents' pods (the chart's selector).
 const agentLabelSelector = "app=nvsnap-agent"
 
-// agentsSettled refuses to start a capture while the node agents are not
-// all up on one revision: a rollout restarts them one by one, and a member
-// whose agent restarts mid-capture fails it.
+// agentsSettled checks the agents on the instance's nodes and waits out
+// a rollout. An agent restart during capture can strand a member.
 func (a *Agent) agentsSettled(ctx context.Context, members []*corev1.Pod) error {
 	pods, err := a.kubeClient.CoreV1().Pods(a.criuFailedNamespace()).List(ctx, metav1.ListOptions{LabelSelector: agentLabelSelector})
 	if err != nil {
@@ -164,13 +163,19 @@ func (a *Agent) agentsSettled(ctx context.Context, members []*corev1.Pod) error 
 	return agentsSettledOn(pods.Items, nodes)
 }
 
-// agentsSettledOn reports why agents (the node agents' pods) are not
-// settled for a capture on nodes: one terminating or not Ready, two
-// revisions (a rollout in progress), or a node without an agent.
+// Keep the rollout guard across live agents. Only the nodes hosting
+// ranks or companions need a ready agent. A terminal pod can linger
+// after eviction, even alongside a healthy replacement.
 func agentsSettledOn(agents []corev1.Pod, nodes []string) error {
 	rev, onNode := "", map[string]bool{}
+	for _, node := range nodes {
+		onNode[node] = false
+	}
 	for i := range agents {
 		p := &agents[i]
+		if p.Status.Phase == corev1.PodFailed || p.Status.Phase == corev1.PodSucceeded {
+			continue
+		}
 		if p.DeletionTimestamp != nil {
 			return fmt.Errorf("agent %s on %s is terminating", p.Name, p.Spec.NodeName)
 		}
@@ -178,6 +183,9 @@ func agentsSettledOn(agents []corev1.Pod, nodes []string) error {
 			rev = h
 		} else if h != rev {
 			return fmt.Errorf("agents run two revisions (%s, %s): a rollout is in progress", rev, h)
+		}
+		if _, member := onNode[p.Spec.NodeName]; !member {
+			continue
 		}
 		if !rootfsonly.IsPodReady(p) {
 			return fmt.Errorf("agent %s on %s is not ready", p.Name, p.Spec.NodeName)

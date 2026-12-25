@@ -916,7 +916,7 @@ func (p *SharedVolumePromoter) primaryOfView(ctx context.Context, view *corev1.P
 		if err != nil {
 			return nil, fmt.Errorf("get primary PV %s of view %s: %w", src, view.Name, err)
 		}
-		if !p.attaches(view, pv) {
+		if !p.Attaches(view, pv) {
 			vlog.WithField("primary", src).Warn("view's recorded primary does not hold the volume the view attaches; leaving it Retain")
 			return nil, nil
 		}
@@ -939,11 +939,14 @@ func (p *SharedVolumePromoter) primaryOfView(ctx context.Context, view *corev1.P
 	return match[0], nil
 }
 
-// attaches reports whether view is a view of primary's volume: primary is
+// Attaches reports whether view is a view of primary's volume: primary is
 // not itself a view, both use the same CSI driver, and the view's handle
 // is the primary's under the driver's transform for the view's namespace
 // (equal for "none", the namespace segment rewritten for "nvmesh").
-func (p *SharedVolumePromoter) attaches(view, primary *corev1.PersistentVolume) bool {
+func (p *SharedVolumePromoter) Attaches(view, primary *corev1.PersistentVolume) bool {
+	if p == nil || view == nil || primary == nil || view.Spec.CSI == nil {
+		return false
+	}
 	tx := p.transformFor(view.Spec.CSI.Driver)
 	if name := view.Annotations[annVolumeHandleTransform]; name != "" {
 		// The view says which transform minted it: judge it by that one,
@@ -953,7 +956,7 @@ func (p *SharedVolumePromoter) attaches(view, primary *corev1.PersistentVolume) 
 			return false
 		}
 	}
-	return attachesWith(view, primary, tx)
+	return tx != nil && attachesWith(view, primary, tx)
 }
 
 // attachesWith is attaches under transform tx.
@@ -984,7 +987,7 @@ func attachesWith(view, primary *corev1.PersistentVolume, tx VolumeHandleTransfo
 func (p *SharedVolumePromoter) legacyMatches(view *corev1.PersistentVolume, all []corev1.PersistentVolume) []*corev1.PersistentVolume {
 	var out []*corev1.PersistentVolume
 	for i := range all {
-		if pv := &all[i]; p.attaches(view, pv) {
+		if pv := &all[i]; p.Attaches(view, pv) {
 			out = append(out, pv)
 		}
 	}

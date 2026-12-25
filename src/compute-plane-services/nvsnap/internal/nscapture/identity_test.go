@@ -34,6 +34,9 @@ func TestVerifyRestoreRefusesAPlaceholderWithoutItsAdmissionIdentity(t *testing.
 		want   string
 	}{
 		{"identity kept", func(*corev1.Pod) {}, OutcomeRestored},
+		{"old capture and new ConfigMap stamp", func(p *corev1.Pod) {
+			p.Annotations["nvsnap.io/process-config"] += " main/envSources=" + strings.Repeat("a", 64)
+		}, OutcomeRestored},
 		{"admitted-config missing", func(p *corev1.Pod) { delete(p.Annotations, "nvsnap.io/admitted-config") }, OutcomeCold},
 		{"process-config differs", func(p *corev1.Pod) { p.Annotations["nvsnap.io/process-config"] = "v1 main/args=2" }, OutcomeCold},
 		// Its value folds in the tenant, which admission reads from the
@@ -93,5 +96,27 @@ func TestIdentityDriftOutsideTheVerify(t *testing.T) {
 	delete(p.Annotations, "nvsnap.io/admitted-config")
 	if why := IdentityDrift(rec, "sr-b", DefaultIdentityValues, []*corev1.Pod{p}); !strings.Contains(why, "lacks nvsnap.io/admitted-config") {
 		t.Fatalf("a missing annotation: %q", why)
+	}
+}
+
+func TestReferenceDriftOutsideVerify(t *testing.T) {
+	const k = "nvsnap.io/process-config"
+	prefix := "v1 main/args=1 main/envSources="
+	stamp := prefix + strings.Repeat("a", 64)
+	rec := Record{Containers: []string{"main"}, Identity: []map[string]string{{k: stamp}}}
+	p := &corev1.Pod{}
+	for _, got := range []string{stamp, "v1 main/args=1", prefix + "unknown", prefix + strings.Repeat("b", 64)} {
+		p.Annotations = map[string]string{k: got}
+		if drift := IdentityDrift(rec, "target", nil, []*corev1.Pod{p}); (drift == "") != (got == stamp) {
+			t.Errorf("unexpected result for %q: %q", got, drift)
+		}
+	}
+}
+
+func TestAllEnvironmentSourcesWhenNoContainerSelected(t *testing.T) {
+	one := " main/envSources=" + strings.Repeat("a", 64)
+	both := "v1" + one + " aux/envSources=" + strings.Repeat("b", 64)
+	if EnvSourceDrift(both, both, "") || !EnvSourceDrift(both, "v1"+one, "") || EnvSourceDrift(both, "v1"+one, "main") {
+		t.Fatal("the default must verify every recorded container")
 	}
 }
