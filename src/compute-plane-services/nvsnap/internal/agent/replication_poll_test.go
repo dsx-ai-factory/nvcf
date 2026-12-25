@@ -541,25 +541,42 @@ func TestReplicaRequest_RejectsUnrelatedPublication(t *testing.T) {
 func TestReplicaRequest_LateManualConflict(t *testing.T) {
 	for _, failure := range []error{context.DeadlineExceeded, apierrors.NewConflict(corev1.Resource("configmaps"), "claim", errors.New("lease renewal won"))} {
 		t.Run(failure.Error(), func(t *testing.T) {
-			ctx := t.Context()
-			a, _, kc, _ := requestedReplicaAgents(t)
-			requestReplica(t, kc, "first")
-			var raced atomic.Bool
-			kc.PrependReactor("update", "configmaps", func(action ktesting.Action) (bool, runtime.Object, error) {
-				cm := action.(ktesting.UpdateAction).GetObject().(*corev1.ConfigMap)
-				if cm.Data[checkpointstore.CMDataKey] == "" || raced.Swap(true) {
-					return false, nil, nil
+			synctest.Test(t, func(t *testing.T) {
+				ctx := t.Context()
+				a, _, kc, home := requestedReplicaAgents(t)
+				requestReplica(t, kc, "first")
+				var raced atomic.Bool
+				var claims atomic.Int32
+				kc.PrependReactor("update", "configmaps", func(action ktesting.Action) (bool, runtime.Object, error) {
+					cm := action.(ktesting.UpdateAction).GetObject().(*corev1.ConfigMap)
+					if cm.Annotations[checkpointstore.CMReplicaOwner] != "" {
+						claims.Add(1)
+					}
+					if cm.Data[checkpointstore.CMDataKey] == "" || raced.Swap(true) {
+						return false, nil, nil
+					}
+					return true, nil, failure
+				})
+				if err := a.ReplicateFromObjectStore(ctx, testHashA); !errors.Is(err, failure) {
+					t.Fatalf("manual import did not surface conflict: %v", err)
 				}
-				return true, nil, failure
+				// The manifest always takes longer than one renewal. A
+				// cleanup using the original claim cannot make progress.
+				home.beforeGet = func(_ context.Context, key string) error {
+					if key == testHashA+replicaKey {
+						time.Sleep(21 * time.Second)
+					}
+					return nil
+				}
+				a.replicationPollTick(ctx) // fence and remove a possible delayed manual update
+				if claims.Load() < 2 {
+					t.Fatal("test missed the renewal before recovery")
+				}
+				a.replicationPollTick(ctx)
+				if _, err := a.captureBackend.Stat(ctx, testHashA); err != nil {
+					t.Fatalf("lost manual update stranded the automatic request: %v", err)
+				}
 			})
-			if err := a.ReplicateFromObjectStore(ctx, testHashA); !errors.Is(err, failure) {
-				t.Fatalf("manual import did not surface conflict: %v", err)
-			}
-			a.replicationPollTick(ctx) // fence and remove a possible delayed manual update
-			a.replicationPollTick(ctx)
-			if _, err := a.captureBackend.Stat(ctx, testHashA); err != nil {
-				t.Fatalf("lost manual update stranded the automatic request: %v", err)
-			}
 		})
 	}
 }

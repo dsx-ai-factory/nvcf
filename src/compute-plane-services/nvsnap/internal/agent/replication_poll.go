@@ -215,7 +215,6 @@ func (a *Agent) processReplicaRequest(ctx context.Context, cms typedcorev1.Confi
 	work, cancel := context.WithCancelCause(bounded)
 	defer cancel(nil)
 	stop, done := make(chan struct{}), make(chan struct{})
-	claim := held
 	// Only this goroutine touches held and renewed until done is closed.
 	go func() {
 		defer close(done)
@@ -242,7 +241,7 @@ func (a *Agent) processReplicaRequest(ctx context.Context, cms typedcorev1.Confi
 			}
 		}
 	}()
-	stage, manifest, pullErr := a.stageRequestedReplica(work, registry, claim, parent)
+	stage, manifest, pullErr := a.stageRequestedReplica(work, request, parent)
 	if stage != "" {
 		defer func() { _ = os.RemoveAll(stage) }()
 	}
@@ -261,6 +260,13 @@ func (a *Agent) processReplicaRequest(ctx context.Context, cms typedcorev1.Confi
 		publish, end := context.WithTimeout(work, replicaAPITimeout)
 		pullErr = registry.InstallRequestedReplica(publish, held, stage, manifest)
 		end()
+	} else if errors.Is(pullErr, checkpointstore.ErrExists) && manifest.Hash != "" {
+		// A timed-out manual update can leave a pending copy. Fence it
+		// under the publication lock using the last renewed version,
+		// then let the next poll retry with a fresh claim.
+		if cleanupErr := a.retirePendingReplica(work, registry, manifest, peerCaptureGeneration{cm: held}); cleanupErr != nil {
+			pullErr = cleanupErr
+		}
 	}
 	if pullErr != nil {
 		// Release only the version we still own. An ambiguous update or
@@ -270,7 +276,7 @@ func (a *Agent) processReplicaRequest(ctx context.Context, cms typedcorev1.Confi
 	return pullErr
 }
 
-func (a *Agent) stageRequestedReplica(ctx context.Context, registry *checkpointstore.ConfigMapBackend, request *corev1.ConfigMap, parent string) (string, checkpointstore.Manifest, error) {
+func (a *Agent) stageRequestedReplica(ctx context.Context, request *corev1.ConfigMap, parent string) (string, checkpointstore.Manifest, error) {
 	var none checkpointstore.Manifest
 	hash := request.Annotations[checkpointstore.CMAnnotationHash]
 	commit, err := fetchReplica(ctx, a.objectStoreHome, hash)
@@ -295,12 +301,10 @@ func (a *Agent) stageRequestedReplica(ctx context.Context, registry *checkpoints
 	}
 	manifest := a.importManifest(commit.Manifest, dest)
 	if _, statErr := os.Lstat(filepath.Join(a.localCaptures.Root(), hash)); !os.IsNotExist(statErr) {
-		// A timed-out manual update can leave a pending copy. Fence it
-		// under the publication lock and retry with a fresh claim.
-		if cleanupErr := a.retirePendingReplica(ctx, registry, manifest, peerCaptureGeneration{cm: request}); cleanupErr != nil {
-			return "", none, cleanupErr
+		if statErr != nil {
+			return "", none, statErr
 		}
-		return "", none, checkpointstore.ErrExists
+		return "", manifest, checkpointstore.ErrExists
 	}
 	if mkErr := os.Mkdir(parent, 0o700); mkErr != nil {
 		return "", none, mkErr
