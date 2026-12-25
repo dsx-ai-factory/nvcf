@@ -20,6 +20,7 @@ package nodefeatures
 import (
 	"context"
 	"sort"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1628,4 +1629,220 @@ type mockAttrFetcher struct {
 
 func (f *mockAttrFetcher) IsAttributeEnabled(ff *featureflag.Attribute) bool {
 	return f.attrEnabledFunc(ff)
+}
+
+// Two board SKUs of one GPU model, as the GPU operator labels them, must register each
+// instance type name once. ICMS creates one instance per registered entry of a name.
+func TestDynamicClient_MixedBoardSKUsRegisterEachNameOnce(t *testing.T) {
+	t.Parallel()
+
+	node := func(name, product string, gpus, cpu, mem string, extra map[string]string) *v1.Node {
+		lbls := map[string]string{
+			gpuPresentLabelKey: "true",
+			gpuFamilyLabelKey:  "ampere",
+			gpuMachineLabelKey: name,
+			gpuMemoryLabelKey:  "81920",
+			gpuProductLabelKey: product,
+			osLabelKey:         "linux",
+			cpuArchLabelKey:    "amd64",
+		}
+		for k, v := range extra {
+			lbls[k] = v
+		}
+		return &v1.Node{
+			ObjectMeta: newObjectMeta(name, "", lbls),
+			Status: v1.NodeStatus{
+				Conditions: []v1.NodeCondition{{Type: v1.NodeReady, Status: v1.ConditionTrue}},
+				Allocatable: v1.ResourceList{
+					v1.ResourceCPU:              resource.MustParse(cpu),
+					v1.ResourceMemory:           resource.MustParse(mem),
+					GPUResourceKey:              resource.MustParse(gpus),
+					v1.ResourceEphemeralStorage: resource.MustParse("1Ti"),
+				},
+			},
+		}
+	}
+
+	cases := []struct {
+		name         string
+		override     map[string]string
+		wantProducts []string
+		want1xPrefix string
+	}{
+		{
+			name:         "product labels differ",
+			wantProducts: []string{"NVIDIA-A100-80GB-PCIe", "NVIDIA-A100-SXM4-80GB"},
+			want1xPrefix: "NVIDIA-A100-SXM4-80GB ",
+		},
+		{
+			// The documented workaround: one GPU name on every node through the override label.
+			name:         "override label workaround",
+			override:     map[string]string{gpuProductLabelOverrideKey: "A100"},
+			wantProducts: nil,
+			want1xPrefix: "A100 ",
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := newTestContext()
+			nodes := []*v1.Node{
+				node("vm-1", "NVIDIA-A100-80GB-PCIe", "2", "24", "62Gi", c.override),
+				node("dgx-1", "NVIDIA-A100-SXM4-80GB", "8", "64", "1Ti", c.override),
+			}
+			ag := &mockGPUAllocationGetter{gpus: map[types.GPUName]uint64{}}
+			dc := newMockDynamicClient(t, ctx, ag, DynamicClientOptions{UniformInstanceLabels: true}, nodes...)
+
+			assert.EventuallyWithT(t, func(ct *assert.CollectT) {
+				bgs, err := dc.GetAllBackendGPUs(ctx)
+				if !assert.NoError(ct, err) || !assert.Len(ct, bgs, 1, "one GPU type, so the single-type guard holds") {
+					return
+				}
+				assert.Len(ct, bgs[0].InstanceTypes, 2, "both nodes are seen")
+
+				var gotProducts []string
+				for _, products := range types.BackendGPUs(bgs).SharedInstanceTypeNames() {
+					gotProducts = append(gotProducts, products...)
+				}
+				assert.Equal(ct, c.wantProducts, gotProducts)
+
+				rgs := types.BackendGPUs(bgs).ToRegistration(false, v1.ResourceList{})
+				if !assert.Len(ct, rgs, 1) {
+					return
+				}
+				var names []string
+				for _, it := range rgs[0].InstanceTypes {
+					names = append(names, it.Name)
+				}
+				assert.Equal(ct, []string{
+					"ON-PREM.GPU.A100_1x", "ON-PREM.GPU.A100_2x", "ON-PREM.GPU.A100_4x", "ON-PREM.GPU.A100_8x",
+				}, names)
+				if assert.NotEmpty(ct, rgs[0].InstanceTypes) {
+					assert.True(ct, strings.HasPrefix(rgs[0].InstanceTypes[0].Description, c.want1xPrefix),
+						"1x is shaped by the 8-GPU node: %s", rgs[0].InstanceTypes[0].Description)
+					assert.Equal(ct, "8", rgs[0].InstanceTypes[0].CPU)
+				}
+			}, 3*time.Second, 50*time.Millisecond)
+		})
+	}
+}
+
+// A node of one product without the GPU memory label forms its own group, with the same GPU
+// count as the labeled nodes. The labeled group must still register first, as before this
+// change, with its multi-node sizes: an NVCA upgrade must not remove a multi-node instance type
+// that has active instances, which ICMS rejects.
+func TestDynamicClient_NodeMissingGPUMemoryLabelKeepsRegistration(t *testing.T) {
+	t.Parallel()
+	ctx := newTestContext()
+
+	node := func(name string, memoryLabel bool) *v1.Node {
+		lbls := map[string]string{
+			gpuPresentLabelKey: "true",
+			gpuFamilyLabelKey:  "ampere",
+			gpuMachineLabelKey: "dgx",
+			gpuProductLabelKey: "NVIDIA-A100-SXM4-80GB",
+			osLabelKey:         "linux",
+			cpuArchLabelKey:    "amd64",
+		}
+		if memoryLabel {
+			lbls[gpuMemoryLabelKey] = "81920"
+		}
+		return &v1.Node{
+			ObjectMeta: newObjectMeta(name, "", lbls),
+			Status: v1.NodeStatus{
+				Conditions: []v1.NodeCondition{{Type: v1.NodeReady, Status: v1.ConditionTrue}},
+				Allocatable: v1.ResourceList{
+					v1.ResourceCPU:              resource.MustParse("64"),
+					v1.ResourceMemory:           resource.MustParse("1Ti"),
+					GPUResourceKey:              resource.MustParse("8"),
+					v1.ResourceEphemeralStorage: resource.MustParse("1Ti"),
+				},
+			},
+		}
+	}
+	nodes := []*v1.Node{node("dgx-1", true), node("dgx-2", true), node("dgx-3", true), node("dgx-4", false)}
+	ag := &mockGPUAllocationGetter{gpus: map[types.GPUName]uint64{}}
+	dc := newMockDynamicClient(t, ctx, ag, DynamicClientOptions{UniformInstanceLabels: true}, nodes...)
+
+	assert.EventuallyWithT(t, func(ct *assert.CollectT) {
+		bgs, err := dc.GetAllBackendGPUs(ctx)
+		if !assert.NoError(ct, err) || !assert.Len(ct, bgs, 1) {
+			return
+		}
+		assert.Len(ct, bgs[0].InstanceTypes, 2, "nodes with and without the GPU memory label form two groups")
+
+		rgs := types.BackendGPUs(bgs).ToRegistration(true, v1.ResourceList{})
+		if !assert.Len(ct, rgs, 1) {
+			return
+		}
+		got := map[string]string{}
+		for _, it := range rgs[0].InstanceTypes {
+			got[it.Name] = it.GPUMemory
+		}
+		assert.Equal(ct, map[string]string{
+			"ON-PREM.GPU.A100_1x":    "80Gi",
+			"ON-PREM.GPU.A100_2x":    "160Gi",
+			"ON-PREM.GPU.A100_4x":    "320Gi",
+			"ON-PREM.GPU.A100_8x":    "640Gi",
+			"ON-PREM.GPU.A100_8x.x2": "1280Gi",
+			"ON-PREM.GPU.A100_8x.x3": "1920Gi",
+		}, got)
+	}, 3*time.Second, 50*time.Millisecond)
+}
+
+// With legacy instance type labels, nodes of one product and GPU count can carry different
+// instance type names. The registration, including the single-node default, must stay what it
+// was before: only the pool that the registration sort puts first registers.
+func TestDynamicClient_LegacyInstanceTypeLabelsKeepSingleNodeDefault(t *testing.T) {
+	t.Parallel()
+	ctx := newTestContext()
+
+	node := func(name, pool string) *v1.Node {
+		return &v1.Node{
+			ObjectMeta: newObjectMeta(name, "", map[string]string{
+				gpuPresentLabelKey:             "true",
+				gpuFamilyLabelKey:              "ampere",
+				gpuMachineLabelKey:             "dgx",
+				gpuMemoryLabelKey:              "81920",
+				gpuProductLabelKey:             "NVIDIA-A100-SXM4-80GB",
+				osLabelKey:                     "linux",
+				cpuArchLabelKey:                "amd64",
+				DeprecatedInstanceTypeLabelKey: pool,
+			}),
+			Status: v1.NodeStatus{
+				Conditions: []v1.NodeCondition{{Type: v1.NodeReady, Status: v1.ConditionTrue}},
+				Allocatable: v1.ResourceList{
+					v1.ResourceCPU:              resource.MustParse("64"),
+					v1.ResourceMemory:           resource.MustParse("1Ti"),
+					GPUResourceKey:              resource.MustParse("8"),
+					v1.ResourceEphemeralStorage: resource.MustParse("1Ti"),
+				},
+			},
+		}
+	}
+	nodes := []*v1.Node{node("a-1", "gpu-pool-a"), node("a-2", "gpu-pool-a"), node("z-1", "gpu-pool-z")}
+	ag := &mockGPUAllocationGetter{gpus: map[types.GPUName]uint64{}}
+	dc := newMockDynamicClient(t, ctx, ag, DynamicClientOptions{}, nodes...)
+
+	assert.EventuallyWithT(t, func(ct *assert.CollectT) {
+		bgs, err := dc.GetAllBackendGPUs(ctx)
+		if !assert.NoError(ct, err) || !assert.Len(ct, bgs, 1) {
+			return
+		}
+		assert.Len(ct, bgs[0].InstanceTypes, 2, "the two pools form two groups")
+
+		rgs := types.BackendGPUs(bgs).ToRegistration(true, v1.ResourceList{})
+		if !assert.Len(ct, rgs, 1) {
+			return
+		}
+		var names, defaults []string
+		for _, it := range rgs[0].InstanceTypes {
+			names = append(names, it.Name)
+			if it.Default {
+				defaults = append(defaults, it.Name)
+			}
+		}
+		assert.Equal(ct, []string{"gpu-pool-z_1x", "gpu-pool-z_2x", "gpu-pool-z_4x", "gpu-pool-z_8x"}, names)
+		assert.Equal(ct, []string{"gpu-pool-z_1x"}, defaults)
+	}, 3*time.Second, 50*time.Millisecond)
 }
