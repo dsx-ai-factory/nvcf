@@ -32,6 +32,11 @@
 {{- else if and (or (kindIs "int" $maxBody) (kindIs "int64" $maxBody)) (ge ($maxBody | int64) 0) }}
 {{- $maxBodyEnv = $maxBody | int64 | toString }}
 {{- end }}
+{{- $inferenceReadTimeout := $cfg.inferenceReadTimeout }}
+{{- if kindIs "invalid" $inferenceReadTimeout }}
+{{- /* --reuse-values from an older chart */}}
+{{- $inferenceReadTimeout = "15s" }}
+{{- end }}
 {{- if eq $maxBodyEnv "" }}
 {{- fail "llmApiGateway.config.maxRequestBodyBytes must be a whole number from 0 to 9223372036854775807" }}
 {{- end }}
@@ -53,6 +58,7 @@ data:
   STARGATE_LAST_CLUSTER_LOOKUP_TIMEOUT: {{ $cfg.lastCluster.lookupTimeout | quote }}
   STARGATE_LAST_CLUSTER_LOCAL_MAX_ENTRIES: {{ $cfg.lastCluster.localMaxEntries | int64 | toString | quote }}
   NVCF_GATEWAY_INFERENCE_WRITE_TIMEOUT: {{ $cfg.inferenceWriteTimeout | quote }}
+  NVCF_GATEWAY_INFERENCE_READ_TIMEOUT: {{ $inferenceReadTimeout | quote }}
   NVCF_DECISION_IMAGE_TOKENS: {{ $cfg.decisionImageTokens | int64 | toString | quote }}
   NVCF_GATEWAY_MAX_REQUEST_BODY_BYTES: {{ $maxBodyEnv | quote }}
   NVCF_GRPC_ADDR: {{ $cfg.nvcfGrpcAddr | quote }}

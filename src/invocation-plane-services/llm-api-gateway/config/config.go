@@ -65,8 +65,14 @@ type ServerConfig struct {
 	// not cut off; it only stops a write that stalls on a client that
 	// stopped reading. Zero or negative disables the deadline.
 	InferenceWriteTimeout time.Duration
-	IdleTimeout           time.Duration
-	Region                string
+	// InferenceReadTimeout replaces ReadTimeout on inference routes. It bounds
+	// how long the request body may take to arrive, counted from when the
+	// route is known, so large uploads can be given more time than other
+	// requests. NVCF_GATEWAY_INFERENCE_READ_TIMEOUT must be greater than zero;
+	// zero here keeps ReadTimeout.
+	InferenceReadTimeout time.Duration
+	IdleTimeout          time.Duration
+	Region               string
 	// MaxRequestBodyBytes rejects larger request bodies with 413. Zero disables
 	// the limit.
 	MaxRequestBodyBytes int64
@@ -230,6 +236,7 @@ func Default() *Config {
 			ReadTimeout:           15 * time.Second,
 			WriteTimeout:          60 * time.Second,
 			InferenceWriteTimeout: 60 * time.Second,
+			InferenceReadTimeout:  15 * time.Second,
 			IdleTimeout:           60 * time.Second,
 			Region:                "global",
 			MaxRequestBodyBytes:   defaultMaxRequestBodyBytes,
@@ -362,6 +369,14 @@ func applyServerTelemetryEnv(cfg *Config, errs *envErrs) {
 
 	if timeout, ok := errs.duration("NVCF_GATEWAY_INFERENCE_WRITE_TIMEOUT"); ok {
 		cfg.Server.InferenceWriteTimeout = timeout
+	}
+
+	if timeout, ok := errs.duration("NVCF_GATEWAY_INFERENCE_READ_TIMEOUT"); ok {
+		if timeout <= 0 {
+			errs.add("NVCF_GATEWAY_INFERENCE_READ_TIMEOUT", timeout.String(), errors.New("must be > 0"))
+		} else {
+			cfg.Server.InferenceReadTimeout = timeout
+		}
 	}
 }
 

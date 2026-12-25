@@ -29,6 +29,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/api"
 	"github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/config"
 	"github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/provider"
 )
@@ -346,12 +347,19 @@ type testGateway struct {
 
 func startGatewayWithConfig(t *testing.T, cfg *config.Config, proto protocol) *testGateway {
 	t.Helper()
+	return startGatewayWithAuth(t, cfg, proto, nil)
+}
+
+// startGatewayWithAuth starts the gateway with authClient, which turns on
+// authorization when it is not nil.
+func startGatewayWithAuth(t *testing.T, cfg *config.Config, proto protocol, authClient api.InvocationAuthClient) *testGateway {
+	t.Helper()
 
 	inferenceProvider, err := provider.NewStargateProvider(cfg.Stargate)
 	if err != nil {
 		t.Fatal(err)
 	}
-	e, err := New(cfg, inferenceProvider, nil)
+	e, err := New(cfg, inferenceProvider, authClient)
 	if err != nil {
 		t.Fatal(err)
 	}
