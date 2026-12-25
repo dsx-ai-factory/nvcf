@@ -13,6 +13,23 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 {{- if .Values.agent.enabled }}
+{{- /* Check the existing digest key before rolling any agents. A client-only
+       render returns empty objects from both lookups. */}}
+{{- with .Values.agent.secretEnvKeySecret }}
+{{- if or (not (kindIs "string" .)) (not (regexMatch "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$" .)) }}
+{{- fail "agent.secretEnvKeySecret must be a Secret name" }}
+{{- end }}
+{{- $secret := lookup "v1" "Secret" $.Release.Namespace . }}
+{{- if $secret }}
+{{- $encoded := dig "data" "key" "" $secret }}
+{{- $key := b64dec $encoded }}
+{{- if or (ne (len $key) 32) (ne (b64enc $key) $encoded) }}
+{{- fail "agent.secretEnvKeySecret requires a key entry containing exactly 32 bytes" }}
+{{- end }}
+{{- else if lookup "v1" "Namespace" "" "kube-system" }}
+{{- fail "agent.secretEnvKeySecret must name an existing Secret in the release namespace" }}
+{{- end }}
+{{- end }}
 {{- /* Validates agent.dataRoot and every per-path key that is set, even
        those of features turned off, so a value on the image storage fails
        now rather than when the feature is turned on. */ -}}

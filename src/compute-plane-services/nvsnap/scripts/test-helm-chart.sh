@@ -32,6 +32,7 @@ pass() { echo "PASS: $*"; }
 
 python3 "$SCRIPT_DIR/test-helm-images.py" || fail "dependency image inventory and overrides"
 pass "bundled image settings, hooks, profiles and registry overrides"
+python3 "$SCRIPT_DIR/test-helm-secret-key.py" || fail "Secret digest key preflight"
 
 # 1. helm template renders without error
 RENDER=$(helm template "$RELEASE" "$CHART" --namespace "$NS" "${BASE[@]}") \

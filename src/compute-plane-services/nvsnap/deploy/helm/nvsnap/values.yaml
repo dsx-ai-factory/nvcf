@@ -761,6 +761,7 @@ agent:
   # Optional keyed checks of Secret-backed environment values for CRIU.
   # An existing Secret in the release namespace with a 32-byte random
   # "key" shared only by the agents. Unset compares references only.
+  # Helm checks its presence and length when connected to the cluster.
   secretEnvKeySecret: ""
   # Optional workload namespaces mapped to the Secret names the agent
   # may read. Example: {serving: [engine-settings]}. External controllers
