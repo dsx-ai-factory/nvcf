@@ -30,6 +30,7 @@ go_library(
         "//src/compute-plane-services/nvca/vendor/github.com/google/uuid",
         "//src/compute-plane-services/nvca/vendor/k8s.io/api/core/v1:core",
         "//src/compute-plane-services/nvca/vendor/k8s.io/apimachinery/pkg/api/resource",
+        "//src/compute-plane-services/nvca/vendor/k8s.io/apimachinery/pkg/apis/meta/v1:meta",
         "//src/compute-plane-services/nvca/vendor/k8s.io/apimachinery/pkg/util/errors",
         "//src/compute-plane-services/nvca/vendor/k8s.io/apimachinery/pkg/util/intstr",
         "//src/compute-plane-services/nvca/vendor/k8s.io/apimachinery/pkg/util/validation",

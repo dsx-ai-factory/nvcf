@@ -18,6 +18,8 @@ limitations under the License.
 package cache
 
 import (
+	"strings"
+
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -25,6 +27,9 @@ import (
 
 	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/common"
 )
+
+// writerJobNamePrefix starts the name of every model cache writer Job.
+const writerJobNamePrefix = "writer-job-"
 
 const (
 	ModelDataVolumeName = "model-data"
@@ -166,7 +171,10 @@ func newInitJob(
 		},
 	}
 
-	envs := common.MapToEnv(allEnvSet)
+	// The writer job runs in a shared namespace, so it can't reference the
+	// workload's worker credentials Secret. It keeps only the credentials it
+	// reads, as literal values; see common.WorkerCacheWriterEnv.
+	envs := common.MapToEnv(common.WorkerCacheWriterEnv(allEnvSet))
 	common.SortEnvs(envs)
 
 	// The init container configured as a downloader does not need
@@ -177,7 +185,7 @@ func newInitJob(
 
 	job := &batchv1.Job{
 		ObjectMeta: metav1.ObjectMeta{
-			Name: "writer-job-" + cacheLaunchSpec.CacheHandle,
+			Name: writerJobNamePrefix + cacheLaunchSpec.CacheHandle,
 		},
 		Spec: batchv1.JobSpec{
 			BackoffLimit: &backoffLimit,
@@ -223,4 +231,14 @@ func removeESSAssertionToken(envs []corev1.EnvVar) []corev1.EnvVar {
 		}
 	}
 	return envs
+}
+
+// IsWriterJobCredentialPermitted reports whether obj may hold worker credential
+// key as a literal value. Only a model cache writer Job may, and only for the
+// credentials named by common.IsWorkerCacheWriterCredential, because it runs in
+// a shared namespace and cannot reference the workload's worker credentials
+// Secret.
+func IsWriterJobCredentialPermitted(obj metav1.Object, key string) bool {
+	job, ok := obj.(*batchv1.Job)
+	return ok && strings.HasPrefix(job.Name, writerJobNamePrefix) && common.IsWorkerCacheWriterCredential(key)
 }

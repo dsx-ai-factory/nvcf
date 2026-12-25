@@ -17,6 +17,13 @@ limitations under the License.
 
 package translateutil
 
+import (
+	appsv1 "k8s.io/api/apps/v1"
+	batchv1 "k8s.io/api/batch/v1"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+)
+
 func NewBoolPtr(b bool) *bool { return &b }
 
 func MergeMaps(m1, m2 map[string]string) map[string]string {
@@ -28,4 +35,18 @@ func MergeMaps(m1, m2 map[string]string) map[string]string {
 		m[mk] = mv
 	}
 	return m
+}
+
+// PodSpecOf returns the pod spec that obj runs: a Pod's spec or the pod
+// template spec of a Deployment or Job. It returns nil for other objects.
+func PodSpecOf(obj metav1.Object) *corev1.PodSpec {
+	switch o := obj.(type) {
+	case *corev1.Pod:
+		return &o.Spec
+	case *appsv1.Deployment:
+		return &o.Spec.Template.Spec
+	case *batchv1.Job:
+		return &o.Spec.Template.Spec
+	}
+	return nil
 }

@@ -787,14 +787,37 @@ func Test_translateFunctionLaunchSpecification(t *testing.T) {
 
 	gotArtifactsContainer, err := kc.translateFunctionLaunchSpecification(ctx, reqContainer)
 	require.NoError(t, err)
-	assert.Len(t, gotArtifactsContainer, 3)
+	assert.Len(t, gotArtifactsContainer, 4)
 
-	require.Equal(t, function.LaunchArtifactTypePod, gotArtifactsContainer[2].Type)
-	gotPodArtifactBytes, err := base64.StdEncoding.DecodeString(gotArtifactsContainer[2].Specification)
+	// The worker credentials Secret is an artifact, so it is created before the pod.
+	var credsSecret *corev1.Secret
+	for _, artifact := range gotArtifactsContainer[:3] {
+		require.Equal(t, function.LaunchArtifactTypeSecret, artifact.Type)
+		secretBytes, err := base64.StdEncoding.DecodeString(artifact.Specification)
+		require.NoError(t, err)
+		secret := &corev1.Secret{}
+		require.NoError(t, json.Unmarshal(secretBytes, secret))
+		if strings.HasPrefix(secret.Name, common.WorkerCredentialsSecretPrefix) {
+			credsSecret = secret
+		}
+	}
+	require.NotNil(t, credsSecret, "worker credentials Secret artifact")
+	assert.Equal(t, common.WorkerCredentialsSecretName(reqContainer.Name, credsSecret.StringData), credsSecret.Name)
+	assert.Equal(t, "tok", credsSecret.StringData["NVCF_WORKER_TOKEN"])
+
+	require.Equal(t, function.LaunchArtifactTypePod, gotArtifactsContainer[3].Type)
+	gotPodArtifactBytes, err := base64.StdEncoding.DecodeString(gotArtifactsContainer[3].Specification)
 	require.NoError(t, err)
 	gotPod := &corev1.Pod{}
 	err = json.Unmarshal(gotPodArtifactBytes, gotPod)
 	require.NoError(t, err)
+	for _, c := range append(append([]corev1.Container{}, gotPod.Spec.InitContainers...), gotPod.Spec.Containers...) {
+		for _, e := range c.Env {
+			assert.NotEqual(t, "tok", e.Value, "%s: env %s holds the worker token", c.Name, e.Name)
+			assert.NotEqual(t, common.ContainerRegistriesCredentialsEnv, e.Name, "%s: registry credentials in env", c.Name)
+			assert.NotEqual(t, common.SidecarRegistryCredentialEnv, e.Name, "%s: registry credentials in env", c.Name)
+		}
+	}
 	if assert.Len(t, gotPod.Spec.Containers, 2) && assert.Equal(t, "inference", gotPod.Spec.Containers[0].Name) {
 		assert.Equal(t, "24", gotPod.Spec.Containers[0].Resources.Limits.Cpu().String())
 		assert.Equal(t, "256Gi", gotPod.Spec.Containers[0].Resources.Limits.Memory().String())
@@ -918,7 +941,7 @@ func Test_translateFunctionLaunchSpecification(t *testing.T) {
 
 	gotArtifactsHelmChart, err := kc.translateFunctionLaunchSpecification(ctx, reqHelmChart)
 	require.NoError(t, err)
-	assert.Len(t, gotArtifactsHelmChart, 6)
+	assert.Len(t, gotArtifactsHelmChart, 7)
 
 	legacyReqContainer := reqContainer.DeepCopy()
 	legacyReqContainer.Name = "sr-legacy-request-instances"
@@ -930,7 +953,7 @@ func Test_translateFunctionLaunchSpecification(t *testing.T) {
 	require.NoError(t, err)
 	gotLegacyReq, err := kc.clients.BART.NvcaV2beta1().ICMSRequests(legacyReqContainer.Namespace).Get(ctx, legacyReqContainer.Name, metav1.GetOptions{})
 	require.NoError(t, err)
-	assert.Len(t, gotLegacyReq.Spec.CreationMsgInfo.LaunchArtifacts, 3)
+	assert.Len(t, gotLegacyReq.Spec.CreationMsgInfo.LaunchArtifacts, 4)
 
 	// For coverage
 	_, err = kc.clients.BART.NvcaV2beta1().ICMSRequests(reqContainer.Namespace).Create(ctx, reqContainer, metav1.CreateOptions{})
@@ -939,7 +962,34 @@ func Test_translateFunctionLaunchSpecification(t *testing.T) {
 	require.NoError(t, err)
 	gotReq, err := kc.clients.BART.NvcaV2beta1().ICMSRequests(reqContainer.Namespace).Get(ctx, reqContainer.Name, metav1.GetOptions{})
 	require.NoError(t, err)
-	assert.Len(t, gotReq.Spec.CreationMsgInfo.LaunchArtifacts, 3)
+	assert.Len(t, gotReq.Spec.CreationMsgInfo.LaunchArtifacts, 4)
+
+	// If the worker credentials Secret cannot be created, the deployment
+	// fails and no pod is created: credentials never fall back to pod env.
+	failReq := reqContainer.DeepCopy()
+	failReq.Name = "sr-secret-fail"
+	failReq.ResourceVersion = ""
+	failReq.Spec.CreationMsgInfo.LaunchArtifacts = nil
+	fakeK8s := kc.clients.K8s.(*fakek8sclient.Clientset)
+	fakeK8s.PrependReactor("create", "secrets", func(action ktesting.Action) (bool, runtime.Object, error) {
+		secret := action.(ktesting.CreateAction).GetObject().(*corev1.Secret)
+		if strings.HasPrefix(secret.Name, common.WorkerCredentialsSecretPrefix) && strings.HasSuffix(secret.Name, "-"+failReq.Name) {
+			return true, nil, errors.NewForbidden(corev1.Resource("secrets"), secret.Name, fmt.Errorf("denied"))
+		}
+		return false, nil, nil
+	})
+	_, err = kc.clients.BART.NvcaV2beta1().ICMSRequests(failReq.Namespace).Create(ctx, failReq, metav1.CreateOptions{})
+	require.NoError(t, err)
+	require.NoError(t, kc.ApplyCreationMessage(ctx, failReq), "translation stores the artifacts")
+	failReq, err = kc.clients.BART.NvcaV2beta1().ICMSRequests(failReq.Namespace).Get(ctx, failReq.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	err = kc.ApplyCreationMessage(ctx, failReq)
+	require.ErrorContains(t, err, common.WorkerCredentialsSecretPrefix)
+	pods, err := kc.clients.K8s.CoreV1().Pods(metav1.NamespaceAll).List(ctx, metav1.ListOptions{})
+	require.NoError(t, err)
+	for _, pod := range pods.Items {
+		assert.NotContains(t, pod.Name, failReq.Name, "no pod may be created without its credentials Secret")
+	}
 }
 
 func Test_parseHelmChartURL(t *testing.T) {
@@ -1313,7 +1363,8 @@ func Test_CheckTranslateLibShim_ContainerCache(t *testing.T) {
 	req, err = clients.BART.NvcaV2beta1().ICMSRequests(bc.requestsNamespace).Get(ctx, req.Name, metav1.GetOptions{})
 	require.NoError(t, err)
 	assert.NotNil(t, req.Spec.CreationMsgInfo.FunctionLaunchSpecification)
-	assert.Len(t, req.Spec.CreationMsgInfo.LaunchArtifacts, 5)
+	// Pull secrets, the worker credentials Secret, the pod, and the cache objects.
+	assert.Len(t, req.Spec.CreationMsgInfo.LaunchArtifacts, 6)
 
 	err = kb.ApplyCreationMessage(ctx, req)
 	require.EqualError(t, err, "model caching is still in progress")

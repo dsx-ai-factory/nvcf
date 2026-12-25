@@ -211,7 +211,11 @@ func translateContainerUtilsDeploy(t CreationQueueMessage, tcfg TranslateConfig)
 			Name:  "INSTANCE_ID",
 			Value: instanceID,
 		}
-		initEnvs := common.MapToEnv(allEnvSet)
+		// The utils objects below include the worker credentials Secret.
+		initEnvs, err := common.NewWorkerEnv(tcfg.ObjectNameBase, allEnvSet).EnvVars(common.WorkerInitContainer, allEnvSet)
+		if err != nil {
+			return nil, err
+		}
 		initEnvs = append(initEnvs, instanceIDEnv)
 
 		inferenceContainer := corev1.Container{
@@ -397,6 +401,11 @@ func getUtilsDeploymentAndSecrets(t CreationQueueMessage, tcfg TranslateConfig) 
 		imagePullSecrets = append(imagePullSecrets, corev1.LocalObjectReference{Name: pullSecret.Name})
 	}
 
+	workerEnv := common.NewWorkerEnv(tcfg.ObjectNameBase, allEnvSet)
+	if s := workerEnv.Secret(); s != nil {
+		objs = append(objs, s)
+	}
+
 	// Utils pod
 	utilsPod := &corev1.Pod{}
 	utilsPod.Name = common.UtilsPodName
@@ -463,9 +472,15 @@ func getUtilsDeploymentAndSecrets(t CreationQueueMessage, tcfg TranslateConfig) 
 			Value: "inference-service",
 		},
 	}
-	initEnvs := common.MapToEnv(allEnvSet)
+	initEnvs, err := workerEnv.EnvVars(common.WorkerInitContainer, allEnvSet)
+	if err != nil {
+		return nil, err
+	}
 	initEnvs = append(initEnvs, instanceIDEnv)
-	utilsEnvs := common.MapToEnv(allEnvSet)
+	utilsEnvs, err := workerEnv.EnvVars(common.WorkerUtilsContainer, allEnvSet)
+	if err != nil {
+		return nil, err
+	}
 	utilsEnvs = append(utilsEnvs, instanceIDEnv)
 	utilsEnvs = append(utilsEnvs, serviceNamespaceEnvs...)
 

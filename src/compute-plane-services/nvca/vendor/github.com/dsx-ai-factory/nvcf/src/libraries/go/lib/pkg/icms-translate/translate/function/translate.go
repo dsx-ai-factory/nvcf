@@ -23,6 +23,7 @@ import (
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/cache"
 	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/common"
 	translateutil "github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/util"
 )
@@ -81,10 +82,23 @@ func Translate(t CreationQueueMessage, tcfg TranslateConfig) (objs []metav1.Obje
 	if err != nil {
 		return nil, err
 	}
+	if err := checkNoWorkerCredentialValues(t.LaunchSpecification.EnvironmentB64, objs); err != nil {
+		return nil, err
+	}
 	for _, obj := range objs {
 		if err := translateutil.SetObjectGVK(obj); err != nil {
 			return nil, err
 		}
 	}
 	return objs, nil
+}
+
+// checkNoWorkerCredentialValues rejects translated objects that hold a worker
+// credential as a literal value, except where a cache writer Job may.
+func checkNoWorkerCredentialValues(envB64 string, objs []metav1.Object) error {
+	allEnvSet, err := common.DecodeEnvironmentB64(envB64, common.EnvDecoderText)
+	if err != nil {
+		return fmt.Errorf("decode worker environment: %v", err)
+	}
+	return common.CheckNoWorkerCredentialValues(allEnvSet, objs, cache.IsWriterJobCredentialPermitted)
 }

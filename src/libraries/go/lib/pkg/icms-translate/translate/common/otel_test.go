@@ -21,9 +21,15 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 )
+
+// testWorkerCredsSecretPlaceholder stands for the worker credentials Secret
+// name in expected env vars. The name depends on the case's credentials, so the
+// test runner fills it in.
+const testWorkerCredsSecretPlaceholder = "worker-creds-secret"
 
 func TestMakeOTelEnvSet(t *testing.T) {
 	type spec struct {
@@ -302,8 +308,11 @@ func TestNewOTelContainer(t *testing.T) {
 					Value: "us-west",
 				},
 				{
-					Name:  "OTEL_TRACING_ACCESS_TOKEN",
-					Value: "test-trace-token-v2",
+					Name: "OTEL_TRACING_ACCESS_TOKEN",
+					ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
+						LocalObjectReference: corev1.LocalObjectReference{Name: testWorkerCredsSecretPlaceholder},
+						Key:                  TracingAccessTokenEnv,
+					}},
 				},
 				{
 					Name:  "OTEL_EXPORTER_OTLP_ENDPOINT",
@@ -412,8 +421,11 @@ func TestNewOTelContainer(t *testing.T) {
 					Value: "us-west",
 				},
 				{
-					Name:  "OTEL_TRACING_ACCESS_TOKEN",
-					Value: "test-trace-token-v2",
+					Name: "OTEL_TRACING_ACCESS_TOKEN",
+					ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
+						LocalObjectReference: corev1.LocalObjectReference{Name: testWorkerCredsSecretPlaceholder},
+						Key:                  TracingAccessTokenEnv,
+					}},
 				},
 				{
 					Name:  "OTEL_EXPORTER_OTLP_ENDPOINT",
@@ -505,8 +517,11 @@ func TestNewOTelContainer(t *testing.T) {
 					Value: "test-instance",
 				},
 				{
-					Name:  "OTEL_TRACING_ACCESS_TOKEN",
-					Value: "test-trace-token-v1",
+					Name: "OTEL_TRACING_ACCESS_TOKEN",
+					ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
+						LocalObjectReference: corev1.LocalObjectReference{Name: testWorkerCredsSecretPlaceholder},
+						Key:                  TracingAccessTokenEnv,
+					}},
 				},
 				{
 					Name:  "OTEL_EXPORTER_OTLP_ENDPOINT",
@@ -548,12 +563,23 @@ func TestNewOTelContainer(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			container := NewOTelContainer(tc.allEnvSet, tc.workloadType, tc.clusterRegion, tc.instanceID, tc.telemetries, tc.namespace, tc.addtlOtelEnvs, tc.otelPodIPOverride, GetDefaultContainerResourcesBYOO())
+			container, err := NewOTelContainer(tc.allEnvSet, tc.workloadType, tc.clusterRegion, tc.instanceID, tc.telemetries, tc.namespace, tc.addtlOtelEnvs, tc.otelPodIPOverride, GetDefaultContainerResourcesBYOO(), NewWorkerEnv("test", tc.allEnvSet))
+			require.NoError(t, err)
 
 			assert.Equal(t, ByooOTelCollectorPodNameBase, container.Name)
 			assert.Equal(t, tc.allEnvSet[OTelContainerEnv], container.Image)
 			assert.Equal(t, corev1.PullIfNotPresent, container.ImagePullPolicy)
 			assert.Equal(t, tc.expectedArgs, container.Args)
+
+			secretName := NewWorkerEnv("test", tc.allEnvSet).SecretName()
+			for i := range tc.expectedEnvs {
+				if vf := tc.expectedEnvs[i].ValueFrom; vf != nil && vf.SecretKeyRef != nil &&
+					vf.SecretKeyRef.Name == testWorkerCredsSecretPlaceholder {
+					ref := *vf.SecretKeyRef
+					ref.Name = secretName
+					tc.expectedEnvs[i].ValueFrom = &corev1.EnvVarSource{SecretKeyRef: &ref}
+				}
+			}
 
 			// Sort expectedEnvs to ensure order doesn't affect the comparison
 			tc.expectedEnvs = SortEnvs(tc.expectedEnvs)
@@ -605,8 +631,9 @@ func TestNewOTelContainerOmitsUnsetOTLPEndpoint(t *testing.T) {
 				}
 				assert.Equal(t, version, OTelVersion(image))
 
-				container := NewOTelContainer(allEnvSet, WorkloadTypeContainer, "us-west", "test-instance",
-					"test-telemetries", "test-ns", nil, "", GetDefaultContainerResourcesBYOO())
+				container, err := NewOTelContainer(allEnvSet, WorkloadTypeContainer, "us-west", "test-instance",
+					"test-telemetries", "test-ns", nil, "", GetDefaultContainerResourcesBYOO(), NewWorkerEnv("test", allEnvSet))
+				require.NoError(t, err)
 
 				for _, env := range container.Env {
 					assert.NotEqual(t, OTelExporterEndpointEnv, env.Name)

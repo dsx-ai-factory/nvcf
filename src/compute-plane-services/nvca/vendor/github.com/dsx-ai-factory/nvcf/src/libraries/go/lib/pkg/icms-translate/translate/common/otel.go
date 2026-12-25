@@ -341,7 +341,15 @@ func NewOTelContainer(
 	addtlOtelEnvs []corev1.EnvVar,
 	oTelPodIPBindAddressOverride string,
 	resources corev1.ResourceRequirements,
-) corev1.Container {
+	workerEnv WorkerEnv,
+) (corev1.Container, error) {
+	// The collector expects the tracing token under its own name. It reads
+	// it from the worker credentials Secret, like the worker containers.
+	tracingTokenEnv, err := workerEnv.EnvVarFrom(
+		"OTEL_TRACING_ACCESS_TOKEN", TracingAccessTokenEnv, allEnvSet[TracingAccessTokenEnv])
+	if err != nil {
+		return corev1.Container{}, err
+	}
 	otelContainerImage := allEnvSet[OTelContainerEnv]
 	byoOtelConfig := OTelVersion(otelContainerImage)
 	otelContainerVolumeMounts := []corev1.VolumeMount{
@@ -389,10 +397,7 @@ func NewOTelContainer(
 				Name:  "NVCF_CLUSTER_REGION",
 				Value: clusterRegion,
 			},
-			{
-				Name:  "OTEL_TRACING_ACCESS_TOKEN",
-				Value: allEnvSet["TRACING_ACCESS_TOKEN"],
-			},
+			tracingTokenEnv,
 		}...)
 	} else {
 		otelEnvs = append(getCommonOTelEnvs(allEnvSet, oTelPodIPBindAddressOverride), []corev1.EnvVar{
@@ -400,10 +405,7 @@ func NewOTelContainer(
 				Name:  "INSTANCE_ID",
 				Value: instanceID,
 			},
-			{
-				Name:  "OTEL_TRACING_ACCESS_TOKEN",
-				Value: allEnvSet["TRACING_ACCESS_TOKEN"],
-			},
+			tracingTokenEnv,
 		}...)
 	}
 	if endpoint := allEnvSet[OTelExporterEndpointEnv]; endpoint != "" {
@@ -430,7 +432,7 @@ func NewOTelContainer(
 		}
 	}
 
-	return otelContainer
+	return otelContainer, nil
 }
 
 func newOTelContainerPorts() []corev1.ContainerPort {
@@ -741,6 +743,7 @@ func SetupPodTelemetry(
 	otelConfigCMName string,
 	oTelPodIPBindAddressOverride string,
 	otelResources corev1.ResourceRequirements,
+	workerEnv WorkerEnv,
 ) error {
 	if pod.Labels == nil {
 		pod.Labels = map[string]string{}
@@ -757,13 +760,14 @@ func SetupPodTelemetry(
 	}
 	telB64 := base64.StdEncoding.EncodeToString(telStr)
 
-	pod.Spec.Containers = append(
-		pod.Spec.Containers,
-		NewOTelContainer(
-			allEnvSet, workloadType, clusterRegion, instanceID, telB64, namespace,
-			addtlOtelEnvs, oTelPodIPBindAddressOverride, otelResources,
-		),
+	otelContainer, err := NewOTelContainer(
+		allEnvSet, workloadType, clusterRegion, instanceID, telB64, namespace,
+		addtlOtelEnvs, oTelPodIPBindAddressOverride, otelResources, workerEnv,
 	)
+	if err != nil {
+		return err
+	}
+	pod.Spec.Containers = append(pod.Spec.Containers, otelContainer)
 	byoOtelConfig := OTelVersion(allEnvSet[OTelContainerEnv])
 	if byoOtelConfig == "v2" {
 		pod.Spec.Volumes = append(pod.Spec.Volumes, NewOTelVolumes(otelConfigCMName)...)
