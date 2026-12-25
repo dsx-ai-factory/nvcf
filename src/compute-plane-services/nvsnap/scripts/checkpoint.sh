@@ -227,7 +227,9 @@ cmd_create() {
             -o jsonpath='{.spec.containers[0].name}')
     fi
     
-    cleanup_node_checkpoints "$pod_name" "$namespace"
+    if [[ $command != create-isolated ]]; then
+        cleanup_node_checkpoints "$pod_name" "$namespace"
+    fi
     local agent=$(find_agent_for_pod "$pod_name" "$namespace")
 
     echo "Creating checkpoint for $pod_name/$container_name..."
@@ -258,7 +260,13 @@ $capture_path_line
 EOF
 )
 
-    local response=$(call_agent_api "$agent" "POST" "/v1/checkpoint" "$payload" "$namespace")
+    local response
+    if [[ $command == create-isolated ]]; then
+        response=$(nvsnap_agent_exec_curl "$namespace" "$agent" agent -fsS --max-time 600 \
+            -X POST "http://localhost:8081/v1/checkpoint" -H "Content-Type: application/json" -d "$payload") || return 1
+    else
+        response=$(call_agent_api "$agent" "POST" "/v1/checkpoint" "$payload" "$namespace") || return 1
+    fi
 
     # Agent may return a structured 422-style redirect when the workload's
     # backend (Riva or Triton) requires the rootfs capture path. The JSON
@@ -339,8 +347,9 @@ cmd_cleanup() {
 }
 
 # Main
-case "${1:-}" in
-    create)
+command="${1:-}"
+case "$command" in
+    create|create-isolated)
         shift
         cmd_create "$@"
         ;;

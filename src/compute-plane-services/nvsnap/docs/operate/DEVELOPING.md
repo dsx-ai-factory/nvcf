@@ -107,6 +107,26 @@ CAPTURE_PATH=rootfs ./scripts/test-e2e.sh vllm-small   # force the rootfs/cached
 timings for the benchmark matrix. Both verify inference *after* restore — a run
 only passes if the restored engine actually serves.
 
+**Nightly QA**. Use `scripts/test-e2e.sh --qa vllm-small` for a shared
+cluster. The ordinary demo command deletes other demo pods and clears
+checkpoints. QA pins `NVSNAP_QA_NODE` and checks `NVSNAP_QA_NAMESPACE_UID`
+against the UID of `nvsnap-system`. It creates uniquely named pods, deletes
+only that run's pods and verifies checkpoint ownership before cleanup.
+Interrupted jobs can leave a checkpoint for manual cleanup. Pods have a
+two-hour deadline.
+
+The nightly workflow is off by default. Restrict the `nvsnap-gpu-qa`
+runner group to this workflow on `main` and its matching environment to
+`main`. Use ephemeral Linux runners with short-lived cluster and registry
+access, Bash, Python 3, kubectl, Docker CLI and Mike Farah yq v4. Reserve a
+GPU node and stage an agent that supports versioned node bundles.
+Pin its `NVSNAP_REGISTRY` and `NVSNAP_APP_VERSION` in the environment
+along with the two target variables. The runner checks the DaemonSet
+and the agent on the reserved node. The workload keeps its normal UID
+and mounts the staged tools read-only. It runs without CAP_SYS_ADMIN
+because the agent rejects mutable tool mounts. Verify the command, then set the repository variable `NVSNAP_GPU_QA_ENABLED=true` to run at
+09:23 UTC. Pull requests run only the shell fixtures.
+
 ## 5. Open a pull request
 
 1. Branch from `main` (never commit straight to `main`).
