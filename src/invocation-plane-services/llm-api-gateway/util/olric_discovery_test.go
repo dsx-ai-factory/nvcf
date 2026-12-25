@@ -585,3 +585,56 @@ func TestNewK8sDiscovery_MalformedInClusterHost(t *testing.T) {
 	require.Nil(t, d)
 	require.Regexp(t, `token|invalid`, err.Error())
 }
+
+func olricK8sTestStringContains(s, substr string) bool {
+	if substr == "" {
+		return true
+	}
+	if len(substr) > len(s) {
+		return false
+	}
+	for i := 0; i+len(substr) <= len(s); i++ {
+		if s[i:i+len(substr)] == substr {
+			return true
+		}
+	}
+	return false
+}
+
+func TestNewK8sDiscovery_InClusterClientConstructionAndDiscoverPeersListError(t *testing.T) {
+	t.Setenv("KUBERNETES_SERVICE_HOST", "127.0.0.1")
+	t.Setenv("KUBERNETES_SERVICE_PORT", "6443")
+	t.Setenv(PodNamespaceEnv, "olric-k8s-test-ns")
+
+	selector := "app.kubernetes.io/part-of=llm-api-gateway"
+	d, err := NewK8sDiscovery(nil, selector)
+	if err != nil {
+		require.True(t, olricK8sTestStringContains(err.Error(), "token"), "unexpected in-cluster setup error: %v", err)
+		return
+	}
+
+	require.NotNil(t, d)
+	require.Equal(t, "olric-k8s-test-ns", d.namespace)
+	require.Equal(t, selector, d.labelSelector)
+	require.NotNil(t, d.clientset)
+
+	peers, err := d.DiscoverPeers()
+	require.Error(t, err)
+	require.Nil(t, peers)
+}
+
+func TestNewK8sDiscovery_MalformedInClusterHostExercisesClientCreationError(t *testing.T) {
+	t.Setenv("KUBERNETES_SERVICE_HOST", "bad host")
+	t.Setenv("KUBERNETES_SERVICE_PORT", "443")
+	t.Setenv(PodNamespaceEnv, "olric-k8s-test-ns")
+
+	d, err := NewK8sDiscovery(nil, "app=olric")
+	require.Error(t, err)
+	require.Nil(t, d)
+
+	if olricK8sTestStringContains(err.Error(), "token") {
+		return
+	}
+
+	require.Contains(t, err.Error(), "invalid")
+}

@@ -307,3 +307,89 @@ func TestOlricStoreNilDMapSetPanicValueNonNilAppended(t *testing.T) {
 
 	_ = store.Set(ctx, "nil-panic-key", "cluster-a", time.Second)
 }
+
+type scriptedLookupStore struct {
+	value string
+	ok    bool
+	err   error
+}
+
+func (s *scriptedLookupStore) Get(ctx context.Context, key string) (string, bool, error) {
+	return s.value, s.ok, s.err
+}
+
+func (s *scriptedLookupStore) Set(ctx context.Context, key, value string, ttl time.Duration) error {
+	return nil
+}
+
+type lookupStoreError struct {
+	message string
+}
+
+func (e lookupStoreError) Error() string {
+	return e.message
+}
+
+func TestTrackerRunLookupStoreErrorDoesNotCache(t *testing.T) {
+	storeErr := lookupStoreError{message: "lookup backend unavailable"}
+	store := &scriptedLookupStore{err: storeErr}
+	tracker := NewTracker(store, Options{TTL: time.Minute, LookupTimeout: time.Second})
+
+	tracker.lookupSlots <- struct{}{}
+	res := tracker.runLookup(context.Background(), "key")
+	if res.ok {
+		t.Fatalf("runLookup() ok = true on store error; result = %+v", res)
+	}
+	if res.value != "" {
+		t.Fatalf("runLookup() value = %q on store error, want empty", res.value)
+	}
+	if res.err != nil && !strings.Contains(res.err.Error(), storeErr.message) {
+		t.Fatalf("runLookup() error = %v, want it to mention %q", res.err, storeErr.message)
+	}
+
+	select {
+	case tracker.lookupSlots <- struct{}{}:
+	case <-time.After(time.Second):
+		t.Fatal("runLookup() did not release its lookup slot after a store error")
+	}
+
+	store.err = nil
+	store.ok = true
+	store.value = "cluster-b"
+	res = tracker.runLookup(context.Background(), "key")
+	if res.err != nil || !res.ok || res.value != "cluster-b" {
+		t.Fatalf("runLookup() after store recovery = %+v, want cluster-b", res)
+	}
+}
+
+func TestLocalStoreOverwriteKeepsSingleEntry(t *testing.T) {
+	ctx := context.Background()
+	store := NewLocalStore(2)
+
+	value, ok, err := store.Get(ctx, "missing")
+	if err != nil || ok || value != "" {
+		t.Fatalf("Get(missing) = (%q, %v, %v), want (\"\", false, nil)", value, ok, err)
+	}
+
+	_ = store.Set(ctx, "k", "first", time.Minute)
+	_ = store.Set(ctx, "k", "second", time.Minute)
+
+	if store.Len() != 1 {
+		t.Fatalf("Len() = %d after overwriting one key, want 1", store.Len())
+	}
+	value, ok, err = store.Get(ctx, "k")
+	if err != nil || !ok || value != "second" {
+		t.Fatalf("Get(k) = (%q, %v, %v), want (\"second\", true, nil)", value, ok, err)
+	}
+}
+
+func TestKeyIsDeterministic(t *testing.T) {
+	first := Key("routing-key", "model", "mt:v1:session:abc")
+	second := Key("routing-key", "model", "mt:v1:session:abc")
+	if first != second {
+		t.Fatalf("Key() returned %q then %q for identical input, want deterministic output", first, second)
+	}
+	if first == Key("other-routing-key", "model", "mt:v1:session:abc") {
+		t.Fatal("Key() does not depend on the routing key")
+	}
+}

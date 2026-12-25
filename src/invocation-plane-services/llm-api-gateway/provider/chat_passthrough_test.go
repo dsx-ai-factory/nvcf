@@ -1577,3 +1577,116 @@ func TestEchoProviderProxyReturnsProxyNotSupported(t *testing.T) {
 	require.Nil(t, response)
 	require.ErrorIs(t, err, ErrProxyNotSupported)
 }
+
+func TestStreamErrorBodyWrapsRawAndCapsOversizedErrors(t *testing.T) {
+	t.Parallel()
+
+	raw := json.RawMessage(`{"message":"bad request","vendor":{"rank":1}}`)
+	require.Equal(t, `{"error":{"message":"bad request","vendor":{"rank":1}}}`, string(streamErrorBody(raw, nil)))
+
+	overSized := json.RawMessage(`{"message":"` + strings.Repeat("x", MaxUpstreamErrorBodyBytes+1) + `"}`)
+	require.Nil(t, streamErrorBody(overSized, &UpstreamStreamError{}))
+
+	minimal := streamErrorBody(overSized, &UpstreamStreamError{Message: "upstream failed"})
+	require.Equal(t, `{"error":{"message":"upstream failed"}}`, string(minimal))
+
+	typ := "invalid_request_error"
+	param := "messages"
+	code := "bad_prompt"
+	got := streamErrorBody(overSized, &UpstreamStreamError{
+		Message: "upstream rejected the request",
+		Type:    &typ,
+		Param:   &param,
+		Code:    &code,
+	})
+	require.NotNil(t, got)
+	require.LessOrEqual(t, len(got), MaxUpstreamErrorBodyBytes)
+
+	var decoded struct {
+		Error struct {
+			Message string  `json:"message"`
+			Type    *string `json:"type"`
+			Param   *string `json:"param"`
+			Code    *string `json:"code"`
+		} `json:"error"`
+	}
+	require.NoError(t, json.Unmarshal(got, &decoded))
+	require.Equal(t, "upstream rejected the request", decoded.Error.Message)
+	require.NotNil(t, decoded.Error.Type)
+	require.Equal(t, typ, *decoded.Error.Type)
+	require.NotNil(t, decoded.Error.Param)
+	require.Equal(t, param, *decoded.Error.Param)
+	require.NotNil(t, decoded.Error.Code)
+	require.Equal(t, code, *decoded.Error.Code)
+}
+
+func TestOutboundStreamOptionsRejectsMalformedObjectsAndPreservesMembers(t *testing.T) {
+	t.Parallel()
+
+	options := &models.ChatCompletionStreamOptions{}
+	_, err := outboundStreamOptions(json.RawMessage(`{"include_usage":`), options, true)
+	require.ErrorContains(t, err, "decode stream_options")
+
+	raw := json.RawMessage(`{"include_usage":false,"continuous_usage_stats":true,"vendor":{"rank":2}}`)
+	encoded, err := outboundStreamOptions(raw, options, false)
+	require.NoError(t, err)
+	require.JSONEq(t, string(raw), string(encoded))
+
+	encoded, err = outboundStreamOptions(raw, options, true)
+	require.NoError(t, err)
+	decoded := decodeJSONObject(t, encoded)
+	require.JSONEq(t, `true`, string(decoded["continuous_usage_stats"]))
+	require.JSONEq(t, `{"rank":2}`, string(decoded["vendor"]))
+	require.Contains(t, decoded, "include_usage")
+
+	encoded, err = outboundStreamOptions(json.RawMessage(`["ignored"]`), options, true)
+	require.NoError(t, err)
+	decoded = decodeJSONObject(t, encoded)
+	require.Contains(t, decoded, "include_usage")
+	require.Len(t, decoded, 1)
+}
+
+func TestOutboundChatRequestBodyStreamingRewritesCaseInsensitiveStreamOptions(t *testing.T) {
+	t.Parallel()
+
+	clientBody := `{"model":"client-model","messages":[{"role":"user","content":"hi"}],"stream":false,"STREAM_OPTIONS":{"continuous_usage_stats":true,"Include_Usage":false,"vendor":{"rank":2}}}`
+	body, err := outboundChatRequestBody(normalizedChatRequestFromBody(t, clientBody), true)
+	require.NoError(t, err)
+
+	outbound := decodeJSONObject(t, body)
+	require.JSONEq(t, `true`, string(outbound["stream"]))
+	require.JSONEq(t, `"upstream-model"`, string(outbound["model"]))
+	require.JSONEq(
+		t,
+		`{"continuous_usage_stats":true,"include_usage":true,"vendor":{"rank":2}}`,
+		string(outbound["stream_options"]),
+	)
+}
+
+func TestOutboundChatRequestBodyNonStreamingPreservesStreamOptions(t *testing.T) {
+	t.Parallel()
+
+	clientBody := `{"model":"client-model","messages":[{"role":"user","content":"hi"}],"stream":true,"stream_options":{"include_usage":false,"vendor":{"rank":1}}}`
+	body, err := outboundChatRequestBody(normalizedChatRequestFromBody(t, clientBody), false)
+	require.NoError(t, err)
+
+	outbound := decodeJSONObject(t, body)
+	require.JSONEq(t, `false`, string(outbound["stream"]))
+	require.JSONEq(
+		t,
+		`{"include_usage":false,"vendor":{"rank":1}}`,
+		string(outbound["stream_options"]),
+	)
+}
+
+func TestOutboundChatRequestBodyRejectsMalformedNestedStreamOptions(t *testing.T) {
+	t.Parallel()
+
+	request := &NormalizedRequest{
+		ChatRequest: &models.ChatCompletionRequest{Model: "upstream-model"},
+		RawBody:     []byte(`{"model":"m","messages":[],"stream_options":{"include_usage":}}`),
+	}
+
+	_, err := outboundChatRequestBody(request, true)
+	require.ErrorContains(t, err, "decode chat request body")
+}

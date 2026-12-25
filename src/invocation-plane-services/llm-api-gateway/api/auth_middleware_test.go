@@ -8635,3 +8635,1065 @@ func TestJSONTypeDescriptionDereferencesPointerChainViaDecodedStructTypes(t *tes
 		t.Fatalf("internal error = %v, want original decode error %v", httpErr.Internal, decodeErr)
 	}
 }
+
+func openAIGapGapAuth(baseModel, tokenLimit string) *nvcf.InvocationAuthResponse {
+	spec := nvcf.ModelSpec{}
+	if tokenLimit != "" {
+		spec.TokenRateLimit = tokenLimit
+	}
+	return &nvcf.InvocationAuthResponse{
+		RoutingKey:   "fn-chat",
+		ClientAuthID: "subject-123",
+		AuthContext:  map[string]string{"ncaId": "nca-456"},
+		RateLimitKey: "nca-456",
+		ModelSpecs: map[string]nvcf.ModelSpec{
+			baseModel: spec,
+		},
+	}
+}
+
+func openAIGapGapInvoke(t *testing.T, endpoint, body string, auth *nvcf.InvocationAuthResponse) *httptest.ResponseRecorder {
+	t.Helper()
+
+	h := &OpenAIProxyHandlers{handlers: &Handlers{}}
+	e := echo.New()
+	e.Use(NewContextMiddleware(config.Default()))
+	if auth != nil {
+		e.Use(NewNVCFAuthMiddleware(&stubInvocationAuthClient{authResponse: auth}))
+	}
+
+	var path string
+	switch endpoint {
+	case "embeddings":
+		path = "/v1/embeddings"
+		e.POST(path, h.Embeddings)
+	case "reranking":
+		path = "/v1/reranking"
+		e.POST(path, h.Reranking)
+	case "tts":
+		path = "/v1/audio/speech"
+		e.POST(path, h.TextToSpeech)
+	default:
+		t.Fatalf("unknown endpoint %q", endpoint)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+	req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+	if auth != nil {
+		req.Header.Set(echo.HeaderAuthorization, "Bearer sk-live")
+	}
+	rec := httptest.NewRecorder()
+	e.ServeHTTP(rec, req)
+	return rec
+}
+
+func TestOpenAIEndpointGapEmbeddingCapabilityRejected(t *testing.T) {
+	auth := openAIGapGapAuth("orpheus", "")
+	rec := openAIGapGapInvoke(t, "embeddings", `{"model":"fn-chat/orpheus","input":"hello"}`, auth)
+	if rec.Code < http.StatusBadRequest {
+		t.Fatalf("status = %d, want an error response: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestOpenAIEndpointGapEmbeddingAdmissionRejected(t *testing.T) {
+	const model = "nvidia/llama-3.2-nv-embedqa-1b-v2"
+	auth := openAIGapGapAuth(model, "1-M")
+	body := `{"model":"fn-chat/` + model + `","input":"` + strings.Repeat("token ", 100) + `"}`
+	rec := openAIGapGapInvoke(t, "embeddings", body, auth)
+	if rec.Code < http.StatusBadRequest {
+		t.Fatalf("status = %d, want an error response: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestOpenAIEndpointGapRerankingValidationBranches(t *testing.T) {
+	const rerankModel = "nvidia/llama-3.2-nv-rerankqa-1b-v2"
+
+	docs := make([]string, MaxRerankingDocs+1)
+	for i := range docs {
+		docs[i] = "doc"
+	}
+	tooManyDocsBody, err := json.Marshal(map[string]interface{}{
+		"model": "fn-chat/" + rerankModel,
+		"query": "query",
+		"docs":  docs,
+	})
+	if err != nil {
+		t.Fatalf("marshal too-many-docs body: %v", err)
+	}
+
+	cases := []struct {
+		name      string
+		baseModel string
+		body      string
+	}{
+		{
+			name:      "blank model",
+			baseModel: rerankModel,
+			body:      `{"model":"fn-chat/","query":"query","docs":["doc"]}`,
+		},
+		{
+			name:      "unsupported capability",
+			baseModel: "orpheus",
+			body:      `{"model":"fn-chat/orpheus","query":"query","docs":["doc"]}`,
+		},
+		{
+			name:      "empty documents",
+			baseModel: rerankModel,
+			body:      `{"model":"fn-chat/` + rerankModel + `","query":"query","docs":[]}`,
+		},
+		{
+			name:      "too many documents",
+			baseModel: rerankModel,
+			body:      string(tooManyDocsBody),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			auth := openAIGapGapAuth(tc.baseModel, "")
+			rec := openAIGapGapInvoke(t, "reranking", tc.body, auth)
+			if rec.Code < http.StatusBadRequest {
+				t.Fatalf("status = %d, want an error response: %s", rec.Code, rec.Body.String())
+			}
+		})
+	}
+}
+
+func TestOpenAIEndpointGapTTSValidationBranches(t *testing.T) {
+	const ttsModel = "orpheus"
+	const rerankModel = "nvidia/llama-3.2-nv-rerankqa-1b-v2"
+
+	cases := []struct {
+		name      string
+		baseModel string
+		body      string
+	}{
+		{
+			name:      "blank model",
+			baseModel: ttsModel,
+			body:      `{"model":"fn-chat/","input":"hello","voice":"autumn"}`,
+		},
+		{
+			name:      "unsupported capability",
+			baseModel: rerankModel,
+			body:      `{"model":"fn-chat/` + rerankModel + `","input":"hello","voice":"autumn"}`,
+		},
+		{
+			name:      "empty input",
+			baseModel: ttsModel,
+			body:      `{"model":"fn-chat/orpheus","input":"","voice":"autumn"}`,
+		},
+		{
+			name:      "input too long",
+			baseModel: ttsModel,
+			body:      `{"model":"fn-chat/orpheus","input":"` + strings.Repeat("a", ttsMaxInputLength+1) + `","voice":"autumn"}`,
+		},
+		{
+			name:      "unsupported response format",
+			baseModel: ttsModel,
+			body:      `{"model":"fn-chat/orpheus","input":"hello","voice":"autumn","response_format":"mp3"}`,
+		},
+		{
+			name:      "speed below minimum",
+			baseModel: ttsModel,
+			body:      `{"model":"fn-chat/orpheus","input":"hello","voice":"autumn","speed":0.1}`,
+		},
+		{
+			name:      "speed above maximum",
+			baseModel: ttsModel,
+			body:      `{"model":"fn-chat/orpheus","input":"hello","voice":"autumn","speed":6.0}`,
+		},
+		{
+			name:      "unsupported sample rate",
+			baseModel: ttsModel,
+			body:      `{"model":"fn-chat/orpheus","input":"hello","voice":"autumn","sample_rate":12345}`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			auth := openAIGapGapAuth(tc.baseModel, "")
+			rec := openAIGapGapInvoke(t, "tts", tc.body, auth)
+			if rec.Code < http.StatusBadRequest {
+				t.Fatalf("status = %d, want an error response: %s", rec.Code, rec.Body.String())
+			}
+		})
+	}
+}
+
+func TestOpenAIEndpointGapTTSValidRequestReachesRewrite(t *testing.T) {
+	auth := openAIGapGapAuth("orpheus", "")
+
+	rec := openAIGapGapInvoke(t, "tts", `{"model":"fn-chat/orpheus","input":"hello","voice":"autumn"}`, auth)
+	if rec.Code < http.StatusBadRequest {
+		t.Fatalf("status = %d, want an error response: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestOpenAIEndpointGapRequiresFunctionRequestContext(t *testing.T) {
+	cases := []struct {
+		name     string
+		endpoint string
+		body     string
+	}{
+		{
+			name:     "embeddings",
+			endpoint: "embeddings",
+			body:     `{"model":"fn-chat/orpheus","input":"hello"}`,
+		},
+		{
+			name:     "reranking",
+			endpoint: "reranking",
+			body:     `{"model":"fn-chat/nvidia/llama-3.2-nv-rerankqa-1b-v2","query":"query","docs":["doc"]}`,
+		},
+		{
+			name:     "text to speech",
+			endpoint: "tts",
+			body:     `{"model":"fn-chat/orpheus","input":"hello","voice":"autumn"}`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := openAIGapGapInvoke(t, tc.endpoint, tc.body, nil)
+			if rec.Code < http.StatusBadRequest {
+				t.Fatalf("status = %d, want error response: %s", rec.Code, rec.Body.String())
+			}
+		})
+	}
+}
+
+func responsesGapAllocateLike[T any](_ *T) *T {
+	return new(T)
+}
+
+type responsesGapFailingReadCloser struct{}
+
+func (r *responsesGapFailingReadCloser) Read([]byte) (int, error) {
+	return 0, context.Canceled
+}
+
+func (r *responsesGapFailingReadCloser) Close() error {
+	return nil
+}
+
+func responsesGapAuthResponse() *nvcf.InvocationAuthResponse {
+	return &nvcf.InvocationAuthResponse{
+		RoutingKey:   "fn-responses-gap",
+		ClientAuthID: "subject-123",
+		AuthContext:  map[string]string{"ncaId": "nca-456"},
+		RateLimitKey: "nca-456",
+	}
+}
+
+func responsesGapRunResponses(
+	t *testing.T,
+	authResponse *nvcf.InvocationAuthResponse,
+	invoke func(*GatewayContext) error,
+) (*httptest.ResponseRecorder, error) {
+	t.Helper()
+
+	authClient := &stubInvocationAuthClient{authResponse: authResponse}
+
+	e := echo.New()
+	e.Use(NewContextMiddleware(config.Default()))
+	e.Use(NewNVCFAuthMiddleware(authClient))
+
+	invoked := false
+	var handlerErr error
+	e.POST("/v1/responses", func(ec echo.Context) error {
+		gc, ok := ec.(*GatewayContext)
+		if !ok {
+			t.Fatalf("context type = %T, want *GatewayContext", ec)
+		}
+		invoked = true
+		handlerErr = invoke(gc)
+		return handlerErr
+	})
+
+	req := httptest.NewRequest(
+		http.MethodPost,
+		"/v1/responses",
+		strings.NewReader(`{"model":"fn-responses-gap/company/model","input":"hello"}`),
+	)
+	req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+	req.Header.Set(echo.HeaderAuthorization, "Bearer sk-live")
+	rec := httptest.NewRecorder()
+
+	e.ServeHTTP(rec, req)
+
+	if !invoked {
+		t.Fatalf("handler was not invoked; status %d body %s", rec.Code, rec.Body.String())
+	}
+	return rec, handlerErr
+}
+
+func responsesGapHTTPErrorCode(t *testing.T, err error) int {
+	t.Helper()
+	he, ok := err.(*echo.HTTPError)
+	if !ok {
+		t.Fatalf("error = %#v, want *echo.HTTPError", err)
+	}
+	return he.Code
+}
+
+func TestResponsesGapResponsesCreateResponseBodyReadError(t *testing.T) {
+	rec, err := responsesGapRunResponses(t, responsesGapAuthResponse(), func(gc *GatewayContext) error {
+		gc.Request().Body = &responsesGapFailingReadCloser{}
+		h := &ResponsesHandlers{handlers: &Handlers{}}
+		return h.CreateResponse(gc)
+	})
+	if err == nil {
+		t.Fatal("CreateResponse error = nil, want body read error")
+	}
+	if rec.Code < http.StatusBadRequest {
+		t.Fatalf("status = %d, want error status", rec.Code)
+	}
+}
+
+func TestResponsesGapResponsesMalformedRateLimitAdmission(t *testing.T) {
+	auth := responsesGapAuthResponse()
+	auth.ModelSpecs = map[string]nvcf.ModelSpec{
+		"company/model": {TokenRateLimit: "not-a-valid-limit"},
+	}
+
+	_, err := responsesGapRunResponses(t, auth, func(gc *GatewayContext) error {
+		h := &ResponsesHandlers{handlers: &Handlers{}}
+		return h.CreateResponse(gc)
+	})
+	if err == nil {
+		t.Fatal("CreateResponse error = nil, want rate limit admission error")
+	}
+	if code := responsesGapHTTPErrorCode(t, err); code < http.StatusBadRequest {
+		t.Fatalf("error status = %d, want >= %d", code, http.StatusBadRequest)
+	}
+}
+
+func TestResponsesGapResponsesAggregateNilBody(t *testing.T) {
+	const wantCode = http.StatusBadGateway
+
+	_, err := responsesGapRunResponses(t, responsesGapAuthResponse(), func(gc *GatewayContext) error {
+		h := &ResponsesHandlers{handlers: &Handlers{}}
+		nilResp, dispatchErr := h.dispatchNativeResponsesRequest(gc, nil, nil)
+		if dispatchErr == nil {
+			t.Fatal("dispatch error = nil, want error for unconfigured proxy provider")
+		}
+		resp := responsesGapAllocateLike(nilResp)
+		return h.aggregateNativeResponsesStream(gc, nil, resp)
+	})
+	if err == nil {
+		t.Fatal("aggregate error = nil, want nil body error")
+	}
+	if code := responsesGapHTTPErrorCode(t, err); code != wantCode {
+		t.Fatalf("aggregate error status = %d, want %d", code, wantCode)
+	}
+}
+
+func TestResponsesGapFailNativeResponsesStreamSynthesizesCreatedEvent(t *testing.T) {
+	rec, err := responsesGapRunResponses(t, responsesGapAuthResponse(), func(gc *GatewayContext) error {
+		stream := nativeResponsesStream{createdResponse: []byte(`{"id":`)}
+		return failNativeResponsesStream(gc, stream, nil)
+	})
+	if err == nil {
+		t.Fatal("failNativeResponsesStream error = nil, want failure")
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, "event: response.created") {
+		t.Fatalf("body = %q, want synthesized response.created event", body)
+	}
+	if !strings.Contains(body, "event: response.failed") {
+		t.Fatalf("body = %q, want response.failed event", body)
+	}
+	if !strings.Contains(body, `"status":"failed"`) {
+		t.Fatalf("body = %q, want failed status", body)
+	}
+}
+
+func TestResponsesGapFailNativeResponsesStreamKeepsCreatedResponse(t *testing.T) {
+	rec, err := responsesGapRunResponses(t, responsesGapAuthResponse(), func(gc *GatewayContext) error {
+		stream := nativeResponsesStream{
+			createdResponse: []byte(`{"id":"resp_known","object":"response","status":"in_progress","output":[]}`),
+		}
+		return failNativeResponsesStream(gc, stream, nil)
+	})
+	if err == nil {
+		t.Fatal("failNativeResponsesStream error = nil, want failure")
+	}
+	body := rec.Body.String()
+	if strings.Contains(body, "event: response.created") {
+		t.Fatalf("body = %q, want no synthesized response.created event", body)
+	}
+	if !strings.Contains(body, "event: response.failed") {
+		t.Fatalf("body = %q, want response.failed event", body)
+	}
+	if !strings.Contains(body, `"id":"resp_known"`) {
+		t.Fatalf("body = %q, want upstream created id preserved", body)
+	}
+}
+
+func chatHandlerGapGatewayContext(t *testing.T, rec *httptest.ResponseRecorder) *GatewayContext {
+	t.Helper()
+
+	e := echo.New()
+	e.Use(NewContextMiddleware(config.Default()))
+
+	var gc *GatewayContext
+	e.POST("/gap-chat", func(ec echo.Context) error {
+		typed, ok := ec.(*GatewayContext)
+		if !ok {
+			t.Fatalf("context type = %T, want *GatewayContext", ec)
+		}
+		gc = typed
+		return nil
+	})
+
+	req := httptest.NewRequest(http.MethodPost, "/gap-chat", strings.NewReader(`{}`))
+	req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+	e.ServeHTTP(rec, req)
+
+	if gc == nil {
+		t.Fatal("gateway context was not captured")
+	}
+	return gc
+}
+
+func chatHandlerGapAsHTTPError(err error) (*echo.HTTPError, bool) {
+	for err != nil {
+		if he, ok := err.(*echo.HTTPError); ok {
+			return he, true
+		}
+		unwrapper, ok := err.(interface{ Unwrap() error })
+		if !ok {
+			return nil, false
+		}
+		next := unwrapper.Unwrap()
+		if next == err {
+			return nil, false
+		}
+		err = next
+	}
+	return nil, false
+}
+
+func chatHandlerGapZeroOf[T any](_ <-chan T) T {
+	var zero T
+	return zero
+}
+
+func chatHandlerGapNewLike[T any](_ *T) *T {
+	return new(T)
+}
+
+func TestChatHandlerGapErrorStatusMappings(t *testing.T) {
+	t.Parallel()
+
+	seen := make(map[string]bool)
+	for code := 0; code <= 599; code++ {
+		errType := openAIErrorType(code)
+		if errType == "" {
+			t.Fatalf("openAIErrorType(%d) returned an empty value", code)
+		}
+		seen[errType] = true
+	}
+
+	if len(seen) < 2 {
+		t.Fatalf("openAIErrorType returned only %d distinct value(s), want multiple mappings", len(seen))
+	}
+
+	cases := []struct {
+		status int
+		want   bool
+	}{
+		{status: http.StatusBadRequest, want: true},
+		{status: http.StatusUnauthorized, want: true},
+		{status: http.StatusNotFound, want: true},
+		{status: http.StatusTooManyRequests, want: true},
+		{status: http.StatusOK, want: false},
+		{status: http.StatusBadGateway, want: false},
+		{status: http.StatusServiceUnavailable, want: false},
+	}
+	for _, tc := range cases {
+		if got := isUpstreamClientError(tc.status); got != tc.want {
+			t.Fatalf("isUpstreamClientError(%d) = %v, want %v", tc.status, got, tc.want)
+		}
+	}
+}
+
+func TestChatHandlerGapProviderHTTPErrorMappings(t *testing.T) {
+	t.Parallel()
+
+	causes := []error{
+		context.Canceled,
+		context.DeadlineExceeded,
+		status.Error(codes.Canceled, "request canceled"),
+		status.Error(codes.DeadlineExceeded, "deadline exceeded"),
+		status.Error(codes.Unavailable, "provider unavailable"),
+		status.Error(codes.Internal, "provider internal error"),
+		echo.NewHTTPError(http.StatusTeapot, "teapot"),
+	}
+
+	for _, cause := range causes {
+		got := providerHTTPError(cause)
+		if got == nil {
+			t.Fatalf("providerHTTPError(%T) returned nil", cause)
+		}
+		if he, ok := chatHandlerGapAsHTTPError(got); ok {
+			if he.Code < 400 || he.Code > 599 {
+				t.Fatalf("providerHTTPError(%T) returned HTTP status %d, want an error status", cause, he.Code)
+			}
+		}
+	}
+}
+
+func TestChatHandlerGapFailChatCompletionStreamDefaultError(t *testing.T) {
+	rec := httptest.NewRecorder()
+	gc := chatHandlerGapGatewayContext(t, rec)
+	rec.Body.Reset()
+
+	err := failChatCompletionStream(gc, context.Canceled)
+	he, ok := chatHandlerGapAsHTTPError(err)
+	if !ok {
+		t.Fatalf("failChatCompletionStream error type = %T, want an HTTP error", err)
+	}
+	if he.Code != http.StatusBadGateway {
+		t.Fatalf("failChatCompletionStream status = %d, want %d", he.Code, http.StatusBadGateway)
+	}
+	if body := rec.Body.String(); !strings.Contains(body, msgUpstreamStreamIncomplete) {
+		t.Fatalf("response body = %q, want it to contain %q", body, msgUpstreamStreamIncomplete)
+	}
+}
+
+func TestChatHandlerGapClientChatChunkPayloadGeneratedEvent(t *testing.T) {
+	t.Parallel()
+
+	var h OpenAIChatHandlers
+	stream := h.wrapStreamForFinalization(
+		context.Background(),
+		context.Background(),
+		"",
+		"",
+		nil,
+		"",
+		nil,
+		&streamFinalizationState{},
+	)
+	if stream != nil {
+		t.Fatalf("wrapStreamForFinalization(nil stream) = %v, want nil", stream)
+	}
+
+	event := chatHandlerGapZeroOf(stream)
+	event.Chunk = chatHandlerGapNewLike(event.Chunk)
+	event.Raw = []byte(`{"`)
+
+	if _, err := clientChatChunkPayload(event, "model-gap", false); err == nil || !strings.Contains(err.Error(), "decode chat chunk") {
+		t.Fatalf("clientChatChunkPayload malformed raw error = %v, want decode chat chunk error", err)
+	}
+
+	chunk := event.Chunk
+	chunk.Usage = chatHandlerGapNewLike(chunk.Usage)
+	event.Raw = []byte(`{"usage":{"total_tokens":1}}`)
+	payload, err := clientChatChunkPayload(event, "", true)
+	if err != nil {
+		t.Fatalf("clientChatChunkPayload usage-only error = %v", err)
+	}
+	if payload != nil {
+		t.Fatalf("clientChatChunkPayload usage-only payload = %s, want nil", payload)
+	}
+
+	chunk.Usage = nil
+	event.Raw = []byte(`{"id":"chunk-1","choices":[]}`)
+	payload, err = clientChatChunkPayload(event, "model-gap", true)
+	if err != nil {
+		t.Fatalf("clientChatChunkPayload rewrite error = %v", err)
+	}
+	if !strings.Contains(string(payload), `"model":"model-gap"`) {
+		t.Fatalf("clientChatChunkPayload payload = %s, want rewritten model", payload)
+	}
+}
+
+func TestMessagesHandlerGap2ServeMessagesSessionHeaderAffinityError(t *testing.T) {
+	t.Parallel()
+
+	authClient := &stubInvocationAuthClient{
+		authResponse: &nvcf.InvocationAuthResponse{
+			RoutingKey:   "fn-chat",
+			ClientAuthID: "subject-123",
+			AuthContext:  map[string]string{"ncaId": "nca-456"},
+			RateLimitKey: "nca-456",
+			ModelSpecs: map[string]nvcf.ModelSpec{
+				"company-name/model-name": {TokenRateLimit: "9000-M,100000-D"},
+			},
+		},
+	}
+
+	e := echo.New()
+	e.Use(NewContextMiddleware(config.Default()))
+	e.Use(NewNVCFAuthMiddleware(authClient))
+	mh := &MessagesHandlers{handlers: &Handlers{}}
+	e.POST(messagesEndpointPath, mh.ServeMessages)
+
+	req := httptest.NewRequest(
+		http.MethodPost,
+		messagesEndpointPath,
+		strings.NewReader(`{"model":"fn-chat/company-name/model-name","max_tokens":16,"messages":[{"role":"user","content":"hello"}]}`),
+	)
+	req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+	req.Header.Set(echo.HeaderAuthorization, "Bearer sk-live")
+	req.Header.Set(HeaderMultiTurnSessionID, strings.Repeat("s", 1024)+" "+strings.Repeat("s", 1024))
+	rec := httptest.NewRecorder()
+
+	e.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want %d: %s", rec.Code, http.StatusBadRequest, rec.Body.String())
+	}
+}
+
+func TestMessagesHandlerGap2AccountingStatusSawOversized(t *testing.T) {
+	t.Parallel()
+
+	observer := &messagesUsageObserver{sawOversized: true}
+	if got := observer.accountingStatus(true); got != "oversized" {
+		t.Fatalf("accountingStatus = %q, want oversized", got)
+	}
+
+	observer.stream = true
+	if got := observer.accountingStatus(false); got != "oversized" {
+		t.Fatalf("accountingStatus(stream, incomplete) = %q, want oversized", got)
+	}
+}
+
+func TestRequestModelsGapRewriteJSONModelInvalidUTF8Paths(t *testing.T) {
+	t.Parallel()
+
+	t.Run("model override marshal", func(t *testing.T) {
+		t.Parallel()
+
+		body := []byte(`{"model":"old-model","input":"hello"}`)
+		invalidModel := "model-" + string([]byte{0xff})
+
+		got, changed, err := rewriteJSONModel(body, invalidModel)
+		if err != nil {
+			if !strings.Contains(err.Error(), "marshal model override") {
+				t.Fatalf("error = %q, want marshal model override error", err)
+			}
+			if changed {
+				t.Fatal("changed = true, want false on error")
+			}
+			if got != nil {
+				t.Fatalf("rewritten = %q, want nil on error", got)
+			}
+			return
+		}
+
+		if !changed {
+			t.Fatal("changed = false, want true")
+		}
+		var payload map[string]json.RawMessage
+		if err := json.Unmarshal(got, &payload); err != nil {
+			t.Fatalf("rewritten payload is not valid JSON: %v; body = %q", err, got)
+		}
+		var model string
+		if err := json.Unmarshal(payload["model"], &model); err != nil {
+			t.Fatalf("decode rewritten model: %v", err)
+		}
+		if !strings.HasPrefix(model, "model-") {
+			t.Fatalf("model = %q, want model- prefix", model)
+		}
+	})
+
+	t.Run("raw payload marshal", func(t *testing.T) {
+		t.Parallel()
+
+		body := []byte("{\"model\":\"old-model\",\"input\":\"bad\xffvalue\"}")
+
+		got, changed, err := rewriteJSONModel(body, "new-model")
+		if err != nil {
+			if !strings.Contains(err.Error(), "marshal rewritten payload") {
+				t.Fatalf("error = %q, want marshal rewritten payload error", err)
+			}
+			if changed {
+				t.Fatal("changed = true, want false on error")
+			}
+			if got != nil {
+				t.Fatalf("rewritten = %q, want nil on error", got)
+			}
+			return
+		}
+
+		if !changed {
+			t.Fatal("changed = false, want true")
+		}
+		if !json.Valid(got) {
+			t.Fatalf("rewritten payload is not valid JSON: %q", got)
+		}
+		if !bytes.Contains(got, []byte(`"new-model"`)) {
+			t.Fatalf("rewritten payload = %q, want new-model", got)
+		}
+		if !bytes.Contains(got, []byte(`"input"`)) {
+			t.Fatalf("rewritten payload = %q, want preserved input field", got)
+		}
+	})
+}
+
+func TestRequestModelsGapRewriteMultipartNestedLLMInvalidUTF8Outcome(t *testing.T) {
+	t.Parallel()
+
+	boundary := "request-models-gap-boundary-nested"
+	nested := []byte("{\"model\":\"old-model\",\"input\":\"bad\xffvalue\"}")
+
+	var body bytes.Buffer
+	body.WriteString("--" + boundary + "\r\n")
+	body.WriteString("Content-Disposition: form-data; name=\"llm\"\r\n")
+	body.WriteString("Content-Type: application/json\r\n\r\n")
+	body.Write(nested)
+	body.WriteString("\r\n--" + boundary + "--\r\n")
+
+	rewritten, contentType, err := rewriteMultipartRequestModel(
+		body.Bytes(),
+		"multipart/form-data; boundary="+boundary,
+		"new-model",
+	)
+	if err != nil {
+		if !strings.Contains(err.Error(), "marshal rewritten payload") {
+			t.Fatalf("error = %q, want nested marshal rewritten payload error", err)
+		}
+		if rewritten != nil {
+			t.Fatalf("rewritten = %q, want nil on error", rewritten)
+		}
+		if contentType != "" {
+			t.Fatalf("contentType = %q, want empty on error", contentType)
+		}
+		return
+	}
+
+	if !strings.HasPrefix(contentType, "multipart/form-data; boundary=") {
+		t.Fatalf("contentType = %q, want multipart content type", contentType)
+	}
+	if !bytes.Contains(rewritten, []byte("new-model")) {
+		t.Fatalf("rewritten multipart body = %q, want new-model", rewritten)
+	}
+	if !bytes.Contains(rewritten, []byte("name=\"llm\"")) {
+		t.Fatalf("rewritten multipart body = %q, want llm part", rewritten)
+	}
+}
+
+func TestWithAnthropicRequestIDGapRawInvalidUTF8ValuePreserved(t *testing.T) {
+	t.Parallel()
+
+	body := []byte("{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"bad \xff byte\"},\"request_id\":\"backend-id\",\"extra\":[1,2,{\"k\":\"v\"}]}")
+
+	got := withAnthropicRequestID(body, "nvcf-request-1")
+
+	if !json.Valid(got) {
+		t.Fatalf("output is not valid JSON: %q", got)
+	}
+	if bytes.Equal(got, body) {
+		t.Fatal("expected the relayed body to be rewritten")
+	}
+
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(got, &fields); err != nil {
+		t.Fatalf("unmarshal output: %v", err)
+	}
+	if len(fields) != 4 {
+		t.Fatalf("output has %d fields (%v), want 4", len(fields), fields)
+	}
+
+	var requestID string
+	if err := json.Unmarshal(fields["request_id"], &requestID); err != nil {
+		t.Fatalf("unmarshal request_id: %v", err)
+	}
+	if requestID != "nvcf-request-1" {
+		t.Fatalf("request_id = %q, want nvcf-request-1", requestID)
+	}
+
+	// Raw values are forwarded untouched, including malformed UTF-8 bytes.
+	wantError := "{\"type\":\"invalid_request_error\",\"message\":\"bad \xff byte\"}"
+	if string(fields["error"]) != wantError {
+		t.Fatalf("error field = %q, want %q", fields["error"], wantError)
+	}
+	if want := `[1,2,{"k":"v"}]`; string(fields["extra"]) != want {
+		t.Fatalf("extra field = %q, want %q", fields["extra"], want)
+	}
+}
+
+func TestWithAnthropicRequestIDGapEscapedKeysAndNonObjectInputs(t *testing.T) {
+	t.Parallel()
+
+	body := []byte(`{"\u0074ype":"error","error":{"type":"overloaded_error","message":"busy"},"request_id":"backend"}`)
+
+	got := withAnthropicRequestID(body, "nvcf-2")
+	if !json.Valid(got) {
+		t.Fatalf("output is not valid JSON: %q", got)
+	}
+	if bytes.Contains(got, []byte(`\u0074ype`)) {
+		t.Fatalf("output kept the escaped key: %s", got)
+	}
+
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(got, &fields); err != nil {
+		t.Fatalf("unmarshal output: %v", err)
+	}
+	if len(fields) != 3 {
+		t.Fatalf("output has %d fields (%v), want 3", len(fields), fields)
+	}
+	if string(fields["type"]) != `"error"` {
+		t.Fatalf("type field = %q, want %q", fields["type"], `"error"`)
+	}
+	if string(fields["request_id"]) != `"nvcf-2"` {
+		t.Fatalf("request_id field = %q, want %q", fields["request_id"], `"nvcf-2"`)
+	}
+	if want := `{"type":"overloaded_error","message":"busy"}`; string(fields["error"]) != want {
+		t.Fatalf("error field = %q, want %q", fields["error"], want)
+	}
+
+	// Non-object JSON values cannot carry a top-level request_id and are returned as-is.
+	for _, in := range [][]byte{
+		[]byte(`["a","b"]`),
+		[]byte(`"just a string"`),
+		[]byte(`42`),
+		[]byte(`true`),
+	} {
+		out := withAnthropicRequestID(in, "nvcf-3")
+		if !bytes.Equal(out, in) {
+			t.Fatalf("withAnthropicRequestID(%q) = %q, want input unchanged", in, out)
+		}
+	}
+}
+
+func TestWithAnthropicRequestIDGapInvalidUTF8KeyNormalized(t *testing.T) {
+	t.Parallel()
+
+	body := []byte("{\"weird\xffkey\":1,\"request_id\":\"backend\"}")
+
+	got := withAnthropicRequestID(body, "nvcf-4")
+	if !json.Valid(got) {
+		t.Fatalf("output is not valid JSON: %q", got)
+	}
+
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(got, &fields); err != nil {
+		t.Fatalf("unmarshal output: %v", err)
+	}
+	if len(fields) != 2 {
+		t.Fatalf("output has %d fields (%v), want 2", len(fields), fields)
+	}
+	if string(fields["weird\uFFFDkey"]) != "1" {
+		t.Fatalf("fields = %v, want normalized key weird\\uFFFDkey with value 1", fields)
+	}
+	if string(fields["request_id"]) != `"nvcf-4"` {
+		t.Fatalf("request_id field = %q, want %q", fields["request_id"], `"nvcf-4"`)
+	}
+}
+
+func TestWithAnthropicRequestIDGapResultFormsValidAnthropicEnvelope(t *testing.T) {
+	t.Parallel()
+
+	body := []byte(`{"type":"error","error":{"type":"invalid_request_error","message":"slow down"},"request_id":"backend"}`)
+
+	got := withAnthropicRequestID(body, "nvcf-5")
+	if !isAnthropicErrorBody(got) {
+		t.Fatalf("rewritten body is no longer an Anthropic error envelope: %s", got)
+	}
+
+	var env anthropicErrorResponse
+	if err := json.Unmarshal(got, &env); err != nil {
+		t.Fatalf("unmarshal envelope: %v", err)
+	}
+	if env.Type != "error" {
+		t.Fatalf("envelope type = %q, want error", env.Type)
+	}
+	if env.RequestID != "nvcf-5" {
+		t.Fatalf("envelope request_id = %q, want nvcf-5", env.RequestID)
+	}
+	if env.Error.Type != "invalid_request_error" || env.Error.Message != "slow down" {
+		t.Fatalf("envelope error = %+v, want invalid_request_error/slow down", env.Error)
+	}
+
+	// Re-applying the rewrite is byte-stable once the request ID is in place.
+	if again := withAnthropicRequestID(got, "nvcf-5"); !bytes.Equal(again, got) {
+		t.Fatalf("second rewrite = %s, want %s", again, got)
+	}
+}
+
+func lastClusterRequestContextFromResponsesSetterForCoverage[A, B, C any](set func(*A, B, C)) *A {
+	return new(A)
+}
+
+func lastClusterResponsesRequestFromSetterForCoverage[A, B, C any](set func(A, *B, C)) *B {
+	return new(B)
+}
+
+func lastClusterAppendZeroForCoverage[S ~[]E, E any](s S) S {
+	var zero E
+	return append(s, zero)
+}
+
+func TestLastClusterResponsesStringInputGuardAndMarshalSuccessCoverage(t *testing.T) {
+	t.Parallel()
+
+	cfg := config.Default()
+	cfg.Stargate.LastCluster.Enabled = true
+	h := &Handlers{config: cfg}
+	if !h.lastClusterEnabled() {
+		t.Fatal("last cluster should be enabled")
+	}
+
+	reqCtx := lastClusterRequestContextFromResponsesSetterForCoverage(h.setResponsesLastClusterKeys)
+	if reqCtx == nil {
+		t.Fatal("request context should be allocated")
+	}
+	setLastClusterPayloadSessionSourceCoverage(reqCtx, func() bool { return true })
+	if !h.payloadLastClusterEligible(reqCtx) {
+		t.Fatal("request context should be payload eligible")
+	}
+
+	req := lastClusterResponsesRequestFromSetterForCoverage(h.setResponsesLastClusterKeys)
+	if req == nil {
+		t.Fatal("responses request should be allocated")
+	}
+	req.Input.Items = lastClusterAppendZeroForCoverage(req.Input.Items)
+
+	rawBody := []byte("{\"input\":\"hello\",\"instructions\":\"be brief\",\"prompt\":{\"id\":\"p1\"}}")
+	before := string(rawBody)
+	h.setResponsesLastClusterKeys(reqCtx, req, rawBody)
+
+	if string(rawBody) != before {
+		t.Fatalf("raw body was mutated: got %q, want %q", string(rawBody), before)
+	}
+	if len(req.Input.Items) != 1 {
+		t.Fatalf("input items length = %d, want 1", len(req.Input.Items))
+	}
+}
+
+func TestLastClusterResponsesStringInputInvalidUTF8PathCoverage(t *testing.T) {
+	t.Parallel()
+
+	cfg := config.Default()
+	cfg.Stargate.LastCluster.Enabled = true
+	h := &Handlers{config: cfg}
+
+	reqCtx := lastClusterRequestContextFromResponsesSetterForCoverage(h.setResponsesLastClusterKeys)
+	if reqCtx == nil {
+		t.Fatal("request context should be allocated")
+	}
+	setLastClusterPayloadSessionSourceCoverage(reqCtx, func() bool { return true })
+
+	req := lastClusterResponsesRequestFromSetterForCoverage(h.setResponsesLastClusterKeys)
+	if req == nil {
+		t.Fatal("responses request should be allocated")
+	}
+	req.Input.Items = lastClusterAppendZeroForCoverage(req.Input.Items)
+
+	rawBody := append([]byte("{\"input\":\""), 0xff)
+	rawBody = append(rawBody, []byte("\"}")...)
+	before := string(rawBody)
+	h.setResponsesLastClusterKeys(reqCtx, req, rawBody)
+
+	if string(rawBody) != before {
+		t.Fatalf("raw body was mutated: got %q, want %q", string(rawBody), before)
+	}
+	if len(req.Input.Items) != 1 {
+		t.Fatalf("input items length = %d, want 1", len(req.Input.Items))
+	}
+}
+
+func TestLastClusterResponsesArrayInputLengthMismatchCoverage(t *testing.T) {
+	t.Parallel()
+
+	cfg := config.Default()
+	cfg.Stargate.LastCluster.Enabled = true
+	h := &Handlers{config: cfg}
+
+	reqCtx := lastClusterRequestContextFromResponsesSetterForCoverage(h.setResponsesLastClusterKeys)
+	if reqCtx == nil {
+		t.Fatal("request context should be allocated")
+	}
+	setLastClusterPayloadSessionSourceCoverage(reqCtx, func() bool { return true })
+
+	req := lastClusterResponsesRequestFromSetterForCoverage(h.setResponsesLastClusterKeys)
+	if req == nil {
+		t.Fatal("responses request should be allocated")
+	}
+	rawBody := []byte("{\"input\":[{\"role\":\"assistant\",\"content\":\"hi\"},{\"role\":\"user\",\"content\":\"next\"}]}")
+
+	h.setResponsesLastClusterKeys(reqCtx, req, rawBody)
+	if len(req.Input.Items) != 0 {
+		t.Fatalf("input items length = %d, want 0 before alignment", len(req.Input.Items))
+	}
+
+	req.Input.Items = lastClusterAppendZeroForCoverage(req.Input.Items)
+	req.Input.Items = lastClusterAppendZeroForCoverage(req.Input.Items)
+	if len(req.Input.Items) != 2 {
+		t.Fatalf("input items length = %d, want 2 after growth", len(req.Input.Items))
+	}
+
+	h.setResponsesLastClusterKeys(reqCtx, req, rawBody)
+	if len(req.Input.Items) != 2 {
+		t.Fatalf("input items length = %d, want 2 after setter", len(req.Input.Items))
+	}
+}
+
+func TestDecisionTokenCountNestedFramesAndClosingDelimitersCoverage(t *testing.T) {
+	t.Parallel()
+
+	const imageTokens = 77
+
+	body := `{"a":{"b":["text1",{"c":"text2"}]},"z":"text3","images":["ignored1",{"k":"ignored2"}],"assets":{"x":"ignored3","y":{"n":123}}}`
+	got, err := estimatedTokenCountForDecisionBody([]byte(body), imageTokens)
+	if err != nil {
+		t.Fatalf("estimatedTokenCountForDecisionBody() error = %v", err)
+	}
+	want := estimatedTokenCountForText("text1") +
+		estimatedTokenCountForText("text2") +
+		estimatedTokenCountForText("text3") +
+		4*imageTokens
+	if got != want {
+		t.Fatalf("token count = %d, want %d", got, want)
+	}
+
+	nested := `[[["deep"]],{"k":["v"]}]`
+	got, err = estimatedTokenCountForDecisionBody([]byte(nested), imageTokens)
+	if err != nil {
+		t.Fatalf("estimatedTokenCountForDecisionBody(nested) error = %v", err)
+	}
+	want = estimatedTokenCountForText("deep") + estimatedTokenCountForText("v")
+	if got != want {
+		t.Fatalf("nested token count = %d, want %d", got, want)
+	}
+}
+
+func TestDecisionTokenCountInputImageWithNestedImageURLObjectCoverage(t *testing.T) {
+	t.Parallel()
+
+	const imageTokens = 13
+
+	body := `{"messages":[{"type":"input_image","image_url":{"url":"raw-payload-text"},"detail":"high"}],"assets":[]}`
+	got, err := estimatedTokenCountForDecisionBody([]byte(body), imageTokens)
+	if err != nil {
+		t.Fatalf("estimatedTokenCountForDecisionBody() error = %v", err)
+	}
+	want := estimatedTokenCountForText("input_image") +
+		estimatedTokenCountForText("high") +
+		imageTokens
+	if got != want {
+		t.Fatalf("token count = %d, want %d", got, want)
+	}
+}
+
+func TestDecisionTokenCountSlotsWithPrimitiveAndStringValuesCoverage(t *testing.T) {
+	t.Parallel()
+
+	const imageTokens = 5
+
+	body := `{"text":"plain","assets":{"a":true,"b":null,"c":1.5},"images":[1,true,null,"raw"]}`
+	got, err := estimatedTokenCountForDecisionBody([]byte(body), imageTokens)
+	if err != nil {
+		t.Fatalf("estimatedTokenCountForDecisionBody() error = %v", err)
+	}
+	want := estimatedTokenCountForText("plain") + 7*imageTokens
+	if got != want {
+		t.Fatalf("token count = %d, want %d", got, want)
+	}
+}

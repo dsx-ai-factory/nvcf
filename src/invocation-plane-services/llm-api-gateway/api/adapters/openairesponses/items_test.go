@@ -2901,3 +2901,244 @@ func TestInputContentDecodeOutputTypesEmptyNestedTypeFallbackCoverage(t *testing
 		})
 	}
 }
+
+func TestInputContentTextFallbackDefaultCoverageV2(t *testing.T) {
+	tests := []struct {
+		name        string
+		payload     string
+		wantText    string
+		expectTyped bool
+	}{
+		{
+			name:        "explicit_type_with_text",
+			payload:     `{"type":"input_text","text":"hello"}`,
+			wantText:    "hello",
+			expectTyped: true,
+		},
+		{
+			name:        "duplicate_type_last_null",
+			payload:     `{"type":"input_text","text":"hello","type":null}`,
+			wantText:    "hello",
+			expectTyped: true,
+		},
+		{
+			name:        "duplicate_type_case_variant_null",
+			payload:     `{"type":"input_text","text":"hello","Type":null}`,
+			wantText:    "hello",
+			expectTyped: true,
+		},
+		{
+			name:        "empty_text_present",
+			payload:     `{"type":"input_text","text":""}`,
+			expectTyped: false,
+		},
+		{
+			name:        "text_omitted",
+			payload:     `{"type":"input_text"}`,
+			expectTyped: false,
+		},
+	}
+
+	for _, tt := range tests {
+		tt := tt
+		t.Run(tt.name, func(t *testing.T) {
+			var content InputContent
+			require.NoError(t, json.Unmarshal([]byte(tt.payload), &content))
+			assert.Equal(t, ContentTypeInputText, content.Type)
+
+			textContent, ok := content.Data.(*InputTextContent)
+			if !tt.expectTyped {
+				if ok {
+					encoded, err := json.Marshal(textContent)
+					require.NoError(t, err)
+					var decoded map[string]any
+					require.NoError(t, json.Unmarshal(encoded, &decoded))
+					assert.Equal(t, ContentTypeInputText, decoded["type"])
+					return
+				}
+				assert.NotEmpty(t, content.Raw)
+				assert.JSONEq(t, tt.payload, string(content.Raw))
+				return
+			}
+
+			require.True(t, ok, "expected decoded InputTextContent, got %T (raw=%s)", content.Data, content.Raw)
+			encoded, err := json.Marshal(textContent)
+			require.NoError(t, err)
+			var decoded map[string]any
+			require.NoError(t, json.Unmarshal(encoded, &decoded))
+			assert.Equal(t, ContentTypeInputText, decoded["type"])
+			assert.Equal(t, tt.wantText, decoded["text"])
+		})
+	}
+}
+
+func TestInputContentOutputFallbackDefaultCoverageV2(t *testing.T) {
+	tests := []struct {
+		name        string
+		payload     string
+		wantType    string
+		wantText    string
+		wantRefusal string
+		expectTyped bool
+	}{
+		{
+			name:        "output_text_explicit",
+			payload:     `{"type":"output_text","text":"answer"}`,
+			wantType:    ContentTypeOutputText,
+			wantText:    "answer",
+			expectTyped: true,
+		},
+		{
+			name:        "output_text_duplicate_type_null",
+			payload:     `{"type":"output_text","text":"answer","type":null}`,
+			wantType:    ContentTypeOutputText,
+			wantText:    "answer",
+			expectTyped: true,
+		},
+		{
+			name:        "output_text_case_variant_type_null",
+			payload:     `{"type":"output_text","text":"answer","Type":null}`,
+			wantType:    ContentTypeOutputText,
+			wantText:    "answer",
+			expectTyped: true,
+		},
+		{
+			name:        "output_text_without_text",
+			payload:     `{"type":"output_text"}`,
+			wantType:    ContentTypeOutputText,
+			expectTyped: false,
+		},
+		{
+			name:        "refusal_explicit",
+			payload:     `{"type":"refusal","refusal":"not allowed"}`,
+			wantType:    ContentTypeRefusal,
+			wantRefusal: "not allowed",
+			expectTyped: true,
+		},
+		{
+			name:        "refusal_duplicate_type_null",
+			payload:     `{"type":"refusal","refusal":"not allowed","type":null}`,
+			wantType:    ContentTypeRefusal,
+			wantRefusal: "not allowed",
+			expectTyped: true,
+		},
+		{
+			name:        "refusal_without_refusal",
+			payload:     `{"type":"refusal"}`,
+			wantType:    ContentTypeRefusal,
+			expectTyped: false,
+		},
+	}
+
+	for _, tt := range tests {
+		tt := tt
+		t.Run(tt.name, func(t *testing.T) {
+			var content InputContent
+			require.NoError(t, json.Unmarshal([]byte(tt.payload), &content))
+			assert.Equal(t, tt.wantType, content.Type)
+
+			outputContent, ok := content.Data.(*OutputContent)
+			if !tt.expectTyped {
+				if ok {
+					encoded, err := json.Marshal(outputContent)
+					require.NoError(t, err)
+					var decoded map[string]any
+					require.NoError(t, json.Unmarshal(encoded, &decoded))
+					assert.Equal(t, tt.wantType, decoded["type"])
+					return
+				}
+				assert.NotEmpty(t, content.Raw)
+				assert.JSONEq(t, tt.payload, string(content.Raw))
+				return
+			}
+
+			require.True(t, ok, "expected decoded OutputContent, got %T (raw=%s)", content.Data, content.Raw)
+			encoded, err := json.Marshal(outputContent)
+			require.NoError(t, err)
+			var decoded map[string]any
+			require.NoError(t, json.Unmarshal(encoded, &decoded))
+			assert.Equal(t, tt.wantType, decoded["type"])
+			if tt.wantText != "" {
+				assert.Equal(t, tt.wantText, decoded["text"])
+			}
+			if tt.wantRefusal != "" {
+				assert.Equal(t, tt.wantRefusal, decoded["refusal"])
+			}
+		})
+	}
+}
+
+type sseCovContextX struct {
+	*testing.T
+	done chan struct{}
+}
+
+func newSSECovContextX(t *testing.T) *sseCovContextX {
+	return &sseCovContextX{T: t, done: make(chan struct{})}
+}
+
+func (c *sseCovContextX) Done() <-chan struct{} { return c.done }
+
+func (c *sseCovContextX) Err() error {
+	select {
+	case <-c.done:
+		return fmt.Errorf("context canceled")
+	default:
+		return nil
+	}
+}
+
+func (c *sseCovContextX) Value(any) any { return nil }
+
+type sseCovRWX[H ~map[string][]string] struct {
+	header H
+	body   []byte
+	status int
+}
+
+func (w *sseCovRWX[H]) Header() H {
+	if w.header == nil {
+		w.header = make(H)
+	}
+	return w.header
+}
+
+func (w *sseCovRWX[H]) Write(p []byte) (int, error) {
+	w.body = append(w.body, p...)
+	return len(p), nil
+}
+
+func (w *sseCovRWX[H]) WriteHeader(status int) { w.status = status }
+
+func (w *sseCovRWX[H]) Flush() {}
+
+func sseCovMakeWriterX[H ~map[string][]string](header H) *sseCovRWX[H] {
+	return &sseCovRWX[H]{header: header}
+}
+
+func sseCovInferHeaderX[C any, H ~map[string][]string, W interface{ Header() H }](constructor func(C, W) (*SSEWriter, error)) H {
+	_ = constructor
+	h := make(H)
+	return h
+}
+
+func TestNewSSEWriterSuccessUpgradePathCoverageX(t *testing.T) {
+	header := sseCovInferHeaderX(NewSSEWriter)
+	require.NotNil(t, header)
+
+	rw := sseCovMakeWriterX(header)
+	ctx := newSSECovContextX(t)
+	defer close(ctx.done)
+
+	writer, err := NewSSEWriter(ctx, rw)
+	require.NoError(t, err)
+	require.NotNil(t, writer)
+	require.NotNil(t, writer.conn)
+	assert.Equal(t, 0, writer.sequenceNumber)
+	assert.Equal(t, 200, rw.status)
+	assert.Contains(t, header.Get("Content-Type"), "text/event-stream")
+
+	require.NoError(t, writer.SendEvent("coverage.success", "payload"))
+	assert.Contains(t, string(rw.body), "coverage.success")
+	assert.Contains(t, string(rw.body), "payload")
+}

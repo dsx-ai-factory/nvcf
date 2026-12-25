@@ -1316,3 +1316,236 @@ func TestRunWorkerPubSubRequiresSubscriptionAfterOlricStartup(t *testing.T) {
 		t.Fatalf("RunWorker() error = %q, want subscription diagnostic", err.Error())
 	}
 }
+
+func TestPublisherRuntimeStartPropagatesCustomErrorAndStopInvokesHook(t *testing.T) {
+	t.Parallel()
+
+	startErr := context.Canceled
+	var stopCalls int
+	runtime := &PublisherRuntime{
+		start: func() error { return startErr },
+		stop:  func() { stopCalls++ },
+	}
+
+	if err := runtime.Start(); err != startErr {
+		t.Fatalf("Start() error = %v, want %v", err, startErr)
+	}
+
+	runtime.Stop()
+	runtime.Stop()
+	if stopCalls != 2 {
+		t.Fatalf("stop calls = %d, want 2", stopCalls)
+	}
+}
+
+func TestPublisherRuntimeStopUsesIdempotentWrapper(t *testing.T) {
+	t.Parallel()
+
+	var calls int
+	runtime := &PublisherRuntime{
+		stop: newStop(func() { calls++ }),
+	}
+
+	runtime.Stop()
+	runtime.Stop()
+	if calls != 1 {
+		t.Fatalf("stop calls = %d, want 1", calls)
+	}
+}
+
+func TestNewPublisherRuntimePubSubRejectsEachRequiredField(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name      string
+		transport string
+		clear     func(*config.Config)
+		want      string
+	}{
+		{
+			name:      "cluster name",
+			transport: "pubsub",
+			clear: func(cfg *config.Config) {
+				cfg.RateLimitSync.ClusterName = ""
+			},
+			want: "cluster",
+		},
+		{
+			name:      "project id",
+			transport: "PUBSUB",
+			clear: func(cfg *config.Config) {
+				cfg.RateLimitSync.PubSub.ProjectID = ""
+			},
+			want: "project",
+		},
+		{
+			name:      "topic",
+			transport: "PubSub",
+			clear: func(cfg *config.Config) {
+				cfg.RateLimitSync.PubSub.Topic = ""
+			},
+			want: "topic",
+		},
+	}
+	for _, tc := range tests {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			cfg := config.Default()
+			cfg.RateLimitSync.Transport = tc.transport
+			cfg.RateLimitSync.ClusterName = "cluster-a"
+			cfg.RateLimitSync.PubSub.ProjectID = "project-a"
+			cfg.RateLimitSync.PubSub.Topic = "topic-a"
+			cfg.RateLimitSync.PubSub.Subscription = "subscription-a"
+			tc.clear(cfg)
+
+			runtime, err := NewPublisherRuntime(cfg)
+			if err == nil {
+				t.Fatal("NewPublisherRuntime() error = nil, want validation error")
+			}
+			if runtime != nil {
+				t.Fatalf("NewPublisherRuntime() runtime = %#v, want nil on validation error", runtime)
+			}
+			if !strings.Contains(strings.ToLower(err.Error()), tc.want) {
+				t.Fatalf("NewPublisherRuntime() error = %q, want diagnostic containing %q", err.Error(), tc.want)
+			}
+		})
+	}
+}
+
+func TestNewPublisherRuntimeRejectsMalformedNATSAddress(t *testing.T) {
+	t.Parallel()
+
+	cfg := config.Default()
+	cfg.RateLimitSync.Transport = "NATS"
+	cfg.RateLimitSync.ClusterName = "cluster-a"
+	if n := testSetNATSSettings(cfg, "nats://["); n == 0 {
+		t.Fatal("could not locate NATS settings in config")
+	}
+
+	runtime, err := NewPublisherRuntime(cfg)
+	if err == nil {
+		t.Fatal("NewPublisherRuntime() error = nil, want malformed NATS address error")
+	}
+	if runtime != nil {
+		t.Fatalf("NewPublisherRuntime() runtime = %#v, want nil on NATS error", runtime)
+	}
+}
+
+func TestRunNATSWorkerRejectsMalformedAddressWithNilLimiter(t *testing.T) {
+	t.Parallel()
+
+	cfg := config.Default()
+	cfg.RateLimitSync.ClusterName = "cluster-a"
+	if n := testSetNATSSettings(cfg, "nats://["); n == 0 {
+		t.Fatal("could not locate NATS settings in config")
+	}
+
+	err := runNATSWorker(context.Background(), cfg, nil)
+	if err == nil {
+		t.Fatal("runNATSWorker() error = nil, want malformed NATS address error")
+	}
+}
+
+func TestRunPubSubWorkerRejectsEachRequiredFieldWithNilLimiter(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name  string
+		clear func(*config.Config)
+		want  string
+	}{
+		{
+			name: "cluster name",
+			clear: func(cfg *config.Config) {
+				cfg.RateLimitSync.ClusterName = ""
+			},
+			want: "cluster",
+		},
+		{
+			name: "project id",
+			clear: func(cfg *config.Config) {
+				cfg.RateLimitSync.PubSub.ProjectID = ""
+			},
+			want: "project",
+		},
+		{
+			name: "topic",
+			clear: func(cfg *config.Config) {
+				cfg.RateLimitSync.PubSub.Topic = ""
+			},
+			want: "topic",
+		},
+		{
+			name: "subscription",
+			clear: func(cfg *config.Config) {
+				cfg.RateLimitSync.PubSub.Subscription = ""
+			},
+			want: "subscription",
+		},
+	}
+	for _, tc := range tests {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			cfg := config.Default()
+			cfg.RateLimitSync.Transport = "pubsub"
+			cfg.RateLimitSync.ClusterName = "cluster-a"
+			cfg.RateLimitSync.PubSub.ProjectID = "project-a"
+			cfg.RateLimitSync.PubSub.Topic = "topic-a"
+			cfg.RateLimitSync.PubSub.Subscription = "subscription-a"
+			tc.clear(cfg)
+
+			err := runPubSubWorker(context.Background(), cfg, nil)
+			if err == nil {
+				t.Fatal("runPubSubWorker() error = nil, want validation error")
+			}
+			if !strings.Contains(strings.ToLower(err.Error()), tc.want) {
+				t.Fatalf("runPubSubWorker() error = %q, want diagnostic containing %q", err.Error(), tc.want)
+			}
+		})
+	}
+}
+
+func TestValidatedPubSubConfigsPreserveCompleteSettings(t *testing.T) {
+	t.Parallel()
+
+	cfg := config.Default()
+	cfg.RateLimitSync.ClusterName = "cluster-a"
+	cfg.RateLimitSync.PubSub.ProjectID = "project-a"
+	cfg.RateLimitSync.PubSub.Topic = "topic-a"
+	cfg.RateLimitSync.PubSub.Subscription = "subscription-a"
+
+	publisherCfg, err := validatedPubSubPublisherConfig(cfg)
+	if err != nil {
+		t.Fatalf("validatedPubSubPublisherConfig() error = %v", err)
+	}
+	if publisherCfg.Subscription != "subscription-a" {
+		t.Fatalf("publisher subscription = %q, want subscription-a", publisherCfg.Subscription)
+	}
+
+	workerCfg, err := validatedPubSubWorkerConfig(cfg)
+	if err != nil {
+		t.Fatalf("validatedPubSubWorkerConfig() error = %v", err)
+	}
+	if workerCfg.Subscription != "subscription-a" {
+		t.Fatalf("worker subscription = %q, want subscription-a", workerCfg.Subscription)
+	}
+}
+
+func TestValidatedNATSConfigAcceptsAddressWithUserPassword(t *testing.T) {
+	t.Parallel()
+
+	cfg := config.Default()
+	cfg.RateLimitSync.ClusterName = "cluster-a"
+	if n := testSetNATSSettings(cfg, "nats://127.0.0.1:4222"); n == 0 {
+		t.Fatal("could not locate NATS settings in config")
+	}
+	testSetNATSByHint(cfg, "user", "pass")
+
+	if _, err := validatedNATSConfig(cfg); err != nil {
+		t.Fatalf("validatedNATSConfig() error = %v, want nil", err)
+	}
+}

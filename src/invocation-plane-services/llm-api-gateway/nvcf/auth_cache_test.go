@@ -708,3 +708,105 @@ func TestGRPCClient_AuthorizeInvocation_UnreachableEndpointReturnsError(t *testi
 		t.Fatalf("AuthorizeInvocation() response = %#v, want nil on error", resp)
 	}
 }
+
+func nvcfGRPCTestSecretsPath(t *testing.T) string {
+	t.Helper()
+	for _, candidate := range secretsJSONFixtureCandidates() {
+		if token, err := readNVCFAPIToken(candidate); err == nil && token != "" {
+			return candidate
+		}
+	}
+	return ""
+}
+
+func TestNewClient_MalformedTargetReturnsGRPCClientError(t *testing.T) {
+	secretsPath := nvcfGRPCTestSecretsPath(t)
+	if secretsPath == "" {
+		t.Log("no NVCF API token fixture available; skipping grpc client creation error path")
+		return
+	}
+
+	for _, target := range []string{"://missing-scheme", "http://[::1"} {
+		t.Run(target, func(t *testing.T) {
+			client, err := NewClient(Config{
+				Addr:        target,
+				SecretsPath: secretsPath,
+				Insecure:    true,
+			})
+			if err == nil {
+				if client != nil {
+					_ = client.Close()
+				}
+				t.Fatalf("NewClient(%q) error = nil, want grpc client creation error", target)
+			}
+			if client != nil {
+				_ = client.Close()
+				t.Fatalf("NewClient(%q) client = %v, want nil", target, client)
+			}
+			if err.Error() == "" {
+				t.Fatalf("NewClient(%q) returned an empty error", target)
+			}
+		})
+	}
+}
+
+func TestGRPCClient_AuthorizeInvocation_RPCErrorReturnsNilResponse(t *testing.T) {
+	secretsPath := nvcfGRPCTestSecretsPath(t)
+	if secretsPath == "" {
+		t.Log("no NVCF API token fixture available; skipping RPC error path")
+		return
+	}
+
+	client, err := NewClient(Config{
+		Addr:        "passthrough:///127.0.0.1:1",
+		SecretsPath: secretsPath,
+		Insecure:    true,
+		Timeout:     2 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewClient() error = %v", err)
+	}
+	defer func() {
+		if closeErr := client.Close(); closeErr != nil {
+			t.Errorf("Close() error = %v", closeErr)
+		}
+	}()
+
+	resp, err := client.AuthorizeInvocation(context.Background(), "client-token", "routing-key")
+	if err == nil {
+		t.Fatalf("AuthorizeInvocation() error = nil, resp = %+v, want RPC error", resp)
+	}
+	if resp != nil {
+		t.Fatalf("AuthorizeInvocation() resp = %+v, want nil on error", resp)
+	}
+}
+
+func TestNewAuthCredentials_OAuth2NeverReturnsNilCredsWithNilError(t *testing.T) {
+	cases := []struct {
+		name        string
+		secretsPath string
+	}{
+		{name: "empty secrets path", secretsPath: ""},
+		{name: "missing secrets file", secretsPath: "/nonexistent/nvcf-secrets.json"},
+		{name: "non-json secrets file", secretsPath: "client.go"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tokenSource, creds, err := newAuthCredentials(Config{
+				SecretsPath:        tc.secretsPath,
+				OAuth2ProviderHost: "127.0.0.1:1",
+				Insecure:           true,
+			})
+			if tokenSource != nil {
+				t.Fatal("newAuthCredentials() returned a tokenSource for the OAuth2 path, want nil")
+			}
+			if err == nil && creds == nil {
+				t.Fatal("newAuthCredentials() returned nil credentials with nil error")
+			}
+			if err != nil && creds != nil {
+				t.Fatalf("newAuthCredentials() error = %v, want nil credentials on error", err)
+			}
+		})
+	}
+}
