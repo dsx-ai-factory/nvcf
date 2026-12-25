@@ -103,6 +103,7 @@ func InitializeMetrics() {
 	preInitCallerRequestIDMetrics()
 	preInitAuthMetrics()
 	preInitDecisionMetrics()
+	preInitRequestBodyMetrics()
 	_ = lastClusterLookupDuration()
 	preInitLastClusterMetrics()
 }

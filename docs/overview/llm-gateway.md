@@ -394,10 +394,9 @@ value.
 
 #### Request size
 
-By default the gateway does not limit request body size, and it holds the
-whole body in memory while it reads `model` and estimates tokens. Image
-requests can be large, so limit request body size in front of the gateway when
-you enable these routes.
+The gateway holds the whole body in memory while it reads `model` and
+estimates tokens, and limits its size as on the other inference routes. See
+[Request Body Size](#request-body-size).
 
 #### Errors
 
@@ -476,7 +475,8 @@ returns `415` when a request sets a `Content-Type` other than
 `application/json`, and accepts request bodies up to its configured limit,
 25 MiB by default. In the self-managed stack, set it with
 `addons.vanityGateway.config.maxRequestSizeBytes`. The LLM Gateway itself
-rejects request bodies over 50 MiB by default.
+rejects request bodies over 50 MiB by default. See
+[Request Body Size](#request-body-size).
 
 ### Anthropic Messages
 
@@ -808,6 +808,127 @@ Roll out in this order:
 
 Do not turn on `last_cluster_affinity` before step 2. Without the hint, every
 request is treated as a new session and skips the affinity wait.
+
+## Request Body Size
+
+The gateway reads each request body into memory before it routes the request.
+It rejects a body over `llmApiGateway.config.maxRequestBodyBytes`, 50 MiB
+(52428800 bytes) by default, with `413` in the route's error format. When
+`Content-Length` is over the limit, it rejects the request before reading any
+of the body. `0` turns the limit off.
+
+### Larger bodies for one function
+
+To accept larger bodies for a function, list its ID, as a lowercase UUID, in
+`llmApiGateway.config.largeRequestBodyFunctionIds`. The list takes one
+function. Its requests on `/v1/chat/completions`, `/v1/responses`,
+`/v1/embeddings`, `/v1/messages`, `/v1/decisions`, and `/v1/systemone` may then
+send bodies up to `llmApiGateway.config.largeRequestBodyBytes`, 256 MiB
+(268435456 bytes) by default. Every other request keeps `maxRequestBodyBytes`.
+A large request still needs authorization and counts toward token rate limits.
+
+The gateway finds the function in the body, so it cannot tell which function a
+large body is for until it has read it. It checks the caller first instead, and
+asks NVCF whether the caller may invoke the listed function. It does so before
+it reads any of a body whose `Content-Length` is over the default limit, and as
+soon as a body without `Content-Length` passes that limit:
+
+- When the caller may, the gateway reads the body up to the large limit. A body
+  over the default limit that names another function then gets `413`.
+- When NVCF denies the caller, the request gets `413`, as a body over the
+  default limit does for any other function. NVCF also denies an API key that
+  is not valid.
+- Any other failure gets the reply that authorization gives for it, such as
+  `401`, `503`, or `504`.
+
+A request refused by this check takes no memory from the reservation described
+below. The check counts toward the time the upload may take,
+`llmApiGateway.config.inferenceReadTimeout`. A `Content-Length` over the large
+limit gets `413` without a check.
+
+A caller that may invoke the listed function can still send a large body for
+another function. The gateway reads that body, and holds memory for it, before
+it returns `413`.
+
+Each pod sets aside `llmApiGateway.config.largeRequestBodyReservationBytes` of
+memory for bodies over the default limit. Such a request first reserves 8
+times its `Content-Length` plus 1 MiB. A request without `Content-Length` first
+reserves that much for the large limit, once its body passes the default
+limit. Once the body is read, the share grows to the full share, when that is
+more than the first share:
+
+```text
+full share = 8 * (body size + string growth) + 1 MiB + 256 * JSON values
+```
+
+String growth is what the gateway's escapes add when it decodes the body's
+JSON strings and encodes them again: 5 bytes for each `<`, `>`, and `&`, 3 for
+each U+2028 and U+2029, and 2 for each byte of invalid UTF-8. Each `{`, `[`,
+and `,` outside a string counts as a JSON value. Decoding many small values
+takes far more memory than their bytes.
+
+The request holds its share until the gateway is done with its body. For a chat
+stream, that is when the upstream stream closes, even after the client leaves.
+When the reservation has no room for a share, the request gets `503` with
+`Retry-After: 10`, so a retry can reach a pod with room. A body whose share
+needs more than the whole reservation gets `413` after the read.
+
+Size the reservation from how many large requests a pod must hold at once: one
+256 MiB body of plain text needs 2148532224 bytes plus its values. Images,
+audio, and video sent as base64 strings have few values and no characters that
+grow, so 2149580800 bytes a request, with room for 4096 values, is enough, and
+four requests need 8598323200. Bodies with many values or many characters that
+grow need more. When the container has a memory limit,
+`resources.limits.memory`, the gateway by default sets its Go soft memory limit
+to 90% of it. Setting `GOMEMLIMIT`, or `AUTOMEMLIMIT` to another ratio or to
+`off`, changes that. Keep the reservation and the pod's other traffic under the
+soft limit, with room to spare, as a request can briefly use more memory than
+its share.
+
+With a function listed, the gateway does not start unless:
+
+- `nvcfGrpcAddr` is set and `nvcfGrpcTimeout` is above `0`, for the check.
+- `maxRequestBodyBytes` is above `0`, and `largeRequestBodyBytes` is above
+  `maxRequestBodyBytes`.
+- The reservation fits one body of `largeRequestBodyBytes`.
+
+The hops behind the gateway have their own limits. The LLM Request Router keeps
+a copy of each body up to `STARGATE_PROXY_MAX_REPLAY_BODY_BYTES`, 64 MiB by
+default, and the `pylon` worker sidecar accepts bodies up to 64 MiB. A body
+over those limits still fails at that hop after the gateway admits it.
+
+### Signals
+
+| Metric | Type | Labels | Description |
+| --- | --- | --- | --- |
+| `llm_api_gateway_request_body_large_total` | Counter | `outcome`, `size` | Requests with a body over the default limit. |
+| `llm_api_gateway_request_body_reservation_used_bytes` | Up-down counter | None | Bytes of the reservation that requests in flight hold. |
+
+`outcome` is one of:
+
+- `rejected_unread`: `Content-Length` was over the limit, so the gateway read
+  none of the body.
+- `rejected_auth`: the check before a large read did not pass. The log line's
+  status tells a caller that may not send large bodies (`413`) from a failed
+  check, such as `503`.
+- `rejected_buffered`: the body passed its limit while the gateway read it, its
+  function is not listed, or its share needs more than the whole reservation.
+- `rejected_reservation`: the reservation had no room (`503`).
+- `completed_2xx`, `completed_4xx`, `completed_5xx`: the gateway served the
+  request, by final status.
+
+`size` is the range of the body size, from `le_32MiB` to `gt_256MiB`, or
+`unknown` when the body was not read in full and had no `Content-Length`. The
+function is not known for a request rejected before its body is read, so these
+metrics have no `function_id`. Each such request also logs
+`large request body` with the outcome, size, status, and routing key, at
+`warn` when the reservation is full and at `info` otherwise.
+
+Watch for requests turned away by a full reservation:
+
+```promql
+sum(rate(llm_api_gateway_request_body_large_total{outcome="rejected_reservation"}[5m]))
+```
 
 ## Metrics
 

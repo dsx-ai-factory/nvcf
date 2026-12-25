@@ -158,3 +158,30 @@ Generate all pod annotations
 
 {{- toYaml $annotations -}}
 {{- end }}
+
+{{/*
+A byte count setting as a whole number from 0 to 9223372036854775807. Values
+files parse numbers as float64, so whole floats are accepted. An unset value,
+as left by helm upgrade --reuse-values from an older chart, renders .default.
+Usage: include "llm-api-gateway.wholeBytes" (dict "name" "maxRequestBodyBytes" "value" $cfg.maxRequestBodyBytes "default" "52428800")
+*/}}
+{{- define "llm-api-gateway.wholeBytes" -}}
+{{- $value := .value -}}
+{{- $bytes := "" -}}
+{{- if kindIs "invalid" $value -}}
+{{- $bytes = .default -}}
+{{- else if kindIs "float64" $value -}}
+{{- if and (eq $value (floor $value)) (ge $value 0.0) (lt $value 9223372036854775807.0) -}}
+{{- $bytes = $value | int64 | toString -}}
+{{- else if eq $value 9223372036854775807.0 -}}
+{{- /* values files parse 9223372036854775807 as float64 2^63 */ -}}
+{{- $bytes = "9223372036854775807" -}}
+{{- end -}}
+{{- else if and (or (kindIs "int" $value) (kindIs "int64" $value)) (ge ($value | int64) 0) -}}
+{{- $bytes = $value | int64 | toString -}}
+{{- end -}}
+{{- if eq $bytes "" -}}
+{{- fail (printf "llmApiGateway.config.%s must be a whole number from 0 to 9223372036854775807" .name) -}}
+{{- end -}}
+{{- $bytes -}}
+{{- end }}

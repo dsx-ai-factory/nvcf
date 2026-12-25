@@ -43,6 +43,7 @@ alias(
 go_test(
     name = "server_test",
     srcs = [
+        "large_request_body_test.go",
         "last_cluster_test.go",
         "request_deadline_test.go",
         "server_test.go",

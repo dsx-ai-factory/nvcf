@@ -190,12 +190,16 @@ func (h *OpenAIChatHandlers) streamChatCompletionWithSender(
 		finalization,
 	)
 	if wrappedStream != nil {
+		// The stream goroutines keep the request and its body after an early
+		// return, so they keep the body's reservation until the stream closes.
+		releaseBody := c.retainBodyReservation()
 		// A handler that stops reading early, for example after a failed client write,
 		// must not strand the stream goroutines: drain until the provider closes the stream.
 		defer func() {
 			go func() {
 				for range wrappedStream {
 				}
+				releaseBody()
 			}()
 		}()
 	}

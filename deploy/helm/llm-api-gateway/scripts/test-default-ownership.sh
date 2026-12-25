@@ -42,6 +42,12 @@ test "$(read_config "$default_manifest" NVCF_GATEWAY_MAX_REQUEST_BODY_BYTES)" = 
   fail "NVCF_GATEWAY_MAX_REQUEST_BODY_BYTES default must be 52428800"
 test "$(read_config "$default_manifest" NVCF_GATEWAY_INFERENCE_READ_TIMEOUT)" = 15s ||
   fail "NVCF_GATEWAY_INFERENCE_READ_TIMEOUT default must be 15s"
+test "$(read_config "$default_manifest" NVCF_GATEWAY_LARGE_REQUEST_BODY_FUNCTION_IDS)" = "" ||
+  fail "NVCF_GATEWAY_LARGE_REQUEST_BODY_FUNCTION_IDS default must be empty, which turns large bodies off"
+test "$(read_config "$default_manifest" NVCF_GATEWAY_LARGE_REQUEST_BODY_BYTES)" = 268435456 ||
+  fail "NVCF_GATEWAY_LARGE_REQUEST_BODY_BYTES default must be 268435456"
+test "$(read_config "$default_manifest" NVCF_GATEWAY_LARGE_REQUEST_BODY_RESERVATION_BYTES)" = 0 ||
+  fail "NVCF_GATEWAY_LARGE_REQUEST_BODY_RESERVATION_BYTES default must be 0"
 
 helm template llm-api-gateway "$chart_dir" \
   --namespace nvcf \
@@ -119,6 +125,44 @@ for bad in "--set-string llmApiGateway.config.maxRequestBodyBytes=50Mi" \
     fail "maxRequestBodyBytes ($bad) returned the wrong error"
 done
 
+# A values file gives a YAML list and numbers parsed as float64. 4294967296
+# checks that a reservation above 2^31 renders as a plain integer.
+cat >"$work_dir/large-bodies.yaml" <<'VALUES'
+llmApiGateway:
+  config:
+    largeRequestBodyFunctionIds:
+      - 0f0e5c4d-1a2b-4c3d-8e9f-001122334455
+    largeRequestBodyBytes: 134217728
+    largeRequestBodyReservationBytes: 4294967296
+VALUES
+helm template llm-api-gateway "$chart_dir" \
+  --namespace nvcf \
+  --set-string llmApiGateway.image.repository=example.invalid/llm-api-gateway \
+  --values "$work_dir/large-bodies.yaml" \
+  >"$override_manifest"
+test "$(read_config "$override_manifest" NVCF_GATEWAY_LARGE_REQUEST_BODY_FUNCTION_IDS)" = 0f0e5c4d-1a2b-4c3d-8e9f-001122334455 ||
+  fail "largeRequestBodyFunctionIds override must render as NVCF_GATEWAY_LARGE_REQUEST_BODY_FUNCTION_IDS"
+test "$(read_config "$override_manifest" NVCF_GATEWAY_LARGE_REQUEST_BODY_BYTES)" = 134217728 ||
+  fail "largeRequestBodyBytes override must render as NVCF_GATEWAY_LARGE_REQUEST_BODY_BYTES"
+test "$(read_config "$override_manifest" NVCF_GATEWAY_LARGE_REQUEST_BODY_RESERVATION_BYTES)" = 4294967296 ||
+  fail "largeRequestBodyReservationBytes override must render as NVCF_GATEWAY_LARGE_REQUEST_BODY_RESERVATION_BYTES"
+
+for bad in "--set llmApiGateway.config.largeRequestBodyBytes=-1|largeRequestBodyBytes must be a whole number from 0 to 9223372036854775807" \
+  "--set-string llmApiGateway.config.largeRequestBodyBytes=256Mi|largeRequestBodyBytes must be a whole number from 0 to 9223372036854775807" \
+  "--set llmApiGateway.config.largeRequestBodyReservationBytes=1.5|largeRequestBodyReservationBytes must be a whole number from 0 to 9223372036854775807" \
+  "--set llmApiGateway.config.largeRequestBodyFunctionIds=0f0e5c4d-1a2b-4c3d-8e9f-001122334455|largeRequestBodyFunctionIds must be a list of function ids" \
+  "--set llmApiGateway.config.largeRequestBodyFunctionIds={0f0e5c4d-1a2b-4c3d-8e9f-001122334455,a1b2c3d4-e5f6-4a5b-9c8d-7e6f5a4b3c2d}|largeRequestBodyFunctionIds must list at most one function"; do
+  # shellcheck disable=SC2086
+  if helm template llm-api-gateway "$chart_dir" \
+    --namespace nvcf \
+    --set-string llmApiGateway.image.repository=example.invalid/llm-api-gateway \
+    ${bad%%|*} >/dev/null 2>"$invalid_error"; then
+    fail "the chart must reject: ${bad%%|*}"
+  fi
+  grep -Fq "llmApiGateway.config.${bad#*|}" "$invalid_error" ||
+    fail "${bad%%|*} returned the wrong error"
+done
+
 printf 'llmApiGateway:\n  config:\n    maxRequestBodyBytes: 9223372036854775807\n' >"$work_dir/max-int64.yaml"
 helm template llm-api-gateway "$chart_dir" \
   --namespace nvcf \
@@ -129,18 +173,25 @@ test "$(read_config "$override_manifest" NVCF_GATEWAY_MAX_REQUEST_BODY_BYTES)" =
   fail "maxRequestBodyBytes 9223372036854775807 in a values file must render unchanged"
 
 # An unset value, as left by helm upgrade --reuse-values from an older chart,
-# still renders the 50 MiB default because older images have none, and the
-# 15s inference read timeout.
+# still renders the 50 MiB default because older images have none, the 15s
+# inference read timeout, and large bodies off.
 helm template llm-api-gateway "$chart_dir" \
   --namespace nvcf \
   --set-string llmApiGateway.image.repository=example.invalid/llm-api-gateway \
   --set llmApiGateway.config.maxRequestBodyBytes=null \
   --set llmApiGateway.config.inferenceReadTimeout=null \
+  --set llmApiGateway.config.largeRequestBodyFunctionIds=null \
+  --set llmApiGateway.config.largeRequestBodyBytes=null \
+  --set llmApiGateway.config.largeRequestBodyReservationBytes=null \
   >"$override_manifest"
 test "$(read_config "$override_manifest" NVCF_GATEWAY_MAX_REQUEST_BODY_BYTES)" = 52428800 ||
   fail "an unset maxRequestBodyBytes must render the 50 MiB default"
 test "$(read_config "$override_manifest" NVCF_GATEWAY_INFERENCE_READ_TIMEOUT)" = 15s ||
   fail "an unset inferenceReadTimeout must render the 15s default"
+for kv in FUNCTION_IDS= BYTES=268435456 RESERVATION_BYTES=0; do
+  test "$(read_config "$override_manifest" "NVCF_GATEWAY_LARGE_REQUEST_BODY_${kv%%=*}")" = "${kv#*=}" ||
+    fail "an unset large body setting must render NVCF_GATEWAY_LARGE_REQUEST_BODY_${kv%%=*} as '${kv#*=}'"
+done
 
 if ! helm template llm-api-gateway "$chart_dir" \
   --namespace nvcf \

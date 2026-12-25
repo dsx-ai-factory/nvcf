@@ -112,6 +112,12 @@ func largeBodyUpstream(w http.ResponseWriter, r *http.Request) {
 	case "/v1/embeddings":
 		w.Header().Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 		_, _ = io.WriteString(w, forwardedEmbeddingsUpstream)
+	case decisionsEndpointPath:
+		w.Header().Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+		_, _ = io.WriteString(w, `{"answers":[{"name":"escalate","probability":0.99,"type":"predicate"}]}`)
+	case systemOneEndpointPath:
+		w.Header().Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+		_, _ = io.WriteString(w, `{"answers":{"q1":{"noul":0.99,"type":"noul"}}}`)
 	default:
 		http.NotFound(w, r)
 	}

@@ -36,31 +36,33 @@ import (
 
 const uploadChatPayload = `{"model":"fn-alpha/company-name/model-name","messages":[{"role":"user","content":"hello"}],"stream":false}`
 
-// stubAuthClient authorizes every caller for fn-alpha, or fails with err.
+// stubAuthClient authorizes every caller for any function, or fails with err.
 type stubAuthClient struct {
 	err   error
 	calls atomic.Int64
 }
 
-func (s *stubAuthClient) AuthorizeInvocation(context.Context, string, string) (*nvcf.InvocationAuthResponse, error) {
+func (s *stubAuthClient) AuthorizeInvocation(_ context.Context, _, routingKey string) (*nvcf.InvocationAuthResponse, error) {
 	s.calls.Add(1)
 	if s.err != nil {
 		return nil, s.err
 	}
 	return &nvcf.InvocationAuthResponse{
-		RoutingKey:   "fn-alpha",
+		RoutingKey:   routingKey,
 		RateLimitKey: "org-test",
 		AuthContext:  map[string]string{"ncaId": "org-test"},
 		ModelSpecs:   map[string]nvcf.ModelSpec{"company-name/model-name": {RoutingMethod: "random"}},
 	}, nil
 }
 
-// upload is a chunked request body sent in parts, gap apart. With stall the
-// body stays open after the last part until the response arrives.
+// upload is a request body sent in parts, gap apart: chunked, or with a
+// Content-Length when length is set. With stall the body stays open after the
+// last part until the response arrives.
 type upload struct {
 	parts  []string
 	gap    time.Duration
 	stall  bool
+	length int64
 	bearer string
 }
 
@@ -115,6 +117,7 @@ func (g *testGateway) postUpload(ctx context.Context, path string, up upload) (i
 	if err != nil {
 		return 0, "", err
 	}
+	req.ContentLength = up.length
 	req.Header.Set("Content-Type", "application/json")
 	if up.bearer != "" {
 		req.Header.Set("Authorization", "Bearer "+up.bearer)

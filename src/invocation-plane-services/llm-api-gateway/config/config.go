@@ -22,10 +22,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/google/uuid"
 )
 
 type Config struct {
@@ -76,6 +79,58 @@ type ServerConfig struct {
 	// MaxRequestBodyBytes rejects larger request bodies with 413. Zero disables
 	// the limit.
 	MaxRequestBodyBytes int64
+	// LargeRequestBodyFunctionID is the function, as a lowercase UUID, whose
+	// inference requests may carry bodies up to LargeRequestBodyBytes. Every
+	// other request keeps MaxRequestBodyBytes. Empty turns large bodies off,
+	// and the two settings below are then unused.
+	LargeRequestBodyFunctionID string
+	// LargeRequestBodyBytes is the body limit for that function. It must be
+	// above MaxRequestBodyBytes, which must be above zero.
+	LargeRequestBodyBytes int64
+	// LargeRequestBodyReservationBytes is the memory a pod sets aside for
+	// request bodies above MaxRequestBodyBytes while they are in flight. Each
+	// such request first reserves RequestBodyReservationBytes of its declared
+	// size, or of LargeRequestBodyBytes when the size is not declared, and
+	// once its body is read, of the body with its JSON values and string
+	// growth when that is more. It gets 503 when that does not fit. It must
+	// fit one body of LargeRequestBodyBytes.
+	LargeRequestBodyReservationBytes int64
+}
+
+// requestBodyReservationCopies is how many copies of a request body the
+// reservation holds, at the size the body's strings grow to when the gateway
+// decodes and encodes them again. In the built gateway, a text body measured
+// up to 6.3 copies live at once, with last-cluster keys on, and strings that
+// grow measured up to 4.7 copies of their grown size. The rest is margin, as
+// the measurements sample the peak one request at a time.
+const requestBodyReservationCopies = 8
+
+// requestBodyReservationOverhead covers the memory of a request that does not
+// grow with its body.
+const requestBodyReservationOverhead int64 = 1 << 20
+
+// requestBodyReservationPerValue is the memory reserved for each JSON value
+// in a request body, on top of its copies. The most measured was 179 bytes a
+// value, for small objects the gateway decodes into maps.
+const requestBodyReservationPerValue = 256
+
+// RequestBodyReservationBytes returns the memory reserved for a request body
+// of bodyBytes, counted with what its strings grow by, that holds jsonValues
+// JSON values: eight copies of the body, 1 MiB, and 256 bytes a value. It
+// saturates at math.MaxInt64.
+func RequestBodyReservationBytes(bodyBytes, jsonValues int64) int64 {
+	bodyBytes = max(bodyBytes, 0)
+	jsonValues = max(jsonValues, 0)
+	if bodyBytes > (math.MaxInt64-requestBodyReservationOverhead)/requestBodyReservationCopies ||
+		jsonValues > math.MaxInt64/requestBodyReservationPerValue {
+		return math.MaxInt64
+	}
+	copies := requestBodyReservationCopies*bodyBytes + requestBodyReservationOverhead
+	values := requestBodyReservationPerValue * jsonValues
+	if values > math.MaxInt64-copies {
+		return math.MaxInt64
+	}
+	return copies + values
 }
 
 type TelemetryConfig struct {
@@ -292,6 +347,7 @@ func LoadFromEnv() (*Config, error) {
 
 	applyServerTelemetryEnv(cfg, &errs)
 	applyStargateNVCFEnv(cfg, &errs)
+	applyLargeRequestBodyEnv(cfg, &errs)
 	applyStargateLastClusterEnv(cfg, &errs)
 	applyOlricNetworkEnv(cfg, &errs)
 	applyOlricRuntimeEnv(cfg, &errs)
@@ -377,6 +433,70 @@ func applyServerTelemetryEnv(cfg *Config, errs *envErrs) {
 		} else {
 			cfg.Server.InferenceReadTimeout = timeout
 		}
+	}
+}
+
+// applyLargeRequestBodyEnv reads the large body settings. It runs after
+// applyServerTelemetryEnv and applyStargateNVCFEnv, because the rules also
+// cover the default limit and the NVCF address and timeout.
+func applyLargeRequestBodyEnv(cfg *Config, errs *envErrs) {
+	const (
+		idsKey         = "NVCF_GATEWAY_LARGE_REQUEST_BODY_FUNCTION_IDS"
+		largeKey       = "NVCF_GATEWAY_LARGE_REQUEST_BODY_BYTES"
+		reservationKey = "NVCF_GATEWAY_LARGE_REQUEST_BODY_RESERVATION_BYTES"
+		maxKey         = "NVCF_GATEWAY_MAX_REQUEST_BODY_BYTES"
+		grpcAddrKey    = "NVCF_GRPC_ADDR"
+		grpcTimeoutKey = "NVCF_GRPC_TIMEOUT"
+	)
+	server := &cfg.Server
+
+	if limit, ok := errs.integer64(largeKey); ok {
+		if limit < 0 {
+			errs.add(largeKey, strconv.FormatInt(limit, 10), errors.New("must be >= 0"))
+		} else {
+			server.LargeRequestBodyBytes = limit
+		}
+	}
+	if reservation, ok := errs.integer64(reservationKey); ok {
+		if reservation < 0 {
+			errs.add(reservationKey, strconv.FormatInt(reservation, 10), errors.New("must be >= 0"))
+		} else {
+			server.LargeRequestBodyReservationBytes = reservation
+		}
+	}
+
+	ids := splitAndTrim(os.Getenv(idsKey), ",")
+	if len(ids) == 0 {
+		return
+	}
+	// Before it reads a large body, the gateway asks NVCF whether the caller
+	// may invoke the listed function. The setting is a list so that it can
+	// take more functions later, but each one would add a call to that check.
+	if len(ids) > 1 {
+		errs.add(idsKey, strings.Join(ids, ","), errors.New("must list at most one function"))
+	} else if parsed, err := uuid.Parse(ids[0]); err != nil || parsed.String() != ids[0] {
+		errs.add(idsKey, ids[0], errors.New("must be a function id written as a lowercase UUID with hyphens"))
+	}
+	server.LargeRequestBodyFunctionID = ids[0]
+
+	if cfg.NVCF.GRPCAddr == "" {
+		errs.add(grpcAddrKey, "", fmt.Errorf("must be set when %s lists a function", idsKey))
+	}
+	if cfg.NVCF.GRPCTimeout <= 0 {
+		errs.add(grpcTimeoutKey, cfg.NVCF.GRPCTimeout.String(),
+			fmt.Errorf("must be above 0 when %s lists a function", idsKey))
+	}
+
+	if server.MaxRequestBodyBytes <= 0 {
+		errs.add(maxKey, strconv.FormatInt(server.MaxRequestBodyBytes, 10),
+			fmt.Errorf("must be above 0 when %s lists a function", idsKey))
+	} else if server.LargeRequestBodyBytes <= server.MaxRequestBodyBytes {
+		errs.add(largeKey, strconv.FormatInt(server.LargeRequestBodyBytes, 10),
+			fmt.Errorf("must be above %s (%d) when %s lists a function", maxKey, server.MaxRequestBodyBytes, idsKey))
+	}
+	if need := RequestBodyReservationBytes(server.LargeRequestBodyBytes, 0); server.LargeRequestBodyReservationBytes < need {
+		errs.add(reservationKey, strconv.FormatInt(server.LargeRequestBodyReservationBytes, 10),
+			fmt.Errorf("must be at least %d, the reservation for one body of %s", need, largeKey))
 	}
 }
 

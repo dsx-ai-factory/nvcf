@@ -36,6 +36,7 @@ const (
 	// contextKeyBackendErrorRelayed marks a backend error written unchanged,
 	// so headers the gateway normally owns are left as the backend sent them.
 	contextKeyBackendErrorRelayed = "nvcf.backend_error_relayed"
+	contextKeyBodyReservation     = "nvcf.body_reservation"
 )
 
 type GatewayContext struct {
@@ -88,6 +89,13 @@ func (c *GatewayContext) RequestID() string {
 
 func (c *GatewayContext) RequestStart() time.Time {
 	return c.store.requestStart
+}
+
+// retainBodyReservation keeps the request's body reservation, if it has one,
+// until the returned function runs. Code that still holds the request body
+// after the handler returns takes one first.
+func (c *GatewayContext) retainBodyReservation() func() {
+	return getContextValue[*bodyReservation](c.store, contextKeyBodyReservation).retain()
 }
 
 func (c *GatewayContext) RateLimitContext() *RateLimitContext {

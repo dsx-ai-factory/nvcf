@@ -18,8 +18,10 @@ limitations under the License.
 package config
 
 import (
+	"math"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -461,6 +463,136 @@ func TestLoadFromEnvRejectsInvalidDecisionImageTokens(t *testing.T) {
 			}
 			if !strings.Contains(err.Error(), "NVCF_DECISION_IMAGE_TOKENS") {
 				t.Fatalf("error %q does not mention NVCF_DECISION_IMAGE_TOKENS", err.Error())
+			}
+		})
+	}
+}
+
+const (
+	testLargeBodyFunctionA = "0f0e5c4d-1a2b-4c3d-8e9f-001122334455"
+	testLargeBodyFunctionB = "a1b2c3d4-e5f6-4a5b-9c8d-7e6f5a4b3c2d"
+)
+
+func TestLoadFromEnvIgnoresLargeRequestBodySettingsWithoutFunctionList(t *testing.T) {
+	for name, maxBody := range map[string]string{"default limit": "", "no limit": "0", "custom higher limit": "104857600"} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv("NVCF_GATEWAY_MAX_REQUEST_BODY_BYTES", maxBody)
+			t.Setenv("NVCF_GATEWAY_LARGE_REQUEST_BODY_BYTES", "1")
+			t.Setenv("NVCF_GATEWAY_LARGE_REQUEST_BODY_RESERVATION_BYTES", "0")
+			t.Setenv("NVCF_GRPC_ADDR", "")
+			t.Setenv("NVCF_GRPC_TIMEOUT", "0s")
+
+			cfg, err := LoadFromEnv()
+			if err != nil {
+				t.Fatalf("LoadFromEnv() error = %v", err)
+			}
+			if cfg.Server.LargeRequestBodyFunctionID != "" {
+				t.Fatalf("large request body function = %q, want none", cfg.Server.LargeRequestBodyFunctionID)
+			}
+		})
+	}
+}
+
+func TestLoadFromEnvReadsLargeRequestBodySettings(t *testing.T) {
+	reservation := RequestBodyReservationBytes(256<<20, 0)
+	t.Setenv("NVCF_GRPC_ADDR", "nvcf-api.example:9090")
+	t.Setenv("NVCF_GATEWAY_LARGE_REQUEST_BODY_FUNCTION_IDS", " "+testLargeBodyFunctionA+", ")
+	t.Setenv("NVCF_GATEWAY_LARGE_REQUEST_BODY_BYTES", "268435456")
+	t.Setenv("NVCF_GATEWAY_LARGE_REQUEST_BODY_RESERVATION_BYTES", strconv.FormatInt(reservation, 10))
+
+	cfg, err := LoadFromEnv()
+	if err != nil {
+		t.Fatalf("LoadFromEnv() error = %v", err)
+	}
+	if cfg.Server.LargeRequestBodyFunctionID != testLargeBodyFunctionA {
+		t.Fatalf("large request body function = %q, want %q", cfg.Server.LargeRequestBodyFunctionID, testLargeBodyFunctionA)
+	}
+	if cfg.Server.LargeRequestBodyBytes != 256<<20 {
+		t.Fatalf("large request body bytes = %d, want %d", cfg.Server.LargeRequestBodyBytes, 256<<20)
+	}
+	if cfg.Server.LargeRequestBodyReservationBytes != reservation {
+		t.Fatalf("large request body reservation = %d, want %d", cfg.Server.LargeRequestBodyReservationBytes, reservation)
+	}
+}
+
+func TestLoadFromEnvRejectsInvalidLargeRequestBodySettings(t *testing.T) {
+	const (
+		idsKey         = "NVCF_GATEWAY_LARGE_REQUEST_BODY_FUNCTION_IDS"
+		largeKey       = "NVCF_GATEWAY_LARGE_REQUEST_BODY_BYTES"
+		reservationKey = "NVCF_GATEWAY_LARGE_REQUEST_BODY_RESERVATION_BYTES"
+		maxKey         = "NVCF_GATEWAY_MAX_REQUEST_BODY_BYTES"
+		grpcAddrKey    = "NVCF_GRPC_ADDR"
+		grpcTimeoutKey = "NVCF_GRPC_TIMEOUT"
+		large          = "268435456"
+	)
+	reservation := RequestBodyReservationBytes(256<<20, 0)
+	valid := map[string]string{
+		idsKey:         testLargeBodyFunctionA,
+		largeKey:       large,
+		reservationKey: strconv.FormatInt(reservation, 10),
+		grpcAddrKey:    "nvcf-api.example:9090",
+	}
+	tests := []struct {
+		name    string
+		env     map[string]string
+		wantKey string
+	}{
+		{name: "default limit off", env: map[string]string{maxKey: "0"}, wantKey: maxKey},
+		{name: "large limit unset", env: map[string]string{largeKey: ""}, wantKey: largeKey},
+		{name: "large limit equal to the default", env: map[string]string{maxKey: large}, wantKey: largeKey},
+		{name: "large limit below the default", env: map[string]string{largeKey: "1048576"}, wantKey: largeKey},
+		{name: "reservation unset", env: map[string]string{reservationKey: ""}, wantKey: reservationKey},
+		{name: "reservation below one large request", env: map[string]string{reservationKey: strconv.FormatInt(reservation-1, 10)}, wantKey: reservationKey},
+		{name: "malformed id", env: map[string]string{idsKey: "not-a-uuid"}, wantKey: idsKey},
+		{name: "uppercase id", env: map[string]string{idsKey: strings.ToUpper(testLargeBodyFunctionA)}, wantKey: idsKey},
+		{name: "id without hyphens", env: map[string]string{idsKey: strings.ReplaceAll(testLargeBodyFunctionA, "-", "")}, wantKey: idsKey},
+		{name: "braced id", env: map[string]string{idsKey: "{" + testLargeBodyFunctionA + "}"}, wantKey: idsKey},
+		{name: "two functions", env: map[string]string{idsKey: testLargeBodyFunctionA + "," + testLargeBodyFunctionB}, wantKey: idsKey},
+		{name: "same function twice", env: map[string]string{idsKey: testLargeBodyFunctionA + "," + testLargeBodyFunctionA}, wantKey: idsKey},
+		{name: "no NVCF address to check callers with", env: map[string]string{grpcAddrKey: ""}, wantKey: grpcAddrKey},
+		{name: "no deadline on the caller check", env: map[string]string{grpcTimeoutKey: "0s"}, wantKey: grpcTimeoutKey},
+		{name: "negative deadline on the caller check", env: map[string]string{grpcTimeoutKey: "-1s"}, wantKey: grpcTimeoutKey},
+		{name: "negative large limit without a list", env: map[string]string{idsKey: "", largeKey: "-1"}, wantKey: largeKey},
+		{name: "negative reservation without a list", env: map[string]string{idsKey: "", reservationKey: "-1"}, wantKey: reservationKey},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			for key, value := range valid {
+				t.Setenv(key, value)
+			}
+			for key, value := range tt.env {
+				t.Setenv(key, value)
+			}
+
+			_, err := LoadFromEnv()
+			if err == nil || !strings.HasPrefix(err.Error(), "invalid "+tt.wantKey+"=") || strings.Count(err.Error(), "invalid ") != 1 {
+				t.Fatalf("LoadFromEnv() error = %v, want one for %s only", err, tt.wantKey)
+			}
+		})
+	}
+}
+
+// The reservation for a 256 MiB body is the figure the sizing docs use. Each
+// JSON value in the body adds 256 bytes.
+func TestRequestBodyReservationBytes(t *testing.T) {
+	tests := []struct {
+		name   string
+		body   int64
+		values int64
+		want   int64
+	}{
+		{name: "256 MiB body", body: 256 << 20, want: 2049 << 20},
+		{name: "256 MiB body with 4096 values", body: 256 << 20, values: 4096, want: 2050 << 20},
+		{name: "values add to a small body", body: 1 << 20, values: 1000, want: 9<<20 + 256_000},
+		{name: "negative sizes count as zero", body: -1, values: -1, want: 1 << 20},
+		{name: "saturates on the body size", body: math.MaxInt64 / 4, want: math.MaxInt64},
+		{name: "saturates on the values", body: 1 << 20, values: math.MaxInt64 / 16, want: math.MaxInt64},
+		{name: "saturates on the sum", body: (math.MaxInt64 - 1<<20) / 8, values: 1 << 40, want: math.MaxInt64},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := RequestBodyReservationBytes(tt.body, tt.values); got != tt.want {
+				t.Fatalf("RequestBodyReservationBytes(%d, %d) = %d, want %d", tt.body, tt.values, got, tt.want)
 			}
 		})
 	}

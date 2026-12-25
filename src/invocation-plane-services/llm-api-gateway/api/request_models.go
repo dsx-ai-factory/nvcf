@@ -116,7 +116,7 @@ func requestModelIDFromMultipart(body []byte, boundary string) string {
 				return ""
 			}
 			return string(value)
-		case "llm":
+		case multipartLLMField:
 			value, err := io.ReadAll(part)
 			if err != nil {
 				return ""
@@ -202,7 +202,7 @@ func rewriteMultipartRequestModel(
 		switch part.FormName() {
 		case "model":
 			partBody = []byte(model)
-		case "llm":
+		case multipartLLMField:
 			nestedBody, changed, err := rewriteJSONModel(partBody, model)
 			if err != nil {
 				return nil, "", err

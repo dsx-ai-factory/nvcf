@@ -94,7 +94,7 @@ func New(
 	if authClient != nil {
 		// Without a credential the auth middleware rejects the request
 		// anyway, so reject it before waiting for the body.
-		contextOptions = append(contextOptions, api.RequireCredential())
+		contextOptions = append(contextOptions, api.RequireCredential(), api.AuthorizeLargeBodies(authClient))
 	}
 	e.Use(api.NewContextMiddleware(cfg, contextOptions...))
 	e.Use(api.NewNVCFAuthMiddleware(authClient))

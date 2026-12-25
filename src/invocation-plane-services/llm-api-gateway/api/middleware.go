@@ -57,12 +57,21 @@ type ContextOption func(*contextOptions)
 
 type contextOptions struct {
 	requireCredential bool
+	largeBodyAuth     InvocationAuthClient
 }
 
 // RequireCredential makes NewContextMiddleware reject an inference request
 // that carries no credential with 401 before it reads the body.
 func RequireCredential() ContextOption {
 	return func(o *contextOptions) { o.requireCredential = true }
+}
+
+// AuthorizeLargeBodies lets the listed function's requests send bodies over
+// the default limit. Before the gateway reads such a body, it asks client
+// whether the caller may invoke that function. Without this option every
+// request keeps the default limit.
+func AuthorizeLargeBodies(client InvocationAuthClient) ContextOption {
+	return func(o *contextOptions) { o.largeBodyAuth = client }
 }
 
 func NewContextMiddleware(cfg *config.Config, opts ...ContextOption) echo.MiddlewareFunc {
@@ -82,6 +91,7 @@ func NewContextMiddleware(cfg *config.Config, opts ...ContextOption) echo.Middle
 		inferenceWriteTimeout = cfg.Server.InferenceWriteTimeout
 	}
 	maxOutboundBodyBytes := outboundBodyLimit(maxRequestBodyBytes)
+	largeBodies := newLargeRequestBodies(cfg, options.largeBodyAuth)
 
 	return func(next echo.HandlerFunc) echo.HandlerFunc {
 		return func(ec echo.Context) error {
@@ -108,7 +118,8 @@ func NewContextMiddleware(cfg *config.Config, opts ...ContextOption) echo.Middle
 			// buffers the body, including the routing-key lookup. A rejected
 			// request still gets the span, metrics, and completion log.
 			var bodyErr error
-			if isInferenceRoute(gc) {
+			inference := isInferenceRoute(gc)
+			if inference {
 				// Before the body read, so a slow upload does not use up the
 				// server-wide write deadline before the reply.
 				installInferenceWriteDeadline(gc, inferenceWriteTimeout)
@@ -119,16 +130,43 @@ func NewContextMiddleware(cfg *config.Config, opts ...ContextOption) echo.Middle
 					setRequestBodyReadDeadline(gc, inferenceReadTimeout)
 				}
 			}
+			var reservation *bodyReservation
 			if bodyErr == nil {
-				bodyErr = bufferRequestBody(gc.Request(), maxRequestBodyBytes)
+				if inference && largeBodies != nil {
+					reservation, bodyErr = largeBodies.bufferBody(ctx, gc.Request())
+				} else {
+					bodyErr = bufferRequestBody(gc.Request(), maxRequestBodyBytes)
+				}
+			}
+			// Dropped when this request is done, after the handler and the
+			// completion log. A stream that outlives the handler holds its own.
+			defer reservation.release()
+			if reservation != nil {
+				gc.store.Set(contextKeyBodyReservation, reservation)
+			}
+			switch {
+			case errors.Is(bodyErr, errLargeBodyUnauthorized):
+				abandonRequestBody(gc)
+			case errors.Is(bodyErr, errLargeBodyReservationFull):
+				gc.Response().Header().Set("Retry-After", strconv.Itoa(largeBodyRetryAfterSeconds))
+				abandonRequestBody(gc)
 			}
 			routingKey := ""
 			if bodyErr == nil {
 				routingKey = requestRoutingKey(gc.Request())
 			}
+			outboundLimit := maxOutboundBodyBytes
+			if inference && largeBodies != nil {
+				functionLimit := largeBodies.limitFor(routingKey)
+				// The buffered body's ContentLength is its size.
+				if bodyErr == nil && gc.Request().ContentLength > functionLimit {
+					bodyErr = echo.ErrStatusRequestEntityTooLarge
+				}
+				outboundLimit = outboundBodyLimit(functionLimit)
+			}
 			targetRegion := targetRegionHeader(gc.Request().Header)
 			bearerToken := callerCredential(gc.Request())
-			storeRequestContext(gc, requestID, bearerToken, routingKey, targetRegion, maxOutboundBodyBytes)
+			storeRequestContext(gc, requestID, bearerToken, routingKey, targetRegion, outboundLimit)
 
 			span.SetAttributes(
 				attribute.String("http.request.method", gc.Request().Method),
@@ -174,11 +212,17 @@ func NewContextMiddleware(cfg *config.Config, opts ...ContextOption) echo.Middle
 			telemetry.AddUpDownWithContext(ctx, activeRequests, 1, metricAttrs...)
 			defer telemetry.AddUpDownWithContext(context.WithoutCancel(ctx), activeRequests, -1, metricAttrs...)
 
+			// The buffered body's ContentLength is its size; handlers may
+			// replace the request.
+			bodyBytes := gc.Request().ContentLength
 			err := bodyErr
 			if err == nil {
 				err = next(gc)
 			}
 			statusCode := httpStatusCode(gc, err)
+			if outcome := largeBodyOutcome(bodyErr, reservation != nil, statusCode); outcome != "" {
+				recordLargeRequestBody(context.WithoutCancel(ctx), outcome, bodyBytes, statusCode)
+			}
 			status := strconv.Itoa(statusCode)
 			finalAttrs := append(metricAttrs, attribute.String("status", status))
 			telemetry.AddWithContext(context.WithoutCancel(ctx), requestsTotal, 1, finalAttrs...)
@@ -238,10 +282,11 @@ func abandonRequestBody(c echo.Context) {
 
 // logRequestBodyReadFailure logs the internal cause of a body read failure,
 // which the client response omits. Oversized bodies carry no internal cause
-// and are covered by the completion log.
+// and are covered by the completion log. Callers refused before a large read
+// are covered by the large request body log.
 func logRequestBodyReadFailure(ctx context.Context, err error) {
 	var httpErr *echo.HTTPError
-	if !errors.As(err, &httpErr) || httpErr.Internal == nil {
+	if !errors.As(err, &httpErr) || httpErr.Internal == nil || errors.Is(err, errLargeBodyUnauthorized) {
 		return
 	}
 	telemetry.Logger(ctx).Warn().

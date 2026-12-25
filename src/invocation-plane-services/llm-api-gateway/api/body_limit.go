@@ -27,6 +27,11 @@ import (
 	echo "github.com/labstack/echo/v4"
 )
 
+// errBodyTooLargeUnread is the 413 for a declared length over the limit,
+// returned before any body byte is read. Clients get the same reply as for a
+// body that passes the limit while it is read.
+var errBodyTooLargeUnread = echo.NewHTTPError(http.StatusRequestEntityTooLarge)
+
 // bufferRequestBody reads the request body up to limit bytes and replaces it
 // with the buffered copy, so later readers never see more than limit bytes. It
 // returns 413 for larger bodies. A limit of zero or less disables the size check,
@@ -41,31 +46,39 @@ func bufferRequestBody(req *http.Request, limit int64) error {
 		return err
 	}
 	if req.ContentLength > limit {
-		return echo.ErrStatusRequestEntityTooLarge
+		return errBodyTooLargeUnread
 	}
 
-	body, err := io.ReadAll(io.LimitReader(req.Body, limit))
-	if err == nil && int64(len(body)) == limit {
-		// Probe for one more byte instead of reading limit+1, which
-		// overflows at math.MaxInt64.
-		var extra [1]byte
-		var n int
-		n, err = io.ReadFull(req.Body, extra[:])
-		if n > 0 {
-			_ = req.Body.Close()
-			return echo.ErrStatusRequestEntityTooLarge
-		}
-		if errors.Is(err, io.EOF) {
-			err = nil
-		}
-	}
+	body, over, err := readUpTo(req.Body, limit)
 	_ = req.Body.Close()
+	if over {
+		return echo.ErrStatusRequestEntityTooLarge
+	}
 	if err != nil {
 		return requestBodyReadError(err)
 	}
 
 	setBufferedBody(req, body)
 	return nil
+}
+
+// readUpTo reads r up to limit bytes. When r has more, over is true and data
+// ends with the one byte past the limit. It probes for that byte instead of
+// reading limit+1, which overflows at math.MaxInt64.
+func readUpTo(r io.Reader, limit int64) (data []byte, over bool, err error) {
+	data, err = io.ReadAll(io.LimitReader(r, limit))
+	if err != nil || int64(len(data)) < limit {
+		return data, false, err
+	}
+	var extra [1]byte
+	n, err := io.ReadFull(r, extra[:])
+	if n > 0 {
+		return append(data, extra[0]), true, nil
+	}
+	if errors.Is(err, io.EOF) {
+		err = nil
+	}
+	return data, false, err
 }
 
 // bufferedBody is a request body the gateway holds in memory.

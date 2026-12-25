@@ -81,6 +81,31 @@ llmApiGateway:
     # Request bodies larger than this get 413 and are never forwarded. Must be
     # a whole number of bytes, 0 or more; 0 disables the limit.
     maxRequestBodyBytes: 52428800
+    # The function whose inference requests may send bodies up to
+    # largeRequestBodyBytes: a list of at most one id, as a lowercase UUID.
+    # Every other request keeps maxRequestBodyBytes. Empty turns large bodies
+    # off. When a body is over maxRequestBodyBytes, the gateway asks NVCF
+    # whether the caller may invoke this function before it reads the rest.
+    # Listing a function needs nvcfGrpcAddr set, nvcfGrpcTimeout and
+    # maxRequestBodyBytes above 0, and a reservation that fits one body of
+    # largeRequestBodyBytes, or the gateway does not start.
+    largeRequestBodyFunctionIds: []
+    # Body limit for the listed function, in bytes. Must be above
+    # maxRequestBodyBytes when a function is listed. The LLM Request Router
+    # and the pylon worker sidecar accept bodies up to 64 MiB by default, so a
+    # larger body passes the gateway and fails at those hops.
+    largeRequestBodyBytes: 268435456
+    # Memory, in bytes, each pod sets aside for request bodies above
+    # maxRequestBodyBytes. Each such request first reserves 8 times its
+    # declared length plus 1 MiB, or that much for largeRequestBodyBytes when
+    # the length is not declared. Once the body is read, the share grows, if
+    # that is more, to 8 * (body size + string growth) + 1 MiB + 256 * JSON
+    # values, where string growth is what escaping adds to its strings. A
+    # request gets 503 when the reservation is full. One 256 MiB body of plain
+    # text needs 2148532224 plus its values; allow 2149580800 a request. Keep
+    # it and other traffic under the gateway's Go soft memory limit, by
+    # default 90% of resources.limits.memory.
+    largeRequestBodyReservationBytes: 0
     nvcfGrpcAddr: "api.nvcf.svc.cluster.local:9090"
     nvcfGrpcInsecure: false
     nvcfGrpcTimeout: 2s

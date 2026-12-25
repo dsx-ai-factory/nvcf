@@ -97,7 +97,7 @@ func newPassthroughAPIWithConfig(t *testing.T, upstreamURL string, cfg *config.C
 	require.NoError(t, err)
 
 	e := echo.New()
-	e.Use(NewContextMiddleware(cfg))
+	e.Use(NewContextMiddleware(cfg, admitLargeBodies()))
 	// company/model and company-name/model-name have no spec, so the chat,
 	// responses, embeddings and messages cases exercise the no-spec
 	// default-allow. company/restricted has no allowed route. The decision
