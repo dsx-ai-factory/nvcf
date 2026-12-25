@@ -213,13 +213,7 @@ func newEventLedgerClient() (*eventledger.Client, string, time.Duration, error) 
 // resolveEventLedgerURL picks the Event Ledger URL: EVENT_LEDGER_URL /
 // event_ledger_url, then the "events." sibling of the API URL.
 func resolveEventLedgerURL(baseHTTPURL string) string {
-	if v := viper.GetString("event_ledger_url"); v != "" {
-		return v
-	}
-	if derived := deriveSiblingHTTPServiceURL(baseHTTPURL, eventLedgerHostService); derived != baseHTTPURL {
-		return derived
-	}
-	return ""
+	return client.EventLedgerURL(&client.Config{BaseHTTPURL: baseHTTPURL})
 }
 
 func renderStats(w io.Writer, stats *eventledger.StatsResponse) {
