@@ -122,6 +122,10 @@ func main() {
 	if pollInterval == "" {
 		pollInterval = "0"
 	}
+	// A chart opting into request processing must never enable the older
+	// bucket scanner on an image-only rollback. Old agents accept only
+	// plain durations. Keep accepting those from existing DaemonSets.
+	pollInterval = strings.TrimPrefix(pollInterval, "request-v1:")
 	flag.Func("replication-poll-interval", "L1 replica import request polling interval (Go duration of at least 1s, or 0 to disable). Defaults to NVSNAP_REPLICATION_POLL_INTERVAL or 0.", func(raw string) error {
 		pollInterval = raw
 		return nil

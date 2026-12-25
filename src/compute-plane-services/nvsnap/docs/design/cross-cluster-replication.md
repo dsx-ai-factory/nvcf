@@ -45,7 +45,11 @@ The legacy `agent.replication.pollInterval` takes precedence over both
 settings. Set that legacy key to zero to stop an existing poller.
 Use a Go duration of at least one second, such as `30s` or `1m30s`.
 Helm treats a null interval as disabled. The chart and the daemon reject
-malformed settings and subsecond polling.
+malformed settings and subsecond polling. For positive values, Helm prefixes
+the environment value with `request-v1:`. A rollback to an older image
+treats this as disabled. Use a plain duration in chart values and flags.
+An older chart or a hand-written plain environment value can still start
+the old bucket scan.
 See `deploy/helm/nvsnap/templates/agent-daemonset.yaml` and
 `internal/agent/replication_poll.go` (`replicationPollTick`).
 

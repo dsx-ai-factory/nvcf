@@ -72,7 +72,10 @@ import sys, yaml
 ds = next(d for d in yaml.safe_load_all(sys.stdin) if d and d["kind"] == "DaemonSet")
 agent = next(c for c in ds["spec"]["template"]["spec"]["containers"] if c["name"] == "agent")
 got = [e["value"] for e in agent["env"] if e["name"] == "NVSNAP_REPLICATION_POLL_INTERVAL"]
-want = [sys.argv[1]] if sys.argv[1] else []
+value = sys.argv[1]
+# Older agents treat the request format as disabled. Plain positive
+# durations would activate their bucket scan on an image-only rollback.
+want = [value if value in ("0", "0s") else "request-v1:" + value] if value else []
 if got != want:
     sys.exit("NVSNAP_REPLICATION_POLL_INTERVAL got %r, want %r" % (got, want))
 lease_ns = [e["value"] for e in agent["env"] if e["name"] == "NVSNAP_L2_NAMESPACE"]

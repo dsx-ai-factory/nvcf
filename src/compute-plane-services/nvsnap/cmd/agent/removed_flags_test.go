@@ -111,6 +111,8 @@ func TestPollIntervalStartup(t *testing.T) {
 		ok        bool
 	}{
 		{"", "", true}, {"0", "", true}, {"0s", "", true}, {"1s", "", true},
+		{"request-v1:30s", "", true}, {"request-v1:", "", false}, {"request-v1:10ms", "", false},
+		{"request-v1:30sec", "", false}, {"request-v1:30sec", "0", true}, {"request-v1:0", "", true},
 		{"1m0.5s", "", true}, {"1000ms", "", true}, {"30sec", "", false},
 		{"1e3", "", false}, {"-5s", "", false}, {"10ms", "", false},
 		{"private-canary", "", false}, {"private-canary", "30s", true},
