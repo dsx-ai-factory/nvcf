@@ -54,6 +54,11 @@ type TemplateConfig struct {
 	// CollectorTracesEnabled turns on the collector's own trace export to
 	// OTEL_EXPORTER_OTLP_ENDPOINT. Leave it off when that variable is unset.
 	CollectorTracesEnabled bool
+	// TracingAccessTokenFile, when set, is the file the collector reads the
+	// access token for its own trace export from, instead of the
+	// OTEL_TRACING_ACCESS_TOKEN environment variable. The token then stays out
+	// of the process environment.
+	TracingAccessTokenFile string
 }
 
 // PlatformMetricsFederationEnabled reports whether the Kubernetes templates
