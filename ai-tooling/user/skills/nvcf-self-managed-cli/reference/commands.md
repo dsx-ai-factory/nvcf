@@ -6,6 +6,7 @@ Full subcommand list. Always pair with [flags.md](flags.md) for global flags and
 
 | Command | Purpose | Output | Notes |
 |---|---|---|---|
+| `self-hosted upgrade preflight --release-dir DIR [flags]` | Check a prepared transition before maintenance and again with `--phase window` | `--json` for events, `--report FILE` for the full report | With a bundled index, omit `--rules` to select rules from the upgrade receipt. For the original 1.1.1 archive, use `--rules upgrade-preflight-<source>-to-1.1.1.yaml`. Sign in to private registries with Docker. Require exit 0 from each phase. |
 | `self-hosted check --pre [flags]` | Pre-flight before install (no admin creds): local tools, registry credentials, and both planes' cluster checks | streaming events on stderr | Split clusters need both `--control-plane-context` and `--compute-plane-context`; `--local-only` makes no cluster or registry contact |
 | `self-hosted check --control-plane [--wait DUR]` | Installed control plane: leftover namespaces and the control-plane cluster-validator | streaming events on stderr | `--wait` polls until pass or DUR elapses |
 | `self-hosted check --compute-plane [--wait DUR]` | Installed compute plane: leftover namespaces, node inotify limits, SIS reachability, and the compute-plane cluster-validator | streaming events on stderr | SIS is probed only at a configured `--icms-url`. Without context flags it checks the current context |

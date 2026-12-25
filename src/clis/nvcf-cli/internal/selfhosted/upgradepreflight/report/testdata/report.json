@@ -1,0 +1,120 @@
+{
+  "schema_version": 1,
+  "rules_path": "upgrade-preflight.yaml",
+  "rules_digest": "sha256:sample",
+  "rules_override": false,
+  "tool": "nvcf-cli self-hosted upgrade preflight",
+  "rule_version": "2026-12-03.1",
+  "target": "1.1.1",
+  "guide": "docs/overview/release-notes/1.0.4-to-1.1.1-upgrade.md",
+  "phase": "window",
+  "started_at": "2026-12-03T10:00:00Z",
+  "finished_at": "2026-12-03T10:00:14Z",
+  "installed": {
+    "control-plane": "Self-Managed 1.0.10",
+    "umbrella": "NVCF 1.0.4"
+  },
+  "results": [
+    {
+      "id": "tools",
+      "group": "inputs",
+      "status": "satisfied",
+      "summary": "helm 3.21.4, helmfile 1.1.9, helm-diff plugin 3.11.0",
+      "observations": [
+        "helm 3.21.4, helmfile 1.1.9, helm-diff plugin 3.11.0"
+      ],
+      "guide_section": "before-starting",
+      "remedy": "Use helm 3.12 or later.",
+      "seconds": 0
+    },
+    {
+      "id": "images-match-release",
+      "group": "configuration",
+      "status": "failed",
+      "summary": "1 image differs from the release",
+      "observations": [
+        "nvcf-service-oss: the render pulls 1.18.2, NVCF 1.1.1 ships 1.28.4"
+      ],
+      "guide_section": "carry-your-settings-into-the-new-packages",
+      "remedy": "Remove the pin and run the preflight again.",
+      "seconds": 0
+    },
+    {
+      "id": "migration-ledger-clean",
+      "group": "installation",
+      "status": "unknown",
+      "summary": "no Cassandra administrator password was entered; the ledger was not read",
+      "observations": [
+        "no Cassandra administrator password was entered; the ledger was not read"
+      ],
+      "guide_section": "back-up-persistent-state",
+      "remedy": "Resolve a dirty ledger before you continue.",
+      "seconds": 0
+    },
+    {
+      "id": "compute-ready",
+      "group": "compute clusters",
+      "cluster": "gpu-1",
+      "status": "satisfied",
+      "summary": "2 nodes Ready, backend healthy",
+      "observations": [
+        "2 nodes Ready, backend healthy"
+      ],
+      "guide_section": "set-the-variables",
+      "remedy": "Check the backend and node readiness.",
+      "seconds": 0
+    }
+  ],
+  "skipped": [
+    {
+      "id": "ha-capacity",
+      "reason": "highAvailability.mode is none"
+    }
+  ],
+  "applicable_sections": [
+    {
+      "id": "cassandra-expansion",
+      "title": "Expand a single-member Cassandra first",
+      "guide_section": "expand-a-single-member-cassandra-first",
+      "applies": "no",
+      "reason": "highAvailability.mode is none"
+    },
+    {
+      "id": "openbao-member-replacement",
+      "title": "Replace OpenBao members that are not updated",
+      "guide_section": "check-the-openbao-pods",
+      "applies": "later",
+      "reason": "known only after the apply"
+    }
+  ],
+  "settings_review": [
+    {
+      "path": "nats.cluster.size",
+      "state": "not-carried",
+      "old": "1",
+      "new": "3"
+    },
+    {
+      "path": "gateway.replicas",
+      "state": "changed",
+      "old": "1",
+      "new": "2"
+    },
+    {
+      "path": "api.image.tag",
+      "state": "carried",
+      "old": "1.0.7",
+      "new": "1.0.7",
+      "version_pin": true
+    },
+    {
+      "path": "global.domain",
+      "state": "carried",
+      "old": "[hidden]",
+      "new": "[hidden]"
+    }
+  ],
+  "not_checked": [
+    "Receipt image pull test on the nodes; it creates a Pod."
+  ]
+}
