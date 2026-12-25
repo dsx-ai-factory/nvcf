@@ -108,7 +108,7 @@ func (n *NVCFProxy) Close() error {
 }
 
 type rateLimiter interface {
-	IsRateLimited(ctx context.Context, ncaId, functionId, functionVersionId string, isSyncCheck bool) bool
+	IsRateLimited(ctx context.Context, ncaId, functionId, functionVersionId, clientAuthSubject, ownerNcaId string, isSyncCheck bool) bool
 }
 
 func NewNVCFProxy(logger *logs.ZapLogger, config Config) (*NVCFProxy, error) {
