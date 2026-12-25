@@ -130,6 +130,63 @@ if not any("configmaps" in r["resources"] and {"create", "update"} <= set(r["ver
 ' || fail "L2 namespace, retirement or replica discovery configuration"
 pass "agent and server share the L2 namespace and replication can discover destinations"
 
+# The poller runs only with replication enabled. Both value paths must
+# preserve numeric zero, including an old override of the chart default.
+# Pre-upgrade pollers use the L2 namespace for their Lease even without L2.
+check_poll_interval() {
+  local want=$1
+  shift
+  helm template "$RELEASE" "$CHART" --namespace "$NS" "${BASE[@]}" \
+    --show-only templates/agent-daemonset.yaml --set agent.l2.namespace=poller-ns "$@" | python3 -c '
+import sys, yaml
+ds = next(d for d in yaml.safe_load_all(sys.stdin) if d and d["kind"] == "DaemonSet")
+agent = next(c for c in ds["spec"]["template"]["spec"]["containers"] if c["name"] == "agent")
+got = [e["value"] for e in agent["env"] if e["name"] == "NVSNAP_REPLICATION_POLL_INTERVAL"]
+value = sys.argv[1]
+# Older agents treat the request format as disabled. Plain positive
+# durations would activate their bucket scan on an image-only rollback.
+want = [value if value in ("0", "0s") else "request-v1:" + value] if value else []
+if got != want:
+    sys.exit("NVSNAP_REPLICATION_POLL_INTERVAL got %r, want %r" % (got, want))
+lease_ns = [e["value"] for e in agent["env"] if e["name"] == "NVSNAP_L2_NAMESPACE"]
+if lease_ns != (["poller-ns"] if want else []):
+    sys.exit("unexpected poller Lease namespace without L2 storage: %r" % lease_ns)
+if any(e["name"] == "NVSNAP_L2_STORAGE_CLASS" for e in agent["env"]):
+    sys.exit("polling must not enable L2 storage")
+' "$want" || fail "replication poll interval with $*"
+}
+REPLICATION=(--set agent.replication.objectStore.provider=gcs --set agent.replication.objectStore.homeBucket=test)
+check_poll_interval "" --set agent.replication.objectStore.pollInterval=5s
+check_poll_interval 0 "${REPLICATION[@]}"
+# --reuse-values carries the old, previously ignored, 30s setting.
+check_poll_interval 0 "${REPLICATION[@]}" --set agent.replication.objectStore.pollInterval=30s
+check_poll_interval 0 "${REPLICATION[@]}" --set agent.replication.objectStore.pollInterval=45s
+POLLING=("${REPLICATION[@]}" --set agent.replication.objectStore.autoPull=true)
+check_poll_interval 30s "${POLLING[@]}"
+check_poll_interval 0 "${POLLING[@]}" --set agent.replication.pollInterval=null
+check_poll_interval 0 "${POLLING[@]}" --set agent.replication.objectStore.pollInterval=null
+check_poll_interval 45s "${POLLING[@]}" --set agent.replication.objectStore.pollInterval=45s
+check_poll_interval 0 "${POLLING[@]}" --set agent.replication.objectStore.pollInterval=0
+check_poll_interval 1m "${REPLICATION[@]}" --set agent.replication.pollInterval=1m
+check_poll_interval 0 "${POLLING[@]}" --set agent.replication.pollInterval=0
+check_poll_interval 1m0.5s "${POLLING[@]}" --set agent.replication.objectStore.pollInterval=1m0.5s
+check_poll_interval 1s "${POLLING[@]}" --set agent.replication.objectStore.pollInterval=1s
+check_poll_interval 1000ms "${POLLING[@]}" --set agent.replication.objectStore.pollInterval=1000ms
+check_poll_interval 0s "${REPLICATION[@]}" --set agent.replication.pollInterval=0s
+check_poll_interval 0 "${POLLING[@]}" --set agent.replication.pollInterval=0 --set agent.replication.objectStore.pollInterval=30sec
+bad_poll=(--set-string=agent.replication.objectStore.autoPull=false)
+for key in agent.replication.pollInterval agent.replication.objectStore.pollInterval; do
+  for value in 00 0.0 30 30sec 1e3 1000000 10ms -30s 1h2 99999999999999999999h false; do
+    bad_poll+=("--set=$key=$value")
+  done
+done
+for invalid in "${bad_poll[@]}"; do
+  if helm template "$RELEASE" "$CHART" --namespace "$NS" "${BASE[@]}" "${POLLING[@]}" "$invalid" >/dev/null 2>&1; then
+    fail "accepted invalid replication polling value $invalid"
+  fi
+done
+pass "replication poll interval honors the chart default and current and legacy overrides"
+
 # Every rendered object has an apiVersion and a kind: a template comment
 # whose whitespace trim swallowed a newline once glued agent-daemonset.yaml's
 # apiVersion onto the license comment, and helm then refused every install.

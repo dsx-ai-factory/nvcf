@@ -122,3 +122,33 @@ func TestWarnRemovedFlags(t *testing.T) {
 		}
 	}
 }
+
+// An invalid effective interval must not silently turn polling off. An invalid
+// tool-log directory stops the otherwise valid cases before any startup writes.
+func TestPollIntervalStartup(t *testing.T) {
+	for _, tc := range []struct {
+		env, flag string
+		ok        bool
+	}{
+		{"", "", true}, {"0", "", true}, {"0s", "", true}, {"1s", "", true},
+		{"request-v1:30s", "", true}, {"request-v1:", "", false}, {"request-v1:10ms", "", false},
+		{"request-v1:30sec", "", false}, {"request-v1:30sec", "0", true}, {"request-v1:0", "", true},
+		{"1m0.5s", "", true}, {"1000ms", "", true}, {"30sec", "", false},
+		{"1e3", "", false}, {"-5s", "", false}, {"10ms", "", false},
+		{"private-canary", "", false}, {"private-canary", "30s", true},
+		{"30s", "0", true}, {"1m", "-10s", false}, {"0", "500ms", false},
+	} {
+		dir := t.TempDir()
+		cmd := exec.CommandContext(t.Context(), "/proc/self/exe", "-test.run=^$", "--")
+		cmd.Args = append(cmd.Args, "--tool-log-dir="+dir, "--checkpoint-dir="+dir)
+		if tc.flag != "" {
+			cmd.Args = append(cmd.Args, "--replication-poll-interval="+tc.flag)
+		}
+		cmd.Env = []string{runMainEnv + "=1", "NVSNAP_REPLICATION_POLL_INTERVAL=" + tc.env}
+		out, err := cmd.CombinedOutput()
+		reached := strings.Contains(string(out), "invalid tool log directory")
+		if err == nil || reached != tc.ok || (!tc.ok && !strings.Contains(string(out), "replication-poll-interval")) || strings.Contains(string(out), "private-canary") {
+			t.Errorf("env %q flag %q reached later startup checks = %t, want %t", tc.env, tc.flag, reached, tc.ok)
+		}
+	}
+}

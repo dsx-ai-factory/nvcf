@@ -190,8 +190,11 @@ func resolveCaptureTree(root, lower, hash string) (string, error) {
 		return "", fmt.Errorf("lowerDir %q: %w", lower, err)
 	}
 	parts := strings.SplitN(filepath.ToSlash(rel), "/", 3)
-	if len(parts) < 2 || parts[0] == ".." || parts[0] == "." || parts[1] != "tree" || (hash != "" && parts[0] != hash) {
+	if len(parts) < 2 || strings.HasPrefix(parts[0], ".") || parts[1] != "tree" || (hash != "" && parts[0] != hash) {
 		return "", fmt.Errorf("lowerDir %q resolves to %q, outside the capture's tree", lower, resolved)
+	}
+	if unsettledReplica(filepath.Join(realRoot, parts[0])) {
+		return "", errCaptureBusy
 	}
 	return resolved, nil
 }

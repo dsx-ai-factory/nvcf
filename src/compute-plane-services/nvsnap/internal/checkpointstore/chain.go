@@ -95,7 +95,7 @@ func (c *Chain) Put(ctx context.Context, hash string, sources []CaptureSource, m
 		var err error
 		if registry, ok := b.(*ConfigMapBackend); ok {
 			var replay string
-			stored, replay, err = registry.put(ctx, hash, sources, m)
+			stored, replay, err = registry.put(ctx, hash, sources, m, "")
 			if err == nil && replay != "" {
 				m = stored
 				sources = []CaptureSource{{Kind: SourceKindRootfs, SrcPath: replay}}

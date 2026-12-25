@@ -27,6 +27,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -35,7 +36,9 @@ import (
 	"github.com/sirupsen/logrus"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/objectstore"
@@ -255,6 +258,785 @@ func TestReplicateFromObjectStore_RoundTrip(t *testing.T) {
 	}
 }
 
+// Exercise the registry recovery used by manual retries of an interrupted
+// import. One-shot automatic requests have their own publication path.
+func TestReplicationRegistrationRecovery(t *testing.T) {
+	hash := strings.Repeat("a", 64)
+	const file = "tree/rootfs/weights.bin"
+	setup := func(t *testing.T, native bool) (*Agent, func(int)) {
+		t.Helper()
+		ctx := t.Context()
+		a := testAgent(t, t.TempDir())
+		a.config.RootfsCapture.CMNamespace = "nvsnap-system"
+		var warnings bytes.Buffer
+		a.log.SetLevel(logrus.WarnLevel)
+		a.log.SetOutput(&warnings)
+		client := a.kubeClient.(*fake.Clientset)
+		// Supply the server-assigned fields readPeerCapture requires.
+		client.PrependReactor("create", "configmaps", func(action ktesting.Action) (bool, runtime.Object, error) {
+			cm := action.(ktesting.CreateAction).GetObject().(*corev1.ConfigMap)
+			cm.UID, cm.ResourceVersion = "capture-uid", "1"
+			return false, nil, nil
+		})
+		backend, err := buildAgentBackend(a.config.RootfsCapture, client, a)
+		if err != nil {
+			t.Fatal(err)
+		}
+		home := newFakeBucket("home")
+		a.captureBackend, a.objectStoreHome = backend, home
+		m := checkpointstore.Manifest{
+			Hash: hash, CaptureMethod: "rootfs", CapturedAt: time.Now().UTC(),
+			CaptureFormatVersion: checkpointstore.CaptureFormatVersion,
+			TotalSizeBytes:       5, FileCount: 1, CapturedOnNodes: []string{"remote-node"},
+			SourcePodMeta: map[string]string{"namespace": "nvcf-backend", "namespace_uid": "remote-uid", "source_function": "fn"},
+		}
+		if native {
+			m.SourcePodMeta["namespace_uid"] = "local-uid"
+			m.CapturedOnNodes = []string{a.config.NodeName}
+			src := t.TempDir()
+			mustWrite(t, filepath.Join(src, "weights.bin"), "hello")
+			sources := []checkpointstore.CaptureSource{{Kind: checkpointstore.SourceKindRootfs, SrcPath: src, DstSubpath: "rootfs"}}
+			if _, err := backend.Put(ctx, hash, sources, m); err != nil {
+				t.Fatal(err)
+			}
+			if err := a.UploadCaptureToObjectStore(ctx, hash); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			seedReplica(t, home, m, file)
+		}
+		poll := func(wantFiles int) {
+			t.Helper()
+			files, commits := 0, 0
+			home.beforeGet = func(_ context.Context, key string) error {
+				if key == hash+replicaKey {
+					commits++
+				} else {
+					files++
+				}
+				return nil
+			}
+			if err := a.pullReplica(ctx, hash, "", true); err != nil {
+				t.Fatalf("recover publication: %v", err)
+			}
+			if warnings.Len() != 0 {
+				t.Fatalf("poll failed: %s", &warnings)
+			}
+			if files != wantFiles || commits != 1 {
+				t.Errorf("tick GETs (files, commits) = (%d, %d), want (%d, 1)", files, commits, wantFiles)
+			}
+			if got, err := os.ReadFile(filepath.Join(a.localCaptures.Root(), hash, file)); err != nil || string(got) != "hello" {
+				t.Errorf("local tree: %q, %v", got, err)
+			}
+		}
+		if !native {
+			poll(1)
+		}
+		return a, poll
+	}
+
+	t.Run("imported", func(t *testing.T) {
+		a, poll := setup(t, false)
+		a.kubeClient.(*fake.Clientset).PrependReactor("get", "configmaps", func(ktesting.Action) (bool, runtime.Object, error) {
+			if !a.captureFetchMu.TryLock() {
+				t.Error("registry lookup blocks retirement")
+			} else {
+				a.captureFetchMu.Unlock()
+			}
+			return false, nil, nil
+		})
+		poll(0)
+	})
+	t.Run("native", func(t *testing.T) {
+		_, poll := setup(t, true)
+		poll(0)
+		poll(0)
+	})
+	for _, state := range []string{"different poller", "missing L2", "pending import", "retired during transfer", "retired during update", "symlink"} {
+		t.Run(state, func(t *testing.T) {
+			ctx := t.Context()
+			a, poll := setup(t, true)
+			// The publisher and poller share a registry and bucket, but each
+			// node has its own hostPath and local backend.
+			publisher := a.config.NodeName
+			published := filepath.Join(a.localCaptures.Root(), hash)
+			a.config.NodeName = "poller"
+			a.config.RootfsCapture.CacheDir = t.TempDir()
+			if state == "missing L2" {
+				l2, err := checkpointstore.NewLocal(t.TempDir())
+				if err != nil {
+					t.Fatal(err)
+				}
+				a.l2Backend = &stubL2{Backend: l2}
+			}
+			backend, setupErr := buildAgentBackend(a.config.RootfsCapture, a.kubeClient, a)
+			if setupErr != nil {
+				t.Fatal(setupErr)
+			}
+			a.captureBackend = backend
+			marker := filepath.Join(a.localCaptures.Root(), hash, checkpointstore.PendingPublicationFile)
+			switch state {
+			case "symlink":
+				if err := os.Symlink(published, filepath.Dir(marker)); err != nil {
+					t.Fatal(err)
+				}
+				if err := a.pullReplica(ctx, hash, "", true); err == nil {
+					t.Error("registered a symlink instead of a local tree")
+				}
+				return
+			case "retired during update":
+				client := a.kubeClient.(*fake.Clientset)
+				client.PrependReactor("update", "configmaps", func(action ktesting.Action) (bool, runtime.Object, error) {
+					deleteErr := client.Tracker().Delete(action.GetResource(), action.GetNamespace(), checkpointstore.CMNameFor(hash))
+					return deleteErr != nil, nil, deleteErr
+				})
+				if err := a.pullReplica(ctx, hash, "", true); err == nil {
+					t.Fatal("expected update failure")
+				}
+				if _, err := os.Lstat(filepath.Dir(marker)); !os.IsNotExist(err) {
+					t.Fatalf("unregistered pending copy survived retirement: %v", err)
+				}
+				return
+			case "pending import":
+				// The previous poller stamped the same native capture as a
+				// foreign import. Its failed registry merge left a pinned tree.
+				if err := a.ReplicateFromObjectStore(ctx, hash); err == nil {
+					t.Fatal("expected conflicting import stamp")
+				}
+				if _, err := os.Stat(marker); err != nil {
+					t.Fatal(err)
+				}
+			case "retired during transfer":
+				cms := a.kubeClient.CoreV1().ConfigMaps(a.config.RootfsCapture.CMNamespace)
+				a.objectStoreHome.(*fakeBucket).beforeGet = func(ctx context.Context, key string) error {
+					if strings.HasSuffix(key, file) {
+						return cms.Delete(ctx, checkpointstore.CMNameFor(hash), metav1.DeleteOptions{})
+					}
+					return nil
+				}
+				if err := a.pullReplica(ctx, hash, "", true); err == nil {
+					t.Error("accepted a retired capture")
+				}
+				if _, err := backend.Stat(ctx, hash); !errors.Is(err, checkpointstore.ErrNotFound) {
+					t.Fatalf("retired registration recreated: %v", err)
+				}
+				return
+			}
+			poll(1)
+			if l2, ok := a.l2Backend.(*stubL2); ok {
+				if _, err := l2.Stat(ctx, hash); err != nil {
+					t.Fatal(err)
+				}
+				l2.present = true
+			}
+			poll(0)
+			active, err := backend.Stat(ctx, hash)
+			if err != nil {
+				t.Fatal(err)
+			}
+			local, err := a.localCaptures.Stat(ctx, hash)
+			if err != nil || !checkpointstore.SameFilesystemCapture(local, active) ||
+				!slices.Equal(active.CapturedOnNodes, []string{publisher, a.config.NodeName}) {
+				t.Fatalf("copy disagrees with registry, nodes %v, err %v", active.CapturedOnNodes, err)
+			}
+			if _, err := os.Lstat(marker); !os.IsNotExist(err) {
+				t.Fatalf("publication still pending: %v", err)
+			}
+		})
+	}
+	t.Run("evicted", func(t *testing.T) {
+		a, poll := setup(t, false)
+		if err := a.localCaptures.Delete(t.Context(), hash); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.captureBackend.Stat(t.Context(), hash); err != nil {
+			t.Fatalf("expected registry entry after eviction: %v", err)
+		}
+		poll(1)
+		poll(0)
+	})
+	for _, state := range []string{"same", "native", "different", "deferred"} {
+		t.Run("missing registration "+state, func(t *testing.T) {
+			ctx := t.Context()
+			a, poll := setup(t, state == "native")
+			g, err := a.readPeerCapture(ctx, hash)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cms := a.kubeClient.CoreV1().ConfigMaps(a.config.RootfsCapture.CMNamespace)
+			if deleteErr := cms.Delete(ctx, g.cm.Name, metav1.DeleteOptions{}); deleteErr != nil {
+				t.Fatal(deleteErr)
+			}
+			l2, err := checkpointstore.NewLocal(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			a.l2Backend = &stubL2{Backend: l2}
+			a.captureBackend, err = buildAgentBackend(a.config.RootfsCapture, a.kubeClient, a)
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch state {
+			case "different":
+				home := a.objectStoreHome.(*fakeBucket)
+				c, err := fetchReplica(ctx, home, hash)
+				if err != nil {
+					t.Fatal(err)
+				}
+				c.Manifest.CapturedAt = c.Manifest.CapturedAt.Add(time.Second)
+				seedReplica(t, home, c.Manifest, file)
+			case "deferred":
+				record := checkpointstore.DeferredRetirement(g.cm.Namespace, a.config.NodeName, hash, g.manifest.CapturedAt)
+				if _, err := cms.Create(ctx, record, metav1.CreateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			default:
+				poll(1)
+				for _, backend := range []checkpointstore.Backend{a.captureBackend, l2} {
+					repaired, err := backend.Stat(ctx, hash)
+					if err != nil || !checkpointstore.SameFilesystemCapture(repaired, g.manifest) {
+						t.Fatalf("missing registered L2 generation: %v, %v", repaired, err)
+					}
+				}
+				return
+			}
+			if err := a.pullReplica(ctx, hash, "", true); err == nil {
+				t.Fatal("reported success with a conflicting or deferred copy")
+			}
+			if _, err := l2.Stat(ctx, hash); !errors.Is(err, checkpointstore.ErrNotFound) {
+				t.Fatalf("unexpected L2 copy: %v", err)
+			}
+			if _, err := cms.Get(ctx, g.cm.Name, metav1.GetOptions{}); err == nil {
+				t.Error("revived conflicting or retired registration")
+			}
+		})
+	}
+	t.Run("pending", func(t *testing.T) {
+		a, poll := setup(t, false)
+		marker := filepath.Join(a.localCaptures.Root(), hash, checkpointstore.PendingPublicationFile)
+		mustWrite(t, marker, "")
+		poll(1)
+		if _, err := os.Lstat(marker); !os.IsNotExist(err) {
+			t.Errorf("publication still pending: %v", err)
+		}
+	})
+	t.Run("manual publication completed during lookup", func(t *testing.T) {
+		a, _ := setup(t, false)
+		marker := filepath.Join(a.localCaptures.Root(), hash, checkpointstore.PendingPublicationFile)
+		mustWrite(t, marker, "")
+		completed := false
+		a.kubeClient.(*fake.Clientset).PrependReactor("get", "configmaps", func(action ktesting.Action) (bool, runtime.Object, error) {
+			if !completed && action.(ktesting.GetAction).GetName() == checkpointstore.CMNameFor(hash) {
+				if err := os.Remove(marker); err != nil {
+					t.Fatal(err)
+				}
+				completed = true
+			}
+			return false, nil, nil
+		})
+		if err := a.ReplicateFromObjectStore(t.Context(), hash); err != nil || !completed {
+			t.Fatalf("concurrent publication failed, completed=%t: %v", completed, err)
+		}
+	})
+	t.Run("missing L2", func(t *testing.T) {
+		a, poll := setup(t, false)
+		l2, err := checkpointstore.NewLocal(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		a.l2Backend = &stubL2{Backend: l2}
+		a.captureBackend, err = buildAgentBackend(a.config.RootfsCapture, a.kubeClient, a)
+		if err != nil {
+			t.Fatal(err)
+		}
+		poll(1)
+		if _, err := l2.Stat(t.Context(), hash); err != nil {
+			t.Fatalf("L2 promotion was not retried: %v", err)
+		}
+	})
+	t.Run("registration lost while acquiring L2 lease", func(t *testing.T) {
+		ctx := t.Context()
+		a, _ := setup(t, false)
+		kc := a.kubeClient.(*fake.Clientset)
+		a.l2Backend = &checkpointstore.PerCapturePVCBackend{KubeClient: kc, Namespace: "nvsnap-system", StorageClass: "test"}
+		backend, err := buildAgentBackend(a.config.RootfsCapture, kc, a)
+		if err != nil {
+			t.Fatal(err)
+		}
+		a.captureBackend = backend
+		lease := false
+		lost := errors.New("registration unavailable")
+		kc.PrependReactor("create", "leases", func(ktesting.Action) (bool, runtime.Object, error) {
+			lease = true
+			return false, nil, nil
+		})
+		kc.PrependReactor("get", "configmaps", func(action ktesting.Action) (bool, runtime.Object, error) {
+			if lease && action.(ktesting.GetAction).GetName() == checkpointstore.CMNameFor(hash) {
+				return true, nil, lost
+			}
+			return false, nil, nil
+		})
+		kc.PrependReactor("get", "persistentvolumeclaims", func(ktesting.Action) (bool, runtime.Object, error) {
+			if lease {
+				return true, nil, errors.New("accessed storage after losing registration")
+			}
+			return false, nil, nil
+		})
+		if pullErr := a.pullReplica(ctx, hash, "", true); !errors.Is(pullErr, lost) {
+			t.Fatalf("missing registration check under promotion lease: %v", pullErr)
+		}
+	})
+	for _, state := range []string{"retirement first", "promotion first"} {
+		t.Run("retirement and L2 "+state, func(t *testing.T) {
+			ctx := t.Context()
+			a, _ := setup(t, false)
+			l2 := newFakeBackend()
+			a.l2Backend = &stubL2{Backend: l2}
+			backend, err := buildAgentBackend(a.config.RootfsCapture, a.kubeClient, a)
+			if err != nil {
+				t.Fatal(err)
+			}
+			a.captureBackend = backend
+			if state == "retirement first" {
+				kc := a.kubeClient.(*fake.Clientset)
+				kc.PrependReactor("update", "configmaps", func(action ktesting.Action) (bool, runtime.Object, error) {
+					cm := action.(ktesting.UpdateAction).GetObject().(*corev1.ConfigMap).DeepCopy()
+					cm.Annotations[checkpointstore.CMRetiring] = "true"
+					return true, cm, kc.Tracker().Update(action.GetResource(), cm, cm.Namespace)
+				})
+				if pullErr := a.pullReplica(ctx, hash, "", true); pullErr == nil || l2.called.Load() != 0 {
+					t.Fatalf("promotion crossed retirement: pullErr %v, calls %d", pullErr, l2.called.Load())
+				}
+				return
+			}
+			probe := &retirementProbe{Backend: l2, a: a}
+			a.l2Backend = &stubL2{Backend: probe}
+			a.captureBackend, err = buildAgentBackend(a.config.RootfsCapture, a.kubeClient, a)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := a.pullReplica(ctx, hash, "", true); err != nil || !errors.Is(probe.during, errCaptureBusy) {
+				t.Fatalf("pull: %v, retirement during promotion: %v", err, probe.during)
+			}
+			if err := probe.retire(ctx, hash); err != nil {
+				t.Fatalf("still busy after promotion: %v", err)
+			}
+		})
+	}
+	for _, timing := range []string{"before poll", "during download"} {
+		t.Run("L2 failure preserves registration "+timing, func(t *testing.T) {
+			ctx := t.Context()
+			a, _ := setup(t, false)
+			if timing == "during download" {
+				active, err := a.readPeerCapture(ctx, hash)
+				if err != nil {
+					t.Fatal(err)
+				}
+				cms := a.kubeClient.CoreV1().ConfigMaps(a.config.RootfsCapture.CMNamespace)
+				if err := cms.Delete(ctx, active.cm.Name, metav1.DeleteOptions{}); err != nil {
+					t.Fatal(err)
+				}
+				a.objectStoreHome.(*fakeBucket).beforeGet = func(ctx context.Context, key string) error {
+					if strings.HasSuffix(key, file) {
+						_, err := cms.Create(ctx, active.cm, metav1.CreateOptions{})
+						return err
+					}
+					return nil
+				}
+			}
+			publisher := a.config.NodeName
+			a.config.NodeName = "poller"
+			a.config.RootfsCapture.CacheDir = t.TempDir()
+			l2 := newFakeBackend()
+			l2.returnErr = errors.New("L2 unavailable")
+			a.l2Backend = &stubL2{Backend: l2}
+			backend, err := buildAgentBackend(a.config.RootfsCapture, a.kubeClient, a)
+			if err != nil {
+				t.Fatal(err)
+			}
+			a.captureBackend = backend
+			if pullErr := a.pullReplica(ctx, hash, "", true); !errors.Is(pullErr, l2.returnErr) {
+				t.Fatalf("expected L2 error, got %v", pullErr)
+			}
+			active, err := a.readPeerCapture(ctx, hash)
+			if err != nil || !slices.Contains(active.manifest.CapturedOnNodes, publisher) {
+				t.Fatalf("failed L2 promotion lost the publisher: %v, %v", active.manifest.CapturedOnNodes, err)
+			}
+		})
+	}
+	t.Run("stale pending", func(t *testing.T) {
+		a, _ := setup(t, false)
+		mustWrite(t, filepath.Join(a.localCaptures.Root(), hash, checkpointstore.PendingPublicationFile), "")
+		cms := a.kubeClient.CoreV1().ConfigMaps(a.config.RootfsCapture.CMNamespace)
+		if err := cms.Delete(t.Context(), checkpointstore.CMNameFor(hash), metav1.DeleteOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		home := a.objectStoreHome.(*fakeBucket)
+		c, err := fetchReplica(t.Context(), home, hash)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, stamp := range []time.Time{c.Manifest.CapturedAt.Add(-time.Second), {}} {
+			c.Manifest.CapturedAt = stamp
+			seedReplica(t, home, c.Manifest, file)
+			if err := a.pullReplica(t.Context(), hash, "", true); err == nil {
+				t.Fatalf("published an old pending capture for replica with timestamp %v", stamp)
+			}
+			if _, err := a.captureBackend.Stat(t.Context(), hash); !errors.Is(err, checkpointstore.ErrNotFound) {
+				t.Fatalf("expected no registration, got %v", err)
+			}
+		}
+	})
+	t.Run("publication during deferred cleanup", func(t *testing.T) {
+		ctx := t.Context()
+		a, _ := setup(t, false)
+		g, err := a.readPeerCapture(ctx, hash)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cms := a.kubeClient.CoreV1().ConfigMaps(g.cm.Namespace)
+		ticket := checkpointstore.DeferredRetirement(g.cm.Namespace, a.config.NodeName, hash, g.manifest.CapturedAt)
+		if _, err = cms.Create(ctx, ticket, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		other := g.manifest
+		other.CapturedOnNodes = []string{"other"}
+		data, err := json.Marshal(other)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cm := g.cm.DeepCopy()
+		cm.Data[checkpointstore.CMDataKey] = string(data)
+		if _, err = cms.Update(ctx, cm, metav1.UpdateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		// Another reaper clears the ticket, then a publisher registers
+		// our node while this reaper is still checking for consumers.
+		kc := a.kubeClient.(*fake.Clientset)
+		published := false
+		kc.PrependReactor("list", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
+			resource := corev1.SchemeGroupVersion.WithResource("configmaps")
+			if delErr := kc.Tracker().Delete(resource, ticket.Namespace, ticket.Name); delErr != nil {
+				t.Fatal(delErr)
+			}
+			if updateErr := kc.Tracker().Update(resource, g.cm, g.cm.Namespace); updateErr != nil {
+				t.Fatal(updateErr)
+			}
+			published = true
+			return false, nil, nil
+		})
+		a.reapDeferredRetirements(ctx)
+		if !published {
+			t.Fatal("cleanup did not reach the publication race")
+		}
+		if err = g.checkTree(filepath.Join(a.localCaptures.Root(), hash)); err != nil {
+			t.Fatalf("retired a newly registered copy: %v", err)
+		}
+	})
+	t.Run("abandoned reservation", func(t *testing.T) {
+		ctx := t.Context()
+		a, poll := setup(t, false)
+		g, err := a.readPeerCapture(ctx, hash)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mustWrite(t, filepath.Join(a.localCaptures.Root(), hash, checkpointstore.PendingPublicationFile), "")
+		cms := a.kubeClient.CoreV1().ConfigMaps(g.cm.Namespace)
+		if err = cms.Delete(ctx, g.cm.Name, metav1.DeleteOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		next := g.manifest
+		next.CapturedAt = next.CapturedAt.Add(time.Second)
+		if err = a.retirePendingReplica(ctx, a.captureBackend.(*checkpointstore.ConfigMapBackend), next, peerCaptureGeneration{}); err != nil {
+			t.Fatal(err)
+		}
+		home := a.objectStoreHome.(*fakeBucket)
+		files := 0
+		home.beforeGet = func(_ context.Context, key string) error {
+			if key != hash+replicaKey {
+				files++
+			}
+			return nil
+		}
+		if pullErr := a.pullReplica(ctx, hash, "", true); pullErr != nil || files != 0 {
+			t.Errorf("downloaded %d files against a conflicting reservation: %v", files, pullErr)
+		}
+		// A later authorized import can replace an abandoned reservation
+		// even if the destination namespace was recreated.
+		cm, err := cms.Get(ctx, g.cm.Name, metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cm.CreationTimestamp = metav1.NewTime(time.Now().Add(-3 * time.Hour))
+		if _, err = cms.Update(ctx, cm, metav1.UpdateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		ns := a.kubeClient.CoreV1().Namespaces()
+		dest, err := ns.Get(ctx, "nvcf-backend", metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		dest.UID = "new-owner"
+		if _, err = ns.Update(ctx, dest, metav1.UpdateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		poll(1)
+		poll(0)
+	})
+	for _, state := range []string{"first import", "registered", "busy", "interrupted retirement", "interrupted reservation", "deferred retirement", "manual", "manual L2", "manual conflict"} {
+		t.Run("newer than pending "+state, func(t *testing.T) {
+			ctx := t.Context()
+			a, poll := setup(t, false)
+			marker := filepath.Join(a.localCaptures.Root(), hash, checkpointstore.PendingPublicationFile)
+			mustWrite(t, marker, "")
+			g, err := a.readPeerCapture(ctx, hash)
+			if err != nil {
+				t.Fatal(err)
+			}
+			home := a.objectStoreHome.(*fakeBucket)
+			c, err := fetchReplica(ctx, home, hash)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.Manifest.CapturedAt = c.Manifest.CapturedAt.Add(time.Second)
+			seedReplica(t, home, c.Manifest, file)
+			cms := a.kubeClient.CoreV1().ConfigMaps(a.config.RootfsCapture.CMNamespace)
+			if state == "manual conflict" {
+				if pullErr := a.ReplicateFromObjectStore(ctx, hash); pullErr == nil {
+					t.Fatal("manual pull replaced a live registration")
+				}
+				if _, statErr := os.Lstat(marker); statErr != nil {
+					t.Fatalf("discarded conflicting pending copy: %v", statErr)
+				}
+				return
+			}
+			if state == "registered" {
+				next := g.manifest
+				next.CapturedAt = c.Manifest.CapturedAt
+				next.CapturedOnNodes = []string{"another-node"}
+				data, encodeErr := json.Marshal(next)
+				if encodeErr != nil {
+					t.Fatal(encodeErr)
+				}
+				g.cm.Data[checkpointstore.CMDataKey] = string(data)
+				if _, updateErr := cms.Update(ctx, g.cm, metav1.UpdateOptions{}); updateErr != nil {
+					t.Fatal(updateErr)
+				}
+			} else if deleteErr := cms.Delete(ctx, g.cm.Name, metav1.DeleteOptions{}); deleteErr != nil {
+				t.Fatal(deleteErr)
+			}
+			if state == "interrupted retirement" {
+				if removeErr := os.RemoveAll(filepath.Join(filepath.Dir(marker), "tree")); removeErr != nil {
+					t.Fatal(removeErr)
+				}
+			}
+			if state == "interrupted reservation" || state == "deferred retirement" {
+				old := g.manifest.CapturedAt
+				if state == "deferred retirement" {
+					ticket := checkpointstore.DeferredRetirement(g.cm.Namespace, a.config.NodeName, hash, old)
+					if _, createErr := cms.Create(ctx, ticket, metav1.CreateOptions{}); createErr != nil {
+						t.Fatal(createErr)
+					}
+				}
+				next := g.manifest
+				next.CapturedAt = c.Manifest.CapturedAt
+				err = a.retirePendingReplica(ctx, a.captureBackend.(*checkpointstore.ConfigMapBackend), next, peerCaptureGeneration{})
+				if (err != nil) != (state == "deferred retirement") {
+					t.Fatalf("unexpected retirement result: %v", err)
+				}
+				if _, readErr := a.readPeerCapture(ctx, hash); readErr == nil {
+					t.Fatal("reservation is visible to peers")
+				}
+				if state == "deferred retirement" {
+					a.reapDeferredRetirements(ctx)
+					if _, statErr := os.Lstat(marker); !os.IsNotExist(statErr) {
+						t.Fatalf("reservation blocked deferred retirement: %v", statErr)
+					}
+				}
+			}
+			if state == "busy" {
+				pods := a.kubeClient.CoreV1().Pods("nvcf-backend")
+				p := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "consumer", Annotations: map[string]string{"capture": hash}},
+					Spec: corev1.PodSpec{NodeName: a.config.NodeName}}
+				if _, createErr := pods.Create(ctx, p, metav1.CreateOptions{}); createErr != nil {
+					t.Fatal(createErr)
+				}
+				if pullErr := a.pullReplica(ctx, hash, "", true); !errors.Is(pullErr, errCaptureBusy) {
+					t.Fatalf("expected busy capture, got %v", pullErr)
+				}
+				if old, readErr := a.localCaptures.Stat(ctx, hash); readErr != nil || !old.CapturedAt.Equal(g.manifest.CapturedAt) {
+					t.Fatalf("in-use copy changed: %v, %v", old.CapturedAt, readErr)
+				}
+				if deleteErr := pods.Delete(ctx, p.Name, metav1.DeleteOptions{}); deleteErr != nil {
+					t.Fatal(deleteErr)
+				}
+			}
+			if state == "manual L2" {
+				l2, setupErr := checkpointstore.NewLocal(t.TempDir())
+				if setupErr != nil {
+					t.Fatal(setupErr)
+				}
+				a.l2Backend = &stubL2{Backend: l2}
+				a.captureBackend, setupErr = buildAgentBackend(a.config.RootfsCapture, a.kubeClient, a)
+				if setupErr != nil {
+					t.Fatal(setupErr)
+				}
+			}
+			if state == "manual" || state == "manual L2" {
+				if pullErr := a.ReplicateFromObjectStore(ctx, hash); pullErr != nil {
+					t.Fatal(pullErr)
+				}
+				if l2, ok := a.l2Backend.(*stubL2); ok {
+					if stored, readErr := l2.Stat(ctx, hash); readErr != nil || !stored.CapturedAt.Equal(c.Manifest.CapturedAt) {
+						t.Fatalf("missing manual L2 generation: %v, %v", stored.CapturedAt, readErr)
+					}
+					l2.present = true
+				}
+			} else {
+				poll(1)
+			}
+			poll(0)
+			active, err := a.readPeerCapture(ctx, hash)
+			if err != nil || !active.manifest.CapturedAt.Equal(c.Manifest.CapturedAt) ||
+				!slices.Contains(active.manifest.CapturedOnNodes, a.config.NodeName) {
+				t.Fatalf("missing newer replica: %v, %v", active.manifest, err)
+			}
+			if _, err := os.Lstat(marker); !os.IsNotExist(err) {
+				t.Fatalf("publication still pending: %v", err)
+			}
+		})
+	}
+	t.Run("recaptured", func(t *testing.T) {
+		a, poll := setup(t, false)
+		home := a.objectStoreHome.(*fakeBucket)
+		c, err := fetchReplica(t.Context(), home, hash)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.Manifest.CapturedAt = c.Manifest.CapturedAt.Add(time.Second)
+		seedReplica(t, home, c.Manifest, file)
+		poll(0)
+		// A manual request still attempts a transfer.
+		gets := 0
+		home.beforeGet = func(_ context.Context, key string) error {
+			if key != hash+replicaKey {
+				gets++
+			}
+			return nil
+		}
+		if err := a.ReplicateFromObjectStore(t.Context(), hash); err != nil || gets != 1 {
+			t.Fatalf("manual pull got %d files, err %v", gets, err)
+		}
+	})
+	for _, state := range []string{"evicted", "missing L2"} {
+		t.Run("conflicting registration "+state, func(t *testing.T) {
+			ctx := t.Context()
+			a, poll := setup(t, false)
+			if err := a.localCaptures.Delete(ctx, hash); err != nil {
+				t.Fatal(err)
+			}
+			if state == "missing L2" {
+				l2, err := checkpointstore.NewLocal(t.TempDir())
+				if err != nil {
+					t.Fatal(err)
+				}
+				a.l2Backend = &stubL2{Backend: l2}
+				a.captureBackend, err = buildAgentBackend(a.config.RootfsCapture, a.kubeClient, a)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			home := a.objectStoreHome.(*fakeBucket)
+			c, err := fetchReplica(ctx, home, hash)
+			if err != nil {
+				t.Fatal(err)
+			}
+			gets := 0
+			home.beforeGet = func(_ context.Context, key string) error {
+				if key != hash+replicaKey {
+					gets++
+				}
+				return nil
+			}
+			for _, delta := range []time.Duration{-time.Second, 2 * time.Second} {
+				c.Manifest.CapturedAt = c.Manifest.CapturedAt.Add(delta)
+				seedReplica(t, home, c.Manifest, file)
+				if pullErr := a.pullReplica(ctx, hash, "", true); pullErr != nil {
+					t.Fatalf("recover publication: %v", pullErr)
+				}
+				if gets != 0 {
+					t.Fatalf("downloaded %d files despite conflicting registration", gets)
+				}
+			}
+			cms := a.kubeClient.CoreV1().ConfigMaps(a.config.RootfsCapture.CMNamespace)
+			if deleteErr := cms.Delete(ctx, checkpointstore.CMNameFor(hash), metav1.DeleteOptions{}); deleteErr != nil {
+				t.Fatal(deleteErr)
+			}
+			poll(1)
+			active, err := a.captureBackend.Stat(ctx, hash)
+			if err != nil || !active.CapturedAt.Equal(c.Manifest.CapturedAt) {
+				t.Fatalf("pull after retirement registered %v, err %v", active.CapturedAt, err)
+			}
+		})
+	}
+	t.Run("recreated namespace", func(t *testing.T) {
+		a, poll := setup(t, false)
+		namespaces := a.kubeClient.CoreV1().Namespaces()
+		ns, err := namespaces.Get(t.Context(), "nvcf-backend", metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ns.UID = "another-uid"
+		if _, err := namespaces.Update(t.Context(), ns, metav1.UpdateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		poll(0)
+	})
+	for _, state := range []string{"peer", "unregistered", "retiring", "replaced"} {
+		t.Run(state, func(t *testing.T) {
+			a, poll := setup(t, false)
+			ctx := t.Context()
+			cms := a.kubeClient.CoreV1().ConfigMaps(a.config.RootfsCapture.CMNamespace)
+			g, err := a.readPeerCapture(ctx, hash)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantFiles := 1
+			switch state {
+			case "peer":
+				g.cm.Annotations[checkpointstore.CMPeerNodes] = a.config.NodeName
+				wantFiles = 0
+				fallthrough
+			case "unregistered":
+				g.manifest.CapturedOnNodes = []string{"another-node"}
+			case "retiring":
+				g.cm.Annotations[checkpointstore.CMRetiring] = "true"
+			case "replaced":
+				g.manifest.CapturedAt = g.manifest.CapturedAt.Add(time.Second)
+				wantFiles = 0
+			}
+			data, err := json.Marshal(g.manifest)
+			if err != nil {
+				t.Fatal(err)
+			}
+			g.cm.Data[checkpointstore.CMDataKey] = string(data)
+			if _, err := cms.Update(ctx, g.cm, metav1.UpdateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			if state == "retiring" {
+				if err := a.pullReplica(ctx, hash, "", true); err == nil {
+					t.Fatal("retiring capture treated as active")
+				}
+				return
+			}
+			poll(wantFiles)
+			if state == "unregistered" {
+				poll(0)
+			}
+		})
+	}
+}
+
 // stubL2 implements the StatInNamespace interface the replicate path
 // type-asserts a.l2Backend to. roxNS records the namespace it was
 // queried with; present controls whether the rox PVC "exists".
@@ -264,6 +1046,25 @@ type stubL2 struct {
 	gotNS    string
 	statErr  error
 	statHash string
+}
+
+type retirementProbe struct {
+	checkpointstore.Backend
+	a      *Agent
+	during error
+}
+
+func (p *retirementProbe) retire(ctx context.Context, hash string) error {
+	if !p.a.captureFetchMu.TryLock() {
+		return errors.New("promotion blocked retirement of all hashes")
+	}
+	defer p.a.captureFetchMu.Unlock()
+	return p.a.withUnusedCapture(ctx, hash, func() error { return nil })
+}
+
+func (p *retirementProbe) Put(ctx context.Context, hash string, sources []checkpointstore.CaptureSource, m checkpointstore.Manifest) (checkpointstore.Manifest, error) {
+	p.during = p.retire(ctx, hash)
+	return p.Backend.Put(ctx, hash, sources, m)
 }
 
 func (s *stubL2) StatInNamespace(_ context.Context, hash, ns string) (checkpointstore.Manifest, error) {

@@ -462,12 +462,18 @@ spec:
               value: {{ .Values.agent.l2.storageClass | quote }}
             - name: NVSNAP_L2_SNAPSHOT_CLASS
               value: {{ .Values.agent.l2.snapshotClass | quote }}
+            {{- end }}
+            {{- $replication := and .Values.agent.replication.objectStore.provider .Values.agent.replication.objectStore.homeBucket }}
+            {{- /* Older agents coordinate replication via a Lease here during upgrades. */}}
+            {{- if or .Values.agent.l2.storageClass $replication }}
             - name: NVSNAP_L2_NAMESPACE
               value: {{ .Values.agent.l2.namespace | default "nvsnap-system" | quote }}
+            {{- end }}
+            {{- if .Values.agent.l2.storageClass }}
             - name: NVSNAP_L2_WRITER_IMAGE
               value: {{ .Values.agent.l2.writerImage | default (include "nvsnap.agent.image" .) | quote }}
             {{- end }}
-            {{- if and .Values.agent.replication.objectStore.provider .Values.agent.replication.objectStore.homeBucket }}
+            {{- if $replication }}
             # Cross-cluster replication (docs/design/cross-cluster-replication.md).
             # On capture commit the tree+manifest are pushed to homeBucket;
             # POST /v1/replicate/{hash} probes home then peerBuckets and
@@ -482,10 +488,26 @@ spec:
             - name: NVSNAP_REPLICATION_PEER_BUCKETS
               value: {{ join "," . | quote }}
             {{- end }}
-            {{- with .Values.agent.replication.pollInterval }}
-            - name: NVSNAP_REPLICATION_POLL_INTERVAL
-              value: {{ . | quote }}
+            {{- /* Older values already contained a nested 30s. Never treat that as consent to poll. */}}
+            {{- $store := .Values.agent.replication.objectStore }}
+            {{- $auto := dig "autoPull" false $store }}
+            {{- if not (kindIs "bool" $auto) }}
+            {{- fail "agent.replication.objectStore.autoPull must be a boolean" }}
             {{- end }}
+            {{- $pollInterval := dig "pollInterval" (ternary $store.pollInterval 0 $auto) .Values.agent.replication }}
+            {{- if eq $pollInterval nil }}{{- $pollInterval = 0 }}{{- end }}
+            {{- /* Sprig parses durations with time.ParseDuration but rounds exactly
+                   one second down to 0s. Prefixing 1ns includes that boundary
+                   without converting a unitless number to a duration. */}}
+            {{- $text := trimPrefix "+" (toString $pollInterval) }}
+            {{- $off := regexMatch "^(0|(0+([.]0+)?(ns|us|µs|μs|ms|s|m|h))+)$" $text }}
+            {{- if and (not $off) (eq (durationRound (printf "1ns%s" $text)) "0s") }}
+            {{- fail "the replication poll interval must be a Go duration of at least 1s, or 0 to disable" }}
+            {{- end }}
+            {{- /* A positive plain duration starts the legacy bucket scan on
+                   image rollback. Older agents ignore a versioned request. */}}
+            - name: NVSNAP_REPLICATION_POLL_INTERVAL
+              value: {{ ternary (toString $pollInterval) (printf "request-v1:%s" (toString $pollInterval)) $off | quote }}
             {{- end }}
             # Host path of the checkpoint directory, where the cuda-checkpoint
             # wrapper is dropped for nsenter (internal/cuda/checkpoint.go);
