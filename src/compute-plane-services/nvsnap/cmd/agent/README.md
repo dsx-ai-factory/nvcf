@@ -54,6 +54,12 @@ warns once per name and ignores the value.
 - `NVSNAP_BLOB_STORE_URL`, `NVSNAP_CUDA_PARALLELISM`, `NVSNAP_SKIP_SHM_CLEANUP`
 - `NVSNAP_COMPRESS_CHECKPOINT`, `NVSNAP_CRIU_V2_COMPRESS`, `NVSNAP_PIDNS_STDIO`
 
+The current binaries have no readers for `NVSNAP_LAZY_PAGES`,
+`NVSNAP_KEEPALIVE_SECONDS`, `NVSNAP_STRACE_ENABLED`,
+`NVSNAP_DEBUG_IO_URING` or `NVSNAP_DISABLE_IO_URING_REINIT`.
+Some older workload examples still pass the first two to a legacy
+`restore-entrypoint`. Leave all five out of the agent environment.
+
 The agent also warns when `NVSNAP_CUDA_LIB_DIR` is set. The CUDA checkpoint
 wrapper can use that directory until the agent discovers the workload's
 driver library directory and replaces the setting.
@@ -66,6 +72,13 @@ When adding a daemon setting, run `python3 scripts/docs/reference.py`
 from the nvsnap directory. The generator follows local Go imports from
 `cmd/agent`. Use a literal or a named constant with a getter listed in
 `ENV_GETTERS`, then check the new name in `startup_env_names.go`.
+
+For authentication, set `agent.auth.enabled` and `agent.auth.mode`
+(`--auth-mode`). The token stays off the command line. The development
+override `agent.allowDataOnImageFs` supplies the default for
+`--allow-data-on-image-fs`. Replication uses `--replication-poll-interval`
+or `NVSNAP_REPLICATION_POLL_INTERVAL`. Leave polling disabled unless you
+intend to import compatible captures automatically.
 
 ### Capture settings
 
@@ -152,3 +165,33 @@ allowlist remain eligible regardless of size.
 
 Whole-rootfs capture can include credentials. Keep it disabled when
 capturing only the model cache.
+
+### Helper inputs
+
+The [environment inventory](../../docs/REFERENCE.md#environment-variables)
+lists the readers. The chart column includes the bundle init container.
+Keep workload settings on the workload. For temporary diagnostics on
+selected GPU pods, `webhook.debugEnv` supplies `NVSNAP_WEBHOOK_DEBUG_ENV`
+to the webhook. Leave the list empty to skip diagnostic injection.
+
+| Input | Who sets it |
+|---|---|
+| `NVSNAP_BUNDLE_TOOLS_DST` | The DaemonSet stages tools under `agent.l2.hostBundleRoot` using `scripts/restore-bundle-init.sh`. |
+| `NVSNAP_CUDA_LIB_DIR`, `LD_LIBRARY_PATH` | `internal/cuda/checkpoint.go` `runCudaCheckpoint` supplies the discovered driver directory. The CUDA wrapper searches inherited library paths last and clears `LD_PRELOAD`. |
+| `CRTOOLS_SCRIPT_ACTION` | CRIU selects the action. The hook in `internal/agent/dump_snapshot.go` `writeDumpActionScript` runs only at post-dump. |
+| `NVSNAP_IDLE_PROCS`, `NVSNAP_IDLE_SELF`, `NVSNAP_IDLE_TEARDOWN` | Test overrides for `nvsnap-idle`. Leave unset for Kubernetes cgroup discovery via `KUBERNETES_SERVICE_HOST`, `/proc/self` and `/nvsnap-restore-work`. |
+| `NVSNAP_GPUSHARE_FABRIC` | The webhook detects engines spanning pods. The pod can override detection with `nvsnap.io/gpushare-fabric`. |
+| `NVSNAP_GPUSHARE_CTL_ON_CUDA_USE` | With `webhook.nixlPause.enabled` and `nvsnap.io/nixl-pause: "true"`, the webhook sets this and the `NVSNAP_NIXL_PAUSE` pod marker for gpushare. |
+| `NVSNAP_IBV_LIB`, `NCCL_IBVERBS_LIB` | `internal/webhook/gpushare.go` `gpusharePatches` normally supplies the former. An existing workload choice wins. The annotation `nvsnap.io/gpushare-ibv` can opt out or request the latter explicitly. |
+| `NVSNAP_IBV_REAL_LIB` | Workload override for the verbs backend. `nvsnap_ibv.c` `load_real` defaults to `libibverbs.so.1`. |
+| `NVSNAP_GPUSHARE_DEBUG`, `NVSNAP_IBV_DEBUG`, `NVSNAP_GPUSHARE_VERIFY` | Optional workload diagnostics. Unset the debug variables to disable them. Even `0` enables logging. Set verification to `1` to log memory hashes. |
+| `NVSNAP_GPUSHARE_RESUME_DIAG` | Optional agent diagnostic forwarded to `nvsnap-gpu-suspend` by `internal/agent/gpushare.go` `resumeDiagEnv`. |
+| `NVSNAP_ALLOW_EMPTY_STATE` | Standalone `nvsnap-l2-wait` callers can pass `--allow-empty-state`. The injected helper defaults to false. |
+| `NVSNAP_NO_OVERLAY` | [Legacy rootfs helper](../nvsnap-rootfs-restore/README.md) only. The webhook no longer sets it. |
+
+The resume hooks `mx_py` and `nixl_py` in
+`docker/agent/gpushare/gpushare.c` write `MX_WORKER_HOST` and
+`VLLM_NIXL_SIDE_CHANNEL_HOST` when updating endpoints. These are outputs.
+Workload controllers also supply their own group sizes. The agent reads
+`LWS_GROUP_SIZE` and `GROVE_PCSG_TEMPLATE_NUM_PODS` from the target
+processes in `internal/agent/gpushare_nixl.go` `nixlSpansNodes`.

@@ -24,6 +24,7 @@ Python checkers and generators for nvsnap's documentation. They run in the
 - `docs-toc.py`: writes or checks the table of contents of every Markdown
   file under `docs/` except `docs/results/`.
 - `reference.py`: writes or checks [docs/REFERENCE.md](../../docs/REFERENCE.md)
-  from the Go sources.
+  from Go, C and bundled scripts. Classify each new input in `ENV_ROLES`.
+  The agent allowlist uses only the Go packages imported by the daemon.
 - `test_docs_checks.py`: unit tests for the three scripts above
   (`python3 -m unittest test_docs_checks`, from this directory).

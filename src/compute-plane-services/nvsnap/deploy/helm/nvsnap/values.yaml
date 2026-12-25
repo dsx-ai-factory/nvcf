@@ -295,12 +295,11 @@ agent:
   # root, and restore RO-mounts the rox back here directly (no overlayfs).
   # Path consistency is what lets the engine reuse prebuilt kernels.
   #
-  # Default ON ("/opt/nvsnap"): captures the JIT/gemm caches + model into
-  # one redirected dir rather than the whole rootfs, and a restore adds a
-  # page-cache prewarm init container. Do not set it to "": the agent then
-  # refuses to start rootfs capture, since whole-rootfs capture needs the
-  # agent flag --allow-whole-rootfs, which the chart does not set
-  # (internal/agent/rootfsonly_integration.go).
+  # The default captures the JIT caches and model under /opt/nvsnap.
+  # With an empty path, startRootfsCapture in internal/agent/rootfsonly_integration.go
+  # refuses to start rootfs capture unless --allow-whole-rootfs is enabled.
+  # agent.allowWholeRootfs: true passes that flag. It is unset by default.
+  # Whole-rootfs capture can include credentials.
   podCacheDir: "/opt/nvsnap"
 
   # One downloader per cache hash for chart-shaped model workloads
