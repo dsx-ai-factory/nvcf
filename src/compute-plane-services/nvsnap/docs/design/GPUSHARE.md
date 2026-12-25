@@ -916,6 +916,17 @@ library (`docker/agent/gpushare/nvsnap_ibv.c`), and:
     restore to run a library that sends key counts and tokens. With an
     older one among them, it fails.
 
+`ibv_get_async_event` waits on the provider's descriptor in polls of up to
+100 ms. A ready event ends the poll immediately. The library counts each
+poll as a verbs call so a suspend waits for it before closing the device.
+This avoids a separate wake descriptor that an application could close
+and reuse. A quiet waiter wakes about ten times per second and can add
+one poll interval to suspend or cancellation. The caller checks for
+cancellation after leaving the gate. As before, if suspension has already
+blocked the caller in `enter`, cancellation waits for the gate to reopen.
+If a restore replaces the context between readiness and the provider
+read, the generation check makes the caller poll the new descriptor first.
+
 Every rank NCCL connects must be suspended and restored together, which the
 group checkpoint does. What the library cannot save is refused at one of
 two points, and the two have different results:
@@ -1551,8 +1562,8 @@ and passes the call on to the caller's UCX copy. No engine code is involved.
   sockets, pidfds and eventfds, and its own dups. One may live in the
   app's table, and the shim may close it at any time: the control socket
   (`listen_fd`), the lease pidfd polled with it, an accepted control
-  connection, a peer request socket, the IMEX OS event, NCCL's wake
-  eventfd (`libnvsnap_ibv`). An app-owned fd is one the app or its
+  connection, a peer request socket, the IMEX OS event or its wake
+  eventfd. An app-owned fd is one the app or its
   libraries created or received. The shim never closes, `dup2`s over or
   writes to an app-owned number, and keeps no copy of one whose identity
   it must prove later; the one exception is `void`, with every app thread
@@ -1573,9 +1584,10 @@ and passes the call on to the caller's UCX copy. No engine code is involved.
     shim may then act on the app's file there: close it when a lease
     ends, accept on it, write a wake into it, close it when a peer request
     ends. Every library with long-lived fds has this exposure, libcuda
-    included. It is not guarded; the lease, listener, peer-socket and wake
-    cases in `test_import_keeper.py` and `test_ibv.py` record what happens
-    and assert nothing.
+    included. The lease, listener and peer-socket cases in
+    `test_import_keeper.py` record what happens without asserting safety.
+    The verbs library keeps no wake fd. The `wakereuse` case in
+    `test_ibv.py` checks that the application's files survive.
   - Driver windows, where a number the driver needs is in the app's table
     for one call, open to the same exposure: a POSIX-fd export sent to a
     peer (`send_export`) and one received for an import (`fetch_import`,

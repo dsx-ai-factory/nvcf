@@ -3237,7 +3237,6 @@ class ImportKeeper(unittest.TestCase):
         ("gpushare.c", "", "lease_fd"): "owner",
         ("gpushare.c", "", "ev_wake_fd"): "owner: the IMEX wake eventfd, kept for the image, forgotten in the child",
         ("gpushare.c", "", "listen_fd"): "owner",
-        ("nvsnap_ibv.c", "vctx", "wake"): "owner: the context's eventfd, closed with it",
         ("gpushare.c", "ucopy", "slot"): "keeper",
         ("gpushare.c", "exp", "slot"): "keeper",
         ("gpushare.c", "kref", "slot"): "keeper",

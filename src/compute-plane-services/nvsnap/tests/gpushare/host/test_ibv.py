@@ -411,6 +411,14 @@ struct ibv_context *ibv_open_device(struct ibv_device *d)
     const char *u = getenv("FAKE_UVERBS");
     c->device = d; c->cmd_fd = open(u ? u : "/dev/null", O_RDONLY | O_CLOEXEC);
     c->async_fd = u ? timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC) : open("/dev/null", O_RDONLY | O_CLOEXEC);
+    if (c->cmd_fd < 0 || c->async_fd < 0) {
+        int e = errno;
+        if (c->cmd_fd >= 0) close(c->cmd_fd);
+        if (c->async_fd >= 0) close(c->async_fd);
+        free(c);
+        errno = e;
+        return NULL;
+    }
     c->ops.poll_cq = poll_cq; c->ops.post_send = post_send; c->ops.post_recv = post_recv;
     open_ctxs++;
     sysfs_sync();
@@ -588,6 +596,7 @@ struct ibv_qp *ibv_create_qp(struct ibv_pd *pd, struct ibv_qp_init_attr *a)
     if (create_fails()) return NULL;
     struct fqp *q = calloc(1, sizeof(*q));
     q->q.context = pd->context; q->q.pd = pd; q->q.send_cq = a->send_cq; q->q.recv_cq = a->recv_cq;
+    q->q.qp_context = a->qp_context;
     q->q.qp_num = 100 + 1000 * epoch + counter[di(pd->context)]++; q->q.state = IBV_QPS_RESET; q->q.qp_type = a->qp_type;
     if (next_qpn) q->q.qp_num = next_qpn, next_qpn = 0;
     last_qpn = q->q.qp_num;
@@ -974,10 +983,13 @@ PROBE = r"""
 #include <pthread.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
-/* asyncgen: the first poll of an async event wait runs a whole suspend,
- * restore and resume before it returns that the old descriptor is ready. */
+#include <sys/timerfd.h>
+/* asyncgen: suspend, restore and resume between readiness and the
+ * provider read, when the caller can again be cancelled. */
 static int probe_poll(struct pollfd *p, nfds_t n, int t);
+static inline void probe_testcancel(void);
 #define poll(p, n, t) probe_poll(p, n, t)
+#define pthread_testcancel() probe_testcancel()
 /* openrace: nvsnap_ibv_open stops after its check of the doomed state
  * (NVSNAP_IBV_OPEN_HOOK) until the probe lets it go. */
 static int open_pause, open_paused, open_go;
@@ -1133,6 +1145,7 @@ static void tool_gpus(void)
 #undef malloc
 #undef realloc
 #undef poll
+#undef pthread_testcancel
 #undef pthread_cond_broadcast
 #undef pthread_mutex_lock
 static int gate_opens;
@@ -1368,14 +1381,30 @@ static int cycle(void)
     return 0;
 }
 
-static int poll_calls, repolled;
+static int poll_calls, repolled, poll_ready, poll_timeout, counted_poll, nested_query;
+static inline void probe_testcancel(void)
+{
+    pthread_testcancel();
+    if (getenv("ASYNCGEN") && poll_calls == 1 && cycle()) abort();
+}
 static int probe_poll(struct pollfd *p, nfds_t n, int t)
 {
-    if (!getenv("ASYNCGEN")) return poll(p, n, t);
-    if (poll_calls++) { repolled = 1; errno = EBADF; return -1; }
-    int r = cycle();
-    p[0].revents = POLLIN, p[1].revents = 0;
-    return r ? -1 : 1;
+    if (getenv("ASYNCIDLE") && !poll_calls++) {
+        struct ibv_device_attr da;
+        poll_timeout = t;
+        counted_poll = __atomic_load_n(&inflight, __ATOMIC_SEQ_CST);
+        nested_query = !ibv_query_device(ctx, &da);
+        __atomic_store_n(&poll_ready, 1, __ATOMIC_SEQ_CST);
+    }
+    const char *fail = getenv("ASYNCFAIL");
+    if (fail || getenv("ASYNCGEN")) {
+        if (poll_calls++) { repolled = 1; errno = EBADF; return -1; }
+        if (fail && !strcmp(fail, "ebadf")) { errno = EBADF; return -1; }
+        p->revents = !fail ? POLLIN : !strcmp(fail, "nval") ? POLLNVAL :
+                      !strcmp(fail, "hup") ? POLLHUP : POLLERR;
+        return 1;
+    }
+    return poll(p, n, t);
 }
 
 static void *query_port(void *a)
@@ -2950,6 +2979,44 @@ int main(int argc, char **argv)
         pthread_join(t, NULL);
         return 0;
     }
+    if (!strcmp(c, "asyncidle")) {
+        /* An unarmed provider timerfd will never return an event. Wait
+         * until the caller is in poll before cancelling or suspending. */
+        int cancel = argc > 2 && !strcmp(argv[2], "cancel");
+        up(cancel ? 0 : 1);
+        if (pthread_create(&t, NULL, event_t, NULL)) return 1;
+        while (!__atomic_load_n(&poll_ready, __ATOMIC_SEQ_CST)) usleep(1000);
+        double start = now();
+        if (cancel) {
+            if (pthread_cancel(t)) return 1;
+        } else if (nvsnap_ibv_suspend(rep, sizeof(rep))) return 1;
+        double drain = now() - start;
+        if (!cancel) {
+            fake_move();
+            if (nvsnap_ibv_restore(rep, sizeof(rep)) || reconnect()) return 1;
+            fake_raise_qp_event(((struct vqp *)qa)->real);
+            struct itimerspec it = { .it_value = { .tv_nsec = 1 } };
+            if (timerfd_settime(((struct vctx *)ctx)->real->async_fd, 0, &it, NULL)) return 1;
+            nvsnap_ibv_open();
+        }
+        void *ret;
+        if (pthread_join(t, &ret)) return 1;
+        if (cancel) drain = now() - start;
+        int delivered = got_event && ev.element.qp == qa;
+        if (got_event) ibv_ack_async_event(&ev);
+        printf("timeout=%d counted=%d nested=%d wait_ms=%.2f cancelled=%d delivered=%d inflight=%d polls=%d reads=%d\n",
+               poll_timeout, counted_poll, nested_query, drain * 1000, ret == PTHREAD_CANCELED, delivered, inflight,
+               poll_calls, fake_async_calls());
+        if (cancel && ibv_close_device(ctx)) return 1;
+        return 0;
+    }
+    if (!strcmp(c, "asyncfail")) {
+        up(0);
+        struct ibv_async_event e;
+        int r = ibv_get_async_event(ctx, &e);
+        printf("get=%d err=%d polls=%d reads=%d inflight=%d\n", r, errno, poll_calls, fake_async_calls(), inflight);
+        return 0;
+    }
     if (!strcmp(c, "asyncgen")) {
         /* The wait outlives a suspend, restore and resume between its poll
          * and its read. */
@@ -4011,9 +4078,8 @@ int main(int argc, char **argv)
         printf("created=%d fence=%d\n", qa != NULL, nvsnap_ibv_fence(rep, sizeof(rep)));
         return 0;
     }
-    if (!strcmp(c, "noeventfd")) {
-        /* No descriptor left for the wake: the open fails, and leaves no
-         * device open. */
+    if (!strcmp(c, "nofds")) {
+        /* A provider open under EMFILE leaves no device open. */
         int nd;
         struct ibv_device **l = ibv_get_device_list(&nd);
         int f = dup(0);
@@ -4032,7 +4098,7 @@ int main(int argc, char **argv)
         return 0;
     }
     if (!strcmp(c, "wakereuse")) {
-        /* A documented limit (R1'): every eventfd the library added to the
+        /* Every eventfd the library added to the
          * app's table for a device NCCL opens is closed by the app and its
          * number reused for the write end of the app's own pipe (a double
          * close, then a pipe2). Reports whether a suspend's wake wrote
@@ -5412,6 +5478,27 @@ class Ibv(unittest.TestCase):
         self.assertEqual(out["provider_reads"], "0", "read the replaced context's events without polling it")
         self.assertEqual(out["repolled"], "1", out)
 
+    def test_idle_async_wait_drains_for_suspend_and_cancellation(self):
+        for how in ("suspend", "cancel"):
+            with self.subTest(how=how):
+                out = self.probe("asyncidle", how, ASYNCIDLE="1", FAKE_UVERBS="/dev/null")
+                print("async wait", how, out)
+                self.assertEqual((out["counted"], out["nested"], out["inflight"]), ("1", "1", "0"), out)
+                self.assertTrue(0 < int(out["timeout"]) <= 100, out)
+                self.assertLess(float(out["wait_ms"]), 2000, out)
+                if how == "suspend":
+                    self.assertEqual((out["delivered"], out["reads"]), ("1", "1"), out)
+                    self.assertGreaterEqual(int(out["polls"]), 2, out)
+                else:
+                    self.assertEqual((out["cancelled"], out["reads"]), ("1", "0"), out)
+
+    def test_async_wait_does_not_spin_on_invalid_or_closed_files(self):
+        for how, err in (("ebadf", errno.EBADF), ("nval", errno.EBADF), ("hup", errno.EIO), ("err", errno.EIO)):
+            with self.subTest(how=how):
+                out = self.probe("asyncfail", ASYNCFAIL=how)
+                self.assertEqual((out["get"], out["err"]), ("-1", str(err)), out)
+                self.assertEqual((out["polls"], out["reads"], out["inflight"]), ("1", "0", "0"), out)
+
     def test_new_registration_after_restore_gets_its_own_key(self):
         out = self.probe("newkey")
         self.assertEqual(out["real_collides"], "1", out)
@@ -6107,17 +6194,14 @@ class Ibv(unittest.TestCase):
         self.assertEqual(out["created"], "1", out)
         self.assertNotEqual(out["fence"], "0", out)
 
-    def test_open_without_a_wake_fails(self):
-        out = self.probe("noeventfd")
+    def test_provider_open_without_room_for_descriptors_fails(self):
+        out = self.probe("nofds")
         self.assertEqual((out["opened"], out["errno_set"], out["contexts"]), ("0", "1", "0"), out)
 
-    def test_limit_app_reuses_a_wake_eventfds_number(self):
-        """Documents a limit, asserts nothing: the wake that stops an async
-        event wait is an eventfd the shim owns, in the app's table. An app
-        that closes its number and reuses it can have a suspend write into,
-        and NCCL's close of the device close, its own file. See
-        docs/design/GPUSHARE.md, Known limits, "fd ownership (R1')"."""
-        print("wake:", self.probe("wakereuse"))
+    def test_async_wait_leaves_no_wake_fd_for_the_app_to_reuse(self):
+        out = self.probe("wakereuse")
+        self.assertEqual((out["stop"], out["close"]), ("0", "0"), out)
+        self.assertEqual((out["written"], out["app_files_lost"], out["wakes_in_app_table"]), ("0", "0", "0"), out)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

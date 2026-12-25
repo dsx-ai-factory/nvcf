@@ -50,7 +50,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
-#include <sys/eventfd.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <time.h>
@@ -221,7 +220,6 @@ struct vctx {
     int pin[2];
     struct stat pin_st[2];
     char pin_kind[2][64];  /* the anonymous-inode kind of each file ("anon_inode:[...]"), or "" */
-    int wake;                       /* eventfd: wakes the async event wait */
     struct vgid *gids; int n_gids;
     struct vport *ports; int n_ports;
     /* The device's GIDs now, every entry of every port the provider
@@ -988,10 +986,6 @@ EXPORT struct ibv_context *ibv_open_device(struct ibv_device *dev)
 {
     NOCANCEL;
     if (!real_ok()) { errno = ENOSYS; return NULL; }
-    /* Without its wake, a suspend could not stop a thread waiting for its
-     * async events before closing the real context. */
-    int wake = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-    if (wake < 0) return NULL;
     enter();
     struct ibv_context *r = R.open_device(dev);
     struct vctx *c = r ? calloc(1, sizeof(*c)) : NULL;
@@ -999,7 +993,6 @@ EXPORT struct ibv_context *ibv_open_device(struct ibv_device *dev)
         int e = errno;
         if (r) R.close_device(r), e = ENOMEM;
         leave();
-        close(wake);
         errno = e;
         return NULL;
     }
@@ -1021,7 +1014,6 @@ EXPORT struct ibv_context *ibv_open_device(struct ibv_device *dev)
     c->v.ops.post_send = w_post_send;
     c->v.ops.post_recv = w_post_recv;
     c->v.ops.post_srq_recv = w_post_srq_recv;
-    c->wake = wake;
     omu_lock();
     if (PUSHP(ctxs, n_ctxs, c)) lost("device contexts");
     omu_unlock_log();
@@ -1049,7 +1041,6 @@ EXPORT int ibv_close_device(struct ibv_context *ctx)
     int r = c->real ? R.close_device(c->real) : 0;
     if (r && c->real) keep_files(c->real, 1);
     leave();
-    if (c->wake >= 0) close(c->wake);
     free(c->gids); free(c->ports); free(c->devg); free(c);
     return r;
 }
@@ -1924,25 +1915,32 @@ static int unacked_count(void)
     return n;
 }
 
-/* Async events: wait on the real context's events and on this library's
- * wake, so that a suspend never closes a descriptor a thread waits on. The
- * context's generation, taken with the descriptor, tells a wait that
- * outlived a whole suspend and restore (the descriptor it saw ready is
- * gone, and the new context may have no event: its read would block while
- * holding the gate) from one that can read.
- *
- * The wait itself stays a cancellation point, as the real call's read is:
- * it holds nothing. What is done in the gate (async_arm, async_take) is not
- * cancellable (NOCANCEL), as every other entry point. */
-static unsigned async_arm(struct vctx *c, struct pollfd *p)
+/* Keep a quiet async wait counted for at most 100 ms at a time. The
+ * suspend drains it before closing the provider, without a wake fd the
+ * application could close and reuse. No lock is held while polling.
+ * Cancellation runs outside the gate. As in other verbs calls, a thread
+ * blocked in enter during suspension defers cancellation until reopen.
+ * A suspend and restore between readiness and async_take invalidates the
+ * generation: reading the new context without polling it could block
+ * the gate. */
+static int async_arm(struct vctx *c, unsigned *gen)
 {
     NOCANCEL;
     enter();
-    unsigned gen = __atomic_load_n(&c->gen, __ATOMIC_SEQ_CST);
-    p[0] = (struct pollfd){ c->real->async_fd, POLLIN, 0 };
-    p[1] = (struct pollfd){ c->wake, POLLIN, 0 };
+    *gen = __atomic_load_n(&c->gen, __ATOMIC_SEQ_CST);
+    struct pollfd p = { c->real->async_fd, POLLIN, 0 };
+    if (p.fd < 0) {
+        leave();
+        errno = EBADF;
+        return -1;
+    }
+    int r = poll(&p, 1, 100);
     leave();
-    return gen;
+    if (r <= 0) return r;
+    if (p.revents & POLLNVAL) errno = EBADF;
+    else if (p.revents & POLLIN) return 1;
+    else errno = EIO;  /* hangup or error without an event: do not spin */
+    return -1;
 }
 
 #define ASYNC_AGAIN INT_MIN  /* the wait outlived a suspend: wait again */
@@ -1991,12 +1989,12 @@ EXPORT int ibv_get_async_event(struct ibv_context *ctx, struct ibv_async_event *
 {
     struct vctx *c = (struct vctx *)ctx;
     for (;;) {
-        struct pollfd p[2];
-        unsigned gen = async_arm(c, p);
-        if (poll(p, 2, -1) < 0 && errno != EINTR) return -1;
-        if (p[1].revents) { uint64_t x; ssize_t __attribute__((unused)) n = read(c->wake, &x, sizeof(x)); continue; }
-        if (!(p[0].revents & POLLIN)) continue;  /* also a descriptor a suspend closed */
-        int r = async_take(c, gen, ev);
+        unsigned gen;
+        int r = async_arm(c, &gen);
+        pthread_testcancel();
+        if (r < 0 && errno != EINTR) return -1;
+        if (r <= 0) continue;
+        r = async_take(c, gen, ev);
         if (r != ASYNC_AGAIN) return r;
     }
 }
@@ -2542,9 +2540,6 @@ static int stop_calls(char *reply, size_t n)
         return -1;
     }
     __atomic_fetch_or(&suspended, G_HELD, __ATOMIC_SEQ_CST);
-    omu_lock();
-    for (int i = 0; i < n_ctxs; i++) { uint64_t one = 1; ssize_t __attribute__((unused)) w = write(ctxs[i]->wake, &one, sizeof(one)); }
-    omu_unlock_log();
     double t0 = now_s();
     while (__atomic_load_n(&inflight, __ATOMIC_SEQ_CST)) {
         NVSNAP_IBV_WAITING_HOOK();
