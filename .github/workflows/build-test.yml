@@ -269,6 +269,15 @@ jobs:
       - name: Test LLM API gateway chart rendering
         run: make -C deploy/helm/llm-api-gateway test
 
+      - name: Test cloud-functions chart rendering
+        run: make -C deploy/helm/cloud-functions test
+
+      - name: Test gateway-routes chart rendering
+        run: make -C deploy/helm/gateway-routes test
+
+      - name: Test icms chart rendering
+        run: make -C deploy/helm/icms test
+
       - name: Test grpc-proxy HTTP/3 chart rendering
         run: bash deploy/helm/grpc-proxy/tests/http3-render.sh
 
