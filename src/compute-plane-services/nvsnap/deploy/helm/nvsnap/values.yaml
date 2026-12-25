@@ -1321,6 +1321,14 @@ grafana:
     repository: grafana/grafana
     tag: ""
     sha: ""
+  # Preserve the upstream selection for installations that opt in.
+  imageRenderer:
+    enabled: false
+    image:
+      registry: docker.io
+      repository: grafana/grafana-image-renderer
+      tag: latest
+      sha: ""
   testFramework:
     image:
       registry: docker.io

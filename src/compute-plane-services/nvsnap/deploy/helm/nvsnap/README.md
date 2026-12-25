@@ -52,14 +52,15 @@ NvSnap images. Set `cert-manager.enabled` or `gpu-operator.enabled` to
 | `gpu-operator` | Set `repository` (including the registry), `image` and `version` per component. Include `operator` for the hooks and `driver.manager` for the manager image. `node-feature-discovery.image` uses a qualified `repository` and `tag`. |
 | `jaeger` | `allInOne.image` supports `registry`, `repository`, `tag` and `digest`. |
 | `prometheus` | `server.image` and `configmapReload.prometheus.image` use a qualified `repository` with `tag` or `digest`. |
-| `grafana` | `image`, `sidecar.image`, `initChownData.image`, `downloadDashboardsImage` and `testFramework.image` accept `registry`, `repository` and `tag`. All except the test image also accept `sha` as the plain SHA-256 hex value. |
+| `grafana` | `image`, `sidecar.image`, `imageRenderer.image`, `initChownData.image`, `downloadDashboardsImage` and `testFramework.image` accept `registry`, `repository` and `tag`. All except the test image also accept `sha` as the plain SHA-256 hex value. |
 | `postInstallSmoke` | Keep using `image.repository` and `image.tag`, or set `image.registry` to replace the repository host. An `image.digest` such as `sha256:...` takes precedence over the tag. |
 
-The GPU Operator creates workloads from the rendered `ClusterPolicy`. Mirror
-the driver variants for each node OS and supply the licensed image before
-enabling vGPU Manager. The chart tests verify image references and policy
-fields. Check availability and driver compatibility on the target nodes
-before changing versions.
+The GPU Operator creates workloads from the rendered `ClusterPolicy` and
+the optional `NVIDIADriver` resource. Both use the same driver, manager,
+GDS and GDRCopy image settings. Mirror the driver variants for each node
+OS and supply the licensed image before enabling vGPU Manager. The chart
+tests verify image references and policy fields. Check availability and
+driver compatibility on the target nodes before changing versions.
 
 ## Init-container restores in namespaces that deny egress
 
