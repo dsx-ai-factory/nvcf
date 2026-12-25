@@ -828,11 +828,13 @@ library (`docker/agent/gpushare/nvsnap_ibv.c`), and:
     `ibv_modify_qp` sends the provider the current ones, from the last
     exchange's peer table, and records NCCL's for the next restore. The
     peer's rkeys are translated on that connection as on a reconnected
-    one. For an InfiniBand address with only a LID, `rport_of` rejects
-    multiple matching LID and queue pair rows. A new queue pair whose
-    number has no row keeps its number. It can use a repeated LID only
-    if every candidate gives the same new LID and every remote key maps
-    identically. `same_lid_translation` checks this at connection time.
+    one. For an InfiniBand address with only a LID, `rport_of` requires a
+    unique match for a connected queue pair. A peer captured at INIT
+    can appear under several GIDs of one port. A lazy connection to it
+    requires all matching rows to give the same new queue pair number.
+    A new peer with no row keeps its number. In both cases, candidates
+    must agree on the new LID and the translation of every remote key.
+    `same_lid_translation` checks these at connection time.
     The local GID index is translated once, from NCCL's index, so
     two entries whose indexes swapped (3 to 4, 4 to 3) each get the
     entry of their own RoCE type. The restore looks up only the entries
@@ -1055,7 +1057,10 @@ For a RoCE slot with the same family and type, `pick_gid` in
 `docker/agent/gpushare/nvsnap_ibv.c` also checks the interface name
 recorded in `gid_attrs/ndevs` at capture. If the name changed or cannot
 be read, another matching slot must have the captured name. An interface
-rename can therefore prevent a restore. Without a captured name, the
+rename can therefore prevent a restore even if the address is unchanged.
+On a shared RDMA device, several network namespaces can use the same
+interface name. A name match alone cannot establish which namespace owns
+an address. Without a captured name, the
 original index still wins. If the slot lost its family or type, the
 lookup prefers the same address, then the captured interface. The address family
 distinguishes link-local IPv6 (`fe80::/10`). An unknown type, no match or

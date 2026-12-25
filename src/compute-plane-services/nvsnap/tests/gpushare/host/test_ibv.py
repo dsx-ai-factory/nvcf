@@ -1274,8 +1274,10 @@ static int reconnect_edited(const char *how, uint32_t qpn, uint32_t alt)
         if (!strncmp(w1, "ibvk:", 5) && ((!strcmp(how, "nokey") && !keys++) || !strcmp(how, "nokeys"))) continue;
         if (!strncmp(w1, "ibvn:", 5) && !strcmp(how, "nocount")) continue;
         /* Change one of two candidate translations for a lazy connection. */
-        if (!strncmp(w1, "ibvk:", 5) && !strcmp(how, "lazykey") && !keys++)
+        if ((!strncmp(w1, "ibvk:", 5) && !strcmp(how, "lazykey") && !keys++) ||
+            (!strncmp(w1, "ibvi:", 5) && !strcmp(how, "lazyqpn") && !silent++))
             snprintf(w2, sizeof(w2), "%lu", strtoul(w2, NULL, 10) + 1);
+        if (!strncmp(w1, "ibvi:", 5) && !strcmp(how, "lazymixed") && !silent++) w1[3] = 'q';
         if (row && !strcmp(how, "bump")) {
             snprintf(edit_was, sizeof(edit_was), "%s", w2);
             snprintf(w2, sizeof(w2), "%lu", strtoul(w2, NULL, 10) + 1);
@@ -2280,13 +2282,14 @@ int main(int argc, char **argv)
         printf("qp=%d qpn_free=%d mr=%d rkey_free=%d\n", qc != NULL, qc && qc->qp_num != 4242, m3 != NULL, m3 && m3->rkey != 424242);
         return 0;
     }
-    if (!strcmp(c, "lidrow") || !strcmp(c, "lidcollision")) {
+    if (!strcmp(c, "lidrow") || !strcmp(c, "lidcollision") || !strcmp(c, "lidinit")) {
         /* A pair NCCL connected by LID alone (no GRH), and a queue pair at
          * INIT on the same port. NCCL read GID index 1 before index 0, so
          * the exchange has index 1's rows (the INIT queue pair's, with no
          * queue pair row) before index 0's, with the same LID. The pair's
          * peers are under index 0's rows. */
         up(2);
+        if (!strcmp(c, "lidinit")) fake_ib(1);
         union ibv_gid g;
         ibv_query_gid(ctx, 1, 1, &g);
         ibv_query_gid(ctx, 1, 0, &g);
@@ -2297,8 +2300,9 @@ int main(int argc, char **argv)
         struct ibv_qp *qc = ibv_create_qp(pd, &ia);
         struct ibv_qp_attr init = { .qp_state = IBV_QPS_INIT, .port_num = 1, .qp_access_flags = IBV_ACCESS_REMOTE_WRITE };
         int mod = ibv_modify_qp(qc, &init, IBV_QP_STATE | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS);
-        /* With an INIT queue pair both GIDs publish this port's LID and
-         * keys. Neither can list the pair created after the move. */
+        /* Both GIDs publish this port's LID, keys and qc's INIT mapping.
+         * In lidinit the new qa connects to qc, in lidrow to another new
+         * queue pair that neither GID can list. */
         if (argc > 2) {
             if (mod || nvsnap_ibv_suspend(rep, sizeof(rep))) return 1;
             fake_move();
@@ -2306,14 +2310,17 @@ int main(int argc, char **argv)
             nvsnap_ibv_open();
             printf("ports=%d\n", n_rports);
         }
-        qa = ibv_create_qp(pd, &ia), qb = ibv_create_qp(pd, &ia);
+        qa = ibv_create_qp(pd, &ia);
+        qb = !strcmp(c, "lidinit") ? qc : ibv_create_qp(pd, &ia);
         struct ibv_qp *pair[2][2] = { { qa, qb }, { qb, qa } };
         for (int i = 0; i < 2; i++) {
             struct ibv_qp_attr x = { .qp_state = IBV_QPS_INIT, .port_num = 1, .qp_access_flags = IBV_ACCESS_REMOTE_WRITE };
-            mod |= ibv_modify_qp(pair[i][0], &x, IBV_QP_STATE | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS);
+            if (pair[i][0] != qc)
+                mod |= ibv_modify_qp(pair[i][0], &x, IBV_QP_STATE | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS);
             struct ibv_qp_attr y = { .qp_state = IBV_QPS_RTR, .dest_qp_num = pair[i][1]->qp_num,
                                      .ah_attr = { .is_global = 0, .dlid = pa.lid, .port_num = 1 } };
-            mod |= ibv_modify_qp(pair[i][0], &y, IBV_QP_STATE | IBV_QP_AV | IBV_QP_DEST_QPN);
+            int dest = argc > 2 && !strcmp(argv[2], "lazynoqpn") ? 0 : IBV_QP_DEST_QPN;
+            mod |= ibv_modify_qp(pair[i][0], &y, IBV_QP_STATE | IBV_QP_AV | dest);
             if (mod) {
                 printf("setup=%d untouched=%d\n", mod, fake_qp_state(((struct vqp *)pair[i][0])->real) == IBV_QPS_INIT);
                 return 0;
@@ -2321,6 +2328,9 @@ int main(int argc, char **argv)
             struct ibv_qp_attr z = { .qp_state = IBV_QPS_RTS };
             mod |= ibv_modify_qp(pair[i][0], &z, IBV_QP_STATE);
         }
+        if (qb == qc)
+            printf("mapped=%d\n", qc->qp_num != ((struct vqp *)qc)->real->qp_num &&
+                   ((struct vqp *)qa)->rtr.qpn == ((struct vqp *)qc)->real->qp_num);
         if (!strcmp(c, "lidcollision")) {
             if (mod || nvsnap_ibv_suspend(rep, sizeof(rep))) return 1;
             fake_move();
@@ -2657,9 +2667,13 @@ int main(int argc, char **argv)
         ibv_query_gid(ctx, 1, 4, &gid);
         struct ibv_port_attr pa;
         (ibv_query_port)(ctx, 1, (struct _compat_ibv_port_attr *)&pa);
-        int gone = argc > 2 && !strcmp(argv[2], "gone");
-        if (!gone) fake_gid(3, 1 + IBV_GID_TYPE_ROCE_V1);
-        fake_gid(4, 1 + IBV_GID_TYPE_ROCE_V2);
+        if (argc > 2 && !strcmp(argv[2], "renamed")) {
+            /* Same index and type, no matching interface on the new node. */
+            if (!getenv("NEXT_SYSFS") || setenv("FAKE_SYSFS", getenv("NEXT_SYSFS"), 1)) return 1;
+        } else {
+            if (argc <= 2 || strcmp(argv[2], "gone")) fake_gid(3, 1 + IBV_GID_TYPE_ROCE_V1);
+            fake_gid(4, 1 + IBV_GID_TYPE_ROCE_V2);
+        }
         if (cycle()) return 1;
         struct ibv_qp_init_attr ia = { .send_cq = cq, .recv_cq = cq, .qp_type = IBV_QPT_RC,
                                        .cap = { .max_send_wr = 16, .max_recv_wr = 16, .max_send_sge = 1, .max_recv_sge = 8 } };
@@ -5137,21 +5151,34 @@ class Ibv(unittest.TestCase):
         self.assertEqual(out["untouched"], "1", out)
         self.assertIn("ambiguous", self.probe_stdout)
 
-    def test_lazy_lid_aliases_translate_the_same_keys_across_moves(self):
+    def check_lazy_lid_delivery(self, case):
         for how in ("lazy", "lazyagain", "lazyretained"):
             with self.subTest(how=how):
-                out = self.probe("lidrow", how)
+                out = self.probe(case, how)
                 self.assertEqual((out["ports"], out["setup"]), ("2", "0"), out)
+                if case == "lidinit":
+                    self.assertEqual(out["mapped"], "1", out)
                 if how == "lazyretained":
                     self.assertNotEqual(out["duplicate"], "0", out)
                     self.assertIn("ambiguous", self.probe_stdout)
                 self.assertEqual((out["cycle"], out["polled"], out["status"], out["landed"]), ("0", "1", "0", "1"), out)
+
+    def test_lazy_lid_aliases_translate_the_same_keys_across_moves(self):
+        self.check_lazy_lid_delivery("lidrow")
 
     def test_lazy_lid_aliases_refuse_different_translations(self):
         for how in ("lazylid", "lazykey"):
             with self.subTest(how=how):
                 out = self.probe("lidrow", how)
                 self.assertEqual((out["ports"], out["setup"], out["untouched"]), ("2", str(errno.EINVAL), "1"), out)
+
+    def test_lazy_lid_to_init_requires_equivalent_qpn_lid_and_key_translations(self):
+        self.check_lazy_lid_delivery("lidinit")
+        for how in ("lazyqpn", "lazylid", "lazykey", "lazymixed", "lazynoqpn"):
+            with self.subTest(how=how):
+                out = self.probe("lidinit", how)
+                self.assertEqual((out["ports"], out["setup"]), ("2", str(errno.EINVAL)), out)
+                self.assertEqual(out["untouched"], "1", out)
 
     def test_lid_addressed_peer_is_found_under_the_row_holding_its_queue_pair(self):
         out = self.probe("lidrow")
@@ -5269,6 +5296,17 @@ class Ibv(unittest.TestCase):
         out = self.probe("gidunused", "gone")
         self.assertNotEqual(out["modify"], "0", out)
         self.assertNotEqual(out["state"], str(2), out)  # IBV_QPS_RTR: never reached
+
+    def test_connection_reports_a_missing_captured_interface(self):
+        before, after = self.sysfs(), self.sysfs()
+        for root, nic in ((before, "net0"), (after, "net0.7")):
+            base = os.path.join(root, "fake0/ports/1/gid_attrs/ndevs")
+            os.makedirs(base)
+            with open(os.path.join(base, "4"), "w") as f:
+                print(nic, file=f)
+        out = self.probe("gidunused", "renamed", FAKE_SYSFS=before, NEXT_SYSFS=after)
+        self.assertEqual((out["modify"], out["state"]), (str(errno.EINVAL), "1"), out)
+        self.assertIn("captured network interface", self.probe_stderr)
 
     def test_remap_publishing_only_a_peer_table_checks_its_key_rows(self):
         self.assertEqual(self.probe("peeronly", "ok")["connect"], "0", self.probe_stdout)

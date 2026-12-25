@@ -695,9 +695,9 @@ static int rport_find(const union ibv_gid *gid, int lid)
     return -1;
 }
 
-/* A lazy connection to a new QPN keeps that number. With no GRH the
- * provider sees only the translated LID, but w_post_send can use any
- * remote key later. Compare every translation before accepting an alias.
+/* For a fixed destination QPN with no GRH the provider sees only the
+ * translated LID, but w_post_send can use any remote key later.
+ * Compare every translation before accepting an alias.
  * The exchange is immutable while NCCL's calls are running. */
 static int same_lid_translation(const struct rport *a, const struct rport *b)
 {
@@ -714,23 +714,29 @@ static int same_lid_translation(const struct rport *a, const struct rport *b)
 /* The remote port a connection's address names: by GID, or, with no GRH,
  * by LID. A port's rows share its LID, one set per GID its process showed,
  * and not every set has every queue pair (one that only a queue pair NCCL
- * had not connected used has its ibvi rows alone): by LID, the first set
- * with a port row whose queue pair rows (qpns; with iq, iqpns too) hold
- * qpn can identify the peer only if it is unique. On separate subnets
- * LIDs and even QPNs repeat. Only a lazy connection to a new QPN may
- * use several port rows with identical translations. */
+ * had not connected used has its ibvi rows alone). Connected queue pairs
+ * need a unique match: on separate subnets LIDs and even QPNs repeat.
+ * For a lazy connection (iq), a peer captured at INIT is listed under
+ * every pending GID, a new one under none. Accept aliases only if the
+ * provider and later sends see identical translations. */
 enum { AMBIGUOUS_LID = -2 };
 static int rport_of(const struct ibv_ah_attr *ah, uint32_t qpn, int iq)
 {
     if (ah->is_global) return rport_find(&ah->grh.dgid, 0);
-    int only = -1, match = -1;
-    uint32_t x;
+    int only = -1, match = -1, first_init = 0;
+    uint32_t x, mapped = 0;
     for (int i = 0; i < n_rports; i++) {
         if (!rports[i].port || rports[i].old_lid != ah->dlid) continue;
         only = only == -1 ? i : AMBIGUOUS_LID;
-        if (!map_get(&rports[i].qpns, qpn, &x) || (iq && !map_get(&rports[i].iqpns, qpn, &x))) {
-            if (match >= 0) return AMBIGUOUS_LID;
+        if (qpn == 0xffffffff) continue;  /* no DEST_QPN: never look up the empty-slot marker */
+        int connected = !map_get(&rports[i].qpns, qpn, &x);
+        if (!connected && (!iq || map_get(&rports[i].iqpns, qpn, &x))) continue;
+        if (match < 0) {
             match = i;
+            first_init = !connected;
+            mapped = x;
+        } else if (!first_init || connected || mapped != x || !same_lid_translation(&rports[match], &rports[i])) {
+            return AMBIGUOUS_LID;
         }
     }
     if (match >= 0) return match;
@@ -1711,7 +1717,8 @@ EXPORT int ibv_modify_qp(struct ibv_qp *qp, struct ibv_qp_attr *a, int mask)
                 if (match) {
                     none = 1;
                     logf_("%s port %d: %s for GID index %d (%s): connection refused",
-                          c->cur, port, match == -EEXIST ? "ambiguous GID" : "no matching address",
+                          c->cur, port, match == -EEXIST ? "ambiguous GID" :
+                          match == -ENODEV ? "no matching GID on the captured network interface" : "no matching address",
                           e.index, gid_type_name(e.type));
                 } else {
                     omu_lock();
