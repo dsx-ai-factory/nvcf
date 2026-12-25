@@ -117,6 +117,17 @@ echo $KUBEBUILDER_ASSETS
 ```
 
 Export it in the shell that runs `go test` or `bazel test`, or in the IDE.
+The script takes an optional Kubernetes minor version, for example
+`./scripts/setup_envtest 1.30`; the default is 1.34.
+
+Envtest-backed tests fail, not skip, when `KUBEBUILDER_ASSETS` is unset or
+its binaries are missing (`nvcaenvtest.RequireAssets`). Tag their Bazel
+targets `requires-kubebuilder`. `.github/workflows/nvca-envtest.yml` runs
+every such target on Kubernetes 1.30 and 1.34 after the
+`internal/envtest:envtest_test` preflight, which checks the API server
+version against `NVCA_ENVTEST_K8S_VERSION` and proves RBAC and Pod Security
+enforcement. Policy tests start their server with
+`nvcaenvtest.StartPolicyEnv`.
 
 Example test pattern:
 
