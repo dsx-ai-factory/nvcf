@@ -36,11 +36,73 @@ checkout cannot cut real releases. The values above are what runs; they
 live in repository settings rather than in source, so confirm them there
 rather than inferring the mode from the workflow file.
 
-Publish mode also requires the `NV_GITHUB_TOKEN` repository
-secret. It must be a GitHub token that can push tags and create
-releases. Tags pushed with the default `GITHUB_TOKEN` do not start the
-follow-up tag workflow, so the workflow fails publish mode when this
-secret is missing.
+Publish mode also requires the `NV_GITHUB_TOKEN` secret of the
+`release` deployment environment. It must be a GitHub token that can
+push tags and create releases. Tags pushed with the default
+`GITHUB_TOKEN` do not start the follow-up tag workflow, so the workflow
+fails publish mode when this secret is missing.
+
+The `release` environment holds the release secrets, `NV_GITHUB_TOKEN`
+and `NGC_EXTERNAL_API_KEY`. Only the jobs that use them declare it:
+
+- In `release-tags`: service release automation, release branch cut,
+  release candidate, and tag release.
+- The `bump` jobs of the chart version bump and stack pin bump
+  workflows.
+- The publish job of the umbrella release workflow.
+
+Its deployment rule admits the default branch, the
+`release-deploy/stacks/*/v*` maintenance branches, and the `*-v*` and
+`**/v*` release tags. It has no required reviewers, because the release
+chain runs unattended. A job that reads one of these secrets without
+declaring the environment gets an empty value. Service release in
+publish mode, release branch cut, release candidate, and the umbrella
+availability check then fail. The bump jobs and tag release fall back to
+`GITHUB_TOKEN` without an error, and their pushes and releases start no
+further workflow. `tools/ci/check-workflow-environments` fails any job
+whose expressions read these secrets outside the environment.
+
+The deployment rule checks a ref's name, not who created the ref. A
+release workflow runs the workflow file and tools at the commit it runs
+on, so anyone who can create a matching tag or branch on their own
+commit could run their code with the secrets. The environment depends on
+two repository rulesets. Create them together with the environment:
+
+- A tag ruleset on `*-v*` and `**/v*` that restricts creations,
+  updates, and deletions. Restricting updates and deletions keeps an
+  existing release tag from being moved to another commit, or deleted
+  and recreated.
+- A branch ruleset on `release-deploy/stacks/**/*` that restricts
+  creations. A trailing `**` alone does not cross a `/`, so it would
+  miss the `release-deploy/stacks/<stack>/vX.Y` branches.
+
+Their bypass lists hold only the account that owns `NV_GITHUB_TOKEN` and
+the maintainers who tag patches by hand. A bypass list takes teams,
+roles, and apps, not single users, so add each through one of them.
+Release automation pushes tags and creates the `deploy/stacks/`
+maintenance branches with that token, so releases fail if its account is
+missing. Pushes to the default branch and to existing `release-*`
+branches need no new rule: the existing branch rulesets already require
+a reviewed pull request. Umbrella `nvcf/<version>` tags match neither
+pattern. Keep the ruleset patterns in step with the environment's
+deployment rule and with the tag triggers of `release-tags`.
+
+Each maintenance branch runs its own copy of `release-tags`. The
+`deploy/stacks/` maintenance branches carry the environment through a
+backport. On other maintenance branches the old copy still expects the
+token as a repository secret, so a push there fails service release
+automation. Those branches cut no tag automatically, so no release is
+lost; patches on them are tagged by hand as before. A tag pushed by hand
+on such a branch creates its GitHub Release with `GITHUB_TOKEN`. The
+release is still published, but it starts no bump workflow. That loses
+nothing: the bump workflows skip a tag that the default branch does not
+contain.
+
+A release workflow runs the copy of the workflow file at the commit it
+runs on, so removing the repository-level secrets must wait until every
+`deploy/stacks/` maintenance branch carries the backport. If they are
+removed earlier, a stack release on a branch without the backport fails
+publish mode.
 
 ## Release path
 
@@ -62,8 +124,11 @@ Releases are cut from the default branch only, except for the three
 branch and nowhere else. For everything else a push to a `release-*`
 maintenance branch still runs the build, test, lint, and scan
 workflows, but cuts no tag; a patch on such a branch is tagged by hand.
+Service release automation therefore runs only on the default branch and
+on the `deploy/stacks/` maintenance branches.
 
-On `main` and on release-branch pushes, the workflow runs:
+On `main` and on `deploy/stacks/` maintenance-branch pushes, the
+workflow runs:
 
 ```bash
 ./tools/ci/github-release auto
@@ -450,8 +515,8 @@ merges and raises `VERSION` if a train was cut since review.
 
 ### Cutting a train
 
-`workflow_dispatch` on `release-tags` with `operation=branch-cut` and
-the stack's service id runs:
+`workflow_dispatch` on `release-tags` from `main`, with
+`operation=branch-cut` and the stack's service id, runs:
 
 ```bash
 ./tools/ci/github-release branch-cut --service nvcf-self-managed-stack
@@ -559,8 +624,8 @@ train has no stable tags, the bootstrap push releases the branch's
 
 `main` cuts no stack version, so a change that has not been branch-cut
 has no artifact until somebody asks for one. `workflow_dispatch` with
-`operation=release-candidate`, dispatched from the branch to build,
-runs:
+`operation=release-candidate`, dispatched from `main` or from a
+`deploy/stacks/` maintenance branch, runs:
 
 ```bash
 ./tools/ci/github-release release-candidate --service nvcf-self-managed-stack
@@ -569,12 +634,11 @@ runs:
 It cuts `X.Y.Z-rc.N` at that ref, counting `N` up from the release
 candidates already published for that base version. The internal
 publish lanes accept `-rc.N`, so the stack is packaged and published
-from the tag without a version landing on the stable line. Select a
-pull request's branch in the run dialog to build that pull request.
+from the tag without a version landing on the stable line.
 
-`workflow_dispatch` offers same-repository branches only, so a fork's
-branch cannot be selected and release credentials never run against
-unreviewed code.
+The job reads the release token from the `release` environment, which
+admits no other branch. A pull request's branch cannot be built this
+way, so release credentials never run against unreviewed code.
 
 ### Inventory attachment is keyed by the tag
 
