@@ -226,7 +226,8 @@ func TestResponsesChargesStreamedOutputWhenClientLeavesBeforeFinalUsage(t *testi
 		// noOutputLimit leaves max_output_tokens out of the request, so the
 		// gateway reserves a single output token.
 		noOutputLimit bool
-		// estimate is the output charged for what the client received.
+		// estimate is the output charged for what upstream sent before the
+		// client was found gone.
 		estimate int
 		// settled is the settlement after admission, or 0 for none.
 		settled int64
@@ -263,11 +264,21 @@ func TestResponsesChargesStreamedOutputWhenClientLeavesBeforeFinalUsage(t *testi
 			settled:  -64,
 		},
 		{
-			// The tool-call delta is not written, so only "hi" counts.
+			// The model produced the tool-call delta, so it counts even though
+			// its write fails. No later event is processed.
 			name:     "stream, client write fails mid-stream",
 			stream:   true,
 			body:     accountingCreated + accountingDelta + accountingToolDelta + accountingCompleted,
 			okWrites: 2,
+			estimate: 10,
+			settled:  10 - 64,
+		},
+		{
+			// "hi" is 2 bytes: 5 + ceil(2/4) tokens.
+			name:     "stream, write of the first delta fails",
+			stream:   true,
+			body:     accountingCreated + accountingDelta + accountingToolDelta + accountingCompleted,
+			okWrites: 1,
 			estimate: 6,
 			settled:  6 - 64,
 		},

@@ -321,9 +321,9 @@ func (h *ResponsesHandlers) relayNativeResponsesStream(
 	// come before net/http cancels the request context, so check both.
 	clientGone := stream.clientWriteFailed || c.Request().Context().Err() != nil
 	// Final usage settles the request even after the client has gone. Without
-	// it, a client that left pays for the output it was sent.
+	// it, a client that left pays for the output received from upstream.
 	if clientGone && !stream.hasFinalUsage() {
-		h.chargeNativeResponsesSentOutput(c, request, stream.outputTextBytes, true)
+		h.chargeNativeResponsesStreamedOutput(c, request, stream.outputTextBytes, true)
 	} else {
 		h.finalizeNativeResponsesUsage(c, request, stream.terminal, true)
 	}
@@ -436,8 +436,7 @@ func (h *ResponsesHandlers) aggregateNativeResponsesStream(
 	terminalResponse := stream.terminal
 	if terminalResponse == nil {
 		if c.Request().Context().Err() != nil {
-			// The client gets no output before the final response.
-			h.chargeNativeResponsesSentOutput(c, request, 0, false)
+			h.chargeNativeResponsesStreamedOutput(c, request, 0, false)
 		} else {
 			h.finalizeNativeResponsesUsage(c, request, nil, false)
 		}
@@ -508,8 +507,8 @@ type nativeResponsesStream struct {
 	createdResponse   json.RawMessage
 	sequenceNumber    *int
 	clientWriteFailed bool
-	// outputTextBytes is the length of the output delta text written to the
-	// client, which a client that leaves before the final usage pays for.
+	// outputTextBytes is the length of the output delta text received from
+	// upstream, which a client that leaves before the final usage pays for.
 	outputTextBytes int
 	// upstreamError is an error event that came before any terminal event. It
 	// ends the stream, and its message goes into the gateway's response.failed.
@@ -573,7 +572,7 @@ func (s *nativeResponsesStream) hasFinalUsage() bool {
 	return s.terminal != nil && usageHasTokenCounts(chatUsageFromResponses(s.terminal.usage))
 }
 
-// countOutput adds the text of an output delta written to the client. Every
+// countOutput adds the text of an output delta received from upstream. Every
 // delta type is model output: text, refusals, reasoning and tool arguments.
 func (s *nativeResponsesStream) countOutput(eventType string, event nativeResponsesEvent) {
 	if !strings.HasSuffix(eventType, ".delta") || len(event.Delta) == 0 || event.Delta[0] != '"' {
@@ -612,6 +611,11 @@ func consumeNativeResponsesSSE(
 			if stream.captureUpstreamError(eventType, eventBlock.Bytes()) {
 				return stream, nil
 			}
+			// The backend has already spent compute on this output, so it
+			// counts even when the write to the client fails.
+			if ok {
+				stream.countOutput(eventType, event)
+			}
 			if writeErr := stream.relay(writer, eventBlock.Bytes()); writeErr != nil {
 				// The client missed this event, but the usage in a terminal
 				// event still settles the reservation.
@@ -622,7 +626,6 @@ func consumeNativeResponsesSSE(
 			}
 			if ok {
 				stream.observeEvent(eventType, event, decodedAt)
-				stream.countOutput(eventType, event)
 			}
 			eventBlock.Reset()
 		}
@@ -781,11 +784,13 @@ func (h *ResponsesHandlers) finalizeNativeResponsesUsage(
 	h.handlers.finalizeTokenConsumption(ctx, request, usage)
 }
 
-// chargeNativeResponsesSentOutput settles the reservation of a request whose
+// chargeNativeResponsesStreamedOutput settles the reservation of a request whose
 // client left before the final usage. The client pays its input estimate and
-// an estimate of the output text it was sent, so it cannot read most of a long
-// answer for free, and the rest of the output reservation is released.
-func (h *ResponsesHandlers) chargeNativeResponsesSentOutput(
+// an estimate of outputTextBytes, so it cannot read most of a long answer for
+// free, and the rest of the output reservation is released. A stream passes the
+// output text received from upstream; a non-streaming request passes 0, because
+// its client gets no output before the final response.
+func (h *ResponsesHandlers) chargeNativeResponsesStreamedOutput(
 	c *GatewayContext,
 	request *provider.NormalizedRequest,
 	outputTextBytes int,
@@ -809,7 +814,7 @@ func (h *ResponsesHandlers) chargeNativeResponsesSentOutput(
 		Bool("stream", stream).
 		Int("estimated_output_tokens", outputTokens).
 		Int("reserved_output_tokens", request.MaxOutputTokens).
-		Msg("Responses client left before final usage; charging the output it was sent")
+		Msg("Responses client left before final usage; charging the estimated output")
 	ctx, cancel := detachedSettlementContext(c)
 	defer cancel()
 	usage := &models.ChatCompletionUsage{CompletionTokens: uint32(min(int64(outputTokens), math.MaxUint32))}
