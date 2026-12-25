@@ -110,12 +110,7 @@ func formatRequirement(stack, requirement string) string {
 
 // compareVersions orders stable semantic versions; inputs are validated by the catalog.
 func compareVersions(a, b string) int {
-	aParts := stableStackVersionRE.FindStringSubmatch(a)
-	bParts := stableStackVersionRE.FindStringSubmatch(b)
-	for index := 1; index <= 3; index++ {
-		if comparison := compareNumericIdentifier(aParts[index], bParts[index]); comparison != 0 {
-			return comparison
-		}
-	}
-	return 0
+	left, _ := parseStableStackVersion(a)
+	right, _ := parseStableStackVersion(b)
+	return left.compare(right)
 }

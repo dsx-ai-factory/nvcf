@@ -447,6 +447,13 @@ exercises the legacy edition commands through the same binary.
 
 ## Assemble an umbrella bundle
 
+For versions after 1.1.1, commit the
+[upgrade preflight rules](../../docs/dev/umbrella-releases.md#prepare-the-upgrade-preflight-rules)
+in `deploy/releases/X.Y.Z/`. Check out the reviewed candidate or publication
+commit. Assembly reads rules from that commit even when `--manifest` names
+a temporary file. For a tagged product, it reads them from `nvcf/X.Y.Z`.
+The manifest's `source_commit` can predate the rules.
+
 Build a distribution from the prepared manifest and the same inventory inputs:
 
 ```bash
@@ -467,6 +474,8 @@ or another stack's incidental checkout. It retains the sibling layout:
 
 ```text
 manifest.json
+upgrade-preflight.yaml
+upgrade-preflight/from-<source>.yaml
 inventory.json
 bundle-files.json
 inventories/
@@ -474,6 +483,15 @@ deploy/stacks/self-managed/
 deploy/stacks/nvcf-compute-plane/
 deploy/stacks/observability/
 ```
+
+The root `upgrade-preflight.yaml` contains either schema 1 rules or a
+schema 2 index. Only an index adds the listed `from-<source>.yaml` files.
+Assembly requires committed regular files and preserves their bytes.
+Assembly, verification and publication use the same rules loader as the
+CLI. It validates the root and every indexed file without cluster access.
+The file index records their SHA-256 digests and mode 0644. These files
+stay inside the archive. The publisher checks them against `--target`.
+Archives through 1.1.1 retain their original layout without rules.
 
 The archive also includes the reviewed root LICENSE and NOTICE, operator
 instructions, and VERSION files. Each stack's VERSION is stamped with its own
@@ -517,6 +535,16 @@ The dedicated umbrella validation workflow installs checksum-pinned render tools
 and requires this test. The ordinary Go suite skips rendering only when the
 tools are absent; setting the variable makes missing tools a failure. These
 isolated fixture renders do not qualify a production stack combination.
+
+To test rule discovery with a separately built CLI, set `NVCF_CLI` to its
+absolute path. This test extracts the assembled archive and reads a simulated
+upgrade receipt for each source. It checks the report against the file index
+without passing `--rules` or contacting a live cluster.
+
+```bash
+NVCF_CLI=/path/to/nvcf-cli go test -C tools/docs-version-sync \
+  -run '^TestUmbrellaPreflightBundle$/^CLI$' -count=1 -v
+```
 
 ## List NVCF-published artifacts
 

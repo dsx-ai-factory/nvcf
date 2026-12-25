@@ -9,6 +9,7 @@ import (
 	"compress/gzip"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
@@ -103,6 +104,17 @@ func umbrellaBundleFiles(root, inventoryDir string, manifest *umbrellaManifest, 
 	files := map[string]umbrellaFile{
 		"manifest.json": {data: manifestData, mode: 0o644},
 		"VERSION":       {data: []byte(manifest.Version + "\n"), mode: 0o644},
+	}
+	if requiresUmbrellaPreflight(manifest.Version) {
+		commit, err := umbrellaProductCommit(root, manifest.Version)
+		if err != nil {
+			return nil, nil, err
+		}
+		rules, err := committedUmbrellaPreflight(root, manifest.Version, commit)
+		if err != nil {
+			return nil, nil, err
+		}
+		maps.Copy(files, rules)
 	}
 	assets := map[string][]byte{"manifest.json": manifestData}
 	for _, name := range releaseSetStackNames {

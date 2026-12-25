@@ -38,6 +38,9 @@ func TestEditionSemVer(t *testing.T) {
 		{"2.0.0", "2.0.0", "major", false}, {"2.0.0", "2.1.0", "minor", true}, {"2.1.9", "2.1.10", "patch", true},
 		{"2.0.0", "3.1.0", "major", false}, {"2.0.0", "2.0.0-rc.1", "patch", false}, {"", "01.0.0", "initial", false},
 		{"1.0.999999999999999999999999", "1.0.1000000000000000000000000", "patch", true},
+		{"1.1.1+build.1", "1.1.2", "patch", true},
+		{"", "1.1.2-rc.1+build.1", "initial", false},
+		{"", "1.1.2+build..1", "initial", false},
 	} {
 		t.Run(test.previous+"/"+test.version, func(t *testing.T) {
 			err := validateEditionBump(test.previous, test.version, test.change)

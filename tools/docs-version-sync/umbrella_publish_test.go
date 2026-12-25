@@ -53,10 +53,11 @@ func testUmbrellaPublisherE2E(t *testing.T, releaseLocal bool) {
 	if err := assembleUmbrellaBundle(fixture.root, fixture.inventories, directory, manifest, data, nil); err != nil {
 		t.Fatal(err)
 	}
-	manifest, assets, err := readUmbrellaReleaseAssets(directory)
+	loaded, err := readUmbrellaReleaseAssets(directory)
 	if err != nil {
 		t.Fatal(err)
 	}
+	manifest, assets := loaded.manifest, loaded.assets
 	writeFile(t, filepath.Join(fixture.root, umbrellaManifestPath(manifest.Version)), string(data))
 	writeFile(t, filepath.Join(fixture.root, "deploy/releases", manifest.Version, "notes.md"), "Reviewed fixture combination.\n")
 	editionGit(t, fixture.root, "add", ".")
