@@ -2125,7 +2125,7 @@ mod tests {
     #[tokio::test]
     async fn active_canary_error_demotes_even_while_the_upstream_serves_requests() {
         let base_url = spawn_test_server(TestServerState {
-            error_body: Some("backend failed".into()),
+            canary_status: Arc::new(AtomicU16::new(500)),
             ..TestServerState::default()
         })
         .await;
