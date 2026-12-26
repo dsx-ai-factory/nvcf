@@ -44,12 +44,14 @@ to 30 seconds. A prior release's nested interval alone never enables polling.
 The legacy `agent.replication.pollInterval` takes precedence over both
 settings. Set that legacy key to zero to stop an existing poller.
 Use a Go duration of at least one second, such as `30s` or `1m30s`.
-Helm treats a null interval as disabled. The chart and the daemon reject
-malformed settings and subsecond polling. For positive values, Helm prefixes
-the environment value with `request-v1:`. A rollback to an older image
-treats this as disabled. Use a plain duration in chart values and flags.
-An older chart or a hand-written plain environment value can still start
-the old bucket scan.
+Helm treats a null interval as disabled. The chart, explicit CLI flag
+and tagged environment setting reject malformed or subsecond intervals.
+For positive values, Helm prefixes the environment value with `request-v1:`.
+An older image treats this as disabled. Use a plain duration in chart
+values and flags. Plain legacy environment values get a migration warning.
+A malformed or subsecond legacy value leaves the agent running with polling
+disabled. A positive interval of at least one second processes requests only.
+With an older image, the same plain duration can start the old bucket scan.
 See `deploy/helm/nvsnap/templates/agent-daemonset.yaml` and
 `internal/agent/replication_poll.go` (`replicationPollTick`).
 
@@ -57,8 +59,9 @@ See `deploy/helm/nvsnap/templates/agent-daemonset.yaml` and
 write ConfigMaps in the agent namespace. Use this namespace for the
 capture registry. Copy the hash and generation from the home bucket's
 `<hash>/replica-v1.json` and the namespace UID from the destination cluster.
-Use `kubectl create` once. A controller that continually recreates this
-request would authorize another import after every deletion.
+Use `kubectl create` once, without owner references or finalizers. The
+same object may later hold a live registration. A controller that continually
+recreates the request would authorize another import after every deletion.
 
 ```yaml
 apiVersion: v1
@@ -76,30 +79,58 @@ data:
   namespaceUID: "<destination namespace UID>"
 ```
 
-Keep at most eight outstanding requests. Each agent considers at most one
-transfer per tick. It checks the destination's live UID and the same
+Keep at most eight outstanding requests, including exhausted ones. Each
+enabled agent lists that queue on each tick and considers at most one
+transfer. Size the interval for the node count and API capacity. It checks the destination's live UID and the same
 tenant or function rules as a manual import. It reserves the files before
 downloading their contents and verifies every digest. It requires 20%
 disk headroom and a filesystem that supports preallocation. Staging and
 the final tree share one filesystem and one copy.
 
-An agent claims a request with a unique token and renews it every
-20 seconds. Another agent can take over after observing the same version
-for a minute on its own clock. Renewal and publication update the
-request's exact resource version. A failed renewal cancels the transfer.
-Each automatic attempt times out after two hours, even if renewals succeed.
-Publication replaces the request with the capture registration in one
-update. Deleting the request cancels it. Deleting or expiring the
-registration leaves no request, even if the bucket still holds the data.
-To import a new generation, create a new request after retirement.
+**A native capture can replace a request.** An ordinary capture of the
+same hash uses a conditional update even if polling is off, the destination
+namespace changed or an import is running. The first successful publication
+turns the request into a capture registration. A worker holding an earlier
+version cannot overwrite it. Retiring the registration leaves no request,
+even if the bucket still holds the data.
+
+**Retries.** The request has a shared budget of five automatic attempts.
+Each claim records `nvsnap.io/replica-attempts` before bucket access, so
+even preflight failures, lost replies and crashes count. The agent renews
+`nvsnap.io/replica-owner` every 20 seconds. Renewal and publication check
+the exact resource version. Failed renewal cancels the transfer. An attempt
+times out after two hours, even if renewals succeed.
+
+After failure, `nvsnap.io/replica-failure` records the failed phase. Before
+retrying, each agent must observe the same request version for at least
+30 seconds, one minute, two minutes or four minutes, in that order. Taking
+over a claim also requires at least a minute without renewal. Restarting
+an agent restarts its observation period. A node with a local placement
+failure such as low disk space skips two eligible ticks to give peers a
+turn. Eligibility and timing can still vary across nodes.
+
+Five attempts with no active owner means automatic retries have stopped.
+Inspect the failure and correct the cause. To cancel or replace a request,
+read it again, verify the `replica-request` label and delete with both UID
+and resource version preconditions. A blind delete by name can remove a
+new registration. Create a fresh request only if the name is free again.
 An L1 manual pull of the same home generation into the same namespace
 can satisfy the request. Cancel the request before publishing a different
 generation or importing from a peer or into L2.
 
-On restart the next enabled tick reclaims abandoned downloads. If the API
-is unavailable after publication, the agent keeps one pending copy and
-blocks new automatic transfers on the node until it can confirm or fence
-the update. Keep polling enabled during recovery.
+Manual imports check the registry before downloading files. A conflicting
+or retiring generation causes an error. A matching registration can gain
+a holder only while that generation remains live. The importer commits L1
+before promoting to L2, and checks the registration under the promotion
+lease. A failed promotion keeps the existing holders registered. A manual
+retry can complete the missing tier.
+
+On restart the agent reclaims abandoned downloads under the host lock,
+even with polling disabled. If the API is unavailable after publication,
+the agent keeps one pending copy and blocks new automatic transfers on
+the node until it can confirm or fence the update. Keep polling enabled
+in the original registry namespace during recovery. A different registry
+or an older receipt without a registry name requires operator inspection.
 
 If an interrupted manual import left a pending copy, a newer import in the same
 scope can retire it after checking for users. When the registration is

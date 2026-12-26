@@ -258,7 +258,7 @@ func (c *ConfigMapBackend) InstallRequestedReplica(ctx context.Context, request 
 	// before the rename. Only that exact inode authorizes recovery.
 	marker := filepath.Join(stage, PendingPublicationFile)
 	receipt := filepath.Join(filepath.Dir(stage), "pending")
-	record := pendingImport{Hash: m.Hash, Version: request.ResourceVersion, UID: string(request.UID)}
+	record := pendingImport{Registry: c.namespace, Hash: m.Hash, Version: request.ResourceVersion, UID: string(request.UID)}
 	data, marshalErr := json.Marshal(record)
 	if marshalErr != nil {
 		return marshalErr
@@ -296,7 +296,7 @@ func (c *ConfigMapBackend) InstallRequestedReplica(ctx context.Context, request 
 }
 
 type pendingImport struct {
-	Hash, Version, UID string
+	Registry, Hash, Version, UID string
 }
 
 // RecoverRequestedReplica runs under the node's exclusive .pull lock
@@ -360,6 +360,11 @@ func (c *ConfigMapBackend) resolvePendingImport(ctx context.Context, local *Loca
 	}
 	if err != nil {
 		return false, err
+	}
+	// A 404 from a different installation cannot tell us whether
+	// our original publication committed before the crash.
+	if r.Registry == "" || r.Registry != c.namespace {
+		return false, errors.New("pending replica belongs to a different or unknown registry namespace")
 	}
 	check, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()

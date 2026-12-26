@@ -28,6 +28,7 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -113,41 +114,45 @@ func requestReplica(t *testing.T, kc *fake.Clientset, generation string) {
 }
 
 func TestReplicaRequest_Retirement(t *testing.T) {
-	a, b, kc, home := requestedReplicaAgents(t)
-	ctx := t.Context()
-	if err := a.ReplicateFromObjectStore(ctx, testHashA); err != nil {
-		t.Fatal(err)
-	}
-	if err := a.captureBackend.Delete(ctx, testHashA); err != nil {
-		t.Fatal(err)
-	}
-	var reads atomic.Int32
-	home.beforeGet = func(context.Context, string) error { reads.Add(1); return nil }
-	for _, agent := range []*Agent{a, a, b} {
-		agent.replicationPollTick(ctx)
-	}
-	if _, err := a.captureBackend.Stat(ctx, testHashA); !errors.Is(err, checkpointstore.ErrNotFound) || reads.Load() != 0 {
-		t.Fatalf("republished a retired capture: reads=%d, stat=%v", reads.Load(), err)
-	}
-	requestReplica(t, kc, "next")
-	b.replicationPollTick(ctx)
-	if reads.Load() != 1 {
-		t.Fatalf("wanted a manifest check only before the requested generation arrived, got %d reads", reads.Load())
-	}
-	c := seedNextRequestedReplica(t, home)
-	b.replicationPollTick(ctx)
-	m, err := a.captureBackend.Stat(ctx, testHashA)
-	if err != nil || !m.CapturedAt.Equal(c.Manifest.CapturedAt) {
-		t.Fatalf("fresh generation not registered: %v %v", m, err)
-	}
-	if err := b.captureBackend.Delete(ctx, testHashA); err != nil {
-		t.Fatal(err)
-	}
-	reads.Store(0)
-	a.replicationPollTick(ctx)
-	if reads.Load() != 0 {
-		t.Fatal("deleting the registration left a reusable import request")
-	}
+	synctest.Test(t, func(t *testing.T) {
+		a, b, kc, home := requestedReplicaAgents(t)
+		ctx := t.Context()
+		if err := a.ReplicateFromObjectStore(ctx, testHashA); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.captureBackend.Delete(ctx, testHashA); err != nil {
+			t.Fatal(err)
+		}
+		var reads atomic.Int32
+		home.beforeGet = func(context.Context, string) error { reads.Add(1); return nil }
+		for _, agent := range []*Agent{a, a, b} {
+			agent.replicationPollTick(ctx)
+		}
+		if _, err := a.captureBackend.Stat(ctx, testHashA); !errors.Is(err, checkpointstore.ErrNotFound) || reads.Load() != 0 {
+			t.Fatalf("republished a retired capture: reads=%d, stat=%v", reads.Load(), err)
+		}
+		requestReplica(t, kc, "next")
+		b.replicationPollTick(ctx)
+		if reads.Load() != 1 {
+			t.Fatalf("wanted a manifest check only before the requested generation arrived, got %d reads", reads.Load())
+		}
+		c := seedNextRequestedReplica(t, home)
+		b.replicationPollTick(ctx) // observe the failed version
+		time.Sleep(30 * time.Second)
+		b.replicationPollTick(ctx)
+		m, err := a.captureBackend.Stat(ctx, testHashA)
+		if err != nil || !m.CapturedAt.Equal(c.Manifest.CapturedAt) {
+			t.Fatalf("fresh generation not registered: %v %v", m, err)
+		}
+		if err := b.captureBackend.Delete(ctx, testHashA); err != nil {
+			t.Fatal(err)
+		}
+		reads.Store(0)
+		a.replicationPollTick(ctx)
+		if reads.Load() != 0 {
+			t.Fatal("deleting the registration left a reusable import request")
+		}
+	})
 }
 
 func seedNextRequestedReplica(t *testing.T, home *fakeBucket) replicaCommit {
@@ -200,32 +205,41 @@ func TestReplicaRequest_RejoiningHolder(t *testing.T) {
 }
 
 func TestReplicaRequest_DiskReserve(t *testing.T) {
-	a, b, kc, home := requestedReplicaAgents(t)
-	requestReplica(t, kc, "first")
-	old := diskSpace
-	t.Cleanup(func() { diskSpace = old })
-	diskSpace = func(string) (uint64, uint64, error) { return 5, 100, nil }
-	var files atomic.Int32
-	home.beforeGet = func(_ context.Context, key string) error {
-		if key != testHashA+replicaKey {
-			files.Add(1)
+	synctest.Test(t, func(t *testing.T) {
+		a, b, kc, home := requestedReplicaAgents(t)
+		requestReplica(t, kc, "first")
+		old := diskSpace
+		t.Cleanup(func() { diskSpace = old })
+		diskSpace = func(string) (uint64, uint64, error) { return 5, 100, nil }
+		var files atomic.Int32
+		home.beforeGet = func(_ context.Context, key string) error {
+			if key != testHashA+replicaKey {
+				files.Add(1)
+			}
+			return nil
 		}
-		return nil
-	}
-	for _, agent := range []*Agent{a, a, b} {
-		agent.replicationPollTick(t.Context())
-	}
-	if files.Load() != 0 {
-		t.Fatalf("fetched %d data files despite exhausted disk reserve", files.Load())
-	}
-	diskSpace = old
-	b.replicationPollTick(t.Context())
-	if files.Load() != 1 {
-		t.Fatalf("expected one download after disk space recovered, got %d", files.Load())
-	}
-	if body, err := os.ReadFile(filepath.Join(b.localCaptures.Root(), testHashA, requestedReplicaFile)); err != nil || string(body) != "hello" {
-		t.Fatalf("retry payload %q: %v", body, err)
-	}
+		for _, agent := range []*Agent{a, a, b} {
+			agent.replicationPollTick(t.Context())
+		}
+		if files.Load() != 0 {
+			t.Fatalf("fetched %d data files despite exhausted disk reserve", files.Load())
+		}
+		time.Sleep(30 * time.Second)
+		b.replicationPollTick(t.Context()) // another failure, now wait a minute
+		a.replicationPollTick(t.Context())
+		b.replicationPollTick(t.Context())
+		diskSpace = old
+		time.Sleep(time.Minute)
+		b.replicationPollTick(t.Context())
+		b.replicationPollTick(t.Context())
+		b.replicationPollTick(t.Context())
+		if files.Load() != 1 {
+			t.Fatalf("expected one download after disk space recovered, got %d", files.Load())
+		}
+		if body, err := os.ReadFile(filepath.Join(b.localCaptures.Root(), testHashA, requestedReplicaFile)); err != nil || string(body) != "hello" {
+			t.Fatalf("retry payload %q: %v", body, err)
+		}
+	})
 }
 
 func TestReplicaRequest_Renewal(t *testing.T) {
@@ -313,6 +327,8 @@ func TestReplicaRequest_StalledTransfer(t *testing.T) {
 		if err != nil || len(entries) != 0 {
 			t.Fatalf("stalled transfer held disk space: %v %v", entries, err)
 		}
+		b.replicationPollTick(t.Context())
+		time.Sleep(30 * time.Second)
 		b.replicationPollTick(t.Context())
 		if _, err := b.captureBackend.Stat(t.Context(), testHashA); err != nil {
 			t.Fatalf("healthy agent could not retry: %v", err)
@@ -582,6 +598,8 @@ func TestReplicaRequest_LateManualConflict(t *testing.T) {
 					t.Fatal("test missed the renewal before recovery")
 				}
 				a.replicationPollTick(ctx)
+				time.Sleep(30 * time.Second)
+				a.replicationPollTick(ctx)
 				if _, err := a.captureBackend.Stat(ctx, testHashA); err != nil {
 					t.Fatalf("lost manual update stranded the automatic request: %v", err)
 				}
@@ -656,6 +674,24 @@ func TestReplicaRequest_PendingPeer(t *testing.T) {
 			if _, err := resolveCaptureTree(root, filepath.Join(root, testHashA, "tree"), testHashA); err == nil {
 				t.Error("overlay bound an unresolved tree")
 			}
+			// An installation using the same host cache in a different
+			// registry must not treat its own 404 as a failed publication.
+			original := a.captureBackend
+			a.config.RootfsCapture.CMNamespace = "other-install"
+			mustWrite(t, serviceAccountNS, "other-install")
+			a.captureBackend = checkpointstore.NewConfigMapBackend(a.localCaptures, kc, "other-install", a.log)
+			a.config.Replication.PollInterval = 0
+			a.startReplicationPoller(ctx)
+			if _, err := os.Lstat(filepath.Join(root, testHashA, checkpointstore.PendingPublicationFile)); err != nil {
+				t.Fatal("disabled startup discarded a different installation's copy")
+			}
+			a.replicationPollTick(ctx)
+			if _, err := os.Lstat(filepath.Join(root, testHashA, checkpointstore.PendingPublicationFile)); err != nil {
+				t.Fatal("poll discarded a different installation's copy")
+			}
+			a.config.RootfsCapture.CMNamespace = "nvsnap-system"
+			mustWrite(t, serviceAccountNS, "nvsnap-system")
+			a.captureBackend = original
 			a.replicationPollTick(ctx)
 			_, statErr := os.Lstat(filepath.Join(root, testHashA))
 			if registered && statErr != nil || !registered && !os.IsNotExist(statErr) {
@@ -678,6 +714,25 @@ func TestReplicaRequest_ReclaimsOrphanStage(t *testing.T) {
 	}
 	if b, err := os.ReadFile(active); err != nil || string(b) != "manual" {
 		t.Error("removed a manual transfer")
+	}
+}
+
+// A crash before rename or after marker removal can leave a receipt
+// without a corresponding pending tree. A change of registry must not
+// strand this abandoned staging directory or remove an unrelated tree.
+func TestReplicaRequest_OrphanReceipt(t *testing.T) {
+	a, _, _, _ := requestedReplicaAgents(t)
+	root := a.localCaptures.Root()
+	receipt := filepath.Join(root, ".pull", "automatic", "pending")
+	mustWrite(t, receipt, `{"Hash":"`+testHashA+`","UID":"old","Version":"1","Registry":"previous"}`)
+	marker := filepath.Join(root, testHashA, checkpointstore.PendingPublicationFile)
+	mustWrite(t, marker, "different")
+	a.replicationPollTick(t.Context())
+	if _, err := os.Lstat(receipt); !os.IsNotExist(err) {
+		t.Error("orphan receipt blocked recovery")
+	}
+	if data, err := os.ReadFile(marker); err != nil || string(data) != "different" {
+		t.Fatal("unrelated marker removed")
 	}
 }
 
@@ -884,6 +939,239 @@ func TestStartReplicationPoller_DisabledNoop(t *testing.T) {
 	})
 }
 
+// Both agents observe the same generation and a correctly sized object
+// with a bad digest. Restarts must not reset the shared attempt limit.
+func TestReplicaRequest_RetryBudget(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a, b, kc, home := requestedReplicaAgents(t)
+		ctx := t.Context()
+		requestReplica(t, kc, "first")
+		key := testHashA + "/first/" + requestedReplicaFile
+		home.objs[key] = []byte("wrong")
+		var reads atomic.Int32
+		home.beforeGet = func(_ context.Context, k string) error {
+			if k == key {
+				reads.Add(1)
+			}
+			return nil
+		}
+		for range 5 {
+			a.replicationPollTick(ctx)
+			b.replicationPollTick(ctx)
+		}
+		if reads.Load() != 1 {
+			t.Fatalf("ten ticks caused %d full downloads, want one", reads.Load())
+		}
+		for i, wait := range []time.Duration{30 * time.Second, time.Minute, 2 * time.Minute, 4 * time.Minute} {
+			// The claim count lives on the request, independent of the observing agent.
+			a.replicaPoll = replicaPollState{}
+			a.replicationPollTick(ctx)
+			b.replicationPollTick(ctx)
+			time.Sleep(wait - time.Millisecond)
+			a.replicationPollTick(ctx)
+			b.replicationPollTick(ctx)
+			if int(reads.Load()) != i+1 {
+				t.Fatalf("retried before delay %v: %d downloads", wait, reads.Load())
+			}
+			time.Sleep(time.Millisecond)
+			b.replicationPollTick(ctx)
+			if int(reads.Load()) != i+2 {
+				t.Fatalf("expected retry after %v: %d downloads", wait, reads.Load())
+			}
+		}
+		cms := kc.CoreV1().ConfigMaps("nvsnap-system")
+		name := checkpointstore.CMNameFor(testHashA)
+		cm, err := cms.Get(ctx, name, metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cm.Annotations["nvsnap.io/replica-attempts"] != "5" || cm.Annotations["nvsnap.io/replica-failure"] == "" || cm.Annotations[checkpointstore.CMReplicaOwner] != "" {
+			t.Fatalf("missing terminal failure: %v", cm.Annotations)
+		}
+		for range 3 {
+			time.Sleep(24 * time.Hour)
+			a.replicationPollTick(ctx)
+			b.replicationPollTick(ctx)
+		}
+		if reads.Load() != 5 {
+			t.Fatalf("retried exhausted request: %d", reads.Load())
+		}
+		if _, err = a.captureBackend.Stat(ctx, testHashA); !errors.Is(err, checkpointstore.ErrNotFound) {
+			t.Fatalf("published bad copy: %v", err)
+		}
+		if err = cms.Delete(ctx, name, metav1.DeleteOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		home.objs[key] = []byte("hello")
+		requestReplica(t, kc, "first")
+		a.replicationPollTick(ctx)
+		cm, err = cms.Get(ctx, name, metav1.GetOptions{})
+		if err != nil || reads.Load() != 6 || cm.Annotations["nvsnap.io/replica-attempts"] != "" || cm.Annotations["nvsnap.io/replica-failure"] != "" || cm.Labels[checkpointstore.CMLabelKind] != checkpointstore.CMLabelKindCapture {
+			t.Fatalf("replacement request did not publish cleanly: %v, %v", cm, err)
+		}
+	})
+}
+
+func TestReplicaRequest_RecoverWithPollingOff(t *testing.T) {
+	for _, mode := range []string{"off", "no bucket", "L2", "held"} {
+		t.Run(mode, func(t *testing.T) {
+			a, _, kc, home := requestedReplicaAgents(t)
+			requestReplica(t, kc, "first")
+			home.beforeGet = func(context.Context, string) error { t.Error("disabled poller accessed bucket"); return nil }
+			parent := filepath.Join(a.localCaptures.Root(), ".pull")
+			stage := filepath.Join(parent, "automatic", "download", "preallocated")
+			manual := filepath.Join(parent, "manual", "in-progress")
+			mustWrite(t, stage, "reserved")
+			mustWrite(t, manual, "keep")
+			switch mode {
+			case "off":
+				a.config.Replication.PollInterval = 0
+			case "no bucket":
+				a.objectStoreHome = nil
+			case "L2":
+				a.config.L2.StorageClass = "L2"
+			case "held":
+				a.config.Replication.PollInterval = 0
+				lock, err := os.Open(parent)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = lock.Close() }()
+				if err = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+					t.Fatal(err)
+				}
+			}
+			a.startReplicationPoller(t.Context())
+			if _, err := os.Stat(stage); (mode == "held" && err != nil) || (mode != "held" && !os.IsNotExist(err)) {
+				t.Fatalf("staging cleanup %s: %v", mode, err)
+			}
+			if _, err := os.Stat(manual); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+// A missing reply to the final claim leaves the new version in the API.
+// Another agent can retire that lease, but cannot spend its budget again.
+func TestReplicaRequest_FinalClaimLost(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a, b, kc, home := requestedReplicaAgents(t)
+		requestReplica(t, kc, "first")
+		ctx := t.Context()
+		cms := kc.CoreV1().ConfigMaps("nvsnap-system")
+		name := checkpointstore.CMNameFor(testHashA)
+		cm, err := cms.Get(ctx, name, metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cm.Annotations[checkpointstore.CMReplicaAttempts] = "4"
+		if _, err = cms.Update(ctx, cm, metav1.UpdateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		var lost atomic.Bool
+		kc.PrependReactor("update", "configmaps", func(action ktesting.Action) (bool, runtime.Object, error) {
+			req := action.(ktesting.UpdateAction).GetObject().(*corev1.ConfigMap)
+			if lost.Swap(true) {
+				return false, nil, nil
+			}
+			if req.Annotations[checkpointstore.CMReplicaAttempts] != "5" || req.Annotations[checkpointstore.CMReplicaOwner] == "" {
+				t.Fatal("claim did not debit the last attempt atomically")
+			}
+			req.ResourceVersion = "lost"
+			if updateErr := kc.Tracker().Update(action.GetResource(), req, req.Namespace); updateErr != nil {
+				t.Fatal(updateErr)
+			}
+			return true, nil, context.DeadlineExceeded
+		})
+		home.beforeGet = func(context.Context, string) error { t.Error("download without a confirmed claim"); return nil }
+		a.replicationPollTick(ctx)
+		time.Sleep(4 * time.Minute)
+		a.replicationPollTick(ctx)
+		b.replicationPollTick(ctx)
+		time.Sleep(time.Minute - time.Millisecond)
+		b.replicationPollTick(ctx)
+		cm, err = cms.Get(ctx, name, metav1.GetOptions{})
+		if err != nil || cm.ResourceVersion != "lost" {
+			t.Fatalf("lease not respected: %v, %v", cm, err)
+		}
+		time.Sleep(time.Millisecond)
+		b.replicationPollTick(ctx)
+		time.Sleep(24 * time.Hour)
+		a.replicationPollTick(ctx)
+		cm, err = cms.Get(ctx, name, metav1.GetOptions{})
+		if err != nil || cm.Annotations[checkpointstore.CMReplicaAttempts] != "5" || cm.Annotations[checkpointstore.CMReplicaOwner] != "" || cm.Annotations[checkpointstore.CMReplicaFailure] != "expired" {
+			t.Fatalf("abandoned final claim not marked exhausted: %v, %v", cm, err)
+		}
+	})
+}
+
+func TestReplicaRequest_InvalidBudget(t *testing.T) {
+	for _, raw := range []string{"", "-1", "0", "01", "6", "999999999999999999999999", "NaN"} {
+		t.Run(raw, func(t *testing.T) {
+			a, _, kc, home := requestedReplicaAgents(t)
+			requestReplica(t, kc, "first")
+			cms := kc.CoreV1().ConfigMaps("nvsnap-system")
+			cm, err := cms.Get(t.Context(), checkpointstore.CMNameFor(testHashA), metav1.GetOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			cm.Annotations[checkpointstore.CMReplicaAttempts] = raw
+			if _, err = cms.Update(t.Context(), cm, metav1.UpdateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			home.beforeGet = func(context.Context, string) error { t.Error("invalid attempt count allowed download"); return nil }
+			a.replicationPollTick(t.Context())
+		})
+	}
+}
+
+// A is always first to observe the post-failure version. Repeating that
+// order must not let this node starve a healthy peer for the entire budget.
+func TestReplicaRequest_YieldsOnLocalFailure(t *testing.T) {
+	for _, mode := range []string{"driver", "disk"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				a, b, kc, home := requestedReplicaAgents(t)
+				ctx := t.Context()
+				requestReplica(t, kc, "first")
+				if mode == "driver" {
+					c, err := fetchReplica(ctx, home, testHashA)
+					if err != nil {
+						t.Fatal(err)
+					}
+					c.Manifest.SourcePodMeta["driver_major"] = "610"
+					data, marshalErr := json.Marshal(c)
+					if marshalErr != nil {
+						t.Fatal(marshalErr)
+					}
+					home.objs[testHashA+replicaKey] = data
+					a.config.RootfsCapture.CUDADriverMajor = 590
+					b.config.RootfsCapture.CUDADriverMajor = 610
+				} else {
+					space := diskSpace
+					diskSpace = func(path string) (uint64, uint64, error) {
+						if strings.HasPrefix(path, a.localCaptures.Root()+"/") {
+							return 1, 100, nil
+						}
+						return space(path)
+					}
+				}
+				a.replicationPollTick(ctx)
+				for range 2 {
+					time.Sleep(30 * time.Second)
+					a.replicationPollTick(ctx)
+					b.replicationPollTick(ctx)
+				}
+				m, err := b.captureBackend.Stat(ctx, testHashA)
+				if err != nil || len(m.CapturedOnNodes) != 1 || m.CapturedOnNodes[0] != b.config.NodeName {
+					t.Fatalf("ineligible node preempted the healthy peer: %v, %v", m, err)
+				}
+			})
+		})
+	}
+}
+
 func TestReplicaRequest_ManualStaleTree(t *testing.T) {
 	a, _, kc, home := requestedReplicaAgents(t)
 	ctx := t.Context()
@@ -905,6 +1193,69 @@ func TestReplicaRequest_ManualStaleTree(t *testing.T) {
 	if err == nil || !checkpointstore.IsReplicaRequest(cm) || cm.Data["generation"] != "next" {
 		t.Fatalf("stale local tree satisfied a new request: %v, %v", cm, err)
 	}
+}
+
+// Each manifest read spans both other nodes' ticks. The first two
+// agents have incompatible drivers. Even when they see the latest
+// version first, they must leave a turn for the third agent.
+func TestReplicaRequest_StaggeredAgents(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a, b, kc, home := requestedReplicaAgents(t)
+		ctx := t.Context()
+		requestReplica(t, kc, "first")
+		c := testAgent(t, t.TempDir())
+		c.config.RootfsCapture.CMNamespace = "nvsnap-system"
+		c.config.Replication.PollInterval = time.Second
+		c.kubeClient, c.objectStoreHome = kc, home
+		c.config.NodeName = "third-node"
+		backend, err := buildAgentBackend(c.config.RootfsCapture, kc, c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.captureBackend = backend
+		commit, err := fetchReplica(ctx, home, testHashA)
+		if err != nil {
+			t.Fatal(err)
+		}
+		commit.Manifest.SourcePodMeta["driver_major"] = "610"
+		data, err := json.Marshal(commit)
+		if err != nil {
+			t.Fatal(err)
+		}
+		home.objs[testHashA+replicaKey] = data
+		a.config.RootfsCapture.CUDADriverMajor = 590
+		b.config.RootfsCapture.CUDADriverMajor = 590
+		c.config.RootfsCapture.CUDADriverMajor = 610
+		home.beforeGet = func(_ context.Context, k string) error {
+			if k == testHashA+replicaKey {
+				time.Sleep(150 * time.Millisecond)
+			}
+			return nil
+		}
+		for i, worker := range []*Agent{a, b, c} {
+			go func() {
+				time.Sleep(time.Duration(i) * 50 * time.Millisecond)
+				tick := time.NewTicker(time.Second)
+				defer tick.Stop()
+				for range 100 {
+					worker.replicationPollTick(ctx)
+					<-tick.C
+				}
+			}()
+		}
+		time.Sleep(105 * time.Second)
+		cm, err := kc.CoreV1().ConfigMaps("nvsnap-system").Get(ctx, checkpointstore.CMNameFor(testHashA), metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cm.Labels[checkpointstore.CMLabelKind] != checkpointstore.CMLabelKindCapture {
+			t.Fatalf("third agent starved: attempts=%s status=%s", cm.Annotations[checkpointstore.CMReplicaAttempts], cm.Annotations[checkpointstore.CMReplicaFailure])
+		}
+		m, err := c.captureBackend.Stat(ctx, testHashA)
+		if err != nil || len(m.CapturedOnNodes) != 1 || m.CapturedOnNodes[0] != c.config.NodeName {
+			t.Fatalf("wrong holder after placement failures: %v, %v", m, err)
+		}
+	})
 }
 
 // Repeated ambiguous replies can leave a local pending tree while the
