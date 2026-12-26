@@ -44,11 +44,12 @@ var envKeyReplacer = strings.NewReplacer("-", "_", ".", "_")
 // process, would see them.
 //
 // Call it after binding the flags to the environment, with no environment
-// prefix, and before unmarshalling. One trailing newline is removed from the
-// content. It is an error when NAME is also set in the environment or on the
-// command line, or when the file cannot be read or is larger than 1 MiB: a
-// process must not start without a credential it was given. Errors name the
-// variable and the path, never the content.
+// prefix, and before unmarshalling. One trailing "\n" or "\r\n" is removed
+// from the content; a bare trailing "\r" is kept. It is an error when NAME is
+// also set in the environment or on the command line, or when the file cannot
+// be read or is larger than 1 MiB: a process must not start without a
+// credential it was given. Errors name the variable and the path, never the
+// content.
 func ApplyFileEnvs(v *viper.Viper, flags *pflag.FlagSet) error {
 	var errs []error
 	flags.VisitAll(func(f *pflag.Flag) {
@@ -88,6 +89,9 @@ func readSettingFile(path string) (string, error) {
 	if len(data) > maxSettingFileSize {
 		return "", fmt.Errorf("setting file %s is larger than %d bytes", path, maxSettingFileSize)
 	}
-	value := strings.TrimSuffix(string(data), "\n")
-	return strings.TrimSuffix(value, "\r"), nil
+	value := string(data)
+	if v, ok := strings.CutSuffix(value, "\r\n"); ok {
+		return v, nil
+	}
+	return strings.TrimSuffix(value, "\n"), nil
 }

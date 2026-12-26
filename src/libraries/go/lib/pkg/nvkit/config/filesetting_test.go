@@ -73,6 +73,9 @@ func TestApplyFileEnvsReadsSettingFromFile(t *testing.T) {
 		{name: "trailing newline", content: "token-from-file\n", want: "token-from-file"},
 		{name: "trailing CRLF", content: "token-from-file\r\n", want: "token-from-file"},
 		{name: "only one newline removed", content: "token\n\n", want: "token\n"},
+		{name: "bare trailing carriage return kept", content: "token\r", want: "token\r"},
+		{name: "only the CRLF removed", content: "token\r\r\n", want: "token\r"},
+		{name: "carriage return after newline kept", content: "token\n\r", want: "token\n\r"},
 		{name: "inner newline kept", content: "line1\nline2", want: "line1\nline2"},
 		{name: "empty", content: "", want: ""},
 	}
