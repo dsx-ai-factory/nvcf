@@ -79,6 +79,7 @@ go_test(
         "metrics_hook_e2e_test.go",
         "objectstore_e2e_test.go",
         "objectstore_keys_e2e_test.go",
+        "outage_e2e_test.go",
         "parallel_e2e_test.go",
         "pipeline_e2e_test.go",
         "pipeline_internal_test.go",

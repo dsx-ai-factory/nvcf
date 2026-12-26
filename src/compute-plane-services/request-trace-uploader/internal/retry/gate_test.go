@@ -4,8 +4,6 @@
 package retry
 
 import (
-	"context"
-	"errors"
 	"testing"
 	"time"
 
@@ -158,29 +156,5 @@ func TestGateResumeJitter(t *testing.T) {
 		if hold := gate.Report(t0, authFault); hold.Until.Sub(t0) != tt.want {
 			t.Fatalf("r=%v: auth hold %v, want the 60s auth hold plus %v of jitter", tt.r, hold.Until.Sub(t0), tt.want-60*time.Second)
 		}
-	}
-}
-
-func TestGateWait(t *testing.T) {
-	cfg := noJitterConfig()
-	cfg.Transient = Backoff{Base: 30 * time.Millisecond, Max: 30 * time.Millisecond}
-	gate := NewGate(cfg, fixed(0))
-
-	start := time.Now()
-	gate.Report(start, outage)
-	if err := gate.Wait(context.Background()); err != nil {
-		t.Fatalf("Wait() = %v, want nil", err)
-	}
-	if waited := time.Since(start); waited < 30*time.Millisecond {
-		t.Fatalf("Wait() returned after %v, want at least the 30ms hold", waited)
-	}
-
-	cfg.Transient = Backoff{Base: time.Hour, Max: time.Hour}
-	gate = NewGate(cfg, fixed(0))
-	gate.Report(time.Now(), outage)
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
-	defer cancel()
-	if err := gate.Wait(ctx); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("Wait() during a long hold = %v, want the context error", err)
 	}
 }

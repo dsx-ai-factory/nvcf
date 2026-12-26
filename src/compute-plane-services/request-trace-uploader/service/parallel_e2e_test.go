@@ -413,8 +413,9 @@ func TestABatchRecordedJustAfterIntakeReachesTheBoundLetsIntakeGoOn(t *testing.T
 // old secondary, so nothing goes out under the old policy.
 func TestABacklogBatchNeverSendsADestinationPreparedUnderTheOldPolicy(t *testing.T) {
 	spool, closed := spoolWith(t, []string{suppressedLine})
-	first := newUploader(t, spool, lostPrimaryBackend{newDualBackend(false, "")}, service.Options{}, nil)
-	_ = first.Pass(context.Background())
+	lost := newLostPrimaryBackend()
+	first := newUploader(t, spool, lost, service.Options{}, nil)
+	passUntil(t, first, lost.secondaryRefused)
 	if err := first.Close(); err != nil {
 		t.Fatal(err)
 	}
