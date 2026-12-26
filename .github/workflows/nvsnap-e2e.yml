@@ -83,4 +83,5 @@ jobs:
         run: |
           # Forward cancellation to the test's process group. Only fd 3
           # carries the run ID, failed stage and bounded status summary.
-          exec timeout --kill-after=240s 120m bash scripts/test-e2e.sh --qa vllm-small 3>&1 >/dev/null 2>&1
+          source scripts/lib/qa.sh
+          qa_exec_timeout --kill-after=240s 120m bash scripts/test-e2e.sh --qa vllm-small 3>&1 >/dev/null 2>&1

@@ -107,7 +107,9 @@ CAPTURE_PATH=rootfs ./scripts/test-e2e.sh vllm-small   # force the rootfs/cached
 timings for the benchmark matrix. Both verify inference *after* restore — a run
 only passes if the restored engine actually serves.
 
-**Nightly QA**. Use `scripts/test-e2e.sh --qa vllm-small` for a shared
+**Nightly QA**. Install GNU coreutils on the runner for signal forwarding.
+Ubuntu 26.04 provides the required command as `gnutimeout`. The job checks
+for GNU timeout before it can create workloads. Use `scripts/test-e2e.sh --qa vllm-small` for a shared
 cluster. The ordinary demo command deletes other demo pods and clears
 checkpoints. QA pins `NVSNAP_QA_NODE` and checks `NVSNAP_QA_NAMESPACE_UID`
 against the UID of `nvsnap-system`. It creates uniquely named pods, deletes

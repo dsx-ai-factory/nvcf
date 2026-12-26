@@ -62,7 +62,9 @@ case "$*" in
             # Signal the workflow's timeout during the restore exec. It
             # must forward the cancellation to the script and its children.
             kill -s "$(cat interrupt)" "$QA_TEST_PID"
-            exit 1
+            # Keep the mock in flight until the forwarded signal arrives.
+            # PATH contains a no-op sleep for the other fixtures.
+            exec /bin/sleep 2
         fi
         if [[ -f http-error ]]; then
             [[ $* == *"--fail-with-body"* ]] && echo '{"error":"private-canary restore detail"}'
@@ -104,7 +106,8 @@ run() {
     : > calls
     GITHUB_ACTIONS=true bash -c '
         export QA_TEST_PID=$$
-        exec timeout --kill-after=3s 12s bash scripts/test-e2e.sh --qa vllm-small
+        source scripts/lib/qa.sh
+        qa_exec_timeout --kill-after=3s 12s bash scripts/test-e2e.sh --qa vllm-small
     ' 3>report >output 2>&1
 }
 if NVSNAP_QA_NAMESPACE_UID=wrong run; then exit 1; fi

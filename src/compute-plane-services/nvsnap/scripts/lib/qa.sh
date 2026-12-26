@@ -2,6 +2,20 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # shellcheck shell=bash
+# A cancellation reaches the step process first. GNU timeout forwards it
+# to the test process group. Ubuntu 26.04 ships this as gnutimeout and
+# defaults to uutils timeout, which can exit without forwarding SIGINT.
+qa_exec_timeout() {
+    local tool
+    for tool in gnutimeout timeout gtimeout; do
+        if [[ $(LC_ALL=C "$tool" --version 2>/dev/null) == *"(GNU coreutils)"* ]]; then
+            exec "$tool" "$@"
+        fi
+    done
+    printf '%s\n' 'QA requires GNU timeout to forward cancellation' >&3
+    return 1
+}
+
 # Descriptor 3 is the only output the scheduled job publishes. Pass only
 # fixed stages, the generated run ID and allowlisted status fields.
 qa_report() {
