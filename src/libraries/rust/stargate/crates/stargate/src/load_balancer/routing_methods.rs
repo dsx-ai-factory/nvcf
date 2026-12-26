@@ -31,7 +31,7 @@ pub(crate) const UPDATE_HINT: &str = "Routing method names, aliases, and paramet
 agree everywhere. Update together, from the repository root: \
 src/libraries/rust/stargate/routing_methods.json; \
 LoadBalancerAlgorithm (variants, serde aliases, Display, ALL) and the \
-RawLoadBalancerAlgorithmConfig aliases in load_balancer/config.rs; parameter applicability \
+RawLoadBalancerAlgorithmConfig variants in load_balancer/config.rs; parameter applicability \
 in load_balancer/expression.rs; the algorithm and parameter tables in \
 src/libraries/rust/stargate/docs/load-balancer-configuration.md and \
 docs/self-managed/llm-request-router-load-balancing.md; the routingMethod examples in \

@@ -85,6 +85,12 @@ impl LoadBalancerAlgorithm {
         Self::Pulsar,
         Self::PulsarWaitAndWiden,
     ];
+
+    /// Resolves a canonical name or alias. The serde aliases on this enum are
+    /// the only alias list; detailed configs resolve their `algorithm` here too.
+    fn parse_name<E: serde::de::Error>(name: &str) -> Result<Self, E> {
+        Self::deserialize(serde::de::value::StrDeserializer::<E>::new(name))
+    }
 }
 
 impl fmt::Display for LoadBalancerAlgorithm {
@@ -105,7 +111,7 @@ impl FromStr for LoadBalancerAlgorithm {
     type Err = serde::de::value::Error;
 
     fn from_str(name: &str) -> Result<Self, Self::Err> {
-        Self::deserialize(serde::de::value::StrDeserializer::<serde::de::value::Error>::new(name))
+        Self::parse_name(name)
     }
 }
 
@@ -520,26 +526,17 @@ impl RawCommonAlgorithmConfig {
     }
 }
 
+/// Detailed config shape, tagged by the canonical algorithm name only.
+/// `LoadBalancerAlgorithmConfig::deserialize` resolves aliases first.
 #[derive(Debug, Deserialize)]
 #[serde(tag = "algorithm", rename_all = "kebab-case")]
 enum RawLoadBalancerAlgorithmConfig {
-    // Technical debt: these aliases duplicate LoadBalancerAlgorithm because serde parses this
-    // tagged detailed-config enum independently. Keep both lists in sync until NVIDIA/nvcf#831
-    // centralizes algorithm-name parsing.
-    #[serde(
-        alias = "power-of-two",
-        alias = "powerOf2",
-        alias = "powerOfN",
-        alias = "powerof2",
-        alias = "powerofn"
-    )]
     PowerOfN {
         #[serde(flatten)]
         settings: PowerOfNAlgorithmConfig,
         #[serde(flatten)]
         common: RawCommonAlgorithmConfig,
     },
-    #[serde(alias = "groq-multiregion")]
     WaitAndWiden {
         #[serde(flatten)]
         settings: WaitAndWidenAlgorithmConfig,
@@ -556,7 +553,6 @@ enum RawLoadBalancerAlgorithmConfig {
         #[serde(flatten)]
         common: RawCommonAlgorithmConfig,
     },
-    #[serde(alias = "pulsar-multiregion")]
     PulsarWaitAndWiden {
         #[serde(flatten)]
         settings: WaitAndWidenAlgorithmConfig,
@@ -650,7 +646,21 @@ impl<'de> Deserialize<'de> for LoadBalancerAlgorithmConfig {
     where
         D: Deserializer<'de>,
     {
-        RawLoadBalancerAlgorithmConfig::deserialize(deserializer)?
+        let mut fields = serde_json::Map::<String, serde_json::Value>::deserialize(deserializer)?;
+        let algorithm = match fields.get("algorithm") {
+            Some(serde_json::Value::String(name)) => {
+                LoadBalancerAlgorithm::parse_name::<D::Error>(name)?
+            }
+            Some(other) => {
+                return Err(serde::de::Error::custom(format_args!(
+                    "load-balancer `algorithm` must be a string, got {other}"
+                )));
+            }
+            None => return Err(serde::de::Error::missing_field("algorithm")),
+        };
+        fields.insert("algorithm".to_owned(), algorithm.to_string().into());
+        RawLoadBalancerAlgorithmConfig::deserialize(serde_json::Value::Object(fields))
+            .map_err(serde::de::Error::custom)?
             .into_config()
             .map_err(serde::de::Error::custom)
     }

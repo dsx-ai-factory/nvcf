@@ -1268,6 +1268,59 @@ fn legacy_algorithm_names_remain_compatible_in_detailed_configs() {
 }
 
 #[test]
+fn detailed_config_aliases_keep_algorithm_field_checks() {
+    for (raw, expected_field) in [
+        (r#"{"algorithm":"powerOf2","seed":"unused"}"#, "seed"),
+        (
+            r#"{"algorithm":"groq-multiregion","consider_kv_free_tokens":true}"#,
+            "consider_kv_free_tokens",
+        ),
+        (
+            r#"{"algorithm":"pulsar-multiregion","unused_model_field":1}"#,
+            "unused_model_field",
+        ),
+    ] {
+        assert_json_rejected::<LoadBalancerAlgorithmConfig>(raw, expected_field);
+    }
+
+    let power_of_n: LoadBalancerAlgorithmConfig =
+        parse_json(r#"{"algorithm":"powerOf2","sample_count":4}"#);
+    assert_eq!(power_of_n.algorithm(), LoadBalancerAlgorithm::PowerOfN);
+    assert_eq!(
+        power_of_n
+            .power_of_n_settings()
+            .map(|settings| settings.sample_count),
+        Some(4)
+    );
+
+    let pulsar: LoadBalancerAlgorithmConfig = parse_json(
+        r#"{"algorithm":"pulsar-multiregion","consider_kv_free_tokens":true,"band_widen_interval_ms":25}"#,
+    );
+    assert_eq!(
+        pulsar.algorithm(),
+        LoadBalancerAlgorithm::PulsarWaitAndWiden
+    );
+    assert!(pulsar.considers_kv_free_tokens());
+    assert_eq!(
+        pulsar
+            .wait_and_widen_settings()
+            .and_then(|settings| settings.band_widen_interval_ms),
+        Some(25)
+    );
+}
+
+#[test]
+fn detailed_config_requires_a_known_algorithm_name() {
+    for (raw, expected) in [
+        (r#"{"seed":"seed-1"}"#, "missing field `algorithm`"),
+        (r#"{"algorithm":7}"#, "`algorithm` must be a string"),
+        (r#"{"algorithm":"sticky"}"#, "unknown variant `sticky`"),
+    ] {
+        assert_json_rejected::<LoadBalancerAlgorithmConfig>(raw, expected);
+    }
+}
+
+#[test]
 fn detailed_model_config_parses_wait_and_widen_cache_affinity() {
     let router = router_from_json(
         r#"{"default":"power-of-n","models":{"model-a":{"algorithm":"wait-and-widen","seed":"seed-1","require_cache_affinity_key":true,"cache_affinity_virtual_nodes":64,"cache_affinity_backend_selection_count":2,"cache_affinity_input_tokens_scale":0.1,"cache_affinity_wait_ms":200}}}"#,
