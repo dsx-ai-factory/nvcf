@@ -22,12 +22,18 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"io"
+	"log"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -121,6 +127,160 @@ func TestJWKSToPEMStrs(t *testing.T) {
 				assert.Contains(t, pemStrs[0], "BEGIN PUBLIC KEY")
 			} else {
 				assert.Empty(t, pemStrs)
+			}
+		})
+	}
+}
+
+func TestJWKSToPEMStrs_SkipsUnusableKeys(t *testing.T) {
+	goodKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	goodJWK, err := json.Marshal(jose.JSONWebKey{Key: &goodKey.PublicKey, KeyID: "good", Algorithm: "RS256", Use: "sig"})
+	require.NoError(t, err)
+
+	oversizedN := new(big.Int).Lsh(big.NewInt(1), uint(jose.MaxRSAModulusBits))
+	oversizedN.Add(oversizedN, big.NewInt(1))
+	oversizedJWK, err := json.Marshal(map[string]string{
+		"kty": "RSA",
+		"kid": "rollover-too-big",
+		"n":   base64.RawURLEncoding.EncodeToString(oversizedN.Bytes()),
+		"e":   "AQAB",
+	})
+	require.NoError(t, err)
+
+	coord := base64.RawURLEncoding.EncodeToString(make([]byte, 24))
+	badCurveJWK, err := json.Marshal(map[string]string{"kty": "EC", "kid": "unsupported-curve", "crv": "P-192", "x": coord, "y": coord})
+	require.NoError(t, err)
+
+	var logs bytes.Buffer
+	prevOut, prevFlags := log.Writer(), log.Flags()
+	log.SetOutput(&logs)
+	log.SetFlags(0)
+	t.Cleanup(func() {
+		log.SetOutput(prevOut)
+		log.SetFlags(prevFlags)
+	})
+
+	body, err := json.Marshal(map[string][]json.RawMessage{"keys": {oversizedJWK, goodJWK, badCurveJWK}})
+	require.NoError(t, err)
+	pemStrs, err := jwksToPEMStrs(bytes.NewReader(body))
+	require.NoError(t, err)
+	require.Len(t, pemStrs, 1)
+
+	block, _ := pem.Decode([]byte(pemStrs[0]))
+	require.NotNil(t, block)
+	pub, err := x509.ParsePKIXPublicKey(block.Bytes)
+	require.NoError(t, err)
+	assert.True(t, goodKey.PublicKey.Equal(pub))
+
+	assert.Contains(t, logs.String(), `kid "rollover-too-big"`)
+	assert.Contains(t, logs.String(), `kid "unsupported-curve"`)
+	assert.NotContains(t, logs.String(), base64.RawURLEncoding.EncodeToString(oversizedN.Bytes()))
+
+	assert.Contains(t, logs.String(), "unsupported key type, curve, or key size")
+
+	const sentinel = "SENTINEL-SECRET-7f3c9a"
+	otherKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	otherJWK, err := json.Marshal(jose.JSONWebKey{Key: &otherKey.PublicKey, KeyID: "bad-x5u", Algorithm: "RS256", Use: "sig"})
+	require.NoError(t, err)
+	var fields map[string]any
+	require.NoError(t, json.Unmarshal(otherJWK, &fields))
+	fields["x5u"] = "https://svc:" + sentinel + "@keys.example.invalid/%zz?sig=" + sentinel
+	badX5U, err := json.Marshal(fields)
+	require.NoError(t, err)
+
+	logs.Reset()
+	withX5U, err := json.Marshal(map[string][]json.RawMessage{"keys": {badX5U, goodJWK}})
+	require.NoError(t, err)
+	pemStrs, err = jwksToPEMStrs(bytes.NewReader(withX5U))
+	require.NoError(t, err)
+	require.Len(t, pemStrs, 1)
+	assert.Contains(t, logs.String(), `kid "bad-x5u"`)
+	assert.Contains(t, logs.String(), "invalid x5u URL")
+	assert.NotContains(t, logs.String(), sentinel)
+
+	allBad, err := json.Marshal(map[string][]json.RawMessage{"keys": {oversizedJWK, badCurveJWK}})
+	require.NoError(t, err)
+	_, err = jwksToPEMStrs(bytes.NewReader(allBad))
+	require.Error(t, err)
+	assert.True(t, strings.Contains(err.Error(), "no usable public keys: 2 keys, 2 rejected"), err.Error())
+}
+
+func TestJWKSToPEMStrs_NoUsablePublicKeys(t *testing.T) {
+	goodKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	goodJWK, err := json.Marshal(jose.JSONWebKey{Key: &goodKey.PublicKey, KeyID: "good", Algorithm: "RS256", Use: "sig"})
+	require.NoError(t, err)
+
+	secret := []byte("symmetric-secret-0123456789abcdef")
+	octJWK, err := json.Marshal(jose.JSONWebKey{Key: secret, KeyID: "hmac", Algorithm: "HS256", Use: "sig"})
+	require.NoError(t, err)
+
+	coord := base64.RawURLEncoding.EncodeToString(make([]byte, 24))
+	rejectedJWK, err := json.Marshal(map[string]string{"kty": "EC", "kid": "unsupported-curve", "crv": "P-192", "x": coord, "y": coord})
+	require.NoError(t, err)
+
+	keySet := func(keys ...json.RawMessage) []byte {
+		body, err := json.Marshal(map[string][]json.RawMessage{"keys": keys})
+		require.NoError(t, err)
+		return body
+	}
+
+	tests := []struct {
+		name     string
+		body     []byte
+		wantPEMs int
+		wantErr  string
+	}{
+		{
+			name:    "rejected key and symmetric key",
+			body:    keySet(rejectedJWK, octJWK),
+			wantErr: "JWKS has no usable public keys: 2 keys, 1 rejected (unsupported key type, curve, or key size), 1 not public",
+		},
+		{
+			name:    "only symmetric key",
+			body:    keySet(octJWK),
+			wantErr: "JWKS has no usable public keys: 1 keys, 0 rejected (none), 1 not public",
+		},
+		{
+			name:     "rejected key and valid RSA key",
+			body:     keySet(rejectedJWK, goodJWK),
+			wantPEMs: 1,
+		},
+		{
+			name:     "rejected, symmetric, and valid RSA keys",
+			body:     keySet(rejectedJWK, octJWK, goodJWK),
+			wantPEMs: 1,
+		},
+		{
+			name: "empty key set",
+			body: keySet(),
+		},
+		{
+			name: "missing keys member",
+			body: []byte(`{}`),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pemStrs, err := jwksToPEMStrs(bytes.NewReader(tt.body))
+			if tt.wantErr != "" {
+				require.Error(t, err)
+				assert.Equal(t, tt.wantErr, err.Error())
+				assert.NotContains(t, err.Error(), base64.RawURLEncoding.EncodeToString(secret))
+				assert.Nil(t, pemStrs)
+				return
+			}
+			require.NoError(t, err)
+			require.Len(t, pemStrs, tt.wantPEMs)
+			if tt.wantPEMs > 0 {
+				block, _ := pem.Decode([]byte(pemStrs[0]))
+				require.NotNil(t, block)
+				pub, err := x509.ParsePKIXPublicKey(block.Bytes)
+				require.NoError(t, err)
+				assert.True(t, goodKey.PublicKey.Equal(pub))
 			}
 		})
 	}

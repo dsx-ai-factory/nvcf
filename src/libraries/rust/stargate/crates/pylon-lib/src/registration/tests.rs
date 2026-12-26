@@ -13,10 +13,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::pin::Pin;
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures::Stream;
@@ -31,7 +31,7 @@ use stargate_proto::pb::{
 use stargate_protocol::TunnelTransportProtocol;
 use stargate_runtime::OwnedTask;
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Notify, mpsc, watch};
 use tokio_stream::StreamExt;
 use tokio_util::sync::CancellationToken;
 use tonic::transport::{Identity, Server, ServerTlsConfig};
@@ -41,7 +41,7 @@ use tower::util::MapRequestLayer;
 use crate::quic_http_tunnel::{TunnelError, TunnelForwardingConfig};
 use crate::request_quality_monitor::RequestQualityMonitorConfig;
 use crate::runtime_state::{CurrentModelStats, PylonRuntimeState, gated_model_status};
-use crate::stats::PylonMetrics;
+use crate::stats::{PylonMetrics, StartupReadiness};
 use crate::test_support::{RecordedTracingEvent, RecordingTracingSubscriber};
 
 use super::discovery::*;
@@ -372,7 +372,7 @@ fn watch_snapshot(routers: &[&str], watch_urls: &[&str]) -> WatchEndpointSnapsho
     }
 }
 
-fn test_registration_config() -> InferenceServerRegistrationConfig {
+pub(super) fn test_registration_config() -> InferenceServerRegistrationConfig {
     InferenceServerRegistrationConfig {
         seeds: vec!["router-a".to_string()],
         inference_server_id: "inst-a".to_string(),
@@ -387,12 +387,15 @@ fn test_registration_config() -> InferenceServerRegistrationConfig {
         },
         min_update_interval: Duration::from_secs(2),
         stats_update_coalesce: Duration::from_millis(10),
+        watch_idle_timeout: Some(crate::DEFAULT_WATCH_IDLE_TIMEOUT),
+        registration_ack_timeout: Some(crate::DEFAULT_REGISTRATION_ACK_TIMEOUT),
         reverse_tunnel: false,
         tls_cert_pem: None,
         grpc_tls_ca_cert_pem: None,
         quic_insecure: true,
         tunnel_protocol: TunnelTransportProtocol::RawQuic,
         auth_token_provider: None,
+        shutdown_drain_timeout: crate::DEFAULT_SHUTDOWN_DRAIN_TIMEOUT,
     }
 }
 
@@ -494,7 +497,7 @@ fn registration_payload_keeps_every_runtime_model_and_gates_reverse_connectivity
 }
 
 #[test]
-fn router_advertisement_metrics_are_cleared_when_tracker_drops() {
+fn router_advertisement_metrics_drop_to_zero_on_disconnect_and_go_with_the_tracker() {
     let metrics = PylonMetrics::new().expect("metrics should initialize");
     let update = registration_with_active_model(false, false);
 
@@ -510,16 +513,63 @@ fn router_advertisement_metrics_are_cleared_when_tracker_drops() {
                 r#"pylon_reverse_tunnel_connected{router="router-a"} 1"#,
             ],
         );
+
+        tracker.record_disconnected();
+        assert_metrics(
+            &metrics,
+            &[
+                r#"pylon_model_advertised_status{model="model-a",router="router-a",status="active"} 0"#,
+                r#"pylon_registration_stream_connected{router="router-a"} 0"#,
+                r#"pylon_reverse_tunnel_connected{router="router-a"} 0"#,
+            ],
+        );
     }
 
+    // The router left the topology: its series go instead of staying at 0.
+    let body = metrics.gather_text().expect("metrics should encode");
+    assert!(!body.contains(r#"router="router-a""#), "{body}");
+}
+
+#[test]
+fn router_series_stay_while_a_newer_task_for_the_router_runs() {
+    let metrics = PylonMetrics::new().expect("metrics should initialize");
+    let update = registration_with_active_model(false, false);
+    let draining = RouterAdvertisedStatusTracker::new(Some(metrics.as_ref()), "router-a");
+    // The router rejoined the topology while its old task still drains.
+    let mut current = RouterAdvertisedStatusTracker::new(Some(metrics.as_ref()), "router-a");
+    current.record_successful_advertisement(advertised_model_statuses(&update));
+    current.record_reverse_tunnel_connected(true);
+
+    drop(draining);
     assert_metrics(
         &metrics,
         &[
-            r#"pylon_model_advertised_status{model="model-a",router="router-a",status="active"} 0"#,
-            r#"pylon_registration_stream_connected{router="router-a"} 0"#,
-            r#"pylon_reverse_tunnel_connected{router="router-a"} 0"#,
+            r#"pylon_model_advertised_status{model="model-a",router="router-a",status="active"} 1"#,
+            r#"pylon_registration_stream_connected{router="router-a"} 1"#,
+            r#"pylon_reverse_tunnel_connected{router="router-a"} 1"#,
         ],
     );
+
+    drop(current);
+    let body = metrics.gather_text().expect("metrics should encode");
+    assert!(!body.contains(r#"router="router-a""#), "{body}");
+}
+
+#[test]
+fn router_series_go_with_the_last_task_even_when_it_never_advertised() {
+    let metrics = PylonMetrics::new().expect("metrics should initialize");
+    let update = registration_with_active_model(false, false);
+    let mut draining = RouterAdvertisedStatusTracker::new(Some(metrics.as_ref()), "router-a");
+    draining.record_successful_advertisement(advertised_model_statuses(&update));
+    // The router rejoined while the old task drains, but the new task never
+    // connects, and the old task ends first.
+    let rejoined = RouterAdvertisedStatusTracker::new(Some(metrics.as_ref()), "router-a");
+
+    drop(draining);
+    drop(rejoined);
+
+    let body = metrics.gather_text().expect("metrics should encode");
+    assert!(!body.contains(r#"router="router-a""#), "{body}");
 }
 
 #[test]
@@ -956,6 +1006,41 @@ async fn stats_changes_publish_before_the_heartbeat_and_coalesce() {
     server.shutdown().await;
 }
 
+#[tokio::test]
+async fn readiness_turns_ready_only_after_a_router_acknowledges_registration() {
+    let cases = [
+        ("router acknowledges", None, true),
+        (
+            "router ends the stream without an ack",
+            Some(Err(Status::unavailable("registration rejected"))),
+            false,
+        ),
+    ];
+    for (label, terminal, expected_ready) in cases {
+        let ca = TestCertificateAuthority::new("registration-readiness-ca");
+        let mut server = TestTlsControlPlane::spawn_with_terminal(&ca, "localhost", terminal).await;
+        let mut config = test_registration_config();
+        config.seeds = vec![server.dial_url.clone()];
+        config.grpc_tls_ca_cert_pem = Some(ca.pem());
+        let readiness = StartupReadiness::default();
+        let mut client = InferenceServerRegistrationClient::with_readiness(readiness.clone());
+
+        client.start(config).expect("registration should start");
+        server.first_registration().await;
+        let became_ready = tokio::time::timeout(Duration::from_millis(500), async {
+            while !readiness.is_ready() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .is_ok();
+
+        assert_eq!(became_ready, expected_ready, "{label}");
+        client.shutdown().await;
+        server.shutdown().await;
+    }
+}
+
 #[test]
 fn change_after_initial_snapshot_stays_pending() {
     type RuntimeChange = fn(&PylonRuntimeState);
@@ -1149,7 +1234,10 @@ async fn watch_tls_failure_event(
     let _default_guard = tracing::dispatcher::set_default(&dispatch);
     let watch_task = tokio::spawn(run_watch_stargate_discovery(
         vec![server.dial_url.clone()],
-        Some(ca_cert_pem),
+        WatchDiscoveryConfig {
+            grpc_tls_ca_cert_pem: Some(ca_cert_pem),
+            ..WatchDiscoveryConfig::default()
+        },
         topology_tx,
         stop.clone(),
     ));
@@ -1268,7 +1356,10 @@ async fn watch_discovery_accepts_a_trusted_ca_and_matching_san_without_failure_l
     let _default_guard = tracing::dispatcher::set_default(&dispatch);
     let watch_task = tokio::spawn(run_watch_stargate_discovery(
         vec![server.dial_url.clone()],
-        Some(ca.pem()),
+        WatchDiscoveryConfig {
+            grpc_tls_ca_cert_pem: Some(ca.pem()),
+            ..WatchDiscoveryConfig::default()
+        },
         topology_tx,
         stop.clone(),
     ));
@@ -1322,6 +1413,7 @@ async fn watch_discovery_logs_certificate_san_mismatch_and_remains_fail_closed()
 fn watch_response_separates_registration_routers_from_recursive_seeds() {
     let snapshot = watch_endpoint_snapshot_from_response(
         "seed-a",
+        "cluster-a",
         WatchStargatesResponse {
             stargates: vec![stargate_info(
                 "stargate-0",
@@ -1349,6 +1441,7 @@ fn watch_response_separates_registration_routers_from_recursive_seeds() {
 fn watch_response_rejects_non_uri_recursive_seeds() {
     let snapshot = watch_endpoint_snapshot_from_response(
         "seed-a",
+        "cluster-a",
         WatchStargatesResponse {
             stargates: vec![],
             watch_stargate_urls: vec![
@@ -1446,7 +1539,7 @@ async fn watch_endpoint_and_registration_sends_wake_on_cancellation() {
     let update = WatchEndpointUpdate {
         watch_url: "seed-a".to_string(),
         generation: 1,
-        snapshot: None,
+        snapshot: WatchEndpointSnapshot::default(),
     };
     updates_tx
         .send(update)
@@ -1458,7 +1551,7 @@ async fn watch_endpoint_and_registration_sends_wake_on_cancellation() {
             WatchEndpointUpdate {
                 watch_url: "seed-a".to_string(),
                 generation: 2,
-                snapshot: None,
+                snapshot: WatchEndpointSnapshot::default(),
             },
             &task_stop,
         )
@@ -1477,6 +1570,7 @@ fn runtime_snapshot_forwards_bootstrap_and_collected_stats_exactly() {
         "model-a",
         CurrentModelStats {
             last_mean_input_tps: 3.5,
+            max_input_tps: Some(4.5),
             output_tps: 2.5,
             queue_size: 4,
             queued_input_size: 5,
@@ -1502,6 +1596,7 @@ fn runtime_snapshot_forwards_bootstrap_and_collected_stats_exactly() {
     assert_eq!(model.status, InferenceServerStatus::Active as i32);
     let stats = model.stats.as_ref().expect("stats should be present");
     assert_eq!(stats.last_mean_input_tps, 3.5);
+    assert_eq!(stats.max_input_tps, Some(4.5));
     assert_eq!(stats.output_tps, 2.5);
     assert_eq!(
         stats.queue_time_estimate_ms_by_priority,
@@ -1598,8 +1693,386 @@ async fn stop_watched_endpoint_signals_and_awaits_task() {
     exited_rx.await.expect("watched endpoint task should exit");
 }
 
+/// How a scripted watch call ends after its snapshots.
+#[derive(Clone, Copy)]
+enum ScriptedWatchEnd {
+    /// The stream stays open and sends nothing more.
+    Silent,
+    Close,
+    Fail,
+}
+
+/// One scripted `WatchStargates` call.
+struct ScriptedWatch {
+    /// Holds the response until notified.
+    gate: Option<Arc<Notify>>,
+    /// Snapshots to send, each after its delay.
+    snapshots: Vec<(Duration, WatchStargatesResponse)>,
+    end: ScriptedWatchEnd,
+}
+
+impl ScriptedWatch {
+    fn sends(snapshots: Vec<WatchStargatesResponse>, end: ScriptedWatchEnd) -> Self {
+        Self {
+            gate: None,
+            snapshots: snapshots
+                .into_iter()
+                .map(|snapshot| (Duration::ZERO, snapshot))
+                .collect(),
+            end,
+        }
+    }
+
+    fn gated(gate: &Arc<Notify>, snapshots: Vec<WatchStargatesResponse>) -> Self {
+        Self {
+            gate: Some(Arc::clone(gate)),
+            ..Self::sends(snapshots, ScriptedWatchEnd::Silent)
+        }
+    }
+}
+
+#[derive(Clone)]
+struct ScriptedWatchService {
+    calls: Arc<Mutex<VecDeque<ScriptedWatch>>>,
+    call_events: mpsc::UnboundedSender<()>,
+}
+
+#[tonic::async_trait]
+impl StargateControlPlane for ScriptedWatchService {
+    type WatchStargatesStream = TestWatchStream;
+    type RegisterInferenceServerStream = TestRegistrationStream;
+
+    async fn watch_stargates(
+        &self,
+        _request: Request<WatchStargatesRequest>,
+    ) -> Result<Response<Self::WatchStargatesStream>, Status> {
+        let call = self
+            .calls
+            .lock()
+            .expect("watch script lock should not be poisoned")
+            .pop_front();
+        let _ = self.call_events.send(());
+        // A call past the end of the script never answers.
+        let Some(call) = call else {
+            return std::future::pending().await;
+        };
+        if let Some(gate) = call.gate {
+            gate.notified().await;
+        }
+        Ok(Response::new(Box::pin(async_stream::stream! {
+            for (delay, snapshot) in call.snapshots {
+                tokio::time::sleep(delay).await;
+                yield Ok(snapshot);
+            }
+            match call.end {
+                ScriptedWatchEnd::Silent => std::future::pending::<()>().await,
+                ScriptedWatchEnd::Close => {}
+                ScriptedWatchEnd::Fail => yield Err(Status::unavailable("watch failed")),
+            }
+        })))
+    }
+
+    async fn register_inference_server(
+        &self,
+        _request: Request<tonic::Streaming<InferenceServerRegistration>>,
+    ) -> Result<Response<Self::RegisterInferenceServerStream>, Status> {
+        Err(Status::unimplemented("discovery tests do not register"))
+    }
+}
+
+struct ScriptedWatchServer {
+    url: String,
+    calls: mpsc::UnboundedReceiver<()>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl ScriptedWatchServer {
+    async fn spawn(calls: Vec<ScriptedWatch>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("watch server should bind");
+        let url = format!(
+            "http://{}",
+            listener
+                .local_addr()
+                .expect("watch server address should resolve")
+        );
+        let (call_events, calls_rx) = mpsc::unbounded_channel();
+        let service = ScriptedWatchService {
+            calls: Arc::new(Mutex::new(calls.into())),
+            call_events,
+        };
+        let incoming = async_stream::stream! {
+            loop {
+                yield listener.accept().await.map(|(stream, _)| stream);
+            }
+        };
+        let task = tokio::spawn(async move {
+            Server::builder()
+                .add_service(StargateControlPlaneServer::new(service))
+                .serve_with_incoming(incoming)
+                .await
+                .expect("watch server should serve");
+        });
+        Self {
+            url,
+            calls: calls_rx,
+            task,
+        }
+    }
+
+    async fn next_call(&mut self) {
+        tokio::time::timeout(TEST_WAIT, self.calls.recv())
+            .await
+            .expect("watch call should arrive")
+            .expect("watch call channel should remain open");
+    }
+
+    async fn shutdown(self) {
+        self.task.abort();
+        let _ = self.task.await;
+    }
+}
+
+struct DiscoveryRun {
+    topology: watch::Receiver<RegistrationRouterTopology>,
+    stop: CancellationToken,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl DiscoveryRun {
+    fn start(
+        seed: &str,
+        idle_timeout: Option<Duration>,
+        metrics: Option<Arc<PylonMetrics>>,
+    ) -> Self {
+        let (topology_tx, topology) = watch::channel(RegistrationRouterTopology::default());
+        let stop = CancellationToken::new();
+        let config = WatchDiscoveryConfig {
+            idle_timeout,
+            metrics,
+            ..WatchDiscoveryConfig::default()
+        };
+        let task = tokio::spawn(run_watch_stargate_discovery(
+            vec![seed.to_string()],
+            config,
+            topology_tx,
+            stop.clone(),
+        ));
+        Self {
+            topology,
+            stop,
+            task,
+        }
+    }
+
+    async fn wait_for_routers(&mut self, routers: &[&str]) {
+        let expected = router_set(routers);
+        tokio::time::timeout(
+            TEST_WAIT,
+            self.topology
+                .wait_for(|topology| topology.published_routers() == Some(&expected)),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("routers {routers:?} should be published"))
+        .expect("topology sender should remain open");
+    }
+
+    fn assert_routers(&self, routers: &[&str], context: &str) {
+        assert_eq!(
+            self.topology.borrow().published_routers(),
+            Some(&router_set(routers)),
+            "{context}"
+        );
+    }
+
+    async fn stop(self) {
+        self.stop.cancel();
+        tokio::time::timeout(TEST_WAIT, self.task)
+            .await
+            .expect("discovery should stop")
+            .expect("discovery should not panic");
+    }
+}
+
+fn router_set(routers: &[&str]) -> BTreeSet<StargateGrpcEndpoint> {
+    routers.iter().map(|router| grpc_endpoint(router)).collect()
+}
+
+fn watch_response(routers: &[&str], watch_urls: &[&str]) -> WatchStargatesResponse {
+    WatchStargatesResponse {
+        stargates: routers
+            .iter()
+            .map(|router| stargate_info(router, router, ""))
+            .collect(),
+        watch_stargate_urls: watch_urls.iter().map(|url| (*url).to_string()).collect(),
+    }
+}
+
 #[tokio::test]
-async fn repeated_registration_failures_each_emit_a_warning_with_their_cause() {
+async fn silent_watch_reconnects_after_the_idle_timeout_and_keeps_its_routers() {
+    // Heartbeats every 200 ms for 2 s keep a 1 s idle timeout from firing.
+    // Then the watch goes silent without closing.
+    let heartbeats = (0..11)
+        .map(|beat| {
+            let delay = if beat == 0 {
+                Duration::ZERO
+            } else {
+                Duration::from_millis(200)
+            };
+            (delay, watch_response(&["router-1:50071"], &[]))
+        })
+        .collect();
+    let reconnect = Arc::new(Notify::new());
+    let mut server = ScriptedWatchServer::spawn(vec![
+        ScriptedWatch {
+            gate: None,
+            snapshots: heartbeats,
+            end: ScriptedWatchEnd::Silent,
+        },
+        ScriptedWatch::gated(&reconnect, vec![watch_response(&["router-2:50071"], &[])]),
+    ])
+    .await;
+    let metrics = PylonMetrics::new().expect("metrics should build");
+    let mut discovery = DiscoveryRun::start(
+        &server.url,
+        Some(Duration::from_secs(1)),
+        Some(Arc::clone(&metrics)),
+    );
+
+    server.next_call().await;
+    discovery.wait_for_routers(&["router-1:50071"]).await;
+    // The reconnect waits for the heartbeats to stop, the idle timeout, and
+    // the 1 s retry delay: about 4 s after the first call. A deadline that
+    // snapshots never restart would reconnect at about 2 s.
+    assert!(
+        tokio::time::timeout(Duration::from_secs(3), server.calls.recv())
+            .await
+            .is_err(),
+        "heartbeats should keep the watch open"
+    );
+    server.next_call().await;
+    discovery.assert_routers(
+        &["router-1:50071"],
+        "a timed-out watch should keep its routers until the new watch sends a snapshot",
+    );
+    // Release within the idle timeout so the reconnect does not time out too.
+    reconnect.notify_one();
+    discovery.wait_for_routers(&["router-2:50071"]).await;
+    assert_metrics(&metrics, &["pylon_watch_stargates_timeouts_total 1"]);
+
+    discovery.stop().await;
+    server.shutdown().await;
+}
+
+#[test]
+fn timeout_too_large_for_an_instant_waits_without_a_bound() {
+    assert_eq!(super::deadline_after(Some(Duration::MAX)), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn connect_failures_warn_only_once_a_router_has_failed_for_a_while() {
+    let mut failures = super::ConnectFailures::default();
+    // A router that is still warming up refuses its first connects.
+    assert!(!failures.failed());
+    tokio::time::advance(super::CONNECT_FAILURE_WARN_AFTER - Duration::from_millis(1)).await;
+    assert!(!failures.failed());
+    tokio::time::advance(Duration::from_millis(1)).await;
+    assert!(failures.failed(), "a router that keeps failing should warn");
+
+    // A connect ends the run, so the next failure starts a new one.
+    failures.connected();
+    assert!(!failures.failed());
+}
+
+#[tokio::test]
+async fn watch_open_that_never_answers_times_out_and_reconnects() {
+    let never = Arc::new(Notify::new());
+    let mut server = ScriptedWatchServer::spawn(vec![
+        ScriptedWatch::gated(&never, Vec::new()),
+        ScriptedWatch::sends(
+            vec![watch_response(&["router-1:50071"], &[])],
+            ScriptedWatchEnd::Silent,
+        ),
+    ])
+    .await;
+    let mut discovery = DiscoveryRun::start(&server.url, Some(Duration::from_secs(1)), None);
+
+    server.next_call().await;
+    server.next_call().await;
+    discovery.wait_for_routers(&["router-1:50071"]).await;
+
+    discovery.stop().await;
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn seed_watch_failure_keeps_remote_watches_and_their_routers() {
+    let mut remote = ScriptedWatchServer::spawn(vec![ScriptedWatch::sends(
+        vec![watch_response(&["remote-router:50071"], &[])],
+        ScriptedWatchEnd::Silent,
+    )])
+    .await;
+    // The seed's reconnect runs past the end of its script, so it never
+    // answers and the test can check the kept state.
+    let mut seed = ScriptedWatchServer::spawn(vec![ScriptedWatch::sends(
+        vec![watch_response(&["seed-router:50071"], &[&remote.url])],
+        ScriptedWatchEnd::Fail,
+    )])
+    .await;
+    let mut discovery = DiscoveryRun::start(&seed.url, None, None);
+
+    discovery
+        .wait_for_routers(&["remote-router:50071", "seed-router:50071"])
+        .await;
+    remote.next_call().await;
+    seed.next_call().await;
+    seed.next_call().await;
+    discovery.assert_routers(
+        &["remote-router:50071", "seed-router:50071"],
+        "a failed seed watch should keep every region's routers while it reconnects",
+    );
+    assert!(
+        remote.calls.try_recv().is_err(),
+        "a failed seed watch should not restart the remote watch"
+    );
+
+    discovery.stop().await;
+    seed.shutdown().await;
+    remote.shutdown().await;
+}
+
+#[tokio::test]
+async fn empty_snapshot_after_a_reconnect_replaces_the_kept_routers() {
+    let reconnect = Arc::new(Notify::new());
+    let mut server = ScriptedWatchServer::spawn(vec![
+        ScriptedWatch::sends(
+            vec![watch_response(&["router-1:50071"], &[])],
+            ScriptedWatchEnd::Close,
+        ),
+        ScriptedWatch::gated(&reconnect, vec![watch_response(&[], &[])]),
+    ])
+    .await;
+    let mut discovery = DiscoveryRun::start(&server.url, None, None);
+
+    discovery.wait_for_routers(&["router-1:50071"]).await;
+    server.next_call().await;
+    server.next_call().await;
+    discovery.assert_routers(
+        &["router-1:50071"],
+        "an ended watch should keep its routers until the new watch sends a snapshot",
+    );
+    reconnect.notify_one();
+    discovery.wait_for_routers(&[]).await;
+
+    discovery.stop().await;
+    server.shutdown().await;
+}
+
+/// Every failed connect logs its cause. The first ones log at info: routers
+/// publish themselves while they warm up, so a new one can refuse a first dial.
+#[tokio::test]
+async fn repeated_registration_failures_each_log_their_cause() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let dial_url = format!("http://{}", listener.local_addr().unwrap());
     drop(listener);
@@ -1629,7 +2102,7 @@ async fn repeated_registration_failures_each_emit_a_warning_with_their_cause() {
         .unwrap()
         .unwrap();
 
-    let warnings: Vec<_> = subscriber
+    let failures: Vec<_> = subscriber
         .events()
         .into_iter()
         .filter(|event| {
@@ -1637,9 +2110,9 @@ async fn repeated_registration_failures_each_emit_a_warning_with_their_cause() {
                 == Some("Stargate gRPC operation failed")
         })
         .collect();
-    assert!(warnings.len() >= 3);
-    for event in warnings {
-        assert_eq!(event.level, tracing::Level::WARN);
+    assert!(failures.len() >= 3);
+    for event in failures {
+        assert_eq!(event.level, tracing::Level::INFO);
         assert_eq!(event.fields["operation"], "register_inference_server");
         assert_eq!(event.fields["cluster_id"], cluster_id);
         assert!(
@@ -1757,6 +2230,14 @@ async fn registration_metrics_omit_endpoint_query_credentials() {
         server.registration_authorities.recv().await.as_deref(),
         Some("authority.example:443")
     );
+    assert_metrics(
+        &metrics,
+        &[r#"pylon_registration_stream_connected{router="https://authority.example:443"} 1"#],
+    );
+    let body = metrics.gather_text().unwrap();
+    assert!(!body.contains("do-not-log-this-token"), "{body}");
+    assert!(!body.contains("/private"), "{body}");
+
     stop.cancel();
     tokio::time::timeout(TEST_WAIT, task)
         .await
@@ -1764,17 +2245,11 @@ async fn registration_metrics_omit_endpoint_query_credentials() {
         .unwrap();
     server.shutdown().await;
 
+    // A stopped router stream removes its series.
     let body = metrics.gather_text().unwrap();
-    assert!(body.contains("pylon_registration_stream_connected"));
-    assert!(!body.contains("do-not-log-this-token"), "{body}");
-    assert!(!body.contains("/private"), "{body}");
-    assert_metrics(
-        &metrics,
-        &[
-            r#"pylon_model_advertised_status{model="model-a",router="https://authority.example:443",status="inactive"} 1"#,
-            r#"pylon_registration_stream_connected{router="https://authority.example:443"} 0"#,
-            r#"pylon_reverse_tunnel_connected{router="https://authority.example:443"} 0"#,
-        ],
+    assert!(
+        !body.contains(r#"router="https://authority.example:443""#),
+        "{body}"
     );
 }
 
@@ -1838,4 +2313,220 @@ async fn registration_stream_termination_delays_reconnect_and_cancels_promptly()
         }));
         server.shutdown().await;
     }
+}
+
+/// How a scripted `RegisterInferenceServer` call answers updates.
+#[derive(Clone, Copy)]
+enum ScriptedAcks {
+    /// Never answers the call.
+    NeverAnswer,
+    /// Acks each update, the given time after reading it.
+    Each(Duration),
+    /// Acks the first update, then keeps the stream open but stops reading
+    /// and acking, as a network path that drops packets does.
+    FirstThenSilent,
+}
+
+#[derive(Clone)]
+struct ScriptedRegistrationService {
+    calls: Arc<Mutex<VecDeque<ScriptedAcks>>>,
+    call_events: mpsc::UnboundedSender<()>,
+}
+
+#[tonic::async_trait]
+impl StargateControlPlane for ScriptedRegistrationService {
+    type WatchStargatesStream = TestWatchStream;
+    type RegisterInferenceServerStream = TestRegistrationStream;
+
+    async fn watch_stargates(
+        &self,
+        _request: Request<WatchStargatesRequest>,
+    ) -> Result<Response<Self::WatchStargatesStream>, Status> {
+        Err(Status::unimplemented("registration tests do not watch"))
+    }
+
+    async fn register_inference_server(
+        &self,
+        request: Request<tonic::Streaming<InferenceServerRegistration>>,
+    ) -> Result<Response<Self::RegisterInferenceServerStream>, Status> {
+        let acks = self
+            .calls
+            .lock()
+            .expect("registration script lock should not be poisoned")
+            .pop_front()
+            .unwrap_or(ScriptedAcks::Each(Duration::ZERO));
+        let _ = self.call_events.send(());
+        if let ScriptedAcks::NeverAnswer = acks {
+            return std::future::pending().await;
+        }
+        let mut updates = request.into_inner();
+        Ok(Response::new(Box::pin(async_stream::stream! {
+            while let Ok(Some(_update)) = updates.message().await {
+                match acks {
+                    ScriptedAcks::NeverAnswer => {}
+                    ScriptedAcks::Each(delay) => {
+                        tokio::time::sleep(delay).await;
+                        yield Ok(InferenceServerAck::default());
+                    }
+                    ScriptedAcks::FirstThenSilent => {
+                        yield Ok(InferenceServerAck::default());
+                        std::future::pending::<()>().await;
+                    }
+                }
+            }
+        })))
+    }
+}
+
+struct ScriptedRegistrationServer {
+    url: String,
+    calls: mpsc::UnboundedReceiver<()>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl ScriptedRegistrationServer {
+    async fn spawn(calls: Vec<ScriptedAcks>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("registration server should bind");
+        let url = format!(
+            "http://{}",
+            listener
+                .local_addr()
+                .expect("registration server address should resolve")
+        );
+        let (call_events, calls_rx) = mpsc::unbounded_channel();
+        let service = ScriptedRegistrationService {
+            calls: Arc::new(Mutex::new(calls.into())),
+            call_events,
+        };
+        let incoming = async_stream::stream! {
+            loop {
+                yield listener.accept().await.map(|(stream, _)| stream);
+            }
+        };
+        let task = tokio::spawn(async move {
+            Server::builder()
+                // A router that stops reading then fills Pylon's send queue
+                // within a few updates, as a stalled network path does.
+                .initial_stream_window_size(1024)
+                .add_service(StargateControlPlaneServer::new(service))
+                .serve_with_incoming(incoming)
+                .await
+                .expect("registration server should serve");
+        });
+        Self {
+            url,
+            calls: calls_rx,
+            task,
+        }
+    }
+
+    async fn next_call(&mut self) {
+        tokio::time::timeout(TEST_WAIT, self.calls.recv())
+            .await
+            .expect("registration call should arrive")
+            .expect("registration call channel should remain open");
+    }
+
+    async fn shutdown(self) {
+        self.task.abort();
+        let _ = self.task.await;
+    }
+}
+
+struct AckTimeoutRun {
+    metrics: Arc<PylonMetrics>,
+    stop: CancellationToken,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl AckTimeoutRun {
+    /// Registers with a 1 s ack timeout.
+    fn start(server: &ScriptedRegistrationServer, min_update_interval: Duration) -> Self {
+        let metrics = PylonMetrics::new().expect("metrics should build");
+        let mut config = test_registration_config();
+        config.min_update_interval = min_update_interval;
+        config.registration_ack_timeout = Some(Duration::from_secs(1));
+        config.forwarding.metrics = Some(Arc::clone(&metrics));
+        let config = RegistrationSessionConfig::try_from(config)
+            .expect("registration config should be valid");
+        let stop = CancellationToken::new();
+        let task = tokio::spawn(run_router_registration_stream(
+            grpc_endpoint(&server.url),
+            Arc::new(config),
+            stop.clone(),
+        ));
+        Self {
+            metrics,
+            stop,
+            task,
+        }
+    }
+
+    async fn stop(self) {
+        self.stop.cancel();
+        tokio::time::timeout(TEST_WAIT, self.task)
+            .await
+            .expect("registration should stop")
+            .expect("registration should not panic");
+    }
+}
+
+#[tokio::test]
+async fn registration_stream_without_acks_reconnects_after_the_ack_timeout() {
+    let mut server = ScriptedRegistrationServer::spawn(vec![
+        ScriptedAcks::FirstThenSilent,
+        ScriptedAcks::Each(Duration::ZERO),
+    ])
+    .await;
+    // Updates every 10 ms fill the send queue well before the ack timeout,
+    // as load does when the network path stalls.
+    let run = AckTimeoutRun::start(&server, Duration::from_millis(10));
+
+    server.next_call().await;
+    server.next_call().await;
+    assert_metrics(&run.metrics, &["pylon_registration_ack_timeouts_total 1"]);
+
+    run.stop().await;
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn registration_stream_whose_router_acks_behind_its_updates_is_kept() {
+    // Each ack takes 300 ms and updates go out every 100 ms, so acks fall
+    // further behind the updates. Some ack still lands within every 1 s.
+    let mut server =
+        ScriptedRegistrationServer::spawn(vec![ScriptedAcks::Each(Duration::from_millis(300))])
+            .await;
+    let run = AckTimeoutRun::start(&server, Duration::from_millis(100));
+
+    server.next_call().await;
+    assert!(
+        tokio::time::timeout(Duration::from_secs(3), server.calls.recv())
+            .await
+            .is_err(),
+        "acks within the timeout should keep the registration stream"
+    );
+    assert_metrics(&run.metrics, &["pylon_registration_ack_timeouts_total 0"]);
+
+    run.stop().await;
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn registration_stream_open_that_never_answers_times_out_and_reconnects() {
+    let mut server = ScriptedRegistrationServer::spawn(vec![
+        ScriptedAcks::NeverAnswer,
+        ScriptedAcks::Each(Duration::ZERO),
+    ])
+    .await;
+    let run = AckTimeoutRun::start(&server, Duration::from_millis(100));
+
+    server.next_call().await;
+    server.next_call().await;
+    assert_metrics(&run.metrics, &["pylon_registration_ack_timeouts_total 1"]);
+
+    run.stop().await;
+    server.shutdown().await;
 }

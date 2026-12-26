@@ -40,8 +40,12 @@ use tracing_subscriber::EnvFilter;
 
 const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 5_000;
 const DEFAULT_WATCH_HEARTBEAT_MS: u64 = 5_000;
-const DEFAULT_RELAY_MAX_IDLE_TIMEOUT_MS: u64 = 300_000;
-const DEFAULT_RELAY_KEEP_ALIVE_MS: u64 = 10_000;
+const DEFAULT_RELAY_MAX_IDLE_TIMEOUT_MS: u64 =
+    stargate_forwarding::DEFAULT_RELAY_MAX_IDLE_TIMEOUT.as_millis() as u64;
+const DEFAULT_RELAY_KEEP_ALIVE_MS: u64 =
+    stargate_forwarding::DEFAULT_RELAY_KEEP_ALIVE_INTERVAL.as_millis() as u64;
+/// Keep-alive intervals an omitted idle timeout covers, as with the defaults.
+const RELAY_KEEP_ALIVES_PER_IDLE_TIMEOUT: u64 = 3;
 const DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_MS: u64 = 30_000;
 
 #[derive(Clone, Debug, PartialEq, ValueEnum)]
@@ -101,9 +105,12 @@ struct Args {
     /// Maximum interval between unchanged WatchStargates snapshots.
     #[arg(long, default_value_t = DEFAULT_WATCH_HEARTBEAT_MS, value_name = "MS")]
     watch_heartbeat_ms: u64,
-    #[arg(long, default_value_t = DEFAULT_RELAY_MAX_IDLE_TIMEOUT_MS, value_name = "MS")]
-    relay_idle_timeout_ms: u64,
-    /// QUIC keepalive interval for relayed reverse tunnels; 0 disables keepalive
+    /// QUIC idle timeout for both legs of a relayed reverse tunnel. A leg that
+    /// stays silent this long closes, and the router then closes the other leg.
+    /// Defaults to 15000, or three keep-alive intervals when that is longer.
+    #[arg(long, value_name = "MS")]
+    relay_idle_timeout_ms: Option<u64>,
+    /// QUIC keepalive interval for both legs of a relayed reverse tunnel; 0 disables keepalive
     #[arg(long, default_value_t = DEFAULT_RELAY_KEEP_ALIVE_MS, value_name = "MS")]
     relay_keep_alive_ms: u64,
     /// Maximum time to drain active work after receiving a termination signal.
@@ -493,14 +500,21 @@ fn read_optional_file(path: Option<&str>) -> Result<Option<Vec<u8>>> {
 }
 
 fn relay_endpoint_config_from_args(args: &Args) -> Result<RelayEndpointConfig> {
-    if args.relay_idle_timeout_ms == 0 {
-        bail!("--relay-idle-timeout-ms must be greater than 0");
-    }
-    if args.relay_keep_alive_ms >= args.relay_idle_timeout_ms {
+    let idle_timeout_ms = match args.relay_idle_timeout_ms {
+        Some(0) => bail!("--relay-idle-timeout-ms must be greater than 0"),
+        Some(idle_timeout_ms) => idle_timeout_ms,
+        // A keep-alive-only override stays valid, as it was with the earlier
+        // 300 s default, without shortening the idle timeout below the default.
+        None => DEFAULT_RELAY_MAX_IDLE_TIMEOUT_MS.max(
+            args.relay_keep_alive_ms
+                .saturating_mul(RELAY_KEEP_ALIVES_PER_IDLE_TIMEOUT),
+        ),
+    };
+    if args.relay_keep_alive_ms >= idle_timeout_ms {
         bail!("--relay-keep-alive-ms must be less than --relay-idle-timeout-ms");
     }
     Ok(RelayEndpointConfig {
-        max_idle_timeout: Duration::from_millis(args.relay_idle_timeout_ms),
+        max_idle_timeout: Duration::from_millis(idle_timeout_ms),
         keep_alive_interval: (args.relay_keep_alive_ms > 0)
             .then_some(Duration::from_millis(args.relay_keep_alive_ms)),
     })
@@ -1026,16 +1040,17 @@ mod tests {
     }
 
     #[test]
-    fn relay_endpoint_config_uses_long_idle_defaults() {
+    fn relay_endpoint_config_defaults_bound_silent_tunnels() {
         let config = relay_config(&[]).expect("default relay endpoint config should be valid");
 
         assert_eq!(
             config,
             RelayEndpointConfig {
-                max_idle_timeout: Duration::from_secs(300),
-                keep_alive_interval: Some(Duration::from_secs(10)),
+                max_idle_timeout: Duration::from_secs(15),
+                keep_alive_interval: Some(Duration::from_secs(5)),
             }
         );
+        assert_eq!(config, RelayEndpointConfig::default());
     }
 
     #[test]
@@ -1044,6 +1059,51 @@ mod tests {
             .expect("relay endpoint config should allow no keepalive");
 
         assert_eq!(config.keep_alive_interval, None);
+        assert_eq!(config.max_idle_timeout, Duration::from_secs(15));
+    }
+
+    #[test]
+    fn relay_endpoint_config_keeps_keep_alive_only_overrides_startable() {
+        // A keep-alive-only override that started with the earlier 300 s idle
+        // default must still start; the omitted idle timeout covers three
+        // keep-alive intervals and never drops below the default.
+        for (keep_alive_ms, expected_idle_ms) in [
+            ("1000", 15_000),
+            ("5000", 15_000),
+            ("10000", 30_000),
+            ("15000", 45_000),
+            ("20000", 60_000),
+        ] {
+            let config =
+                relay_config(&["--relay-keep-alive-ms", keep_alive_ms]).unwrap_or_else(|error| {
+                    panic!("keep-alive {keep_alive_ms} ms alone should start: {error}")
+                });
+
+            assert_eq!(
+                config.max_idle_timeout,
+                Duration::from_millis(expected_idle_ms),
+                "keep-alive {keep_alive_ms} ms"
+            );
+            assert_eq!(
+                config.keep_alive_interval,
+                Some(Duration::from_millis(keep_alive_ms.parse().unwrap()))
+            );
+        }
+    }
+
+    #[test]
+    fn relay_endpoint_config_rejects_explicit_idle_at_or_below_keep_alive() {
+        let error = relay_config(&[
+            "--relay-idle-timeout-ms",
+            "15000",
+            "--relay-keep-alive-ms",
+            "20000",
+        ])
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "--relay-keep-alive-ms must be less than --relay-idle-timeout-ms"
+        );
     }
 
     #[test]

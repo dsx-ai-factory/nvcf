@@ -19,12 +19,35 @@ package common
 
 import (
 	"encoding/base64"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+// The encoded values are the exact output of IcmsClient.encodeEnvironmentValue in nvcf-core.
+func TestEnvDecoderText_QuotedValue_StaysOneEntry(t *testing.T) {
+	cases := []struct {
+		name    string
+		encoded string
+		want    string
+	}{
+		{"line feed", `"svc\u000aEXTRA=1"`, "svc\nEXTRA=1"},
+		{"carriage return and tab", `"a\u000db\u0009c"`, "a\rb\tc"},
+		{"backslash and quote", `"a\\b\"c\u000a"`, "a\\b\"c\n"},
+		{"C1 control character", `"a\u0085b"`, "a\u0085b"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := "FIRST=1\nKEY=" + tc.encoded + "\nLAST=2"
+			got, err := DecodeEnvironmentB64(base64.StdEncoding.EncodeToString([]byte(env)), EnvDecoderText)
+			require.NoError(t, err)
+			assert.Equal(t, map[string]string{"FIRST": "1", "KEY": tc.want, "LAST": "2"}, got)
+		})
+	}
+}
 
 func TestExtractHelmConfiguration(t *testing.T) {
 	type spec struct {
@@ -106,4 +129,32 @@ func TestExtractHelmConfiguration(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestEnvDecoderText_DuplicateWorkerImageKey(t *testing.T) {
+	keys := append(slices.Clone(WorkerImageEnvs),
+		"BYOO_FLUENTBIT_CONTAINER", "LLM_CREDENTIAL_MANAGER_IMAGE", "LLM_ROUTER_CLIENT_IMAGE")
+	for _, key := range keys {
+		t.Run(key, func(t *testing.T) {
+			env := key + "=platform/image:1\nOTHER=1\n  " + key + "=other/image:2"
+			_, err := DecodeEnvironmentB64(base64.StdEncoding.EncodeToString([]byte(env)), EnvDecoderText)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), key)
+		})
+	}
+}
+
+func TestEnvDecoderText_DuplicateNonImageKey_LastWins(t *testing.T) {
+	env := "UTILS_CONTAINER=platform/utils:1\nFOO=a\nFOO=b"
+	got, err := DecodeEnvironmentB64(base64.StdEncoding.EncodeToString([]byte(env)), EnvDecoderText)
+	require.NoError(t, err)
+	assert.Equal(t, map[string]string{"UTILS_CONTAINER": "platform/utils:1", "FOO": "b"}, got)
+}
+
+func TestEnvDecoderJSON_DuplicateWorkerImageKey_Allowed(t *testing.T) {
+	// Container env supplied with the workload is decoded as JSON and never selects worker images.
+	env := `[{"key":"UTILS_CONTAINER","value":"a"},{"key":"UTILS_CONTAINER","value":"b"}]`
+	got, err := DecodeEnvironmentB64(base64.StdEncoding.EncodeToString([]byte(env)), EnvDecoderJSON)
+	require.NoError(t, err)
+	assert.Equal(t, "b", got["UTILS_CONTAINER"])
 }

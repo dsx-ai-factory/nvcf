@@ -71,6 +71,10 @@ type Config struct {
 	Token      string // Function creation specific token (NVCF_TOKEN)
 	NVCTAPIKey string // NVCT-scoped API key for task operations (NVCF_NVCT_API_KEY)
 
+	EventLedgerAPIKey string // Event Ledger read API key (EVENT_LEDGER_API_KEY)
+
+	ICMSAPIKey string // ICMS-audience API key for cluster-group listing (NVCF_ICMS_API_KEY)
+
 	// Account configuration
 	ClientID string // NVIDIA Cloud Account client ID (NVCF_CLIENT_ID)
 
@@ -202,9 +206,11 @@ func LoadConfig() (*Config, error) {
 		OAuth2TokenEndpoint: getConfigValue("oauth2_token_endpoint"),
 
 		// Authentication tokens with state fallback (Viper maps: api_key → NVCF_API_KEY, token → NVCF_TOKEN)
-		APIKey:     getTokenWithFallback("api_key", currentState.APIKey, currentState.APIKeyExpiration),
-		Token:      getTokenWithFallback("token", currentState.Token, currentState.TokenExpiration),
-		NVCTAPIKey: getTokenWithFallback("nvct_api_key", currentState.NVCTAPIKey, currentState.NVCTAPIKeyExpiration),
+		APIKey:            getTokenWithFallback("api_key", currentState.APIKey, currentState.APIKeyExpiration),
+		Token:             getTokenWithFallback("token", currentState.Token, currentState.TokenExpiration),
+		NVCTAPIKey:        getTokenWithFallback("nvct_api_key", currentState.NVCTAPIKey, currentState.NVCTAPIKeyExpiration),
+		EventLedgerAPIKey: getTokenWithFallback("event_ledger_api_key", currentState.EventLedgerAPIKey, currentState.EventLedgerAPIKeyExpiration),
+		ICMSAPIKey:        getTokenWithFallback("icms_api_key", currentState.ICMSAPIKey, currentState.ICMSAPIKeyExpiration),
 
 		// Account configuration (Viper maps: client_id → NVCF_CLIENT_ID)
 		ClientID: getConfigValueWithDefault("client_id", "nvcf-default"),
@@ -361,9 +367,11 @@ func LoadConfigWithoutAuth() (*Config, error) {
 		OAuth2TokenEndpoint: getConfigValue("oauth2_token_endpoint"),
 
 		// Authentication tokens with state fallback (Viper maps: api_key → NVCF_API_KEY, token → NVCF_TOKEN)
-		APIKey:     getTokenWithFallback("api_key", currentState.APIKey, currentState.APIKeyExpiration),
-		Token:      getTokenWithFallback("token", currentState.Token, currentState.TokenExpiration),
-		NVCTAPIKey: getTokenWithFallback("nvct_api_key", currentState.NVCTAPIKey, currentState.NVCTAPIKeyExpiration),
+		APIKey:            getTokenWithFallback("api_key", currentState.APIKey, currentState.APIKeyExpiration),
+		Token:             getTokenWithFallback("token", currentState.Token, currentState.TokenExpiration),
+		NVCTAPIKey:        getTokenWithFallback("nvct_api_key", currentState.NVCTAPIKey, currentState.NVCTAPIKeyExpiration),
+		EventLedgerAPIKey: getTokenWithFallback("event_ledger_api_key", currentState.EventLedgerAPIKey, currentState.EventLedgerAPIKeyExpiration),
+		ICMSAPIKey:        getTokenWithFallback("icms_api_key", currentState.ICMSAPIKey, currentState.ICMSAPIKeyExpiration),
 
 		// Account configuration (Viper maps: client_id → NVCF_CLIENT_ID)
 		ClientID: getConfigValueWithDefault("client_id", "nvcf-default"),
@@ -536,6 +544,9 @@ type BearerTokenTransport struct {
 }
 
 func (t *BearerTokenTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.Header.Get("Authorization") != "" {
+		return t.base().RoundTrip(req)
+	}
 	req = req.Clone(req.Context())
 	req.Header.Set("Authorization", "Bearer "+t.Token)
 	return t.base().RoundTrip(req)
@@ -629,7 +640,6 @@ func NewClient(config *Config) (*Client, error) {
 				"register_function",
 				"delete_function",
 				"update_instance",
-				"list_cluster_groups",
 			},
 		}
 
@@ -913,6 +923,7 @@ type FunctionData struct {
 	ContainerImage      string                  `json:"containerImage"`
 	CreationTime        string                  `json:"creationTime"`
 	LLMInvocationConfig *LLMInvocationConfigDto `json:"llmInvocationConfig,omitempty"`
+	Telemetries         *TelemetriesDto         `json:"telemetries,omitempty"`
 }
 
 // CreateFunction creates a new function
@@ -1789,6 +1800,7 @@ type FunctionDto struct {
 	RateLimit               *RateLimitDto               `json:"rateLimit,omitempty"`
 	Models                  []ArtifactDto               `json:"models,omitempty"`
 	LLMInvocationConfig     *LLMInvocationConfigDto     `json:"llmInvocationConfig,omitempty"`
+	Telemetries             *TelemetriesDto             `json:"telemetries,omitempty"`
 }
 
 // ClusterGroupsResponse represents the response from listing cluster groups
@@ -1935,29 +1947,6 @@ func (c *Client) GetFunctionDetails(ctx context.Context, functionID, versionID s
 	}
 
 	return &wrapper.Function, nil
-}
-
-// === Cluster Groups ===
-
-// ListClusterGroups retrieves available cluster groups
-func (c *Client) ListClusterGroups(ctx context.Context) (*ClusterGroupsResponse, error) {
-	resp, err := c.makeRequest(ctx, "GET", "/v2/nvcf/clusterGroups", nil)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf(apiErrorFormat, resp.StatusCode, string(body))
-	}
-
-	var result ClusterGroupsResponse
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
-		return nil, fmt.Errorf("failed to decode response: %w", err)
-	}
-
-	return &result, nil
 }
 
 // === Queue Management ===

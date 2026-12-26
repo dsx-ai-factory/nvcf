@@ -29,6 +29,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -36,45 +37,9 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvsnap/internal/db"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/db"
 )
-
-// fakeBlobstore records DELETE /v1/capture/{hash} calls + answers
-// 204 unless one of the hashes is in the failHash set.
-type fakeBlobstore struct {
-	mu        sync.Mutex
-	deletedOK []string
-	failHash  map[string]int
-}
-
-func newFakeBlobstore() (*fakeBlobstore, *httptest.Server) {
-	fb := &fakeBlobstore{failHash: map[string]int{}}
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		const prefix = "/v1/capture/"
-		if r.Method != http.MethodDelete || !strings.HasPrefix(r.URL.Path, prefix) {
-			http.NotFound(w, r)
-			return
-		}
-		hash := strings.TrimPrefix(r.URL.Path, prefix)
-		fb.mu.Lock()
-		defer fb.mu.Unlock()
-		if code, fail := fb.failHash[hash]; fail {
-			w.WriteHeader(code)
-			return
-		}
-		fb.deletedOK = append(fb.deletedOK, hash)
-		w.WriteHeader(http.StatusNoContent)
-	}))
-	return fb, srv
-}
-
-func (fb *fakeBlobstore) deletes() []string {
-	fb.mu.Lock()
-	defer fb.mu.Unlock()
-	out := make([]string, len(fb.deletedOK))
-	copy(out, fb.deletedOK)
-	return out
-}
 
 // fakeAgent is a per-test stand-in for the nvsnap-agent endpoint —
 // answers DELETE /v1/checkpoints/{id}, records the call.
@@ -101,85 +66,23 @@ func (fa *fakeAgent) handler() http.HandlerFunc {
 	}
 }
 
-func TestCascadeDelete_BlobstoreCalledWithAgentID(t *testing.T) {
-	s := newTestServerWithCatalog(t)
-	fb, fbSrv := newFakeBlobstore()
-	defer fbSrv.Close()
-	s.config.BlobstoreURL = fbSrv.URL
-
-	// Seed a row with the agent-id form in CheckpointPath. The
-	// catalog row's id (server-format) differs from the path basename
-	// (agent-format), and the blobstore is keyed by the latter.
-	if err := s.catalog.UpsertCheckpoint(&db.Checkpoint{
-		ID:             "0-sr-abc-1780000000",
-		CheckpointID:   "0-sr-abc-1780000000",
-		Namespace:      "nvcf-backend",
-		PodName:        "0-sr-abc",
-		NodeName:       "node-1",
-		Status:         "Completed",
-		CheckpointPath: "/var/lib/nvsnap/checkpoints/0-sr-abc__nvcf-backend__20260531-220923",
-		CreatedAt:      time.Now().UTC(),
-	}); err != nil {
-		t.Fatalf("seed: %v", err)
+// failingPeerTier registers a peer agent for checkpointID that answers
+// every DELETE with status, so a cascade has one tier that fails.
+func failingPeerTier(t *testing.T, s *Server, checkpointID string, status int) {
+	t.Helper()
+	fa := newFakeAgent(status)
+	srv := httptest.NewServer(fa.handler())
+	t.Cleanup(srv.Close)
+	host, port, _ := splitHostPort(strings.TrimPrefix(srv.URL, "http://"))
+	s.config.AgentPort = mustAtoi(port)
+	if _, err := s.kubeClient.CoreV1().Nodes().Create(context.Background(),
+		&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "peer-fail-" + checkpointID},
+			Status: corev1.NodeStatus{Addresses: []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: host}}}},
+		metav1.CreateOptions{}); err != nil {
+		t.Fatalf("create node: %v", err)
 	}
-
-	res := s.cascadeDeleteCheckpoint(context.Background(), "0-sr-abc-1780000000",
-		"0-sr-abc__nvcf-backend__20260531-220923", &db.Checkpoint{})
-
-	if res.Blobstores == 0 {
-		t.Errorf("Blobstore=false; result=%+v", res)
-	}
-	gotHashes := fb.deletes()
-	if len(gotHashes) != 1 || gotHashes[0] != "0-sr-abc__nvcf-backend__20260531-220923" {
-		t.Errorf("blobstore got DELETE for: %v; want agent-id form", gotHashes)
-	}
-}
-
-func TestCascadeDelete_BlobstoreSkippedWhenURLEmpty(t *testing.T) {
-	s := newTestServerWithCatalog(t)
-	s.config.BlobstoreURL = "" // disabled
-
-	res := s.cascadeDeleteCheckpoint(context.Background(), "ck-1", "agent-id", nil)
-	if res.Blobstores > 0 {
-		t.Errorf("Blobstore should be skipped when URL empty")
-	}
-}
-
-func TestCascadeDelete_Blobstore404IsNotError(t *testing.T) {
-	// 404 from the blobstore means "manifest already gone" — should
-	// count as a successful cleanup attempt (nothing to delete), not
-	// an audit-row error.
-	s := newTestServerWithCatalog(t)
-	fb, fbSrv := newFakeBlobstore()
-	fb.failHash["already-gone"] = http.StatusNotFound
-	defer fbSrv.Close()
-	s.config.BlobstoreURL = fbSrv.URL
-
-	res := s.cascadeDeleteCheckpoint(context.Background(), "ck-1", "already-gone", nil)
-	if res.Blobstores > 0 {
-		t.Errorf("Blobstore should be false when 404 (nothing actually deleted)")
-	}
-	if len(res.Errors) != 0 {
-		t.Errorf("404 should not surface as error; got %v", res.Errors)
-	}
-}
-
-func TestCascadeDelete_Blobstore5xxIsError(t *testing.T) {
-	s := newTestServerWithCatalog(t)
-	fb, fbSrv := newFakeBlobstore()
-	fb.failHash["server-broken"] = http.StatusInternalServerError
-	defer fbSrv.Close()
-	s.config.BlobstoreURL = fbSrv.URL
-
-	res := s.cascadeDeleteCheckpoint(context.Background(), "ck-1", "server-broken", nil)
-	if len(res.Errors) != 1 {
-		t.Errorf("5xx should yield exactly 1 error; got %v", res.Errors)
-	}
-	if !strings.Contains(res.Errors[0], "500") {
-		t.Errorf("error should mention status code 500; got %q", res.Errors[0])
-	}
-	if res.Status() != "partial" {
-		t.Errorf("Status() = %q, want partial when errors present", res.Status())
+	if err := s.catalog.AddPeer(checkpointID, "peer-fail-"+checkpointID, "http://peer-fail:8081"); err != nil {
+		t.Fatalf("peer-add: %v", err)
 	}
 }
 
@@ -240,10 +143,9 @@ func TestCascadeDelete_AuditSummaryListsAttemptedTiers(t *testing.T) {
 	s := newTestServerWithCatalog(t)
 	res := cascadeDeleteResult{
 		OriginAgents: 3,
-		Blobstores:   1,
 	}
 	got := res.Summary()
-	for _, want := range []string{"3 agent path(s)", "1 blobstore capture(s)"} {
+	for _, want := range []string{"3 agent path(s)"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("Summary missing %q; got %q", want, got)
 		}
@@ -269,8 +171,6 @@ func TestCascadeDelete_AuditSummaryListsAttemptedTiers(t *testing.T) {
 // written.
 func TestDeleteCheckpoint_HTTP_404WhenNothingFound(t *testing.T) {
 	s := newTestServerWithCatalog(t)
-	// No blobstore configured → no blobstore attempt
-	s.config.BlobstoreURL = ""
 
 	req := httptest.NewRequest(http.MethodDelete, "/api/v1/checkpoints/never-existed", http.NoBody)
 	rr := httptest.NewRecorder()
@@ -294,14 +194,12 @@ func TestDeleteCheckpoint_HTTP_404WhenNothingFound(t *testing.T) {
 // physical tier already evicted it.)
 func TestDeleteCheckpoint_HTTP_204WhenCatalogRowExists(t *testing.T) {
 	s := newTestServerWithCatalog(t)
-	s.config.BlobstoreURL = ""
 
 	if err := s.catalog.UpsertCheckpoint(&db.Checkpoint{
 		ID:           "ck-orphan",
 		CheckpointID: "ck-orphan",
 		Namespace:    "ns1",
 		PodName:      "p1",
-		NodeName:     "node-1",
 		Status:       "Completed",
 		CreatedAt:    time.Now().UTC(),
 	}); err != nil {
@@ -328,10 +226,7 @@ func TestDeleteCheckpoint_HTTP_204WhenCatalogRowExists(t *testing.T) {
 // what distinguishes them.
 func TestDeleteCheckpoint_HTTP_500WhenEveryTierFails(t *testing.T) {
 	s := newTestServerWithCatalog(t)
-	fb, fbSrv := newFakeBlobstore()
-	fb.failHash["agent-dead"] = http.StatusInternalServerError
-	defer fbSrv.Close()
-	s.config.BlobstoreURL = fbSrv.URL
+	failingPeerTier(t, s, "ck-allfail", http.StatusInternalServerError)
 
 	if err := s.catalog.UpsertCheckpoint(&db.Checkpoint{
 		ID:             "ck-allfail",
@@ -359,10 +254,7 @@ func TestDeleteCheckpoint_HTTP_500WhenEveryTierFails(t *testing.T) {
 // row it deliberately kept was still there.
 func TestDeleteCheckpointByHash_HTTP_500OnPartialCascade(t *testing.T) {
 	s := newTestServerWithCatalog(t)
-	fb, fbSrv := newFakeBlobstore()
-	fb.failHash["agent-dead"] = http.StatusInternalServerError
-	defer fbSrv.Close()
-	s.config.BlobstoreURL = fbSrv.URL
+	failingPeerTier(t, s, "ck-hash", http.StatusInternalServerError)
 
 	const hash = "bbb222bbb222bbb222"
 	if err := s.catalog.UpsertCheckpoint(&db.Checkpoint{
@@ -388,20 +280,10 @@ func TestDeleteCheckpointByHash_HTTP_500OnPartialCascade(t *testing.T) {
 	}
 }
 
-// A catalog delete that itself errors is the one tier whose failure the
-// cascade cannot route around: it appended to Errors but left
-// CatalogRetained false, so a run where some other tier had already
-// succeeded still answered 204 with the row in place.
-func TestCascadeDelete_CatalogDeleteErrorSetsRetained(t *testing.T) {
+func TestCascadeDelete_PeerReadErrorSetsRetained(t *testing.T) {
 	s := newTestServerWithCatalog(t)
-	s.config.BlobstoreURL = ""
 
-	// An empty Hash is what isolates this: every other catalog touch in the
-	// cascade (sibling lookup, L2 PVCs, snapshots, leases, capture CM) is
-	// gated on row.Hash != "", so DeleteCheckpoint is the only catalog call
-	// that runs. Closing the DB therefore fails that call and nothing else,
-	// leaving result.Errors empty until it -- which means the pre-delete
-	// "errors already happened" early return cannot be what sets the flag.
+	// A failed peer read leaves the catalog row available for retry.
 	row := &db.Checkpoint{
 		ID:        "ck-catalog-err",
 		CreatedAt: time.Now().UTC(),
@@ -415,8 +297,8 @@ func TestCascadeDelete_CatalogDeleteErrorSetsRetained(t *testing.T) {
 
 	res := s.cascadeDeleteCheckpoint(context.Background(), row.ID, "agent-x", row)
 
-	if len(res.Errors) != 1 || !strings.Contains(res.Errors[0], "DeleteCheckpoint") {
-		t.Fatalf("want exactly one error, from the catalog delete; got %v", res.Errors)
+	if len(res.Errors) != 1 || !strings.Contains(res.Errors[0], "ListPeers") {
+		t.Fatalf("want exactly one error, from the peer query; got %v", res.Errors)
 	}
 	if !res.CatalogRetained {
 		t.Error("CatalogRetained = false; a failed catalog delete leaves the row, " +
@@ -456,7 +338,6 @@ func mustAtoi(s string) int {
 // 2026-06-02: 6 GPUCheckpoint CRDs survived 6 successful DELETE 204s.
 func TestDeleteCheckpoint_HTTP_AlsoDeletesGPUCheckpointCRD(t *testing.T) {
 	s := newTestServerWithCatalog(t)
-	s.config.BlobstoreURL = ""
 
 	const ns = "nvcf-backend"
 	const id = "0-sr-test-1780000000"
@@ -465,7 +346,7 @@ func TestDeleteCheckpoint_HTTP_AlsoDeletesGPUCheckpointCRD(t *testing.T) {
 	// scope the CRD delete).
 	if err := s.catalog.UpsertCheckpoint(&db.Checkpoint{
 		ID: id, CheckpointID: id,
-		Namespace: ns, PodName: "pod-x", NodeName: "node-1",
+		Namespace: ns, PodName: "pod-x",
 		Status: "Completed", CreatedAt: time.Now().UTC(),
 	}); err != nil {
 		t.Fatalf("seed catalog: %v", err)
@@ -514,12 +395,11 @@ func TestDeleteCheckpoint_HTTP_AlsoDeletesGPUCheckpointCRD(t *testing.T) {
 // "blobstore 404 isn't an error" pattern.
 func TestCascadeDelete_CRDNotFoundIsNotError(t *testing.T) {
 	s := newTestServerWithCatalog(t)
-	s.config.BlobstoreURL = ""
 
 	const id = "ck-orphan-crd"
 	row := &db.Checkpoint{
 		ID: id, CheckpointID: id,
-		Namespace: "nvcf-backend", PodName: "p", NodeName: "n",
+		Namespace: "nvcf-backend", PodName: "p",
 		Status: "Completed", CreatedAt: time.Now().UTC(),
 	}
 	res := s.cascadeDeleteCheckpoint(context.Background(), id, id, row)
@@ -540,14 +420,13 @@ func TestCascadeDelete_CRDNotFoundIsNotError(t *testing.T) {
 // errored.
 func TestCascadeDelete_NoCRDDeleteForRowsWithoutNamespace(t *testing.T) {
 	s := newTestServerWithCatalog(t)
-	s.config.BlobstoreURL = ""
 
 	const id = "a4f7818605da321e__20260602-005042"
 	row := &db.Checkpoint{
 		ID: id, CheckpointID: id,
 		// Namespace deliberately empty (agent-register shape)
-		PodName: "p", NodeName: "n",
-		Status: "Completed", CreatedAt: time.Now().UTC(),
+		PodName: "p",
+		Status:  "Completed", CreatedAt: time.Now().UTC(),
 	}
 	res := s.cascadeDeleteCheckpoint(context.Background(), id, id, row)
 
@@ -568,10 +447,7 @@ func TestCascadeDelete_NoCRDDeleteForRowsWithoutNamespace(t *testing.T) {
 // The row must be retained on any tier failure so the delete stays retryable.
 func TestCascadeDelete_RetainsCatalogRowWhenATierFails(t *testing.T) {
 	s := newTestServerWithCatalog(t)
-	fb, fbSrv := newFakeBlobstore()
-	fb.failHash["server-broken"] = http.StatusInternalServerError
-	defer fbSrv.Close()
-	s.config.BlobstoreURL = fbSrv.URL
+	failingPeerTier(t, s, "ck-1", http.StatusInternalServerError)
 
 	row := &db.Checkpoint{ID: "ck-1", Hash: "abc123abc123abc123", CheckpointPath: "/var/lib/nvsnap/checkpoints/server-broken"}
 	if err := s.catalog.UpsertCheckpoint(row); err != nil {
@@ -581,7 +457,7 @@ func TestCascadeDelete_RetainsCatalogRowWhenATierFails(t *testing.T) {
 	res := s.cascadeDeleteCheckpoint(context.Background(), "ck-1", "server-broken", row)
 
 	if len(res.Errors) == 0 {
-		t.Fatal("expected a tier error from the failing blobstore")
+		t.Fatal("expected a tier error from the failing peer agent")
 	}
 	if res.CatalogRows != 0 {
 		t.Errorf("CatalogRows = %d, want 0; the row must survive a failed tier delete", res.CatalogRows)
@@ -598,9 +474,6 @@ func TestCascadeDelete_RetainsCatalogRowWhenATierFails(t *testing.T) {
 // The clean path must still delete the row, or nothing is ever reclaimed.
 func TestCascadeDelete_DeletesCatalogRowWhenAllTiersSucceed(t *testing.T) {
 	s := newTestServerWithCatalog(t)
-	_, fbSrv := newFakeBlobstore()
-	defer fbSrv.Close()
-	s.config.BlobstoreURL = fbSrv.URL
 
 	row := &db.Checkpoint{ID: "ck-ok", Hash: "def456def456def456", CheckpointPath: "/var/lib/nvsnap/checkpoints/agent-ok"}
 	if err := s.catalog.UpsertCheckpoint(row); err != nil {
@@ -614,5 +487,343 @@ func TestCascadeDelete_DeletesCatalogRowWhenAllTiersSucceed(t *testing.T) {
 	}
 	if res.CatalogRows == 0 {
 		t.Error("CatalogRows = 0; a clean cascade must delete the row")
+	}
+}
+
+func TestDeleteRetainsUnavailableOrigin(t *testing.T) {
+	s := newTestServerWithCatalog(t)
+	var scans, deletes atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "DELETE" {
+			deletes.Add(1)
+		} else {
+			scans.Add(1)
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+	host, port, _ := splitHostPort(strings.TrimPrefix(srv.URL, "http://"))
+	s.config.AgentPort = mustAtoi(port)
+	_, e := s.kubeClient.CoreV1().Nodes().Create(t.Context(), &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "origin", Labels: map[string]string{"nvidia.com/gpu.present": "true"}}, Status: corev1.NodeStatus{Addresses: []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: host}}}}, metav1.CreateOptions{})
+	if e != nil {
+		t.Fatal(e)
+	}
+	if e = s.catalog.UpsertCheckpoint(&db.Checkpoint{ID: "ck", CheckpointID: "ck", Namespace: "ns", NodeName: "origin", CheckpointPath: "/var/lib/nvsnap/checkpoints/ck", Status: "Completed"}); e != nil {
+		t.Fatal(e)
+	}
+	w := httptest.NewRecorder()
+	s.router.ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), "DELETE", "/api/v1/checkpoints/ck", http.NoBody))
+	_, err := s.catalog.GetCheckpoint("ck")
+	t.Logf("GETs=%d agentDELETEs=%d HTTP=%d catalog gone=%v", scans.Load(), deletes.Load(), w.Code, err != nil)
+	if w.Code != 500 || err != nil || deletes.Load() != 1 {
+		t.Fatal("unavailable origin must keep a retry pointer")
+	}
+}
+
+func TestRetentionDeletesManifestBeforeReconciliation(t *testing.T) {
+	s := newTestServerWithCatalog(t)
+	h := strings.Repeat("a", 64)
+	cm := newCaptureCM(h)
+	cm.Name = checkpointstore.CMNameFor(h)
+	m := checkpointstore.Manifest{Hash: h, TotalSizeBytes: 4096, CapturedAt: time.Now().UTC().Add(-12 * time.Hour), SourcePodMeta: map[string]string{"image": "demo:v1", "namespace": "store", "name": "engine"}}
+	data, _ := json.Marshal(m)
+	cm.Data[checkpointstore.CMDataKey] = string(data)
+	if _, e := s.kubeClient.CoreV1().ConfigMaps(cm.Namespace).Create(t.Context(), cm, metav1.CreateOptions{}); e != nil {
+		t.Fatal(e)
+	}
+	rec := Reconciler{KubeClient: s.kubeClient, Namespace: cm.Namespace, Catalog: s.catalog, Log: s.log}
+	rec.reconcileOnce(t.Context())
+	row, e := s.catalog.GetCheckpoint(h)
+	if e != nil {
+		t.Fatal(e)
+	}
+	p := &db.RetentionPolicy{Name: "limit", Enabled: true, Namespace: "*", WorkloadType: "*", MaxTotalBytes: 1024}
+	if e = s.catalog.CreateRetentionPolicy(p); e != nil {
+		t.Fatal(e)
+	}
+	expired, e := s.catalog.FindExpiredCheckpoints(p)
+	if e != nil {
+		t.Fatal(e)
+	}
+	t.Logf("bytes=%d limit=%d expired=%d", row.CheckpointSize, p.MaxTotalBytes, len(expired))
+	if row.CheckpointSize != 4096 || len(expired) != 1 {
+		t.Fatal("byte limit ignored")
+	}
+	// A refusal from a busy peer must leave both pointers intact.
+	failingPeerTier(t, s, h, http.StatusConflict)
+	s.enforceRetentionPolicies(t.Context())
+	if _, err := s.catalog.GetCheckpoint(h); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.kubeClient.CoreV1().ConfigMaps(cm.Namespace).Get(t.Context(), cm.Name, metav1.GetOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.catalog.RemovePeer(h, "peer-fail-"+h); err != nil {
+		t.Fatal(err)
+	}
+	s.enforceRetentionPolicies(t.Context())
+	_, before := s.catalog.GetCheckpoint(h)
+	rec.reconcileOnce(t.Context())
+	_, after := s.catalog.GetCheckpoint(h)
+	t.Logf("gone after expiration=%v back after reconciliation=%v", before != nil, after == nil)
+	if before == nil || after == nil {
+		t.Fatal("expired capture returned")
+	}
+}
+
+func TestRetentionWaitsForFilesystemCopies(t *testing.T) {
+	s := newTestServerWithCatalog(t)
+	const node = "source"
+	hash := strings.Repeat("e", 64)
+	cm := newCaptureCM(hash)
+	cm.UID = "original"
+	cm.ResourceVersion = "7"
+	cm.Name = checkpointstore.CMNameFor(hash)
+	m := checkpointstore.Manifest{Hash: hash, CapturedAt: time.Now().UTC().Add(-12 * time.Hour), CapturedOnNodes: []string{"autoscaled-away", node}, CaptureMethod: "rootfs", SourcePodMeta: map[string]string{"namespace": "ml"}}
+	data, _ := json.Marshal(m)
+	cm.Data[checkpointstore.CMDataKey] = string(data)
+	cms := s.kubeClient.CoreV1().ConfigMaps(cm.Namespace)
+	if _, err := cms.Create(t.Context(), cm, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	rec := Reconciler{KubeClient: s.kubeClient, Namespace: cm.Namespace, Catalog: s.catalog, Log: s.log}
+	rec.reconcileOnce(t.Context())
+	if err := s.catalog.CreateRetentionPolicy(&db.RetentionPolicy{Name: "limit", Enabled: true, Namespace: "*", WorkloadType: "*", MaxAgeHours: 1}); err != nil {
+		t.Fatal(err)
+	}
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "DELETE" || r.URL.Path != "/v1/captures/"+hash {
+			w.WriteHeader(404)
+			return
+		}
+		if r.Header.Get("X-Nvsnap-Manifest-UID") != "original" {
+			t.Error("delete not pinned to manifest")
+		}
+		if calls.Add(1) == 1 {
+			w.WriteHeader(http.StatusConflict)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+	host, port, _ := splitHostPort(srv.Listener.Addr().String())
+	s.config.AgentPort = mustAtoi(port)
+	if _, err := s.kubeClient.CoreV1().Nodes().Create(t.Context(), &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: node}, Status: corev1.NodeStatus{Addresses: []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: host}}}}, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	s.enforceRetentionPolicies(t.Context())
+	if _, err := s.catalog.GetCheckpoint(hash); err != nil || calls.Load() != 1 {
+		t.Fatal("lost retry pointer while source was busy")
+	}
+	s.enforceRetentionPolicies(t.Context())
+	rec.reconcileOnce(t.Context())
+	if _, err := s.catalog.GetCheckpoint(hash); err == nil || calls.Load() != 2 {
+		t.Fatal("copy not retired")
+	}
+}
+
+// Drive the policy and reconciler, including the catalog's second agent
+// delete. A NotReady holder can stay in Kubernetes indefinitely.
+func TestRetentionNotReadyFilesystemHolder(t *testing.T) {
+	for _, tc := range []struct {
+		name, method string
+		ready        corev1.ConditionStatus
+		age          time.Duration
+		fenced, busy bool
+	}{
+		{"lost-delete-reply", "rootfs", corev1.ConditionFalse, 2 * time.Hour, false, false},
+		{"replaced-node", "rootfs", corev1.ConditionFalse, 2 * time.Hour, false, false},
+		{"unavailable", "rootfs", corev1.ConditionFalse, 2 * time.Hour, false, false},
+		{"pvc", "rootfs", corev1.ConditionFalse, 2 * time.Hour, false, true},
+		{"origin", "rootfs", corev1.ConditionFalse, 2 * time.Hour, false, false},
+		{"interrupted-after-first-copy", "cachedir", corev1.ConditionUnknown, 2 * time.Hour, true, false},
+		{"transient", "rootfs", corev1.ConditionFalse, time.Minute, false, false},
+		{"old-owner-recovered", "rootfs", corev1.ConditionTrue, 2 * time.Hour, false, false},
+		{"retry-after-node-removal", "rootfs", corev1.ConditionUnknown, 72 * time.Hour, false, false},
+		{"missing-namespace", "cachedir", corev1.ConditionFalse, 72 * time.Hour, false, false},
+		{"incomplete-storage", "rootfs", corev1.ConditionUnknown, 72 * time.Hour, false, false},
+		{"retry-with-claim", "rootfs", corev1.ConditionFalse, 72 * time.Hour, true, true},
+		{"terminating", "rootfs", corev1.ConditionUnknown, 72 * time.Hour, false, false},
+		{"finished", "cachedir", corev1.ConditionFalse, 72 * time.Hour, false, false},
+		{"failed", "rootfs", corev1.ConditionUnknown, 72 * time.Hour, true, false},
+		{"deleting-with-claim", "cachedir", corev1.ConditionUnknown, 72 * time.Hour, false, true},
+		{"ready-no-agent", "rootfs", corev1.ConditionTrue, 72 * time.Hour, false, false},
+		{"in-use", "cachedir", corev1.ConditionFalse, 2 * time.Hour, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			s := newTestServerWithCatalog(t)
+			h := strings.Repeat("c", 64)
+			cm := newCaptureCM(h)
+			cm.Name, cm.UID, cm.ResourceVersion = checkpointstore.CMNameFor(h), "old", "17"
+			m := checkpointstore.Manifest{Hash: h, CapturedAt: time.Now().UTC().Add(-12 * time.Hour), CapturedOnNodes: []string{"offline"}, CaptureMethod: tc.method, SourcePodMeta: map[string]string{"namespace": "ml"}}
+			if tc.name == "missing-namespace" {
+				delete(m.SourcePodMeta, "namespace")
+			}
+			if tc.fenced {
+				cm.Annotations[checkpointstore.CMRetiring] = "true"
+				m.CapturedOnNodes = []string{"already-removed", "offline"}
+			}
+			data, _ := json.Marshal(m)
+			cm.Data[checkpointstore.CMDataKey] = string(data)
+			v1 := s.kubeClient.CoreV1()
+			cms := v1.ConfigMaps(cm.Namespace)
+			if _, err := cms.Create(ctx, cm, metav1.CreateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			rec := Reconciler{KubeClient: s.kubeClient, Namespace: cm.Namespace, Catalog: s.catalog, Log: s.log}
+			rec.reconcileOnce(ctx)
+			if err := s.catalog.CreateRetentionPolicy(&db.RetentionPolicy{Name: "limit", Enabled: true, Namespace: "*", WorkloadType: "*", MaxAgeHours: 1}); err != nil {
+				t.Fatal(err)
+			}
+			node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "offline", UID: "node-uid"}, Status: corev1.NodeStatus{Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: tc.ready, LastTransitionTime: metav1.NewTime(time.Now().Add(-tc.age))}}}}
+			ticket := checkpointstore.DeferredRetirement(cm.Namespace, node.Name, h, m.CapturedAt)
+			switch tc.name {
+			case "replaced-node":
+				// GC may not have collected a previous Node's record yet.
+				ticket.OwnerReferences = []metav1.OwnerReference{{APIVersion: "v1", Kind: "Node", Name: node.Name, UID: "previous"}}
+				if _, err := cms.Create(ctx, ticket, metav1.CreateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			case "lost-delete-reply":
+				ticket.Data["storageRetired"] = "true"
+				if _, err := cms.Create(ctx, ticket, metav1.CreateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+				if err := cms.Delete(ctx, cm.Name, metav1.DeleteOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			case "old-owner-recovered":
+				ticket.OwnerReferences = []metav1.OwnerReference{{APIVersion: "v1", Kind: "Node", Name: node.Name, UID: node.UID}}
+				if _, err := cms.Create(ctx, ticket, metav1.CreateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) }))
+				defer srv.Close()
+				host, port, _ := splitHostPort(srv.Listener.Addr().String())
+				s.config.AgentPort = mustAtoi(port)
+				node.Status.Addresses = []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: host}}
+			case "unavailable", "retry-with-claim":
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					if tc.name == "retry-with-claim" {
+						t.Error("contacted holder while a consumer still uses the PVC")
+						w.WriteHeader(http.StatusNoContent)
+						return
+					}
+					w.WriteHeader(http.StatusServiceUnavailable)
+				}))
+				defer srv.Close()
+				host, port, _ := splitHostPort(srv.Listener.Addr().String())
+				s.config.AgentPort = mustAtoi(port)
+				node.Status.Addresses = []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: host}}
+			}
+			if _, err := v1.Nodes().Create(ctx, node, metav1.CreateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			if tc.busy || tc.name == "terminating" || tc.name == "finished" || tc.name == "failed" {
+				pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "consumer", Annotations: map[string]string{"nvsnap.io/hash": h}},
+					Spec: corev1.PodSpec{NodeName: node.Name}, Status: corev1.PodStatus{Phase: corev1.PodRunning}}
+				switch tc.name {
+				case "terminating", "deleting-with-claim":
+					then := metav1.NewTime(time.Now().Add(-70 * time.Hour))
+					pod.DeletionTimestamp = &then
+					pod.Spec.Volumes = []corev1.Volume{{VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/cache/" + h + "/tree"}}}}
+				case "failed":
+					pod.Status.Phase = corev1.PodFailed
+				case "finished":
+					pod.Status.Phase = corev1.PodSucceeded
+				}
+				if tc.name == "pvc" || tc.name == "deleting-with-claim" || tc.name == "retry-with-claim" {
+					if tc.name == "pvc" || tc.name == "retry-with-claim" {
+						pod.Annotations = nil
+					}
+					pod.Spec.Volumes = []corev1.Volume{{VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "rox-" + checkpointstore.ShortHash(h) + "-clone"}}}}
+				}
+				if _, err := v1.Pods("ml").Create(ctx, pod, metav1.CreateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.name == "incomplete-storage" || tc.name == "retry-after-node-removal" {
+				// A foreign claim forces a real L2 failure. Losing the
+				// manifest afterwards cannot turn it into success.
+				claim := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "rox-" + checkpointstore.ShortHash(h)}}
+				if _, err := v1.PersistentVolumeClaims("ml").Create(ctx, claim, metav1.CreateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+				s.enforceRetentionPolicies(ctx)
+				if _, err := cms.Get(ctx, ticket.Name, metav1.GetOptions{}); err != nil {
+					t.Fatal("expected a deferred local copy")
+				}
+				if tc.name == "retry-after-node-removal" {
+					if err := v1.PersistentVolumeClaims("ml").Delete(ctx, claim.Name, metav1.DeleteOptions{}); err != nil {
+						t.Fatal(err)
+					}
+					if err := v1.Nodes().Delete(ctx, node.Name, metav1.DeleteOptions{}); err != nil {
+						t.Fatal(err)
+					}
+					s.enforceRetentionPolicies(ctx)
+					record, err := cms.Get(ctx, ticket.Name, metav1.GetOptions{})
+					if err != nil || record.Data["storageRetired"] != "true" {
+						t.Fatal("successful storage retry left old handoff unconfirmed")
+					}
+					if _, err := s.catalog.GetCheckpoint(h); err == nil {
+						t.Fatal("catalog row not retired after retry")
+					}
+					return
+				}
+				if err := cms.Delete(ctx, cm.Name, metav1.DeleteOptions{}); err != nil {
+					t.Fatal(err)
+				}
+				s.enforceRetentionPolicies(ctx)
+				if _, err := s.catalog.GetCheckpoint(h); err != nil {
+					t.Fatal("lost retry pointer for incomplete shared storage cleanup")
+				}
+				return
+			}
+			if tc.name == "replaced-node" {
+				s.enforceRetentionPolicies(ctx)
+				if _, err := s.catalog.GetCheckpoint(h); err != nil {
+					t.Fatal("accepted a cleanup record owned by the previous node")
+				}
+				if err := cms.Delete(ctx, ticket.Name, metav1.DeleteOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for range 2 {
+				s.enforceRetentionPolicies(ctx)
+			}
+			rec.reconcileOnce(ctx)
+			live, err := cms.Get(ctx, cm.Name, metav1.GetOptions{})
+			_, catalogErr := s.catalog.GetCheckpoint(h)
+			stored, recordErr := cms.Get(ctx, ticket.Name, metav1.GetOptions{})
+			if tc.age == time.Minute || tc.busy || tc.name == "ready-no-agent" || tc.name == "missing-namespace" {
+				if err != nil || (live.Annotations[checkpointstore.CMRetiring] == "true") != tc.fenced || catalogErr != nil || recordErr == nil {
+					t.Fatal("temporary outage or live pod must leave capture available")
+				}
+				return
+			}
+			if err == nil || catalogErr == nil || recordErr != nil {
+				t.Fatalf("retirement failed: registry=%v catalog=%v cleanup=%v", err, catalogErr, recordErr)
+			}
+			if hash, stamp, ok := checkpointstore.ParseDeferredRetirement(stored, node.Name); !ok || hash != h || !stamp.Equal(m.CapturedAt) {
+				t.Fatal("lost local copy identity")
+			}
+			if stored.Data["storageRetired"] != "true" {
+				t.Fatal("missing proof of shared storage cleanup")
+			}
+			if len(stored.OwnerReferences) != 0 {
+				t.Error("deleting the Node would discard cleanup while its disk may survive")
+			}
+			fresh := checkpointstore.NewConfigMapBackend(nil, s.kubeClient, cm.Namespace, s.log)
+			m.CapturedAt = time.Now().UTC()
+			m.CapturedOnNodes = []string{"new"}
+			if err := fresh.RecordManifest(ctx, h, m); err != nil {
+				t.Fatalf("cannot recapture hash: %v", err)
+			}
+			if got, err := fresh.Stat(ctx, h); err != nil || !got.CapturedAt.Equal(m.CapturedAt) {
+				t.Fatalf("cannot restore next generation: %v", err)
+			}
+		})
 	}
 }

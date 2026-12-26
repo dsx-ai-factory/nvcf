@@ -27,7 +27,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore"
 )
 
 // orchTestEnv builds an isolated, self-contained environment for one
@@ -328,6 +328,8 @@ func TestCapture_HashHitIsIdempotent(t *testing.T) {
 	env.addUpperdirContent(t)
 
 	capturer := env.capturer()
+	owner := checkpointstore.FilesystemScope{Namespace: "ns", UID: "original", Tenant: "tenant:org=A"}
+	capturer.SourceScope = func(context.Context, CaptureRequest) (checkpointstore.FilesystemScope, error) { return owner, nil }
 	req := CaptureRequest{
 		PodUID:        env.podUID,
 		Namespace:     "ns",
@@ -351,6 +353,13 @@ func TestCapture_HashHitIsIdempotent(t *testing.T) {
 	m2, err := capturer.Capture(context.Background(), req)
 	if err != nil {
 		t.Fatalf("second Capture: %v", err)
+	}
+	if !owner.Allows(m1.SourcePodMeta) {
+		t.Fatalf("missing capture identity: %+v", m1.SourcePodMeta)
+	}
+	owner.UID = "replacement"
+	if _, err = capturer.Capture(t.Context(), req); err == nil {
+		t.Fatal("a hash hit accepted an earlier namespace lifetime")
 	}
 	if m1.Hash != m2.Hash {
 		t.Fatalf("idempotent capture changed hash: %q → %q", m1.Hash, m2.Hash)
@@ -438,5 +447,74 @@ func TestCollectCacheEnv(t *testing.T) {
 	// No-ops: empty cacheDir, nil spec, out-of-range index → nil.
 	if collectCacheEnv(spec, 0, "") != nil || collectCacheEnv(nil, 0, "/opt/nvsnap") != nil || collectCacheEnv(spec, 5, "/opt/nvsnap") != nil {
 		t.Error("expected nil for empty cacheDir / nil spec / bad index")
+	}
+}
+
+// The election webhook stamps the hash it composed at admission onto the
+// pod; the capture must land under that hash, not under a recomposition
+// from the live pod, or the gated followers mount a claim that never binds.
+func TestCapture_StampedHashOverridesComposition(t *testing.T) {
+	env := newOrchTestEnv(t)
+	env.addProc(t, env.upperdirMountinfo())
+	env.addUpperdirContent(t)
+
+	stamped := "feedfacefeedfacefeedfacefeedfacefeedfacefeedfacefeedfacefeedface"
+	req := CaptureRequest{
+		Hash:          stamped,
+		PodUID:        env.podUID,
+		Namespace:     "ns",
+		Name:          "p",
+		Spec:          pod("vllm/x", nil, nil),
+		MainContainer: 0,
+		HashInput: checkpointstore.HashInput{
+			ImageDigest: "x", ModelID: "y", CUDADriverMajor: 1,
+			CaptureFormatVersion: checkpointstore.CaptureFormatVersion,
+		},
+	}
+	m, err := env.capturer().Capture(context.Background(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.Hash != stamped {
+		t.Fatalf("manifest hash = %s, want the stamped %s", m.Hash, stamped)
+	}
+	if _, err := env.backend.Stat(context.Background(), stamped); err != nil {
+		t.Errorf("capture not stored under the stamped hash: %v", err)
+	}
+	if _, err := env.backend.Stat(context.Background(), checkpointstore.ComputeHash(req.HashInput)); err == nil {
+		t.Error("capture must not also land under the recomposed hash")
+	}
+}
+
+func TestCapture_CachedirScopeStableUntilPublish(t *testing.T) {
+	env := newOrchTestEnv(t)
+	env.addProc(t, env.upperdirMountinfo())
+	env.addEmptyDirVolume(t, "nvsnap-cachedir", map[string]string{"model/weights": "x"})
+	c := env.capturer()
+	c.CacheDir = "/opt/nvsnap"
+	req := CaptureRequest{PodUID: env.podUID, Namespace: "ns", Name: "p", Hash: "scopehash", Spec: &corev1.PodSpec{
+		Volumes:    []corev1.Volume{{Name: "nvsnap-cachedir", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}},
+		Containers: []corev1.Container{{Name: "main", Image: "vllm/x", VolumeMounts: []corev1.VolumeMount{{Name: "nvsnap-cachedir", MountPath: c.CacheDir}}}},
+	}}
+	source := checkpointstore.FilesystemScope{Namespace: req.Namespace, UID: "original", Tenant: "tenant:org=A"}
+	reads := 0
+	c.SourceScope = func(context.Context, CaptureRequest) (checkpointstore.FilesystemScope, error) {
+		reads++
+		if reads == 2 {
+			drift := source
+			drift.Tenant = "tenant:org=B"
+			return drift, nil
+		}
+		return source, nil
+	}
+	if _, err := c.Capture(t.Context(), req); err == nil || reads != 2 {
+		t.Fatalf("namespace changed during capture, got err=%v after %d reads", err, reads)
+	}
+	if _, err := c.Backend.Stat(t.Context(), req.Hash); !errors.Is(err, checkpointstore.ErrNotFound) {
+		t.Fatalf("drifting namespace published a capture: %v", err)
+	}
+	got, err := c.Capture(t.Context(), req)
+	if err != nil || got.CaptureMethod != "cachedir" || !source.Allows(got.SourcePodMeta) {
+		t.Fatalf("missing cachedir identity after stable retry: %+v %v", got.SourcePodMeta, err)
 	}
 }

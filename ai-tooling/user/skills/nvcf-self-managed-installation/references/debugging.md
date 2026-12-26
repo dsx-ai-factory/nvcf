@@ -54,15 +54,19 @@ kubectl get sa <sa-name> -n <namespace> -o jsonpath='{.imagePullSecrets}'
 
 ### Fixes
 
-1. **Secret missing in namespace**: Create it
+1. **Secret missing in namespace**: Create it with `REGISTRY`, `REGISTRY_USER`, and `REGISTRY_PASSWORD` set as in [pull-secrets.md](pull-secrets.md)
 
    ```bash
-   kubectl create secret docker-registry nvcr-creds \
-     --docker-server=nvcr.io \
-     --docker-username='$oauthtoken' \
-     --docker-password="$NGC_API_KEY" \
-     --namespace=<namespace> \
-     --dry-run=client -o yaml | kubectl apply -f -
+   if [ -z "$REGISTRY_PASSWORD" ] || [ -z "$REGISTRY" ] || [ -z "$REGISTRY_USER" ]; then
+     echo "Set REGISTRY, REGISTRY_USER and REGISTRY_PASSWORD first. Secret not changed." >&2
+   else
+     printf '{"auths":{"%s":{"auth":"%s"}}}' "$REGISTRY" \
+       "$(printf '%s:%s' "$REGISTRY_USER" "$REGISTRY_PASSWORD" | base64 | tr -d '\n')" |
+       kubectl create secret generic nvcr-creds \
+         --type=kubernetes.io/dockerconfigjson --from-file=.dockerconfigjson=/dev/stdin \
+         --namespace=<namespace> \
+         --dry-run=client -o yaml | kubectl apply -f -
+   fi
    ```
 
 2. **Secret exists but pod doesn't reference it**: The chart needs `imagePullSecrets` configured via helmfile values. See [pull-secrets.md](pull-secrets.md).
@@ -370,6 +374,34 @@ For private registry failures, verify that the pull secret exists in
 `nvca-operator`. The chart and operator mirror it to `nvca-system`; do not use a
 broader manual namespace loop. See
 [pull-secrets.md](pull-secrets.md#compute-plane-secret).
+
+## Failure: API Keys After an Upgrade
+
+### Symptoms
+
+- A request fails during the rollout and succeeds when repeated.
+- A key is missing from key lists.
+
+### Diagnosis
+
+```bash
+kubectl -n api-keys rollout status deploy/api-keys
+kubectl -n api-keys get pods \
+  -o custom-columns=NAME:.metadata.name,IMAGE:.spec.containers[0].image
+helm get values cassandra -n cassandra-system -a -o json \
+  | jq -r .cassandra.dbUser.password \
+  | kubectl -n cassandra-system exec -i cassandra-0 -c cassandra -- \
+    sh -c '/opt/cassandra/bin/cqlsh -u cassandra -p "$(cat)" localhost -e "$0"' \
+    "SELECT record_key FROM api_keys_api.row_update_lock WHERE table_name = 'keys_by_account_index_copy' AND record_key = 'completed';"
+```
+
+### Fix
+
+- Failures during the rollout: wait until `rollout status` completes and every
+  pod shows the new image, then repeat the request.
+- Missing keys: a pod from the old version created them. Replace every old pod,
+  then wait for the next migration run (every 5 minutes by default) and list
+  the keys again.
 
 ## Failure: Gateway Endpoint Changed
 

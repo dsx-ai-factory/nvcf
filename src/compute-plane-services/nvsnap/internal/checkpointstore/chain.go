@@ -23,7 +23,7 @@ limitations under the License.
 //   - PerCapturePVCBackend    — rwx → snapshot → rox PVC (cluster-wide fan-out
 //                               for N restored pods mounting one read-only disk)
 //
-// See docs/design/ROOTFS-EVERYWHERE.md.
+// See docs/ARCHITECTURE.md §2.
 
 package checkpointstore
 
@@ -31,11 +31,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/sirupsen/logrus"
 	"go.opentelemetry.io/otel/attribute"
 
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvsnap/internal/tracing"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/tracing"
 )
 
 // Chain is a composite Backend that fans Put out across multiple
@@ -54,6 +55,24 @@ type Chain struct {
 
 var _ Backend = (*Chain)(nil)
 
+// RecordManifest records m with every member that keeps records without
+// data; it fails when none does.
+func (c *Chain) RecordManifest(ctx context.Context, hash string, m Manifest) error {
+	recorded := false
+	for _, b := range c.Members {
+		if r, ok := b.(ManifestRecorder); ok {
+			if err := r.RecordManifest(ctx, hash, m); err != nil {
+				return err
+			}
+			recorded = true
+		}
+	}
+	if !recorded {
+		return ErrUnsupported
+	}
+	return nil
+}
+
 // Put fans out across all members in order. Returns the manifest from the
 // first member that successfully populated SizeBytes / FileCount; rolls
 // back successful members on later failure.
@@ -70,9 +89,20 @@ func (c *Chain) Put(ctx context.Context, hash string, sources []CaptureSource, m
 	}
 
 	var primary Manifest
-	completed := 0
+	var completed []int
 	for i, b := range c.Members {
-		stored, err := b.Put(ctx, hash, sources, m)
+		var stored Manifest
+		var err error
+		if registry, ok := b.(*ConfigMapBackend); ok {
+			var replay string
+			stored, replay, err = registry.put(ctx, hash, sources, m)
+			if err == nil && replay != "" {
+				m = stored
+				sources = []CaptureSource{{Kind: SourceKindRootfs, SrcPath: replay}}
+			}
+		} else {
+			stored, err = b.Put(ctx, hash, sources, m)
+		}
 		if err != nil {
 			if errors.Is(err, ErrExists) {
 				// Idempotent: an earlier capture already populated this
@@ -85,7 +115,7 @@ func (c *Chain) Put(ctx context.Context, hash string, sources []CaptureSource, m
 			c.rollback(ctx, hash, completed)
 			return Manifest{}, fmt.Errorf("chain member %d: %w", i, err)
 		}
-		completed++
+		completed = append(completed, i)
 		// First successful Put with non-zero SizeBytes is the authoritative
 		// manifest for the chain — subsequent members copy from those same
 		// sources and produce identical numbers.
@@ -101,14 +131,39 @@ func (c *Chain) Put(ctx context.Context, hash string, sources []CaptureSource, m
 	return primary, nil
 }
 
-// rollback best-effort deletes a hash from the first n members. Used when
-// a later Put fails and the chain needs to leave the catalog clean.
-func (c *Chain) rollback(ctx context.Context, hash string, n int) {
-	for i := 0; i < n; i++ {
-		if err := c.Members[i].Delete(ctx, hash); err != nil && !errors.Is(err, ErrNotFound) {
-			if c.Log != nil {
-				c.Log.WithError(err).WithField("member_index", i).Warn("chain.Put: rollback Delete failed; orphan-GC will catch this later")
+// rollbackAttempts bounds the deletes of one member during a rollback.
+const rollbackAttempts = 3
+
+// rollbackBackoff is the wait before the second delete attempt; it doubles
+// for each later one.
+var rollbackBackoff = 200 * time.Millisecond
+
+// rollback removes only writes from this attempt. Withdraw the newest
+// catalog entries first. A failed copy often means its caller has already
+// timed out, so give cleanup its own bounded deadline.
+func (c *Chain) rollback(ctx context.Context, hash string, completed []int) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	for j := len(completed) - 1; j >= 0; j-- {
+		i := completed[j]
+		wait := rollbackBackoff
+		for attempt := 1; ; attempt++ {
+			err := c.Members[i].Delete(ctx, hash)
+			if err == nil || errors.Is(err, ErrNotFound) {
+				break
 			}
+			if attempt == rollbackAttempts || ctx.Err() != nil {
+				if c.Log != nil {
+					c.Log.WithError(err).WithField("member_index", i).WithField("attempts", attempt).
+						Error("chain.Put: rollback Delete failed; the hash stays recorded until orphan GC removes it")
+				}
+				break
+			}
+			select {
+			case <-ctx.Done():
+			case <-time.After(wait):
+			}
+			wait *= 2
 		}
 	}
 }

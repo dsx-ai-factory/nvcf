@@ -51,6 +51,7 @@ spec:
     port: 19090
     protocol: TCP
     targetPort: 19090
+  publishNotReadyAddresses: true
   selector:
     nvca.nvcf.nvidia.io/byoo-metrics-egress-target: byoo-otel-collector
 status:
@@ -131,9 +132,15 @@ spec:
         cpu: 125m
         memory: 64Mi
     securityContext:
+      allowPrivilegeEscalation: false
       capabilities:
+        add:
+        - CHOWN
         drop:
-        - NET_RAW
+        - ALL
+      runAsGroup: 1000
+      runAsNonRoot: true
+      runAsUser: 1000
     volumeMounts:
     - mountPath: /var/secrets
       name: secret-data
@@ -341,10 +348,10 @@ spec:
       timeoutSeconds: 1
     resources:
       limits:
-        cpu: 500m
+        cpu: "1"
         memory: 2Gi
       requests:
-        cpu: 500m
+        cpu: "1"
         memory: 2Gi
     securityContext:
       capabilities:
@@ -439,9 +446,13 @@ spec:
     name: init
     resources: {}
     securityContext:
+      allowPrivilegeEscalation: false
       capabilities:
         drop:
-        - NET_RAW
+        - ALL
+      runAsGroup: 1000
+      runAsNonRoot: true
+      runAsUser: 1000
     volumeMounts:
     - mountPath: /config/models
       name: model-data
@@ -477,15 +488,24 @@ spec:
         cpu: 125m
         memory: 64Mi
     securityContext:
+      allowPrivilegeEscalation: false
       capabilities:
+        add:
+        - CHOWN
         drop:
-        - NET_RAW
+        - ALL
+      runAsGroup: 1000
+      runAsNonRoot: true
+      runAsUser: 1000
     volumeMounts:
     - mountPath: /var/secrets
       name: secret-data
     - mountPath: /config/ess-agent
       name: ess-data
   restartPolicy: Never
+  securityContext:
+    fsGroup: 1000
+    fsGroupChangePolicy: OnRootMismatch
   serviceAccountName: my-sa
   terminationGracePeriodSeconds: 7200
   tolerations:

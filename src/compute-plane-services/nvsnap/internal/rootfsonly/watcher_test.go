@@ -19,20 +19,26 @@ package rootfsonly
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/election"
 )
 
 // fakePod builds a minimal Pod object suitable for HandlePodEvent.
@@ -412,5 +418,567 @@ func TestRefreshPodForCapture_FallsBackWhenReadFails(t *testing.T) {
 	}
 	if got != stale {
 		t.Error("failed re-read should fall back to the pre-warmup copy")
+	}
+}
+
+// The dedup set marks a pod UID as SCHEDULED, and handlePodEvent treats a
+// marked UID as nothing-to-do. Every abort therefore has to release it, or
+// the pod is never retried and every later event returns silently. Only the
+// capture-error path used to release, so the aborts below poisoned the UID
+// for the life of the agent -- and because the multi-GPU branch logged
+// nothing, the result was invisible.
+
+func TestWatcher_CancelledWarmupIsRetryable(t *testing.T) {
+	env := newWatcherEnv(t)
+	w := env.watcher()
+	w.Capturer = env.capturer()
+	w.sem = make(chan struct{}, w.concurrency())
+	// Long enough that cancellation lands inside the warmup wait.
+	w.WarmupDelay = 5 * time.Second
+
+	pod := fakePod(types.UID(env.podUID), "p", map[string]string{DefaultCaptureLabel: "true"}, true)
+	ctx, cancel := context.WithCancel(context.Background())
+	w.HandlePodEvent(ctx, pod)
+	if !waitFor(t, time.Second, func() bool { _, ok := w.captured.Load(pod.UID); return ok }) {
+		t.Fatal("expected the UID to be marked while the capture is scheduled")
+	}
+	cancel()
+
+	if !waitFor(t, 2*time.Second, func() bool { _, ok := w.captured.Load(pod.UID); return !ok }) {
+		t.Fatal("warmup was cancelled but the UID stayed marked; the pod can never be retried")
+	}
+}
+
+func TestWatcher_AbandonedPodReplacementIsRetryable(t *testing.T) {
+	env := newWatcherEnv(t)
+	w := env.watcher()
+	w.Capturer = env.capturer()
+	w.sem = make(chan struct{}, w.concurrency())
+	w.WarmupDelay = 0
+
+	// refreshPodForCapture re-reads the pod and abandons the capture when the
+	// UID changed, meaning ours was deleted and recreated. The client holds a
+	// pod with the same namespace and name but a different UID, which is the
+	// replacement case exactly; a missing pod would fall back to the stale
+	// copy and never take this branch.
+	labels := map[string]string{DefaultCaptureLabel: "true"}
+	pod := fakePod(types.UID("uid-of-the-deleted-pod"), "ghost", labels, true)
+	w.KubeClient = fake.NewSimpleClientset(fakePod(types.UID("uid-of-the-replacement"), "ghost", labels, true))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	w.HandlePodEvent(ctx, pod)
+
+	if !waitFor(t, 2*time.Second, func() bool { _, ok := w.captured.Load(pod.UID); return !ok }) {
+		t.Fatal("capture was abandoned but the UID stayed marked; the pod can never be retried")
+	}
+}
+
+// A committed capture must KEEP the mark, or the watcher recaptures the same
+// pod on every resync. This is the case the release must not break.
+func TestWatcher_CommittedCaptureStaysDeduped(t *testing.T) {
+	env := newWatcherEnv(t)
+	// Same fixtures the happy-path test uses, so the capture actually
+	// commits; without them Capture fails and the release correctly fires,
+	// which would make this assert the opposite of what it means to.
+	env.addProc(t, env.upperdirMountinfo())
+	env.addUpperdirContent(t)
+	w := env.watcher()
+	w.Capturer = env.capturer()
+	w.sem = make(chan struct{}, w.concurrency())
+	w.WarmupDelay = 0
+
+	pod := fakePod(types.UID(env.podUID), "p", map[string]string{DefaultCaptureLabel: "true"}, true)
+	done := make(chan bool, 1)
+	w.captureDone = func(_ types.UID, committed bool) { done <- committed }
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	w.HandlePodEvent(ctx, pod)
+
+	// HandlePodEvent marks the UID synchronously, so the mark being present
+	// says nothing yet. Wait for the capture goroutine to finish, confirm it
+	// committed, and only then assert the mark survived the deferred release.
+	select {
+	case committed := <-done:
+		if !committed {
+			t.Fatal("the capture did not commit; the fixtures are wrong for this test")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("capture goroutine did not finish")
+	}
+	if _, ok := w.captured.Load(pod.UID); !ok {
+		t.Fatal("a committed capture released its dedup mark; the pod would be recaptured on every resync")
+	}
+}
+
+// stampVerifier vouches for every stamp, or for none, and counts the asks.
+type stampVerifier struct {
+	err   error
+	calls int
+	cc    string
+}
+
+func (v *stampVerifier) VerifyStamp(_ context.Context, _ *corev1.Pod, _, cc string) error {
+	v.calls++
+	v.cc = cc
+	return v.err
+}
+
+func (v *stampVerifier) ExpireRefused(context.Context, *corev1.Pod, string) error { return nil }
+
+// captureStamped runs one capture of a pod stamped with stamped and
+// reports whether it landed under the stamp and under the hash composed
+// from what the pod runs.
+func captureStamped(t *testing.T, stamps StampVerifier, stamped string) (underStamp, underComposed bool) {
+	t.Helper()
+	env := newWatcherEnv(t)
+	env.addProc(t, env.upperdirMountinfo())
+	env.addUpperdirContent(t)
+	count := &countingBackend{Backend: env.backend}
+	capturer := env.capturer()
+	capturer.Backend = count
+	w := env.watcher()
+	w.Capturer = capturer
+	w.Stamps = stamps
+	w.sem = make(chan struct{}, w.concurrency())
+
+	pod := fakePod(types.UID(env.podUID), "vllm-8b", map[string]string{DefaultCaptureLabel: "true"}, true)
+	pod.Annotations = map[string]string{stampedHashAnnotation: stamped}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	composed := checkpointstore.ComputeHash(w.Composer.Compose(pod, 0))
+	w.HandlePodEvent(ctx, pod)
+	waitFor(t, 3*time.Second, func() bool {
+		_, e1 := count.Stat(ctx, stamped)
+		_, e2 := count.Stat(ctx, composed)
+		return e1 == nil || e2 == nil
+	})
+	_, e1 := count.Stat(ctx, stamped)
+	_, e2 := count.Stat(ctx, composed)
+	return e1 == nil, e2 == nil
+}
+
+const testStamp = "feedfacefeedfacefeedfacefeedfacefeedfacefeedfacefeedfacefeedface"
+
+// A pod whose election vouches for its stamped hash is captured under it,
+// so the followers decorated against that hash find the capture.
+func TestWatcher_CapturesUnderVerifiedStamp(t *testing.T) {
+	v := &stampVerifier{}
+	underStamp, underComposed := captureStamped(t, v, testStamp)
+	if !underStamp || underComposed || v.calls != 1 {
+		t.Errorf("under stamp=%v composed=%v asked=%d; want the stamp alone, asked once", underStamp, underComposed, v.calls)
+	}
+}
+
+// A stamp nothing vouches for is the pod author's word only: a tenant pod
+// naming another model's hash must not publish its bytes under it. It is
+// captured under the hash composed from what it runs, as before the
+// election; so is every stamped pod when the election is off.
+func TestWatcher_UnverifiedStampCapturesUnderComposedHash(t *testing.T) {
+	cases := map[string]struct {
+		stamps StampVerifier
+		stamp  string
+	}{
+		"election refuses":  {&stampVerifier{err: errors.New("not the leader")}, testStamp},
+		"election off":      {nil, testStamp},
+		"not a hash at all": {&stampVerifier{}, "short"},
+	}
+	for name, c := range cases {
+		underStamp, underComposed := captureStamped(t, c.stamps, c.stamp)
+		if underStamp || !underComposed {
+			t.Errorf("%s: under stamp=%v composed=%v; want the composed hash alone", name, underStamp, underComposed)
+		}
+	}
+}
+
+// A CRIU restore placeholder runs a restored process: even labeled and
+// Ready it is never cachedir-captured.
+func TestWatcher_SkipsCRIURestorePlaceholder(t *testing.T) {
+	env := newWatcherEnv(t)
+	env.addProc(t, env.upperdirMountinfo())
+	env.addUpperdirContent(t)
+	w := env.watcher()
+	w.sem = make(chan struct{}, w.concurrency())
+
+	pod := fakePod("uid-3", "vllm-8b", map[string]string{DefaultCaptureLabel: "true"}, true)
+	pod.UID = types.UID(env.podUID)
+	if pod.Annotations == nil {
+		pod.Annotations = map[string]string{}
+	}
+	pod.Annotations[criuRestoreAnnotation] = "ckpt-1"
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	w.HandlePodEvent(ctx, pod)
+
+	time.Sleep(200 * time.Millisecond)
+	entries, _ := os.ReadDir(env.backendRoot)
+	for _, e := range entries {
+		if e.IsDir() {
+			t.Fatalf("a restore placeholder produced a capture: %s", e.Name())
+		}
+	}
+}
+
+// The child starts after the initial process scan. Only a second scan
+// between the copy and publication can see its credential path in time.
+func TestCachedirRejectsLateChild(t *testing.T) {
+	for _, again := range []bool{false, true} {
+		env := newWatcherEnv(t)
+		env.addProc(t, env.upperdirMountinfo())
+		env.addEmptyDirVolume(t, "nvsnap-cachedir", map[string]string{"cache/torchinductor/hf_login": "token"})
+		w := env.watcher()
+		w.Capturer.CacheDir = "/opt/nvsnap"
+		w.sem = make(chan struct{}, 1)
+		pod := fakePod(types.UID(env.podUID), "p", map[string]string{DefaultCaptureLabel: "true"}, true)
+		pod.Spec.Volumes = []corev1.Volume{{Name: "nvsnap-cachedir", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}}
+		pod.Spec.Containers[0].VolumeMounts = []corev1.VolumeMount{{Name: "nvsnap-cachedir", MountPath: "/opt/nvsnap"}}
+		probes := 0
+		w.Precheck = func(context.Context, *corev1.Pod) (bool, error) {
+			probes++
+			if probes == 1 {
+				return false, nil
+			}
+			files, err := filepath.Glob(filepath.Join(env.backendRoot, "*.tmp.*", "tree", "cache", "torchinductor", "hf_login"))
+			if err != nil || len(files) != 1 {
+				t.Errorf("expected a staged copy, got %v, %v", files, err)
+			}
+			return again, errors.New("new credential path or unreadable pod")
+		}
+		w.captured.Store(pod.UID, struct{}{})
+		w.runCapture(context.Background(), pod)
+		if probes != 2 {
+			t.Errorf("ran %d checks, want 2", probes)
+		}
+		if entries, err := os.ReadDir(env.backendRoot); err != nil || len(entries) != 0 {
+			t.Errorf("refused capture left %v, %v", entries, err)
+		}
+		if _, marked := w.captured.Load(pod.UID); marked == again {
+			t.Errorf("again=%v, marked=%v", again, marked)
+		}
+	}
+}
+
+func refusedLeader(t *testing.T) (*Watcher, *corev1.Pod, *election.LeaseElector, string) {
+	t.Helper()
+	ctx := t.Context()
+	w := newWatcherEnv(t).watcher()
+	w.sem = make(chan struct{}, 1)
+	w.WarmupDelay = 0
+	p := fakePod("u1", "leader", map[string]string{DefaultCaptureLabel: "true"}, true)
+	p.Spec.NodeSelector = election.ArchPin("9.0")
+	p.CreationTimestamp = metav1.Now()
+	hash := checkpointstore.ComputeHash(w.Composer.Compose(p, 0))
+	p.Labels[election.HashLabel] = checkpointstore.ShortHash(hash)
+	e := &election.LeaseElector{KubeClient: w.KubeClient, Namespace: "elections"}
+	_, id, err := e.Elect(ctx, hash, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.Annotations = map[string]string{election.HashAnnotation: hash, election.ElectionIDAnnotation: id}
+	w.Stamps = e
+	if _, err = w.KubeClient.CoreV1().Pods(p.Namespace).Create(ctx, p, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	return w, p, e, hash
+}
+
+// Only a permanent refusal by the elected leader should send the
+// reconciler down its expired-election path. A copied stamp cannot.
+func TestCachedirExpiredElection(t *testing.T) {
+	for _, which := range []string{"leader", "copy", "retry"} {
+		t.Run(which, func(t *testing.T) {
+			ctx := context.Background()
+			w, p, e, hash := refusedLeader(t)
+			if which == "copy" {
+				p = p.DeepCopy()
+				p.UID, p.Name = "u2", "copy"
+				p.CreationTimestamp = metav1.NewTime(time.Now().Add(5 * time.Second))
+				if _, err := w.KubeClient.CoreV1().Pods(p.Namespace).Create(ctx, p, metav1.CreateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			w.Precheck = func(context.Context, *corev1.Pod) (bool, error) {
+				return which == "retry", errors.New("refused")
+			}
+			w.runCapture(ctx, p)
+			l, err := w.KubeClient.CoordinationV1().Leases(e.Namespace).Get(ctx, election.LeaseName(hash), metav1.GetOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			deadline, err := time.Parse(time.RFC3339, l.Annotations[election.DeadlineAnnotation])
+			if err != nil || time.Now().After(deadline) != (which == "leader") {
+				t.Fatalf("unexpected lease deadline %v, %v", deadline, err)
+			}
+		})
+	}
+}
+
+// The child can be gone by the second process check. It creates a new
+// file and rewrites another in place during the node lookup. A stable
+// compile result must still be captured.
+func TestCachedirExitedChild(t *testing.T) {
+	env := newWatcherEnv(t)
+	env.addProc(t, env.upperdirMountinfo())
+	const vol = "nvsnap-cachedir"
+	const dir = "cache/torchinductor/"
+	env.addEmptyDirVolume(t, vol, map[string]string{dir + "stable": "compiled", dir + "rewrite": "public"})
+	w := env.watcher()
+	w.sem = make(chan struct{}, 1)
+	w.Capturer.CacheDir = "/opt/nvsnap"
+	p := fakePod(types.UID(env.podUID), "p", map[string]string{DefaultCaptureLabel: "true"}, true)
+	p.Spec.Volumes = []corev1.Volume{{Name: vol, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}}
+	p.Spec.Containers[0].VolumeMounts = []corev1.VolumeMount{{Name: vol, MountPath: w.Capturer.CacheDir}}
+	checks := 0
+	w.Precheck = func(context.Context, *corev1.Pod) (bool, error) { checks++; return false, nil }
+	fired := false
+	w.KubeClient.(*fake.Clientset).PrependReactor("get", "nodes", func(k8stesting.Action) (bool, runtime.Object, error) {
+		if checks != 1 {
+			t.Fatal("expected node lookup after initial process check")
+		}
+		fired = true
+		time.Sleep(10 * time.Millisecond)
+		env.addEmptyDirVolume(t, vol, map[string]string{dir + "new": "secret", dir + "rewrite": "secret"})
+		return false, nil, nil
+	})
+	w.runCapture(context.Background(), p)
+	files, err := filepath.Glob(filepath.Join(env.backendRoot, "*", "tree", dir, "*"))
+	if err != nil || !fired || checks != 2 || len(files) != 1 || filepath.Base(files[0]) != "stable" {
+		t.Fatalf("fired=%v checks=%d files=%v err=%v", fired, checks, files, err)
+	}
+}
+
+// A permanent refusal stays final, even if the API could not advance the
+// deadline. Later informer events should retry just that Lease operation.
+func TestCachedirExpiryAfterReadFailure(t *testing.T) {
+	for _, fault := range []string{"500", "401", "503", "persistent", "replaced"} {
+		t.Run(fault, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := t.Context()
+				w, p, e, hash := refusedLeader(t)
+				checks, reads := 0, 0
+				w.Precheck = func(context.Context, *corev1.Pod) (bool, error) {
+					checks++
+					return false, errors.New("refused")
+				}
+				leases := w.KubeClient.CoordinationV1().Leases(e.Namespace)
+				original, err := leases.Get(ctx, election.LeaseName(hash), metav1.GetOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				w.KubeClient.(*fake.Clientset).PrependReactor("get", "leases", func(k8stesting.Action) (bool, runtime.Object, error) {
+					reads++
+					switch {
+					case fault == "401" && reads == 1:
+						return true, nil, apierrors.NewUnauthorized("refresh")
+					case fault == "503" && reads <= 6:
+						return true, nil, apierrors.NewServiceUnavailable("busy")
+					case reads == 1 || fault == "persistent" && reads <= 50:
+						return true, nil, apierrors.NewInternalError(errors.New("temporary read failure"))
+					}
+					return false, nil, nil
+				})
+				for event := range 51 {
+					if event == 1 && fault == "replaced" {
+						original.Annotations[election.LeaderIDAnnotation] = "replacement"
+						*original.Spec.HolderIdentity = "replacement"
+						original.Annotations[election.LeaderUIDAnnotation] = string(p.UID)
+						if _, err = leases.Update(ctx, original, metav1.UpdateOptions{}); err != nil {
+							t.Fatal(err)
+						}
+						changed := p.DeepCopy()
+						changed.Annotations[election.ElectionIDAnnotation] = "replacement"
+						w.HandlePodEvent(ctx, changed)
+						synctest.Wait()
+					}
+					w.HandlePodEvent(ctx, p)
+					if fault == "503" {
+						// Advance the fake clock past client-go's bounded retry.
+						time.Sleep(time.Second)
+					}
+					synctest.Wait()
+					if fault == "persistent" && event < 50 && reads != event+1 {
+						t.Fatalf("event %d triggered %d cumulative reads", event, reads)
+					}
+				}
+				wantReads := map[string]int{"500": 2, "401": 2, "503": 7, "persistent": 51, "replaced": 2}[fault]
+				if checks != 1 || reads != wantReads || len(w.sem) != 0 {
+					t.Errorf("checks=%d reads=%d slots=%d, want 1/%d/0", checks, reads, len(w.sem), wantReads)
+				}
+				got, err := leases.Get(ctx, original.Name, metav1.GetOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				deadline, err := time.Parse(time.RFC3339, got.Annotations[election.DeadlineAnnotation])
+				if err != nil || time.Now().After(deadline) != (fault != "replaced") {
+					t.Errorf("unexpected lease deadline %v, %v", deadline, err)
+				}
+			})
+		})
+	}
+}
+
+type expiryProbe struct {
+	stampVerifier
+	live bool
+}
+
+func (v *expiryProbe) ExpireRefused(ctx context.Context, _ *corev1.Pod, _ string) error {
+	deadline, bounded := ctx.Deadline()
+	v.live = bounded && ctx.Err() == nil && time.Until(deadline) > 0 && time.Until(deadline) <= time.Minute
+	return ctx.Err()
+}
+
+func TestCachedirExpiryOutlivesCaptureDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w := newWatcherEnv(t).watcher()
+		w.sem = make(chan struct{}, 1)
+		probe := &expiryProbe{}
+		w.Stamps = probe
+		p := fakePod("u1", "leader", map[string]string{DefaultCaptureLabel: "true"}, true)
+		p.Annotations = map[string]string{election.HashAnnotation: checkpointstore.ComputeHash(w.Composer.Compose(p, 0)), election.ElectionIDAnnotation: "e"}
+		w.Precheck = func(ctx context.Context, _ *corev1.Pod) (bool, error) {
+			<-ctx.Done()
+			return false, errors.New("permanent refusal")
+		}
+		w.runCapture(t.Context(), p)
+		if !probe.live {
+			t.Fatal("expiry did not get a fresh bounded deadline")
+		}
+	})
+}
+
+func TestCachedirExpiryCoalescesConcurrentEvents(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w, p, _, _ := refusedLeader(t)
+		w.sem = make(chan struct{}, 2)
+		w.Precheck = func(context.Context, *corev1.Pod) (bool, error) { return false, errors.New("refused") }
+		reads := 0
+		resume := make(chan struct{})
+		w.KubeClient.(*fake.Clientset).PrependReactor("get", "leases", func(k8stesting.Action) (bool, runtime.Object, error) {
+			reads++
+			if reads == 1 {
+				return true, nil, apierrors.NewUnauthorized("refresh")
+			}
+			<-resume
+			return false, nil, nil
+		})
+		for range 52 {
+			w.HandlePodEvent(t.Context(), p)
+			synctest.Wait()
+		}
+		close(resume)
+		synctest.Wait()
+		if reads != 2 || len(w.sem) != 0 {
+			t.Fatalf("reads=%d slots=%d, want one failed read and one recovery", reads, len(w.sem))
+		}
+	})
+}
+
+// conflictBackend exposes one hash owned by another function until
+// retirement clears it. A transient read failure carries no ownership.
+type conflictBackend struct {
+	*countingBackend
+	occupied   string
+	foreignPVC bool
+	empty      bool
+	race       bool
+	failure    error
+}
+
+func (b *conflictBackend) Put(ctx context.Context, hash string, src []checkpointstore.CaptureSource, m checkpointstore.Manifest) (checkpointstore.Manifest, error) {
+	if b.foreignPVC && hash == b.occupied {
+		return checkpointstore.Manifest{}, fmt.Errorf("promote: %w", checkpointstore.ErrScopeConflict)
+	}
+	if b.race {
+		b.race = false // A foreign publication won between Stat and Put.
+		return checkpointstore.Manifest{}, checkpointstore.ErrExists
+	}
+	return b.countingBackend.Put(ctx, hash, src, m)
+}
+
+func (b *conflictBackend) Stat(ctx context.Context, hash string) (checkpointstore.Manifest, error) {
+	if b.failure != nil {
+		return checkpointstore.Manifest{}, b.failure
+	}
+	if hash != b.occupied || b.race || b.foreignPVC {
+		return b.Backend.Stat(ctx, hash)
+	}
+	m := checkpointstore.Manifest{Hash: hash, SourcePodMeta: map[string]string{}}
+	checkpointstore.FilesystemScope{Namespace: "other", UID: "old", Function: "other"}.Stamp(m.SourcePodMeta)
+	if !b.empty {
+		m.FileCount, m.TotalSizeBytes = 1, 8
+	}
+	return m, nil
+}
+
+func TestWatcherOccupiedHash(t *testing.T) {
+	for _, mode := range []string{"retired", "empty foreign", "foreign PVC", "race", "new salt", "new stamp", "temporary"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				env := newWatcherEnv(t)
+				env.addProc(t, env.upperdirMountinfo())
+				env.addUpperdirContent(t)
+				w := env.watcher()
+				w.sem = make(chan struct{}, w.concurrency())
+				p := fakePod(types.UID(env.podUID), "p", map[string]string{DefaultCaptureLabel: "true"}, true)
+				b := &conflictBackend{
+					countingBackend: &countingBackend{Backend: env.backend},
+					occupied:        checkpointstore.ComputeHash(w.Composer.Compose(p, 0)),
+					empty:           mode == "empty foreign",
+				}
+				b.race = mode == "race"
+				b.foreignPVC = mode == "foreign PVC"
+				if mode == "temporary" {
+					b.failure = apierrors.NewServiceUnavailable("unavailable")
+				}
+				w.Capturer.Backend = b
+				w.Capturer.SourceScope = func(context.Context, CaptureRequest) (checkpointstore.FilesystemScope, error) {
+					return checkpointstore.FilesystemScope{Namespace: p.Namespace, UID: "current", Function: "here"}, nil
+				}
+				attempts, commits := 0, 0
+				w.captureDone = func(_ types.UID, committed bool) {
+					attempts++
+					if committed {
+						commits++
+					}
+				}
+				event := func() { w.HandlePodEvent(t.Context(), p); synctest.Wait() }
+				event()
+				if mode != "temporary" {
+					for range 4 {
+						time.Sleep(30 * time.Second)
+						event()
+					}
+				}
+				if attempts != 1 || commits != 0 || b.put != 0 {
+					t.Fatalf("occupied or unreadable hash: attempts=%d commits=%d puts=%d", attempts, commits, b.put)
+				}
+				switch mode {
+				case "temporary":
+					b.failure, b.occupied = nil, ""
+				case "new stamp":
+					w.Stamps = &stampVerifier{}
+					p.Annotations = map[string]string{stampedHashAnnotation: testStamp}
+				case "new salt":
+					p.Annotations = map[string]string{CacheSaltAnnotation: "new"}
+				default:
+					b.occupied = ""
+					time.Sleep(5 * time.Minute)
+					synctest.Wait()
+					if _, retained := w.captured.Load(p.UID); retained {
+						t.Fatal("expired conflict retained without any further pod updates")
+					}
+				}
+				event()
+				if attempts != 2 || commits != 1 || b.put != 1 {
+					t.Fatalf("eligible retry: attempts=%d commits=%d puts=%d", attempts, commits, b.put)
+				}
+				time.Sleep(6 * time.Minute)
+				synctest.Wait()
+				if _, marked := w.captured.Load(p.UID); !marked {
+					t.Fatal("an expired conflict cleared a later commit")
+				}
+			})
+		})
 	}
 }

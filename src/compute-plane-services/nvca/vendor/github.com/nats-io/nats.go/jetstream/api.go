@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-// SPDX-License-Identifier: Apache-2.0
-
 // Copyright 2022-2025 The NATS Authors
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -110,6 +107,9 @@ const (
 
 	// apiConsumerUnpinT is the endpoint to unpin a consumer.
 	apiConsumerUnpinT = "CONSUMER.UNPIN.%s.%s"
+
+	// apiConsumerResetT is the endpoint to reset a consumer's delivery state.
+	apiConsumerResetT = "CONSUMER.RESET.%s.%s"
 )
 
 func (js *jetStream) apiRequestJSON(ctx context.Context, subject string, resp any, data ...[]byte) (*jetStreamMsg, error) {

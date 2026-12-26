@@ -19,6 +19,7 @@ package task
 
 import (
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"sort"
 	"strings"
@@ -30,7 +31,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	"github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/common"
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/common"
 )
 
 // TestTranslateContainerCreatesTaskPod verifies resources generated for a container task.
@@ -45,6 +46,9 @@ func TestTranslateContainerCreatesTaskPod(t *testing.T) {
 	require.Len(t, pod.Spec.InitContainers, 1)
 	assert.Equal(t, common.InitContainerName, pod.Spec.InitContainers[0].Name)
 	assert.Equal(t, "nvcr.io/nvidia/init:latest", pod.Spec.InitContainers[0].Image)
+	assert.Equal(t, common.WorkerInitUID, *pod.Spec.InitContainers[0].SecurityContext.RunAsUser)
+	assert.True(t, *pod.Spec.InitContainers[0].SecurityContext.RunAsNonRoot)
+	assert.Equal(t, common.WorkerInitUID, *pod.Spec.SecurityContext.FSGroup)
 
 	taskContainer := findTaskContainerByName(t, pod.Spec.Containers, taskContainerName)
 	assert.Equal(t, "nvcr.io/nvidia/task:latest", taskContainer.Image)
@@ -109,6 +113,9 @@ func TestTranslateHelmChartCreatesUtilsPod(t *testing.T) {
 	require.Len(t, pod.Spec.InitContainers, 1)
 	assert.Equal(t, common.InitContainerName, pod.Spec.InitContainers[0].Name)
 	assert.Equal(t, "nvcr.io/nvidia/init:latest", pod.Spec.InitContainers[0].Image)
+	assert.Equal(t, common.WorkerInitUID, *pod.Spec.InitContainers[0].SecurityContext.RunAsUser)
+	assert.True(t, *pod.Spec.InitContainers[0].SecurityContext.RunAsNonRoot)
+	assert.Equal(t, common.WorkerInitUID, *pod.Spec.SecurityContext.FSGroup)
 
 	utilsContainer := findTaskContainerByName(t, pod.Spec.Containers, common.UtilsContainerName)
 	assertTaskUtilsMetricsPort(t, utilsContainer)
@@ -404,4 +411,25 @@ func envValue(envs []corev1.EnvVar, name string) string {
 		}
 	}
 	return ""
+}
+
+// TestTranslateContainerWithEmptyHelmChartKey covers a container task message
+// that carries "helmChart": "" (or null). encoding/json allocates the embedded
+// Helm pointer for such a key, so a nil check alone would route the task to
+// the Helm translation.
+func TestTranslateContainerWithEmptyHelmChartKey(t *testing.T) {
+	for _, raw := range []string{`""`, `null`} {
+		t.Run(raw, func(t *testing.T) {
+			var spec LaunchSpecification
+			require.NoError(t, json.Unmarshal([]byte(`{"containerImage":"nvcr.io/nvidia/task:latest","helmChart":`+raw+`}`), &spec))
+			require.NotNil(t, spec.HelmChartLaunchSpecification, "decoder allocates the embedded pointer")
+			assert.False(t, spec.HelmChartLaunchSpecification.Defined())
+
+			msg := newTaskMessage(false)
+			msg.LaunchSpecification.HelmChartLaunchSpecification = spec.HelmChartLaunchSpecification
+			objs, err := Translate(msg, newTaskTranslateConfig())
+			require.NoError(t, err)
+			findTaskPodByName(t, objs, "0-request-task")
+		})
+	}
 }

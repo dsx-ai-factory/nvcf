@@ -28,8 +28,8 @@ import (
 
 	"github.com/sirupsen/logrus"
 
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvsnap/internal/treecopy"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/treecopy"
 )
 
 // capturePlan mirrors the type defined in the gpdrox backend. Duplicated
@@ -86,6 +86,12 @@ func runCaptureWrite(ctx context.Context, log logrus.FieldLogger) error {
 	}
 	if len(plan.Sources) == 0 {
 		return errors.New("plan has no sources")
+	}
+	// JSON cannot carry the live file versions or the final process check.
+	for _, src := range plan.Sources {
+		if src.SkipCredentials {
+			return errors.New("a cachedir capture requires the in-process writer")
+		}
 	}
 	// HostRoot is required for rootfs sources but optional when every
 	// source is CRIU (which doesn't read host paths). Per-kind validation below.

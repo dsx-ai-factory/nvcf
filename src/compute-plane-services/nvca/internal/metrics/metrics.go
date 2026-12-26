@@ -29,13 +29,13 @@ import (
 	promdto "github.com/prometheus/client_model/go"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 
-	translatecommon "github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/common"
+	translatecommon "github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/common"
 
-	ictx "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/internal/context"
-	modelcachetypes "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/internal/metrics/modelcachetypes"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/internal/metrics/workloadtypes"
-	nvcaerrors "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/nvca/errors"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/types"
+	ictx "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/context"
+	modelcachetypes "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/metrics/modelcachetypes"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/metrics/workloadtypes"
+	nvcaerrors "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/nvca/errors"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/types"
 )
 
 const (
@@ -55,6 +55,7 @@ const (
 	ImagePullIssueTotalMetricName              = "nvca_image_pull_issue_total"
 	K8sAPISuccessTotalMetricName               = "nvca_k8s_api_success_total"
 	K8sAPIFailureTotalMetricName               = "nvca_k8s_api_failure_total"
+	InstancePodReadsTotalMetricName            = "nvca_instance_pod_reads_total"
 	StorageRequestDurationMetricName           = "nvca_storage_controller_request_duration"
 	MiniServiceReconcilePhaseTotalMetricName   = "nvca_miniservice_controller_reconcile_phase_total"
 	MiniServicePhaseTransitionsTotalMetricName = "nvca_miniservice_controller_phase_transitions_total"
@@ -81,6 +82,9 @@ const (
 	// Cluster attribute metrics
 	KataRuntimeIsolationEnabledMetricName = "nvca_kata_runtime_isolation_enabled"
 	MaintenanceModeStateMetricName        = "nvca_maintenance_mode_state"
+
+	// BYOO metrics
+	BYOOPlatformMetricsFederationStateMetricName = "nvca_byoo_platform_metrics_federation_state"
 
 	// Cluster-validator metrics — populated by a SharedInformer that
 	// watches the cluster-validator-summary ConfigMap. The dynamic-cardinality
@@ -171,6 +175,13 @@ const (
 	// Maintenance-mode label
 	MaintenanceModeLabel = "mode"
 
+	// BYOO platform metrics federation check label
+	BYOOPlatformMetricsFederationStateLabel = "state"
+
+	// Instance status loop Pod read labels
+	InstancePodReadSourceLabel = "source"
+	InstancePodReadResultLabel = "result"
+
 	// UpstreamOperation values for use with RecordUpstreamRequest.
 	UpstreamOperationHeartbeat   = "heartbeat"
 	UpstreamOperationRegister    = "register"
@@ -185,6 +196,44 @@ var AllUpstreamOperations = []string{
 	UpstreamOperationCredentials,
 	UpstreamOperationJWKSPush,
 }
+
+// Label values of nvca_instance_pod_reads_total, for use with RecordInstancePodRead.
+const (
+	// InstancePodReadSourceCache is a read of the Pod informer cache.
+	InstancePodReadSourceCache = "cache"
+	// InstancePodReadSourceMiss is a live read of a Pod that was not in the cache.
+	InstancePodReadSourceMiss = "miss"
+	// InstancePodReadSourceConfirm is a live read that confirms a change or a purge decided from the cache.
+	InstancePodReadSourceConfirm = "confirm"
+	// InstancePodReadSourceHeartbeat is a live read before the periodic report of an unchanged state.
+	InstancePodReadSourceHeartbeat = "heartbeat"
+	// InstancePodReadSourceRefresh is the periodic live read of a Pod otherwise served from the cache.
+	InstancePodReadSourceRefresh = "refresh"
+	// InstancePodReadSourcePurge is a live read just before a Pod the status loop purges is deleted.
+	InstancePodReadSourcePurge = "purge"
+
+	InstancePodReadResultFound    = "found"
+	InstancePodReadResultNotFound = "notfound"
+	InstancePodReadResultError    = "error"
+)
+
+// AllInstancePodReadSources and AllInstancePodReadResults are the complete sets of
+// nvca_instance_pod_reads_total label values.
+var (
+	AllInstancePodReadSources = []string{
+		InstancePodReadSourceCache,
+		InstancePodReadSourceMiss,
+		InstancePodReadSourceConfirm,
+		InstancePodReadSourceHeartbeat,
+		InstancePodReadSourceRefresh,
+		InstancePodReadSourcePurge,
+	}
+	AllInstancePodReadResults = []string{
+		InstancePodReadResultFound,
+		InstancePodReadResultNotFound,
+		InstancePodReadResultError,
+	}
+)
 
 // storageRequestDurationBucketsSeconds are the explicit histogram buckets (in
 // seconds) for nvca_storage_controller_request_duration. Storage provisioning
@@ -260,6 +309,12 @@ type Metrics struct {
 	K8sAPISuccessTotal *prometheus.CounterVec
 	K8sAPIFailureTotal *prometheus.CounterVec
 
+	// Pod reads of the instance status loop, by source and result
+	InstancePodReadsTotal *prometheus.CounterVec
+	// instancePodReads holds every InstancePodReadsTotal series, keyed by {source, result}, so that
+	// recording a read does not build label values.
+	instancePodReads map[[2]string]prometheus.Counter
+
 	// instance type metrics
 	InstanceTypeAllocatable   *prometheus.GaugeVec // node must be schedulable to be allocatable
 	InstanceTypeCapacity      *prometheus.GaugeVec
@@ -304,6 +359,11 @@ type Metrics struct {
 	// the update protocol.
 	MaintenanceModeState *prometheus.GaugeVec
 
+	// BYOOPlatformMetricsFederationState reports the latest result of the
+	// BYOO platform metrics federation target check (one-hot encoding). See
+	// SetBYOOPlatformMetricsFederationState().
+	BYOOPlatformMetricsFederationState *prometheus.GaugeVec
+
 	// Cluster-validator metrics — see SetClusterValidatorSummary() for the
 	// update protocol. The dynamic-cardinality vectors (Endpoint, NetpolPair)
 	// are prune-on-update so only the current run's label values are
@@ -320,6 +380,9 @@ type Metrics struct {
 	// clusterValidatorMu.
 	clusterValidatorLastEmitted *clusterValidatorEmittedSet
 	clusterValidatorMu          sync.Mutex
+	// clusterValidatorEnabled gates the cluster-validator baseline; see
+	// WithClusterValidatorEnabled.
+	clusterValidatorEnabled bool
 
 	// Workload result metrics
 	WorkloadResultTotal *prometheus.CounterVec
@@ -354,6 +417,7 @@ func (m *Metrics) Destroy() {
 	prometheus.Unregister(m.ImagePullIssueTotal)
 	prometheus.Unregister(m.K8sAPISuccessTotal)
 	prometheus.Unregister(m.K8sAPIFailureTotal)
+	prometheus.Unregister(m.InstancePodReadsTotal)
 	prometheus.Unregister(m.InstanceTypeCapacity)
 	prometheus.Unregister(m.InstanceTypeAllocatable)
 	prometheus.Unregister(m.InstanceTypeUnschedulable)
@@ -379,6 +443,7 @@ func (m *Metrics) Destroy() {
 	prometheus.Unregister(m.ModelCacheReclaimedTotal)
 	prometheus.Unregister(m.KataRuntimeIsolationEnabled)
 	prometheus.Unregister(m.MaintenanceModeState)
+	prometheus.Unregister(m.BYOOPlatformMetricsFederationState)
 	prometheus.Unregister(m.ClusterValidatorReady)
 	prometheus.Unregister(m.ClusterValidatorCheckStatus)
 	prometheus.Unregister(m.ClusterValidatorEndpointReachable)
@@ -420,6 +485,16 @@ func WithKataRuntimeIsolationEnabled(enabled bool) DefaultMetricsOption {
 			}
 			m.KataRuntimeIsolationEnabled.WithLabelValues(m.WithDefaultLabelValues()...).Set(val)
 		}
+	}
+}
+
+// WithClusterValidatorEnabled publishes the cluster-validator baseline (every
+// fixed gauge at 0 until the first summary) when the validator runs on this
+// cluster, at startup and after a reset. Without it the validator's series
+// appear only with a summary.
+func WithClusterValidatorEnabled(enabled bool) DefaultMetricsOption {
+	return func(m *Metrics) {
+		m.clusterValidatorEnabled = enabled
 	}
 }
 
@@ -554,6 +629,22 @@ func NewDefaultMetrics(ncaID, clusterName, clusterGroup, version string, opts ..
 	} {
 		m.K8sAPISuccessTotal.WithLabelValues(m.WithDefaultLabelValues(resource)...)
 		m.K8sAPIFailureTotal.WithLabelValues(m.WithDefaultLabelValues(resource)...)
+	}
+
+	m.InstancePodReadsTotal = promFactory.NewCounterVec(prometheus.CounterOpts{
+		Name: InstancePodReadsTotalMetricName,
+		Help: "Total number of Pod instance reads by the instance status loop. source is cache " +
+			"(informer cache), miss (live read after a cache miss), confirm (live read before acting " +
+			"on a change or purge seen in the cache), heartbeat (live read before a periodic status report) " +
+			"or refresh (periodic live read); result is found, notfound or error.",
+	}, withDefaultLabels(InstancePodReadSourceLabel, InstancePodReadResultLabel))
+	// Initialize every series to zero so it appears on the first Prometheus scrape.
+	m.instancePodReads = make(map[[2]string]prometheus.Counter, len(AllInstancePodReadSources)*len(AllInstancePodReadResults))
+	for _, source := range AllInstancePodReadSources {
+		for _, result := range AllInstancePodReadResults {
+			m.instancePodReads[[2]string{source, result}] =
+				m.InstancePodReadsTotal.WithLabelValues(m.WithDefaultLabelValues(source, result)...)
+		}
 	}
 
 	// instance type metric setup
@@ -762,6 +853,16 @@ func NewDefaultMetrics(ncaID, clusterName, clusterGroup, version string, opts ..
 		m.MaintenanceModeState.WithLabelValues(m.WithDefaultLabelValues(mode.String())...).Set(0)
 	}
 
+	m.BYOOPlatformMetricsFederationState = promFactory.NewGaugeVec(prometheus.GaugeOpts{
+		Name: BYOOPlatformMetricsFederationStateMetricName,
+		Help: "Latest result of NVCA's check of the configured BYOO platform metrics federation " +
+			"target. The series whose state label matches the result is 1 and every other state " +
+			"series is 0 (one-hot encoding). state is one of not_checked, reachable, unreachable. " +
+			"not_checked means BYOObservability is off, federation is disabled, or no target is set.",
+	}, withDefaultLabels(BYOOPlatformMetricsFederationStateLabel))
+	// Every series appears on the first Prometheus scrape, starting at not_checked.
+	m.SetBYOOPlatformMetricsFederationState(BYOOPlatformMetricsFederationNotChecked)
+
 	// Cluster-validator metrics. Fixed-cardinality vectors (Ready,
 	// LastRun*, CheckStatus per known check) are initialized to zero so
 	// they appear on the first Prometheus scrape — same pattern as
@@ -770,13 +871,16 @@ func NewDefaultMetrics(ncaID, clusterName, clusterGroup, version string, opts ..
 	// reconcile fires from a real ConfigMap update.
 	m.ClusterValidatorReady = promFactory.NewGaugeVec(prometheus.GaugeOpts{
 		Name: ClusterValidatorReadyMetricName,
-		Help: "Cluster-validator overall verdict (1=NVCF-Ready, 0=NVCF-Not-Ready). " +
-			"Driven by the most recent run's verdictReady field.",
+		Help: "Cluster-validator overall verdict from the latest run's verdictReady field " +
+			"(1=NVCF-Ready, possibly with warnings; 0=NVCF-Not-Ready, including a critical check " +
+			"that could not be observed). 0 before the first run.",
 	}, withDefaultLabels())
 	m.ClusterValidatorCheckStatus = promFactory.NewGaugeVec(prometheus.GaugeOpts{
 		Name: ClusterValidatorCheckStatusMetricName,
-		Help: "Per-check status from the latest cluster-validator run " +
-			"(1=passed, 0=failed/skipped). The set of check names is fixed; see CheckKey* constants.",
+		Help: "Per-check status from the latest cluster-validator run (1=passed, possibly with a " +
+			"warning; 0=failed). A check is absent when its role or configuration does not run it, " +
+			"when it could not be observed, or when it does not apply. Every known check is 0 " +
+			"before the first run.",
 	}, withDefaultLabels(ClusterValidatorCheckLabel))
 	m.ClusterValidatorEndpointReachable = promFactory.NewGaugeVec(prometheus.GaugeOpts{
 		Name: ClusterValidatorEndpointReachableMetricName,
@@ -801,7 +905,7 @@ func NewDefaultMetrics(ncaID, clusterName, clusterGroup, version string, opts ..
 	))
 	m.ClusterValidatorLastRunTimestamp = promFactory.NewGaugeVec(prometheus.GaugeOpts{
 		Name: ClusterValidatorLastRunTimestampMetricName,
-		Help: "Unix timestamp (seconds) of the latest cluster-validator run. " +
+		Help: "Unix timestamp (seconds) of the latest cluster-validator run; 0 before the first run. " +
 			"Operators alert on staleness via `time() - <metric> > <threshold>`.",
 	}, withDefaultLabels())
 	m.ClusterValidatorLastRunDuration = promFactory.NewGaugeVec(prometheus.GaugeOpts{
@@ -812,7 +916,11 @@ func NewDefaultMetrics(ncaID, clusterName, clusterGroup, version string, opts ..
 	// Initialize the fixed-cardinality cluster-validator gauges to 0 so they
 	// appear on the first Prometheus scrape — same "absent metric" pattern as
 	// KataRuntimeIsolationEnabled. Each run updates these series in place.
-	m.emitClusterValidatorBaseline()
+	// Only where the validator runs: elsewhere the baseline would read as a
+	// validator that never ran, and a "never ran" alert would fire forever.
+	if m.clusterValidatorEnabled {
+		m.emitClusterValidatorBaseline()
+	}
 
 	// Workload result metric (uses default labels)
 	m.WorkloadResultTotal = promFactory.NewCounterVec(prometheus.CounterOpts{
@@ -1011,6 +1119,24 @@ func (m *Metrics) TrackK8sAPICall(resource string, err error) {
 	}
 }
 
+// RecordInstancePodRead counts one Pod read by the instance status loop. source is one of
+// AllInstancePodReadSources; err is the read's result.
+func (m *Metrics) RecordInstancePodRead(source string, err error) {
+	if m == nil {
+		return
+	}
+	result := InstancePodReadResultFound
+	if err != nil {
+		result = InstancePodReadResultError
+		if k8serrors.IsNotFound(err) {
+			result = InstancePodReadResultNotFound
+		}
+	}
+	if c, ok := m.instancePodReads[[2]string{source, result}]; ok {
+		c.Inc()
+	}
+}
+
 // RecordQueueMessageDequeued increments the queue message dequeued counter
 // This tracks the dequeue rate per queue type and GPU name
 func (m *Metrics) RecordQueueMessageDequeued(queueType, gpuName string, count int) {
@@ -1188,6 +1314,44 @@ func (m *Metrics) SetMaintenanceModeState(mode types.MaintenanceMode) {
 	}
 }
 
+// BYOOPlatformMetricsFederationState is the result of NVCA's check of the
+// configured BYOO platform metrics federation target.
+type BYOOPlatformMetricsFederationState string
+
+const (
+	// BYOOPlatformMetricsFederationNotChecked means NVCA does not check a
+	// target: BYOObservability is off, federation is disabled, or no target is set.
+	BYOOPlatformMetricsFederationNotChecked BYOOPlatformMetricsFederationState = "not_checked"
+	// BYOOPlatformMetricsFederationReachable means the target answered /federate.
+	BYOOPlatformMetricsFederationReachable BYOOPlatformMetricsFederationState = "reachable"
+	// BYOOPlatformMetricsFederationUnreachable means the target did not answer /federate successfully.
+	BYOOPlatformMetricsFederationUnreachable BYOOPlatformMetricsFederationState = "unreachable"
+)
+
+// AllBYOOPlatformMetricsFederationStates lists every federation check state,
+// used to initialize every series of the state gauge.
+var AllBYOOPlatformMetricsFederationStates = []BYOOPlatformMetricsFederationState{
+	BYOOPlatformMetricsFederationNotChecked,
+	BYOOPlatformMetricsFederationReachable,
+	BYOOPlatformMetricsFederationUnreachable,
+}
+
+// SetBYOOPlatformMetricsFederationState updates the federation check gauge:
+// the series for the given state is set to 1 and every other known state is
+// set to 0 (one-hot encoding). Safe to call repeatedly and on a nil receiver.
+func (m *Metrics) SetBYOOPlatformMetricsFederationState(state BYOOPlatformMetricsFederationState) {
+	if m == nil || m.BYOOPlatformMetricsFederationState == nil {
+		return
+	}
+	for _, s := range AllBYOOPlatformMetricsFederationStates {
+		val := 0.0
+		if s == state {
+			val = 1.0
+		}
+		m.BYOOPlatformMetricsFederationState.WithLabelValues(m.WithDefaultLabelValues(string(s))...).Set(val)
+	}
+}
+
 // RecordWorkloadStatus records the terminal outcome of a workload.
 func (m *Metrics) RecordWorkloadStatus(
 	workloadType workloadtypes.WorkloadType,
@@ -1310,6 +1474,16 @@ func clusterValidatorCheckKeys() []string {
 		"gpu_operator",
 		"configurable_netpol",
 		"netpol_enforcement",
+		// Control-plane-specific keys (only populated when VALIDATOR_ROLE=control-plane).
+		"default_storage_class",
+		"gateway_api_crds",
+		"envoy_gateway",
+		"gateway_routes",
+		"external_lb",
+		"node_to_node",
+		// Control-plane HA readiness keys.
+		"tier1_deployments",
+		"tier2_statefulsets",
 	}
 }
 
@@ -1467,12 +1641,11 @@ func (m *Metrics) SetClusterValidatorSummary(s *ClusterValidatorSummary) {
 	m.clusterValidatorLastEmitted = current
 }
 
-// ResetClusterValidatorMetrics drops every emitted cluster-validator
-// series and resets the cluster-level gauges to zero. Called by the agent when
-// it observes the explicit cluster-validator-metrics-reset ConfigMap — an
-// operator-initiated one-shot signal to clear the metrics to baseline.
-// Deleting the summary ConfigMap does NOT trigger this: last-known-good is
-// preserved on delete.
+// ResetClusterValidatorMetrics drops every emitted cluster-validator series and,
+// where the validator is enabled, restores the init-to-zero baseline. Called by
+// the agent when it observes the explicit cluster-validator-metrics-reset
+// ConfigMap, an operator-initiated one-shot signal. Deleting the summary
+// ConfigMap does NOT trigger this: last-known-good is preserved on delete.
 func (m *Metrics) ResetClusterValidatorMetrics() {
 	if m == nil {
 		return
@@ -1481,10 +1654,13 @@ func (m *Metrics) ResetClusterValidatorMetrics() {
 	defer m.clusterValidatorMu.Unlock()
 
 	m.pruneClusterValidatorEmitted()
+	m.clusterValidatorLastEmitted = nil
 
-	// Re-emit the init-to-zero baseline so /metrics doesn't go quiet on the
-	// cluster-validator gauges.
-	m.emitClusterValidatorBaseline()
+	// Without the validator a baseline last_run of 0 would read as a
+	// validator that never ran, so a reset there leaves no series at all.
+	if m.clusterValidatorEnabled {
+		m.emitClusterValidatorBaseline()
+	}
 }
 
 // pruneClusterValidatorEmitted deletes every series recorded in

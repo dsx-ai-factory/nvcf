@@ -22,11 +22,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"sort"
+	"strconv"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"encoding/base64"
 
@@ -37,8 +40,8 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
-	nvidiaiov1 "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/apis/nvcf/v1"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/operator/types"
+	nvidiaiov1 "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/apis/nvcf/v1"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/operator/types"
 )
 
 type mockTokenFetcher struct {
@@ -915,6 +918,82 @@ func TestWithAgentConfigMapper(t *testing.T) {
 		assert.Contains(t, err.Error(), "failed to parse worker degradation period minutes")
 	})
 
+	t.Run("maps container restart count to fail instance", func(t *testing.T) {
+		src := &clusterDTO{
+			ClusterConfigurations: CaseInsensitiveClusterConfigMap{
+				NVCAWorkerContainerRestartCountToFailInstanceConfig: "5",
+			},
+		}
+		dest := &Cluster{NVCFBackend: &nvidiaiov1.NVCFBackend{}}
+
+		err := withAgentConfigMapper()(ctx, nvidiaiov1.EnvTypeProd, src, dest)
+		require.NoError(t, err)
+		assert.Equal(t, int32(5), dest.NVCFBackend.Spec.AgentConfig.NVCFWorkerConfig.WorkerContainerRestartCountToFailInstance)
+	})
+
+	t.Run("maps negative container restart count to fail instance to the default", func(t *testing.T) {
+		src := &clusterDTO{
+			ClusterConfigurations: CaseInsensitiveClusterConfigMap{
+				NVCAWorkerContainerRestartCountToFailInstanceConfig: "-1",
+			},
+		}
+		dest := &Cluster{NVCFBackend: &nvidiaiov1.NVCFBackend{}}
+
+		err := withAgentConfigMapper()(ctx, nvidiaiov1.EnvTypeProd, src, dest)
+		require.NoError(t, err)
+		assert.Equal(t, int32(0), dest.NVCFBackend.Spec.AgentConfig.NVCFWorkerConfig.WorkerContainerRestartCountToFailInstance)
+	})
+
+	t.Run("ignores invalid container restart count to fail instance and maps other settings", func(t *testing.T) {
+		for _, value := range []string{"five", "99999999999"} {
+			src := &clusterDTO{
+				ClusterConfigurations: CaseInsensitiveClusterConfigMap{
+					NVCAWorkerContainerRestartCountToFailInstanceConfig: value,
+					AgentPriorityClassNameConfig:                        "high-priority",
+				},
+			}
+			dest := &Cluster{NVCFBackend: &nvidiaiov1.NVCFBackend{}}
+
+			err := withAgentConfigMapper()(ctx, nvidiaiov1.EnvTypeProd, src, dest)
+			require.NoError(t, err, value)
+			assert.Equal(t, int32(0), dest.NVCFBackend.Spec.AgentConfig.NVCFWorkerConfig.WorkerContainerRestartCountToFailInstance, value)
+			assert.Equal(t, "high-priority", dest.NVCFBackend.Spec.AgentConfig.DeploymentConfig.PriorityClassName, value)
+		}
+	})
+
+	t.Run("worker container restart score decay period minutes", func(t *testing.T) {
+		maxMinutes := int64(math.MaxInt64 / time.Minute)
+		tests := []struct {
+			name  string
+			value string
+			want  time.Duration
+		}{
+			{name: "maps minutes", value: "45", want: 45 * time.Minute},
+			{name: "largest value that fits a duration", value: strconv.FormatInt(maxMinutes, 10), want: time.Duration(maxMinutes) * time.Minute},
+			{name: "zero is unset", value: "0"},
+			{name: "negative is unset", value: "-5"},
+			{name: "duration string is unset", value: "30m"},
+			{name: "value past the duration range is unset", value: strconv.FormatInt(maxMinutes+1, 10)},
+			{name: "value past int64 is unset", value: "99999999999999999999"},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				src := &clusterDTO{
+					ClusterConfigurations: CaseInsensitiveClusterConfigMap{
+						NVCAWorkerContainerRestartScoreDecayPeriodMinutesConfig: tt.value,
+						NVCFWorkerDegradationPeriodMinutesConfig:                "90",
+					},
+				}
+				dest := &Cluster{NVCFBackend: &nvidiaiov1.NVCFBackend{}}
+
+				require.NoError(t, withAgentConfigMapper()(ctx, nvidiaiov1.EnvTypeProd, src, dest))
+				workerConfig := dest.NVCFBackend.Spec.AgentConfig.NVCFWorkerConfig
+				assert.Equal(t, tt.want, workerConfig.WorkerContainerRestartScoreDecayPeriod)
+				assert.Equal(t, 90*time.Minute, workerConfig.WorkerDegradationPeriod, "other settings are still mapped")
+			})
+		}
+	})
+
 	t.Run("handles nil cluster configurations", func(t *testing.T) {
 		src := &clusterDTO{
 			ClusterConfigurations: nil,
@@ -1022,6 +1101,27 @@ func TestCaseInsensitiveClusterConfigMap(t *testing.T) {
 				expected: CaseInsensitiveClusterConfigMap{
 					AgentNodeSelectorLabelKeyConfig:   "node-pool",
 					AgentNodeSelectorLabelValueConfig: "gpu-pool",
+				},
+			},
+			{
+				name: "exact canonical case wins over case variants",
+				jsonData: `{
+					"nvcaworkercontainerrestartcounttofailinstance": "8",
+					"NVCAWorkerContainerRestartCountToFailInstance": "5",
+					"NVCAWORKERCONTAINERRESTARTCOUNTTOFAILINSTANCE": "9"
+				}`,
+				expected: CaseInsensitiveClusterConfigMap{
+					NVCAWorkerContainerRestartCountToFailInstanceConfig: "5",
+				},
+			},
+			{
+				name: "case variants without the canonical spelling resolve in sorted key order",
+				jsonData: `{
+					"nvcaworkercontainerrestartcounttofailinstance": "8",
+					"NVCAWORKERCONTAINERRESTARTCOUNTTOFAILINSTANCE": "9"
+				}`,
+				expected: CaseInsensitiveClusterConfigMap{
+					NVCAWorkerContainerRestartCountToFailInstanceConfig: "8",
 				},
 			},
 		}

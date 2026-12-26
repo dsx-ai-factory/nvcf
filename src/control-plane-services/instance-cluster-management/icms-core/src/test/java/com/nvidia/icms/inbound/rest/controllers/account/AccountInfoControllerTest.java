@@ -22,8 +22,6 @@ import static com.nvidia.icms.util.TestUtil.DUMMY_AZURE_INSTANCE_TYPE;
 import static com.nvidia.icms.util.TestUtil.DUMMY_AZURE_INSTANCE_TYPE_VALUE;
 import static com.nvidia.icms.util.TestUtil.DUMMY_BYOC_AUTHORIZED_NCA_ID;
 import static com.nvidia.icms.util.TestUtil.DUMMY_BYOC_CLUSTER_GROUP_NAME;
-import static com.nvidia.icms.util.TestUtil.DUMMY_BYOC_INSTANCE_TYPE;
-import static com.nvidia.icms.util.TestUtil.DUMMY_BYOC_INSTANCE_TYPE_VALUE;
 import static com.nvidia.icms.util.TestUtil.DUMMY_BYOC_NCA_ID;
 import static com.nvidia.icms.util.TestUtil.DUMMY_CUSTOMER_1;
 import static com.nvidia.icms.util.TestUtil.DUMMY_OCI_GPU_NAME;
@@ -34,9 +32,7 @@ import static com.nvidia.icms.util.TestUtil.INSTANCE_TYPES_LISTING_SCOPE;
 import static com.nvidia.icms.util.TestUtil.NGC_CLUSTER_NAME_LISTING_SCOPE;
 import static com.nvidia.icms.util.TestUtil.NGC_GPU_LISTING_SCOPE;
 import static com.nvidia.icms.util.TestUtil.NGC_REGION_LISTING_SCOPE;
-import static com.nvidia.icms.util.TestUtil.getDummyGpuFroBart;
 import static com.nvidia.icms.util.TestUtil.getDummyGpuV5;
-import static com.nvidia.icms.util.TestUtil.getDummyInstanceType;
 import static com.nvidia.icms.util.TestUtil.getDummyInstanceTypeV5;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -52,14 +48,8 @@ import com.nvidia.icms.inbound.rest.model.byoc.NodeTypeEnum;
 import com.nvidia.icms.integration.IntegrationTest;
 import com.nvidia.icms.outbound.cassandra.byoc.ClusterRepository;
 import com.nvidia.icms.outbound.cassandra.byoc.NvcaClusterRepository;
-import com.nvidia.icms.outbound.cassandra.byoc.entity.ClusterByGroupIdAndIdEntity;
-import com.nvidia.icms.outbound.cassandra.byoc.entity.ClusterByGroupIdAndIdKey;
-import com.nvidia.icms.outbound.cassandra.byoc.entity.ClusterGroupsByAuthorizedAccountsEntity;
-import com.nvidia.icms.outbound.cassandra.byoc.entity.ClusterGroupsByAuthorizedAccountsKey;
-import com.nvidia.icms.outbound.cassandra.byoc.entity.ClustersByAuthorizedAccountsEntity;
-import com.nvidia.icms.outbound.cassandra.byoc.entity.ClustersByAuthorizedAccountsKey;
+import com.nvidia.icms.outbound.cassandra.byoc.entity.ClusterEntity;
 import com.nvidia.icms.outbound.cassandra.byoc.entity.CreationQueueUdt;
-import com.nvidia.icms.outbound.cassandra.byoc.entity.GpuUdt;
 import com.nvidia.icms.outbound.cassandra.byoc.entity.GpuV5Udt;
 import com.nvidia.icms.outbound.cassandra.cloudhealth.entity.CloudHealthEntity;
 import com.nvidia.icms.outbound.cassandra.cloudhealth.entity.CloudHealthKey;
@@ -122,40 +112,6 @@ public class AccountInfoControllerTest extends IntegrationTest {
     @MockitoBean
     private ClusterTargetingHelper clusterTargetingHelper;
 
-    @Test
-    void testGetGpusForBart() throws Exception {
-        //prepare
-        String azureClusterGroupId = UUID.randomUUID().toString();
-        String ociClusterGroupId = UUID.randomUUID().toString();
-        var ncaId = "bart_" + DUMMY_BYOC_NCA_ID;
-
-        // BART clusters
-        List<ClusterGroupsByAuthorizedAccountsEntity> clusterGroupsByAuthorizedAccountsEntities =
-                getDummyClusterGroups(azureClusterGroupId, ociClusterGroupId);
-
-        Mockito.when(clusterRepository.getAllClusterGroupsInAuthorizedAccount(ncaId))
-                .thenReturn(clusterGroupsByAuthorizedAccountsEntities);
-
-        List<ClusterByGroupIdAndIdEntity> clustersFromDb =
-                getClusterByGroupIdAndIdEntitiesForBart(azureClusterGroupId, ociClusterGroupId);
-
-        Mockito.when(clusterRepository.getClustersFromClusterGroup(azureClusterGroupId))
-                .thenReturn(clustersFromDb);
-        // Act
-        MvcResult mvcResult = mockMvc.perform(
-                        MockMvcRequestBuilders.get(GPU_API_URL, ncaId)
-                                .contentType(MediaType.APPLICATION_JSON).header(HttpHeaders.AUTHORIZATION,
-                                                                                JwtKeyUtils.getAuthHeader(
-                                                                                        DUMMY_CUSTOMER_1,
-                                                                                        NGC_GPU_LISTING_SCOPE)))
-                .andExpect(MockMvcResultMatchers.status().isOk()).andReturn();
-
-        // Verify
-        String response = mvcResult.getResponse().getContentAsString();
-        assertNotNull(response);
-        assertEquals("{\"gpus\":[]}", response);
-    }
-
     @ParameterizedTest
     @MethodSource("getRegionFilters")
     void testGetRegions(String clusters, String attributes, String gpus, String backends, String expected)
@@ -166,13 +122,13 @@ public class AccountInfoControllerTest extends IntegrationTest {
         String ociClusterGroupId = UUID.randomUUID().toString();
         String ociClusterId = UUID.randomUUID().toString();
 
-        ClusterByGroupIdAndIdEntity clusterByGroupIdAndIdEntityAzure = getClusterByGroupIdAndIdEntityForAzure(
+        ClusterEntity clusterByGroupIdAndIdEntityAzure = getClusterByGroupIdAndIdEntityForAzure(
                 azureClusterGroupId, azureClusterId);
 
-        ClusterByGroupIdAndIdEntity clusterByGroupIdAndIdEntityOci = getClusterByGroupIdAndIdEntityForOci(
+        ClusterEntity clusterByGroupIdAndIdEntityOci = getClusterByGroupIdAndIdEntityForOci(
                 ociClusterGroupId, ociClusterId);
 
-        Set<ClusterByGroupIdAndIdEntity> readyClusterEntities = new HashSet<>();
+        Set<ClusterEntity> readyClusterEntities = new HashSet<>();
         readyClusterEntities.add(clusterByGroupIdAndIdEntityAzure);
         readyClusterEntities.add(clusterByGroupIdAndIdEntityOci);
         Mockito.when(clusterTargetingHelper.getReadyClusterEntitiesForNcaId(DUMMY_BYOC_NCA_ID))
@@ -214,13 +170,13 @@ public class AccountInfoControllerTest extends IntegrationTest {
         String azureClusterId = UUID.randomUUID().toString();
         String ociClusterGroupId = UUID.randomUUID().toString();
         String ociClusterId = UUID.randomUUID().toString();
-        ClusterByGroupIdAndIdEntity clusterByGroupIdAndIdEntityAzure = getClusterByGroupIdAndIdEntityForAzure(
+        ClusterEntity clusterByGroupIdAndIdEntityAzure = getClusterByGroupIdAndIdEntityForAzure(
                 azureClusterGroupId, azureClusterId);
 
-        ClusterByGroupIdAndIdEntity clusterByGroupIdAndIdEntityOci = getClusterByGroupIdAndIdEntityForOci(
+        ClusterEntity clusterByGroupIdAndIdEntityOci = getClusterByGroupIdAndIdEntityForOci(
                 ociClusterGroupId, ociClusterId);
 
-        Set<ClusterByGroupIdAndIdEntity> readyClusterEntities = new HashSet<>();
+        Set<ClusterEntity> readyClusterEntities = new HashSet<>();
         readyClusterEntities.add(clusterByGroupIdAndIdEntityAzure);
         readyClusterEntities.add(clusterByGroupIdAndIdEntityOci);
         Mockito.when(clusterTargetingHelper.getReadyClusterEntitiesForNcaId(DUMMY_BYOC_NCA_ID))
@@ -261,13 +217,13 @@ public class AccountInfoControllerTest extends IntegrationTest {
         String ociClusterGroupId = UUID.randomUUID().toString();
         String ociClusterId = UUID.randomUUID().toString();
 
-        ClusterByGroupIdAndIdEntity clusterByGroupIdAndIdEntityAzure = getClusterByGroupIdAndIdEntityForAzure(
+        ClusterEntity clusterByGroupIdAndIdEntityAzure = getClusterByGroupIdAndIdEntityForAzure(
                 azureClusterGroupId, azureClusterId);
 
-        ClusterByGroupIdAndIdEntity clusterByGroupIdAndIdEntityOci = getClusterByGroupIdAndIdEntityForOci(
+        ClusterEntity clusterByGroupIdAndIdEntityOci = getClusterByGroupIdAndIdEntityForOci(
                 ociClusterGroupId, ociClusterId);
 
-        Set<ClusterByGroupIdAndIdEntity> readyClusterEntities = new HashSet<>();
+        Set<ClusterEntity> readyClusterEntities = new HashSet<>();
         readyClusterEntities.add(clusterByGroupIdAndIdEntityAzure);
         readyClusterEntities.add(clusterByGroupIdAndIdEntityOci);
         Mockito.when(clusterTargetingHelper.getReadyClusterEntitiesForNcaId(DUMMY_BYOC_NCA_ID))
@@ -307,13 +263,13 @@ public class AccountInfoControllerTest extends IntegrationTest {
         String ociClusterGroupId = UUID.randomUUID().toString();
         String ociClusterId = UUID.randomUUID().toString();
 
-        ClusterByGroupIdAndIdEntity clusterByGroupIdAndIdEntityAzure = getClusterByGroupIdAndIdEntityForAzure(
+        ClusterEntity clusterByGroupIdAndIdEntityAzure = getClusterByGroupIdAndIdEntityForAzure(
                 azureClusterGroupId, azureClusterId);
 
-        ClusterByGroupIdAndIdEntity clusterByGroupIdAndIdEntityOci = getClusterByGroupIdAndIdEntityForOci(
+        ClusterEntity clusterByGroupIdAndIdEntityOci = getClusterByGroupIdAndIdEntityForOci(
                 ociClusterGroupId, ociClusterId);
 
-        Set<ClusterByGroupIdAndIdEntity> readyClusterEntities = new HashSet<>();
+        Set<ClusterEntity> readyClusterEntities = new HashSet<>();
         readyClusterEntities.add(clusterByGroupIdAndIdEntityAzure);
         readyClusterEntities.add(clusterByGroupIdAndIdEntityOci);
         Mockito.when(clusterTargetingHelper.getReadyClusterEntitiesForNcaId(DUMMY_BYOC_NCA_ID))
@@ -353,13 +309,13 @@ public class AccountInfoControllerTest extends IntegrationTest {
         String ociClusterGroupId = UUID.randomUUID().toString();
         String ociClusterId = UUID.randomUUID().toString();
 
-        ClusterByGroupIdAndIdEntity clusterByGroupIdAndIdEntityAzure = getClusterByGroupIdAndIdEntityForAzure(
+        ClusterEntity clusterByGroupIdAndIdEntityAzure = getClusterByGroupIdAndIdEntityForAzure(
                 azureClusterGroupId, azureClusterId);
 
-        ClusterByGroupIdAndIdEntity clusterByGroupIdAndIdEntityOci = getClusterByGroupIdAndIdEntityForOci(
+        ClusterEntity clusterByGroupIdAndIdEntityOci = getClusterByGroupIdAndIdEntityForOci(
                 ociClusterGroupId, ociClusterId);
 
-        Set<ClusterByGroupIdAndIdEntity> readyClusterEntities = new HashSet<>();
+        Set<ClusterEntity> readyClusterEntities = new HashSet<>();
         readyClusterEntities.add(clusterByGroupIdAndIdEntityAzure);
         readyClusterEntities.add(clusterByGroupIdAndIdEntityOci);
         Mockito.when(clusterTargetingHelper.getReadyClusterEntitiesForNcaId(DUMMY_BYOC_NCA_ID))
@@ -401,13 +357,13 @@ public class AccountInfoControllerTest extends IntegrationTest {
         String azureClusterId = UUID.randomUUID().toString();
         String ociClusterGroupId = UUID.randomUUID().toString();
         String ociClusterId = UUID.randomUUID().toString();
-        ClusterByGroupIdAndIdEntity clusterByGroupIdAndIdEntityAzure = getClusterByGroupIdAndIdEntityForAzure(
+        ClusterEntity clusterByGroupIdAndIdEntityAzure = getClusterByGroupIdAndIdEntityForAzure(
                 azureClusterGroupId, azureClusterId);
 
-        ClusterByGroupIdAndIdEntity clusterByGroupIdAndIdEntityOci = getClusterByGroupIdAndIdEntityForOci(
+        ClusterEntity clusterByGroupIdAndIdEntityOci = getClusterByGroupIdAndIdEntityForOci(
                 ociClusterGroupId, ociClusterId);
 
-        Set<ClusterByGroupIdAndIdEntity> readyClusterEntities = new HashSet<>();
+        Set<ClusterEntity> readyClusterEntities = new HashSet<>();
         readyClusterEntities.add(clusterByGroupIdAndIdEntityAzure);
         readyClusterEntities.add(clusterByGroupIdAndIdEntityOci);
         Mockito.when(clusterTargetingHelper.getReadyClusterEntitiesForNcaId(DUMMY_BYOC_NCA_ID))
@@ -451,13 +407,13 @@ public class AccountInfoControllerTest extends IntegrationTest {
         var instanceType2 = getDummyInstanceTypeV5("instance_type_2", "instance_type_value_2", 1, NodeTypeEnum.MULTI);
         var dummyGpuV5 = getDummyGpuV5(Set.of(instanceType1, instanceType2), DUMMY_OCI_GPU_NAME);
 
-        ClusterByGroupIdAndIdEntity clusterByGroupIdAndIdEntityOci = getClusterByGroupIdAndIdEntityForOci(
+        ClusterEntity clusterByGroupIdAndIdEntityOci = getClusterByGroupIdAndIdEntityForOci(
                 ociClusterGroupId, ociClusterId);
 
         // Setting nodeType as MULTI
         clusterByGroupIdAndIdEntityOci.setGpusV5(Set.of(dummyGpuV5));
 
-        Set<ClusterByGroupIdAndIdEntity> readyClusterEntities = new HashSet<>();
+        Set<ClusterEntity> readyClusterEntities = new HashSet<>();
         readyClusterEntities.add(clusterByGroupIdAndIdEntityOci);
         Mockito.when(clusterTargetingHelper.getReadyClusterEntitiesForNcaId(DUMMY_BYOC_NCA_ID))
                 .thenReturn(readyClusterEntities);
@@ -501,13 +457,13 @@ public class AccountInfoControllerTest extends IntegrationTest {
         var instanceType2 = getDummyInstanceTypeV5("instance_type_2", "instance_type_value_2", 1, NodeTypeEnum.MULTI);
         var dummyGpuV5 = getDummyGpuV5(Set.of(instanceType1, instanceType2), DUMMY_OCI_GPU_NAME);
 
-        ClusterByGroupIdAndIdEntity clusterByGroupIdAndIdEntityOci = getClusterByGroupIdAndIdEntityForOci(
+        ClusterEntity clusterByGroupIdAndIdEntityOci = getClusterByGroupIdAndIdEntityForOci(
                 ociClusterGroupId, ociClusterId);
 
         // Setting nodeType as MULTI
         clusterByGroupIdAndIdEntityOci.setGpusV5(Set.of(dummyGpuV5));
 
-        Set<ClusterByGroupIdAndIdEntity> readyClusterEntities = new HashSet<>();
+        Set<ClusterEntity> readyClusterEntities = new HashSet<>();
         readyClusterEntities.add(clusterByGroupIdAndIdEntityOci);
         Mockito.when(clusterTargetingHelper.getReadyClusterEntitiesForNcaId(DUMMY_BYOC_NCA_ID))
                 .thenReturn(readyClusterEntities);
@@ -551,13 +507,13 @@ public class AccountInfoControllerTest extends IntegrationTest {
         var instanceType2 = getDummyInstanceTypeV5("instance_type_2", "instance_type_value_2", 1, NodeTypeEnum.MULTI);
         var dummyGpuV5 = getDummyGpuV5(Set.of(instanceType1, instanceType2), DUMMY_OCI_GPU_NAME);
 
-        ClusterByGroupIdAndIdEntity clusterByGroupIdAndIdEntityOci = getClusterByGroupIdAndIdEntityForOci(
+        ClusterEntity clusterByGroupIdAndIdEntityOci = getClusterByGroupIdAndIdEntityForOci(
                 ociClusterGroupId, ociClusterId);
 
         // Setting nodeType as MULTI
         clusterByGroupIdAndIdEntityOci.setGpusV5(Set.of(dummyGpuV5));
 
-        Set<ClusterByGroupIdAndIdEntity> readyClusterEntities = new HashSet<>();
+        Set<ClusterEntity> readyClusterEntities = new HashSet<>();
         readyClusterEntities.add(clusterByGroupIdAndIdEntityOci);
         Mockito.when(clusterTargetingHelper.getReadyClusterEntitiesForNcaId(DUMMY_BYOC_NCA_ID))
                 .thenReturn(readyClusterEntities);
@@ -622,13 +578,13 @@ public class AccountInfoControllerTest extends IntegrationTest {
         var instanceType2 = getDummyInstanceTypeV5("instance_type_2", "instance_type_value_2", 1, NodeTypeEnum.MULTI);
         var dummyGpuV5 = getDummyGpuV5(Set.of(instanceType1, instanceType2), DUMMY_OCI_GPU_NAME);
 
-        ClusterByGroupIdAndIdEntity clusterByGroupIdAndIdEntityOci = getClusterByGroupIdAndIdEntityForOci(
+        ClusterEntity clusterByGroupIdAndIdEntityOci = getClusterByGroupIdAndIdEntityForOci(
                 ociClusterGroupId, ociClusterId);
 
         // Setting nodeType as MULTI
         clusterByGroupIdAndIdEntityOci.setGpusV5(Set.of(dummyGpuV5));
 
-        Set<ClusterByGroupIdAndIdEntity> readyClusterEntities = new HashSet<>();
+        Set<ClusterEntity> readyClusterEntities = new HashSet<>();
         readyClusterEntities.add(clusterByGroupIdAndIdEntityOci);
         Mockito.when(clusterTargetingHelper.getReadyClusterEntitiesForNcaId(DUMMY_BYOC_NCA_ID))
                 .thenReturn(readyClusterEntities);
@@ -670,13 +626,13 @@ public class AccountInfoControllerTest extends IntegrationTest {
         var instanceType2 = getDummyInstanceTypeV5("instance_type_2", "instance_type_value_2", 1, NodeTypeEnum.MULTI);
         var dummyGpuV5 = getDummyGpuV5(Set.of(instanceType1, instanceType2), DUMMY_OCI_GPU_NAME);
 
-        ClusterByGroupIdAndIdEntity clusterByGroupIdAndIdEntityOci = getClusterByGroupIdAndIdEntityForOci(
+        ClusterEntity clusterByGroupIdAndIdEntityOci = getClusterByGroupIdAndIdEntityForOci(
                 ociClusterGroupId, ociClusterId);
 
         // Setting nodeType as MULTI
         clusterByGroupIdAndIdEntityOci.setGpusV5(Set.of(dummyGpuV5));
 
-        Set<ClusterByGroupIdAndIdEntity> readyClusterEntities = new HashSet<>();
+        Set<ClusterEntity> readyClusterEntities = new HashSet<>();
         readyClusterEntities.add(clusterByGroupIdAndIdEntityOci);
         Mockito.when(clusterTargetingHelper.getReadyClusterEntitiesForNcaId(DUMMY_BYOC_NCA_ID))
                 .thenReturn(readyClusterEntities);
@@ -707,18 +663,7 @@ public class AccountInfoControllerTest extends IntegrationTest {
     }
 
     @NotNull
-    private static List<ClusterGroupsByAuthorizedAccountsEntity> getDummyClusterGroups(
-            String azureClusterGroupId, String ociClusterGroupId) {
-        return List.of(getDummyClusterGroup("AWS", DUMMY_BYOC_NCA_ID,
-                                            Set.of("dummy_common_nca_id", "dummy_aws_2"), "AWS",
-                                            azureClusterGroupId),
-                       getDummyClusterGroup("OCI", DUMMY_BYOC_NCA_ID,
-                                            Set.of("AWS", "dummy_common_nca_id"), "OCI",
-                                            ociClusterGroupId));
-    }
-
-    @NotNull
-    private static ClusterByGroupIdAndIdEntity getClusterByGroupIdAndIdEntityForAzure(
+    private static ClusterEntity getClusterByGroupIdAndIdEntityForAzure(
             String clusterGroupId, String clusterId) {
         return getDummyClusterGroup("AZURE", clusterGroupId, clusterId,
                                     "azure_cluster_name",
@@ -730,7 +675,7 @@ public class AccountInfoControllerTest extends IntegrationTest {
     }
 
     @NotNull
-    private static ClusterByGroupIdAndIdEntity getClusterByGroupIdAndIdEntityForOci(
+    private static ClusterEntity getClusterByGroupIdAndIdEntityForOci(
             String clusterGroupId, String clusterId) {
         return getDummyClusterGroup("OCI", clusterGroupId, clusterId,
                                     "oci_cluster_name",
@@ -741,30 +686,7 @@ public class AccountInfoControllerTest extends IntegrationTest {
                                     "dummy_region_2", ClusterProviderEnum.OCI);
     }
 
-    @NotNull
-    private static List<ClusterByGroupIdAndIdEntity> getClusterByGroupIdAndIdEntitiesForBart(
-            String azureClusterGroupId, String ociClusterGroupId) {
-        return List.of(getDummyClusterByGroupIdAndIdEntityForBart("AZURE", azureClusterGroupId,
-                                                                  "azure_cluster_name",
-                                                                  Set.of(getDummyGpuFroBart(
-                                                                          DUMMY_BYOC_INSTANCE_TYPE,
-                                                                          DUMMY_BYOC_INSTANCE_TYPE_VALUE,
-                                                                          8, DUMMY_OCI_GPU_NAME)),
-                                                                  Set.of("attr1", "attr2"),
-                                                                  Set.of("cattr1", "cattr2"),
-                                                                  "dummy_region_1"),
-                       getDummyClusterByGroupIdAndIdEntityForBart("OCI", ociClusterGroupId,
-                                                                  "oci_cluster_name",
-                                                                  Set.of(getDummyGpuFroBart(
-                                                                          DUMMY_BYOC_INSTANCE_TYPE,
-                                                                          DUMMY_BYOC_INSTANCE_TYPE_VALUE,
-                                                                          8, "OCI_GPU")),
-                                                                  Set.of("attr2", "attr3"),
-                                                                  Set.of("cattr1", "cattr2"),
-                                                                  "dummy_region_2"));
-    }
-
-    private static ClustersByAuthorizedAccountsEntity getDummyClustersByAuthorizedAccountRespForAzure(
+    private static ClusterEntity getDummyClustersByAuthorizedAccountRespForAzure(
             String clusterGroupId, String clusterId) {
         return getDummyClustersByAuthorizedAccountResp(clusterGroupId, clusterId,
                                                        DUMMY_AZURE_INSTANCE_TYPE,
@@ -772,7 +694,7 @@ public class AccountInfoControllerTest extends IntegrationTest {
                                                        DUMMY_AZURE_GPU_NAME);
     }
 
-    private static ClustersByAuthorizedAccountsEntity getDummyClustersByAuthorizedAccountRespForOci(
+    private static ClusterEntity getDummyClustersByAuthorizedAccountRespForOci(
             String clusterGroupId, String clusterId) {
         return getDummyClustersByAuthorizedAccountResp(clusterGroupId, clusterId,
                                                        DUMMY_OCI_INSTANCE_TYPE,
@@ -780,7 +702,7 @@ public class AccountInfoControllerTest extends IntegrationTest {
                                                        DUMMY_OCI_GPU_NAME);
     }
 
-    private static ClustersByAuthorizedAccountsEntity getDummyClustersByAuthorizedAccountResp(
+    private static ClusterEntity getDummyClustersByAuthorizedAccountResp(
             String clusterGroupId, String clusterId, String instanceType, String instanceTypeValue, String gpuName) {
 
         Map<String, CreationQueueUdt> creationQueueMap = new HashMap<>();
@@ -789,11 +711,8 @@ public class AccountInfoControllerTest extends IntegrationTest {
                 .queueType(QueueAttributeName.FifoQueue.toString())
                 .build());
         GpuV5Udt gpuV5 = getDummyGpuV5(instanceType, instanceTypeValue, 8, gpuName);
-        return ClustersByAuthorizedAccountsEntity.builder()
-                .key(ClustersByAuthorizedAccountsKey.builder()
-                             .ncaIdKey(DUMMY_BYOC_AUTHORIZED_NCA_ID)
-                             .clusterId(clusterId)
-                             .build())
+        return ClusterEntity.builder()
+                .clusterId(clusterId)
                 .ncaId(DUMMY_BYOC_NCA_ID)
                 .clusterGroupName(DUMMY_BYOC_CLUSTER_GROUP_NAME)
                 .clusterGroupId(clusterGroupId)
@@ -803,7 +722,7 @@ public class AccountInfoControllerTest extends IntegrationTest {
                 .build();
     }
 
-    private static ClusterByGroupIdAndIdEntity getDummyClusterGroup(String clusterGroupName,
+    private static ClusterEntity getDummyClusterGroup(String clusterGroupName,
                                                                     String clusterGroupId,
                                                                     String clusterId,
                                                                     String clusterName,
@@ -813,11 +732,9 @@ public class AccountInfoControllerTest extends IntegrationTest {
                                                                     String region,
                                                                     ClusterProviderEnum clusterProviderEnum) {
 
-        return ClusterByGroupIdAndIdEntity.builder()
-                .key(ClusterByGroupIdAndIdKey.builder()
-                             .clusterGroupId(clusterGroupId)
-                             .clusterId(clusterId)
-                             .build())
+        return ClusterEntity.builder()
+                .clusterGroupId(clusterGroupId)
+                .clusterId(clusterId)
                 .clusterGroupName(clusterGroupName)
                 .clusterDescription("dummy_cluster_description").k8sVersion("v1.25.9")
                 .clusterStatus(ClusterStatusEnum.READY).clusterName(clusterName)
@@ -846,44 +763,6 @@ public class AccountInfoControllerTest extends IntegrationTest {
                 .status(CloudHealthStatus.HEALTHY)
                 .build();
     }
-
-    private static ClusterByGroupIdAndIdEntity getDummyClusterByGroupIdAndIdEntityForBart(
-            String clusterGroupName, String clusterGroupId, String clusterName, Set<GpuUdt> gpus,
-            Set<String> attributes, Set<String> customAttributes, String region) {
-
-        return ClusterByGroupIdAndIdEntity.builder()
-                .key(ClusterByGroupIdAndIdKey.builder()
-                             .clusterGroupId(clusterGroupId)
-                             .clusterId(UUID.randomUUID().toString())
-                             .build())
-                .clusterGroupName(clusterGroupName)
-                .clusterDescription("dummy_cluster_description").k8sVersion("v1.25.9")
-                .clusterStatus(ClusterStatusEnum.READY).clusterName(clusterName)
-                .ncaId(DUMMY_BYOC_NCA_ID).gpus(gpus).attributes(attributes)
-                .customAttributes(customAttributes).region(region).build();
-    }
-
-    public static ClusterGroupsByAuthorizedAccountsEntity getDummyClusterGroup(String ncaId,
-                                                                               String ncaIdKey,
-                                                                               Set<String> ncaIds,
-                                                                               String clusterGroupName,
-                                                                               String clusterGroupId) {
-
-        return ClusterGroupsByAuthorizedAccountsEntity.builder()
-                .key(ClusterGroupsByAuthorizedAccountsKey.builder()
-                             .ncaIdKey(ncaIdKey)
-                             .clusterGroupId(clusterGroupId)
-                             .clusterGroupName(clusterGroupName)
-                             .build())
-                .ncaId(ncaId).authorizedNcaIds(ncaIds)
-                .gpus(Set.of(getDummyGpu())).build();
-    }
-
-    public static GpuUdt getDummyGpu() {
-        return GpuUdt.builder().name("dummy_gpu_name").instanceTypes(Set.of(getDummyInstanceType()))
-                .build();
-    }
-
 
     private static Stream<Arguments> getAttributeFilters() {
         return Stream.of(Arguments.of(
@@ -997,10 +876,10 @@ public class AccountInfoControllerTest extends IntegrationTest {
         String azureClusterGroupId = UUID.randomUUID().toString();
         String azureClusterId = UUID.randomUUID().toString();
 
-        ClusterByGroupIdAndIdEntity clusterAzure = getClusterByGroupIdAndIdEntityForAzure(
+        ClusterEntity clusterAzure = getClusterByGroupIdAndIdEntityForAzure(
                 azureClusterGroupId, azureClusterId);
 
-        Set<ClusterByGroupIdAndIdEntity> readyClusterEntities = new HashSet<>();
+        Set<ClusterEntity> readyClusterEntities = new HashSet<>();
         readyClusterEntities.add(clusterAzure);
         Mockito.when(clusterTargetingHelper.getReadyClusterEntitiesForNcaId(DUMMY_BYOC_NCA_ID))
                 .thenReturn(readyClusterEntities);

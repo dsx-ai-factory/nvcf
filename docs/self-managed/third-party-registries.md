@@ -26,6 +26,8 @@ NVCF supports the following container registries:
 - **JFrog Artifactory**
 - **Harbor**
 
+To run container functions from a supported registry without a registry credential in NVCF, see [Turn off validation for a supported registry](./registry-validation.md).
+
 ### Registry Credential Format
 
 All registry credentials in NVCF use a base64-encoded `username:password` format:
@@ -40,7 +42,11 @@ The specific username and password values depend on your registry type. See the 
 
 ### Understanding Initial Bootstrap
 
-When you first deploy the NVCF control plane, registry credentials are configured in the `secrets/<environment>-secrets.yaml` file under `api.accountBootstrap.registryCredentials`. Example using ECR:
+When you first deploy the NVCF control plane, registry credentials are configured in the `secrets/<environment>-secrets.yaml` file under `api.accountBootstrap.registryCredentials`.
+
+Self-managed bootstrap supports the `CONTAINER` and `HELM` artifact types only, and account provisioning accepts at most one credential per artifact type. Credentials loaded at bootstrap are marked `SYSTEM` and cannot be deleted later. Any additional registry that would duplicate an artifact type (for example, a second `CONTAINER` registry such as ECR) must be added after deployment using the NVCF API or CLI. See [Managing Credentials After Deployment](#managing-credentials-after-deployment).
+
+Example using NGC:
 
 ```yaml
 api:
@@ -52,15 +58,15 @@ api:
           value: <BASE64_ENCODED_CREDENTIAL>
         artifactTypes: ["CONTAINER"]
         description: "NGC Container registry"
-      - registryHostname: <account-id>.dkr.ecr.<region>.amazonaws.com
+      - registryHostname: helm.ngc.nvidia.com
         secret:
-          name: ecr-containers
+          name: nvcr-containers
           value: <BASE64_ENCODED_CREDENTIAL>
-        artifactTypes: ["CONTAINER"]
-        description: "ECR Container registry"
+        artifactTypes: ["HELM"]
+        description: "NGC Helm registry"
 ```
 
-Example using Volcano Engine Container Registry:
+A single entry may claim both artifact types when the same credential covers each one. Example using Volcano Engine Container Registry:
 
 ```yaml
 api:
@@ -75,6 +81,17 @@ api:
 ```
 
 These bootstrap credentials are loaded during the initial `helmfile sync` deployment and stored in the NVCF backend.
+
+<Warning>
+Listing two entries with the same artifact type at bootstrap (for example `nvcr.io` and an ECR hostname both with `artifactTypes: ["CONTAINER"]`) causes the account-bootstrap Job to fail with:
+
+```text
+Invalid request: Multiple registry credential(s) with same artifact type(s) '[CONTAINER]' not allowed during account provisioning
+```
+
+Pick one credential per artifact type for the bootstrap list, then add any additional registries that share an artifact type after deployment with [`nvcf-cli registry-credential add`](#adding-aws-ecr-registry-credentials) or the NVCF API.
+
+</Warning>
 
 <Info>
 The `registryHostname` must be the **registry base URL only** (e.g., `779846807323.dkr.ecr.us-west-2.amazonaws.com`), not including repository paths.
@@ -107,7 +124,9 @@ kubectl -n nvcf rollout restart deployment/nvct-api
 
 ## Adding AWS ECR Registry Credentials
 
-AWS ECR requires **permanent IAM credentials** (Access Key ID + Secret Access Key). Temporary SSO/STS credentials will not work.
+An ECR registry credential requires permanent IAM credentials (an access key ID and a secret access key). Temporary SSO or STS credentials do not work.
+
+If your organization does not allow long-lived IAM user keys, do not add an ECR credential. Instead, give the cluster its own access to ECR and turn off ECR validation in NVCF. See [Turn off validation for a supported registry](./registry-validation.md), which uses the EKS node IAM role as an example.
 
 <Info>
 **Why SSO credentials don't work:** AWS SSO and assumed role credentials include a session token that must be passed alongside the access key and secret. The NVCF registry credential format (`ACCESS_KEY_ID:SECRET_ACCESS_KEY`) does not support session tokens, so temporary credentials will fail with `UnrecognizedClientException`.
@@ -148,7 +167,7 @@ REPO_PREFIX="<repo-prefix>"
 
 - If your repositories are named `nvcf/echo-server`, `nvcf/triton-server`, etc., set `REPO_PREFIX="nvcf"`
 - If your repositories are named `my-cluster/nvcf-api`, `my-cluster/nvcf-sis`, etc., set `REPO_PREFIX="my-cluster"`
-- To allow access to all repositories in the account, set `REPO_PREFIX="*"` (less secure)
+- To allow access to all repositories in the account, set the policy resource to `arn:aws:ecr:<region>:<account>:repository/*` (less secure). `REPO_PREFIX="*"` matches only repositories that have a prefix.
 
 The resulting IAM resource ARN `arn:aws:ecr:<region>:<account>:repository/<prefix>/*` will match all repositories starting with that prefix.
 

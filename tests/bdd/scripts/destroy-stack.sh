@@ -118,6 +118,8 @@ STACK_RELEASES_CP=(
   "llm-api-gateway:nvcf"
   "default-monitors:monitoring"
   "otel-collector:monitoring"
+  # The all-profile BDD overrides the collector namespace.
+  "otel-collector:collector-system"
   "opentelemetry-operator:monitoring"
   "victoria-metrics:monitoring"
   "prometheus-operator-crds:monitoring"
@@ -138,6 +140,7 @@ STACK_NAMESPACES_CP=(
   ess
   nvcf
   monitoring
+  collector-system
 )
 
 STACK_NAMESPACES_WORKER=(

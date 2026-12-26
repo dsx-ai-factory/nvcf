@@ -26,7 +26,9 @@ members = [
   "crates/stargate",
   "crates/stargate-k8s-router",
   "crates/mock-dynamo",
+  "crates/mock-engine",
   "crates/stargate-bench",
+  "crates/stargate-routing-sim",
   "crates/pylon",
 ]
 resolver = "3"
@@ -43,7 +45,7 @@ description = "Stargate control plane"
 [workspace.dependencies]
 anyhow = "=1.0.103"
 async-stream = "=0.3.6"
-bytes = "=1.12.1"
+bytes = "=1.12.2"
 axum = { version = "=0.8.9", features = ["macros"] }
 clap = { version = "=4.6.1", features = ["derive", "env"] }
 futures = "=0.3.32"
@@ -53,6 +55,7 @@ h3-quinn = "=0.0.10"
 hickory-resolver = "=0.24.4"
 hyper = "=1.10.1"
 memchr = "=2.8.3"
+moka = { version = "=0.12.15", default-features = false, features = ["sync"] }
 parking_lot = "=0.12.5"
 prost = "=0.14.4"
 rand = "=0.9.3"
@@ -61,6 +64,7 @@ scc = "=3.7.1"
 serde = { version = "=1.0.228", features = ["derive"] }
 serde_json = "=1.0.150"
 serde_yaml_ng = "=0.10.0"
+sfv = { version = "=0.15.0", default-features = false, features = ["parsed-types"] }
 sonic-rs = "=0.5.8"
 sse-core = { version = "=0.2.3", default-features = false, features = ["std"] }
 thiserror = "=2.0.18"
@@ -76,9 +80,9 @@ prometheus = "=0.14.0"
 tracing = "=0.1.44"
 tracing-opentelemetry = "=0.33.0"
 tracing-subscriber = { version = "=0.3.23", features = ["env-filter", "fmt", "registry"] }
-quinn = { version = "=0.11.11", features = ["futures-io"] }
-rustls = "=0.23.41"
-rustls-webpki = "=0.103.9"
+quinn = { version = "=0.11.12", features = ["futures-io"] }
+rustls = "=0.23.46"
+rustls-webpki = "=0.103.16"
 rcgen = "=0.13.2"
 rustls-pemfile = "=2.2.0"
 url = "=2.5.8"
@@ -110,7 +114,27 @@ stargate-tls = { path = "crates/stargate-tls" }
 stargate = { path = "crates/stargate" }
 stargate-proto = { path = "crates/proto" }
 stargate-protocol = { path = "crates/protocol" }
+mock-engine = { path = "crates/mock-engine" }
 pylon-lib = { path = "crates/pylon-lib" }
+
+# quinn-proto 0.11 keeps a pooled receive buffer for every remote stream ID the
+# stream limit allows, so a long-lived tunnel connection holds memory for all
+# MAX_CONCURRENT_TUNNEL_STREAMS streams until it closes. The upstream fix
+# (quinn-rs/quinn#2601) is only on quinn's unreleased main branch. This pins
+# its backport to the 0.11.x branch (quinn-rs/quinn#3121). Remove this patch
+# and update to the crates.io release once a 0.11 release includes it.
+#
+# quinn 0.11 releases keep a stopped() entry for each locally reset stream
+# until the connection closes, so every failed tunnel request holds memory.
+# The fix (quinn-rs/quinn#2961, 0.11.x backport quinn-rs/quinn#2959) is in no
+# release yet. quinn (and with it quinn-udp) comes from the same revision,
+# because a git quinn uses the quinn-proto of its own revision. Keep both
+# patches on one revision. Remove the quinn patch once a crates.io release
+# includes quinn-rs/quinn#2959 (0.11.12 does not); the quinn-proto patch
+# also waits for the release named above.
+[patch.crates-io]
+quinn = { git = "https://github.com/estroz/quinn", rev = "48a7b08437cf8d7caa0227830e81a99e1a3c816d" }
+quinn-proto = { git = "https://github.com/estroz/quinn", rev = "48a7b08437cf8d7caa0227830e81a99e1a3c816d" }
 
 [profile.integration]
 inherits = "release"

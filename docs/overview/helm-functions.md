@@ -37,7 +37,9 @@ All Pod specs in your helm chart will be updated with pull secrets at runtime, s
 
    - NVCF uses `helmChartServiceName` for readiness checks and function
      metrics. It must match the service that exposes the `mini-service` entry
-     point. Templated service names are not supported.
+     point. Templated service names are not supported. The name must be a DNS
+     label: at most 63 letters, digits, or hyphens, starting and ending with a
+     letter or digit. The API rejects other values.
 
    - Important: The Helm chart name should not contain underscores or other special symbols, as that may cause issues during deployment.
 
@@ -58,7 +60,7 @@ curl -s -X POST "http://${GATEWAY_ADDR}/v2/nvcf/functions" \
     "inferenceUrl": "v2/models/model_name/versions/model_version/infer",
     "inferencePort": 8001,
     "helmChart": "oci://'${REGISTRY}'/'${REPOSITORY}'/charts/inference-test-1.0.tgz",
-    "helmChartServiceName": "service_name",
+    "helmChartServiceName": "entrypoint",
     "apiBodyFormat": "CUSTOM"
 }'
 ```
@@ -95,12 +97,29 @@ NVCA will create a
 to connect GPU workload Pods through IMEX.
 
 <Note>
-Each GPU-enabled Pod must request a full node of GPUs.
+Each GPU-enabled Pod that uses the `ComputeDomain` must request a full node of GPUs.
 </Note>
 
 A function that does not need cross-node NVLink memory sharing can opt out of
 `ComputeDomain` allocation with the `DisableNVLinkComputeDomain` workload
 feature flag. See [Workload configuration](#workload-configuration).
+
+To opt out only some of a function's Pods, set this annotation on their Pod
+template:
+
+```yaml
+spec:
+  template:
+    metadata:
+      annotations:
+        dra.nvcf.nvidia.io/disable-compute-domain: "true"
+```
+
+NVCA skips all the NVLink mutations described below for an annotated Pod. The
+Pod gets no IMEX channel, so it cannot use cross-node NVLink, but it does not
+need a full node and is not drawn to the function's GPU clique. The function's
+other Pods keep the `ComputeDomain`. For example, prefill workers that use part
+of a node can share nodes while decode workers span nodes over NVLink.
 
 #### Legacy NVCA NVLink partition annotation
 
@@ -140,7 +159,8 @@ rack or clique:
   require the groups to use different GPU cliques.
 - Pods without the annotation share a default logical group.
 
-On an NVLink-optimized cluster, NVCA mutates each admitted Pod as follows:
+On an NVLink-optimized cluster, NVCA mutates each admitted Pod that has not
+opted out of the `ComputeDomain` as follows:
 
 - It adds the generated `dra.nvcf.nvidia.io/nvlink-domain-partition` label.
   Do not set this label in the chart.
@@ -166,6 +186,21 @@ When using Helm Charts to deploy a function, the following limitations need to b
 Progress/partial response reporting is not supported, including any additional artifacts generated during inferencing. Consider opting for HTTP streaming or gRPC bidirectional support.
 
 ### 3. Security Constraints
+
+<Warning>
+Most of the restrictions below are not enforced by default. NVCA asks ReVal to
+validate charts with the policy set in its `cluster.validationPolicy.name`
+setting. The NVCA chart default is `Unrestricted`. With `Unrestricted`, ReVal
+checks only the object type list and the object count. It skips the Service
+type, volume type, and Pod security checks, and it does not modify your
+objects. See
+[Helm Validation Policy](../compute-plane/cluster-management/configuration.md#helm-validation-policy).
+
+ReVal also never sees objects that an operator creates at runtime, such as
+Pods created from a `DynamoGraphDeployment`. To enforce Pod security for every
+workload, cluster operators should run an admission policy engine. See
+[Workload Security Policies](../compute-plane/cluster-management/workload-security.md).
+</Warning>
 
 Helm charts must conform to certain security standards to be deployable as a function.
 This means that certain helm and Kubernetes features are restricted in NVCF backends.
@@ -194,6 +229,12 @@ Any standard that cannot be enforced by modification will result in error(s) dur
   - Rolebindings
   - PersistentVolumeClaims
 
+- Self-managed compute planes also accept KAI Scheduler, Grove, and Dynamo
+  resources, such as `PodGroup` and `DynamoGraphDeployment`, when the matching
+  add-ons are enabled. Without them, NVCF rejects the chart with an error such
+  as `unsupported types: ["nvidia.com/v1alpha1.DynamoGraphDeployment"]`. See
+  [Gang Scheduling](../compute-plane/cluster-management/gang-scheduling.md#enable-gang-scheduling).
+
 - A rendered Helm chart may contain a maximum of 300 of the aforementioned objects.
 
 - The only allowed Pod or Pod template volume types are:
@@ -210,18 +251,47 @@ CustomResourceDefinitions in helm charts will be skipped on installation. There 
 
 </Note>
 
-Helm charts _should_ conform to these additional security standards. While not enforced now, they will be at a later date.
+#### Pod security
 
-- All containers have [resource limits](https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/#requests-and-limits) for at least `cpu` and `memory` (and `nvidia.com/gpu`, `ephemeral-storage` if required for certain containers).
-- All Pod's and resources that define a Pod template conform to the Kubernetes Pod Security Standards [Baseline](https://kubernetes.io/docs/concepts/security/pod-security-standards/#baseline) and [Restricted](https://kubernetes.io/docs/concepts/security/pod-security-standards/#restricted) policies.
-- Pod and container `securityContext`'s conform to these parameters:
-  - `automountServiceAccountToken` must be unset or set to `false`
-  - `runAsNonRoot` must be explicitly set to `true`
-  - `hostIPC`, `hostPID`, and `hostNetwork` must be unset or set to `false`
-  - No privilege escalation, root capabilities, or non-default Seccomp, AppArmor, or SELinux profiles are allowed.
-    See the [Baseline](https://kubernetes.io/docs/concepts/security/pod-security-standards/#baseline)
-    and [Restricted](https://kubernetes.io/docs/concepts/security/pod-security-standards/#restricted)
-    Pod security standards for fields that cannot be explicitly set.
+Every Pod and Pod template in a chart should conform to the Kubernetes Pod
+Security Standards
+[Baseline](https://kubernetes.io/docs/concepts/security/pod-security-standards/#baseline)
+and
+[Restricted](https://kubernetes.io/docs/concepts/security/pod-security-standards/#restricted)
+policies. Who enforces this depends on the cluster:
+
+- With the `Default` validation policy, ReVal rejects charts that break the
+  rules below. It first sets `automountServiceAccountToken: false` and
+  `allowPrivilegeEscalation: false` where they are unset and safe to set.
+- With `Unrestricted`, ReVal enforces none of these rules. The cluster's
+  admission policy, if any, is the only enforcement point.
+
+Write charts that pass both. The `Default` policy checks these fields:
+
+- `automountServiceAccountToken` must be unset or set to `false`.
+- `hostIPC`, `hostPID`, and `hostNetwork` must be unset or set to `false`.
+- `runAsNonRoot` must be set to `true`, and `runAsUser` must not be `0`.
+- `seccompProfile.type` must be `RuntimeDefault` or `Localhost`.
+- `capabilities.drop` must contain `ALL`. `capabilities.add` may contain only
+  `NET_BIND_SERVICE`.
+- `privileged` and `allowPrivilegeEscalation` must not be `true`.
+- `procMount` must be unset or `Default`.
+- `readOnlyRootFilesystem` must be set to `true`.
+- `appArmorProfile.type`, if set, must be `RuntimeDefault` or `Localhost`.
+- `seLinuxOptions` may set only an allowed container `type`, and no `user` or
+  `role`.
+
+The Pod-level `securityContext` can set `runAsNonRoot`, `runAsUser`, and
+`seccompProfile` for all containers.
+
+All containers must also set
+[resource limits](https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/#requests-and-limits)
+for at least `cpu` and `memory`, plus `nvidia.com/gpu` and `ephemeral-storage`
+where needed. The NVCF compute plane stack turns on the NVCA
+`EnforceHelmFunctionResourceLimits` and `EnforceHelmTaskResourceLimits` feature
+gates by default. With them on, NVCA rejects chart Pods and Pod templates whose
+containers do not set `cpu` and `memory` limits, and sets each container's
+resource requests to its limits.
 
 ## Helm Chart Overrides
 
@@ -307,7 +377,7 @@ defaults. Only Worker Degradation Period is operator-configurable, through the
 | --- | --- | --- | --- |
 | Pod scheduling | 10 minutes | A Pod cannot be scheduled onto a node, for example no node satisfies its resources or affinity. | The Pod is marked terminal (`PodStuckScheduling`) and the instance fails and is re-created. For tasks, the task's max queued duration is used instead of this default. |
 | Image pull error | 1 minute | A scheduled Pod reports `ErrImagePull` or `ImagePullBackOff` on any container or init container. | The Pod is marked terminal (`ImagePullIssues`) and the instance fails. Check registry credentials and image references. |
-| Container restart loop | 10 minutes | A container or init container restarts at least 3 times. | The Pod is marked terminal (stuck initializing, containers in restart loop) and the instance fails. |
+| Container restart loop | 10 minutes | A container or init container restarts at least 3 times. A container whose latest run exited with code 0 after the Pod became ready is not in a restart loop, for example a streaming app that exits after each session. | The Pod is marked terminal (stuck initializing, containers in restart loop) and the instance fails. |
 | Init container stuck | 2 hours | A Pod's init containers have not completed (the Pod is not yet `Initialized`). | The Pod is marked terminal (init container stuck) and the instance fails. |
 | Worker startup | 2 hours | A running Pod has not become ready during its initial startup, before it has ever reported ready. | The Pod is considered degraded and the instance fails. |
 | Worker Degradation Period | 30 minutes | A Pod that had been ready becomes not ready (containers report not ready) after being initialized. | The Pod is considered degraded, the instance is marked degraded, and NVCA kills and re-creates it. Operator-configurable. |
@@ -397,3 +467,31 @@ Without the ConfigMap, or with the flag set to `false`, Cloud Functions uses sta
 
 See also the optional `statusByWorkerReadiness` value in
 [examples/function-samples/helmchart-samples/inference-test-sample](https://github.com/NVIDIA/nvcf/tree/main/examples/function-samples/helmchart-samples/inference-test-sample).
+
+## Instance removal
+
+When NVCA removes an instance, for example on scale-down or when a function
+version is removed, it stops the worker before the chart:
+
+1. NVCA deletes the worker Pod, `utils`. The worker stops taking requests and
+   finishes the ones in flight, while the chart still serves them.
+2. When the worker Pod is gone, NVCA deletes the chart's objects and the
+   instance namespace. The chart's Pods get their stop signal at this point.
+
+If the worker Pod is still present 15 seconds after its termination grace
+period ends, for example because its node is unreachable, NVCA removes the
+chart anyway. NVCA also removes the chart without waiting if the Kubernetes API
+rejects reading or deleting the worker Pod, for example when access is denied.
+Removal therefore takes longer while requests are in flight, by
+at most the worker Pod's grace period (120 seconds by default) plus 15
+seconds. Charts need no changes for this order.
+
+For an LLM function, the worker is the `pylon` sidecar, and its drain deadline
+follows the `worker.llmInferenceStopPause` value of the `nvca-operator` chart.
+Refer to [LLM function enablement](../self-managed/llm-function-enablement.md).
+
+With Bring Your Own Observability (BYOO), the collector and log-forwarder
+sidecars run in the worker Pod. For an LLM function they keep running through
+the `pylon` drain. For other functions they stop when NVCA deletes the worker
+Pod, so logs and telemetry from requests that the worker finishes during
+removal may not be sent.

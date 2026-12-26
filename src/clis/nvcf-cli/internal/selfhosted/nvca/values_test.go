@@ -26,6 +26,21 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+func TestWriteFileReportsBlockedParentAndDestination(t *testing.T) {
+	for _, mode := range []string{"parent is file", "destination is directory"} {
+		t.Run(mode, func(t *testing.T) {
+			path := t.TempDir()
+			if mode == "parent is file" {
+				path = filepath.Join(path, "blocker")
+				require.NoError(t, os.WriteFile(path, nil, 0o600))
+				path = filepath.Join(path, "values.yaml")
+			}
+			var pathErr *os.PathError
+			require.ErrorAs(t, WriteFile(path, Values{}), &pathErr)
+		})
+	}
+}
+
 func marshalValues(t *testing.T, values Values) string {
 	t.Helper()
 	body, err := yaml.Marshal(values)

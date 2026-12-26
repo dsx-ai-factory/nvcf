@@ -59,13 +59,21 @@ KUBECONFIG=cp.yaml:gpu1.yaml nvcf-cli self-hosted up \
   --compute-plane-context=admin@gpu1 \
   --icms-url=https://icms.nvcf.example.com
 
-# Add a new compute plane to an existing control plane (no kubectl access to CP needed;
+# Add a new compute plane to an existing control plane, from the profile
+# `self-hosted control-plane profile export` wrote to the path it printed,
+# copied here as control-plane-profile.yaml (no kubectl access to CP needed;
 # reaches the control plane via the public ICMS HTTPRoute):
-nvcf-cli self-hosted add-compute-plane \
+nvcf-cli self-hosted compute-plane register \
+  --control-plane-profile=control-plane-profile.yaml \
   --cluster-name=ncp-local-2 \
-  --compute-plane-context=admin@gpu2 \
+  --kube-context=admin@gpu2 \
   --icms-url=https://icms.nvcf.example.com \
-  --token=$ADMIN_JWT
+  --token=$ADMIN_JWT \
+  --output=ncp-local-2-register-values.yaml
+nvcf-cli self-hosted compute-plane install \
+  --values=ncp-local-2-register-values.yaml \
+  --kube-context=admin@gpu2 \
+  --cluster-name=ncp-local-2
 
 # Tear down (always plan-only first):
 nvcf-cli self-hosted down --plan-only --cluster-name=ncp-local --json | jq
@@ -75,7 +83,7 @@ nvcf-cli self-hosted down --cluster-name=ncp-local
 nvcf-cli self-hosted uninstall --no-apply --compute-plane --cluster-name=ncp-local | kubectl delete -f -
 ```
 
-> **`up` vs `add-compute-plane`.** `up` always installs both planes — use it for the *first* install. `add-compute-plane` is the right subcommand any time the control plane is already running and you want to attach an Nth compute cluster.
+> `up` vs `compute-plane register` and `install`. `up` always installs both planes; use it for the first install. To attach an Nth compute cluster to a running control plane, register it with `compute-plane register` and install it with `compute-plane install`.
 >
 > **`down` always with `--plan-only` first.** Show the user the `willUninstall.commands[]` array before running for real.
 
@@ -93,6 +101,7 @@ nvcf-cli self-hosted uninstall --no-apply --compute-plane --cluster-name=ncp-loc
 |---|---|---|
 | `NVCF_TOKEN` | Admin JWT | `function create` / `deploy` / `update` / `delete`, cluster management (`cluster register`/`list-registered`/`rotate`/`delete`, `self-hosted` ops). Required for admin commands; preferred for the rest. |
 | `NVCF_API_KEY` | `nvapi-...` API key | `function invoke` / `list` / `get`, queue details. Falls back to `NVCF_TOKEN` when unset. |
+| `NVCF_ICMS_API_KEY` | `nvapi-...` ICMS-audience key | `cluster list`. From `api-key generate --for icms`. Falls back to `NVCF_TOKEN` when unset. |
 
 Token generation flow:
 
@@ -127,7 +136,7 @@ Token generation flow:
    ```
 
 2. `nvcf-cli init` calls the API Keys service via those endpoints and writes the admin token to `~/.nvcf-cli.state`. Use `nvcf-cli refresh` to rotate a stored token.
-3. After `init`, `nvcf-cli api-key generate` mints function + task API keys (also stored in state).
+3. After `init`, `nvcf-cli api-key generate` mints function, task and Event Ledger API keys (also stored in state). `--for icms` mints the ICMS key `cluster list` uses.
 
 After `init`, the credentials live in `~/.nvcf-cli.state`, so later commands work without exporting `NVCF_TOKEN` or `NVCF_API_KEY`. Export the env var only to override the stored value (for example a shorter-lived token from CI).
 
@@ -135,12 +144,12 @@ After `init`, the credentials live in `~/.nvcf-cli.state`, so later commands wor
 
 | Subcommand | What it does | When to use |
 |---|---|---|
-| `nvcf-cli self-hosted check --pre [--local-only \| --control-plane-context=X \| --compute-plane-context=Y]` | Pre-flight: local-host tools + cluster-side prerequisites | Always run first on a new environment |
+| `nvcf-cli self-hosted check --pre [--local-only \| --control-plane-context=X --compute-plane-context=Y]` | Pre-flight: local-host tools, registry credentials, and cluster-side prerequisites for both planes. Pass both context flags or neither | Always run first on a new environment |
 | `nvcf-cli self-hosted install --control-plane \| kubectl apply -f -` | Render + apply the control plane | When you want manual control over apply (GitOps-friendly) |
 | `nvcf-cli self-hosted install --compute-plane --cluster-name=X \| kubectl apply -f -` | Register cluster + render compute plane | Same — manual apply path |
 | `nvcf-cli self-hosted up --cluster-name=X` | One-shot first install: pre-flight → control plane → register → compute plane | Standard install path (both planes from scratch) |
 | `nvcf-cli self-hosted up --plan-only --cluster-name=X` | Dry-run: emit phase-by-phase plan + ETA without changing state | Agent / CI preview before commit |
-| `nvcf-cli self-hosted add-compute-plane --cluster-name=X --compute-plane-context=Y --icms-url=… --token=$JWT` | Add a new compute plane to an *existing* control plane (no CP install) | Adding the 2nd, 3rd, … GPU cluster after the initial `up` |
+| `nvcf-cli self-hosted compute-plane register --control-plane-profile=P --cluster-name=X --kube-context=Y --output=V`, then `nvcf-cli self-hosted compute-plane install --values=V --kube-context=Y` | Add a new compute plane to an existing control plane (no CP install) | Adding the 2nd, 3rd, ... GPU cluster after the initial `up` |
 | `nvcf-cli self-hosted uninstall --control-plane` | Per-plane primitive: `helmfile destroy` on the control plane (refuses if compute planes still registered) | Final teardown after all compute planes are gone, or scripted pipelines |
 | `nvcf-cli self-hosted uninstall --compute-plane --cluster-name=X` | Per-plane primitive: `helmfile destroy` on a compute plane (no ICMS unregister, no drain) | Just remove the helm releases without the ICMS-side cleanup |
 | `nvcf-cli self-hosted uninstall --no-apply <plane>` | Render delete YAML via `helm get manifest` | GitOps; `\| kubectl delete -f -` or commit + Argo applies |
@@ -153,7 +162,7 @@ After `init`, the credentials live in `~/.nvcf-cli.state`, so later commands wor
 | `nvcf-cli cluster list-registered --nca-id=Y [--icms-url=URL]` | List self-hosted cluster registrations from ICMS | Check registered compute-plane names and IDs with the admin token |
 | `nvcf-cli cluster rotate --cluster-id=ID` | Rotate cluster JWKS in ICMS | When NVCA's K8s signing key changed and PSAT verification started 401-ing |
 | `nvcf-cli cluster delete --cluster-id=ID` | Remove cluster registration from ICMS | **Confirm with user.** Destroys ICMS state for the cluster. |
-| `nvcf-cli api-key generate --description="…" --expires-in=1h` | Mint both a function API key and a task API key (default) | Before invoking functions or creating tasks; run after every `init` |
+| `nvcf-cli api-key generate --description="…" --expires-in=1h` | Mint function, task and Event Ledger API keys (default) | Before invoking functions or creating tasks; run after every `init` |
 | `nvcf-cli api-key generate --for function --description="…"` | Mint a function API key only (`invoke_function` scope) | When only function invocation is needed |
 | `nvcf-cli api-key generate --for task --description="…"` | Mint a task API key only | When only task operations are needed |
 | `nvcf-cli function create --input-file=<json>` | Create function metadata in ICMS | First step of any function deploy; use `functionType: "LLM"` and `models[].llmConfig` for LLM functions |
@@ -171,6 +180,10 @@ After `init`, the credentials live in `~/.nvcf-cli.state`, so later commands wor
 | `nvcf-cli task delete [taskId]` | Delete a task record | **Confirm with user.** |
 | `nvcf-cli task update-secrets [taskId] --secrets NAME=value` | Update secrets on a task; supplied secrets are added or updated by name, existing secrets not in the request are preserved | |
 | `nvcf-cli task bulk --task-ids=ID1,ID2` | Fetch details for multiple tasks in one call | |
+| `nvcf-cli telemetry create --name=X --endpoint=URL --provider=P --type=T --secret-file=FILE` | Register a BYOO telemetry endpoint; prints its ID | Before attaching `--logs-telemetry-id`, `--metrics-telemetry-id`, or `--traces-telemetry-id` to `function create` or `task create` |
+| `nvcf-cli telemetry list` / `telemetry get ID` | List or inspect telemetry endpoints | Credentials are never returned |
+| `nvcf-cli telemetry update-secret ID --secret-file=FILE` | Replace an endpoint's credentials | Credential rotation. Needs a key with `update_secrets`, which the default function key lacks: `api-key generate --for function --scopes invoke_function,list_functions,queue_details,list_functions_details,manage_telemetries,update_secrets` (keep the defaults; the new key replaces the saved one) |
+| `nvcf-cli telemetry delete ID` | Delete a telemetry endpoint | Confirm with user. Fails while a function references it |
 
 > Registry credential propagation: after `registry-credential add`/`update`/`delete`, task creation can keep using the previous credential for up to about 5 minutes (NVCT caches account credentials at `nvct.nvcf.cache-ttl`, default `PT5M`), even though `registry-credential list`/`get` show the new value immediately. Wait about 5 minutes, or `kubectl -n nvcf rollout restart deployment/nvct-api` to apply immediately. See [reference/troubleshooting.md](reference/troubleshooting.md).
 
@@ -184,7 +197,7 @@ LLM function type is independent of workload packaging. For a Helm-chart backed 
 
 Invocation uses the LLM route, for example `https://llm.invocation.<domain>/v1/chat/completions`. The OpenAI `model` value must be `<function-id>/<model-name>`; the function ID is the routing key and the model name is forwarded upstream.
 
-Update mutable per-model routing settings with `nvcf-cli function update --llm-model-update='name=<model>,routingMethod=<method>,tokenRateLimit=<limit>'`, or put the same fields under `modelUpdates[].llmConfig` in an update JSON file. See [reference/flags.md](reference/flags.md) for accepted routing methods. `tokenRateLimit` supports positive integer limits for `S`, `M`, `H`, `D`, and `W`; use JSON input for combined limits such as `1000-S,5000-M,100000-H,500000-D,1000000-W`. Do not include `uris` in model updates.
+Update mutable per-model routing settings with `nvcf-cli function update --llm-model-update='name=<model>,routingMethod=<method>,tokenRateLimit=<limit>'`, or put the same fields under `modelUpdates[].llmConfig` in an update JSON file. See [reference/flags.md](reference/flags.md) for the routing method format. `tokenRateLimit` supports positive integer limits for `S`, `M`, `H`, `D`, and `W`; use JSON input for combined limits such as `1000-S,5000-M,100000-H,500000-D,1000000-W`. Do not include `uris` in model updates.
 
 For `/v1/responses`, the gateway proxies the native Responses path upstream, relays SSE to streaming clients, and aggregates the terminal JSON response for non-streaming clients. For `/v1/embeddings`, input may be a string or string array, must be non-empty, and may contain at most 2048 entries.
 
@@ -195,7 +208,7 @@ Session stickiness uses `x-multi-turn-session-id` for chat completions and Respo
 For step-by-step playbooks, load the prompt that matches the user's intent:
 
 - **Install from scratch.** [prompts/install-from-scratch.md](prompts/install-from-scratch.md) — k3d cluster → preflight → up → deploy a smoke function.
-- **Add a new compute plane.** [prompts/add-compute-plane.md](prompts/add-compute-plane.md) — split-cluster `up` against an existing control plane.
+- **Add a new compute plane.** [prompts/add-compute-plane.md](prompts/add-compute-plane.md): register and install a compute plane against an existing control plane.
 - **Deploy and invoke a function.** [prompts/deploy-and-invoke.md](prompts/deploy-and-invoke.md) — create → deploy → API key → invoke, including the LLM create/invoke variant.
 - **Diagnose a failed install.** [prompts/diagnose-failed-install.md](prompts/diagnose-failed-install.md) — `status --json` → identify failed component → kubectl describe → remediation.
 - **Rotate JWKS.** [prompts/rotate-cluster-jwks.md](prompts/rotate-cluster-jwks.md) — when PSAT auth starts failing.
@@ -250,16 +263,21 @@ For step-by-step playbooks, load the prompt that matches the user's intent:
 
 `nvcf-cli` subcommands that long-run (`up`, `status`, `check`) accept four output modes:
 
-- **`--json`** — JSONL events on stderr; one event per line; stable schema (`schemaVersion: 2`). **Use this when running under an agent.** Parse line-by-line with `jq -c .` or `json.loads()`.
-- **`--plain`** — Plain timestamped lines, RFC3339 UTC, `[NN/8]` phase prefix; grep-friendly. Default in non-TTY.
-- **`--accessible`** — Plain output without spinners, with verbose state markers (`[completed]`, `[running]`, `[pending]`, `[failed]`). For screen readers and constrained terminals.
-- **(no flag)** — Bubbletea TTY dashboard. Default in TTY ≥100×30. Don't use under an agent (cursor-up sequences are noisy).
+- `--json`: JSONL events on stderr, one event per line, stable schema (`schemaVersion: 1`). Use this when running under an agent. Redirect stderr to the parser (`2>&1 >/dev/null`), keep only lines that start with `{`, and parse line-by-line with `jq -c .` or `json.loads()`.
+- `--plain`: plain timestamped lines, RFC3339 UTC, `[NN/8]` phase prefix; grep-friendly. Default in non-TTY.
+- `--accessible`: plain output without spinners, with verbose state markers (`[completed]`, `[running]`, `[pending]`, `[failed]`). For screen readers and constrained terminals.
+- (no flag): Bubbletea TTY dashboard. Default in a TTY of at least 100x30. Don't use under an agent (cursor-up sequences are noisy).
 
 Auto-detect picks the right mode for whatever stdout/stderr is. The CLI also honors `NO_COLOR` (any value → forces plain), `TERM=dumb` (forces plain), and `CI=truthy` (forces plain even on a fake TTY). When the terminal is smaller than 100×30, the bubbletea renderer falls back to a compact layout. Explicit `--json` is the right call for agent piping.
 
 ## On failure
 
-`nvcf-cli` failures emit structured `phase_failed` events in JSON:
+`check` never emits `phase_failed`. It ends with one `final` event: gate on
+`success`, and treat a missing `final` event as a failure. See
+[examples/ci-pipelines.md](examples/ci-pipelines.md) and
+[reference/exit-codes.md](reference/exit-codes.md).
+
+Other `nvcf-cli` failures emit structured `phase_failed` events in JSON:
 
 ```json
 {"event":"phase_failed","phaseNum":4,"phase":"apply-cp",
@@ -292,7 +310,7 @@ nvcf-cli self-hosted status --watch           # live
 nvcf-cli init                                 # mint admin token (clears all saved API keys)
 nvcf-cli cluster register …                   # register cluster
 nvcf-cli cluster list-registered --nca-id=<nca-id> # list self-hosted registrations
-nvcf-cli api-key generate --description=…     # mint both function and task API keys (run after every init)
+nvcf-cli api-key generate --description=…     # mint function, task and Event Ledger API keys (run after every init)
 nvcf-cli api-key generate --for function …    # function key only
 nvcf-cli api-key generate --for task …        # task key only
 nvcf-cli function create --input-file=…       # create function
@@ -313,6 +331,11 @@ nvcf-cli task events [taskId]                 # lifecycle events
 nvcf-cli task results [taskId]                # result artifacts
 nvcf-cli task cancel [taskId]
 nvcf-cli task delete [taskId]
+
+# Telemetry endpoints (BYOO)
+nvcf-cli telemetry create --name=X --endpoint=URL --provider=P --type=LOGS --secret-file=FILE
+nvcf-cli telemetry list
+nvcf-cli telemetry update-secret ID --secret-file=FILE
 ```
 
 ## Feedback

@@ -40,7 +40,7 @@ limitations under the License.
 // the caller (agent CRIU path) treats L2 promote as best-effort with
 // a fall-through to L3/L4 — see internal/agent/checkpoint.go.
 //
-// Design: docs/L2-PVC-CRIU-DESIGN.md.
+// Design: docs/ARCHITECTURE.md §6.
 
 package checkpointstore
 
@@ -48,6 +48,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"time"
 
@@ -61,6 +62,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/util/retry"
 )
 
 // CatalogStateWriter is the minimal interface PerCapturePVCBackend
@@ -139,6 +141,11 @@ type PerCapturePVCBackend struct {
 	// "csi-gce-pd-snapshot-class".
 	SnapshotClass string
 
+	// TenantLabel identifies the namespace label used for sharing.
+	// IsFollower reports whether a pod is an election follower of hash.
+	TenantLabel string
+	IsFollower  func(pod *corev1.Pod, hash string) bool
+
 	// Promoter owns the storage-specific rwx→durable-artifact transition
 	// and the restore-side MountSpec (nvsnap#171). nil ⇒ applyDefaults
 	// constructs a SnapshotClonePromoter from StorageClass/SnapshotClass
@@ -193,8 +200,10 @@ type PerCapturePVCBackend struct {
 	SizeBytesFor func(hash string, m Manifest) int64
 
 	// LeaseDuration is how long a Put holds the hash-keyed lease.
-	// Should be bounded by 2× estimated writer-Job duration. Default
-	// 15 min. A lost holder (Put goroutine crashed) frees the lease
+	// It must outlast the promote (l2PromoteTimeout): the lease is not
+	// renewed, and a 1.1 TB checkpoint copies for about 10 minutes at
+	// NVMesh rates, so 15 minutes left a slow copy open to a second
+	// agent. Default 100 min. A lost holder (Put goroutine crashed) frees the lease
 	// after this elapses, allowing a fresh attempt.
 	LeaseDuration time.Duration
 
@@ -261,7 +270,7 @@ func (b *PerCapturePVCBackend) targetNamespace(m Manifest) string {
 // applyDefaults fills in unset timing knobs.
 func (b *PerCapturePVCBackend) applyDefaults() {
 	if b.LeaseDuration == 0 {
-		b.LeaseDuration = 15 * time.Minute
+		b.LeaseDuration = 100 * time.Minute
 	}
 	if b.PollInterval == 0 {
 		b.PollInterval = 2 * time.Second
@@ -298,6 +307,7 @@ func (b *PerCapturePVCBackend) applyDefaults() {
 		// ReadOnlyMany (the original Hyperdisk-ML behavior). Wiring code
 		// overrides this via the resolved StorageProfile (nvsnap#171).
 		b.Promoter = &SnapshotClonePromoter{
+			RecordNamespace: b.Namespace,
 			KubeClient:      b.KubeClient,
 			DynClient:       b.DynClient,
 			StorageClass:    b.StorageClass,
@@ -330,15 +340,14 @@ func (b *PerCapturePVCBackend) Put(ctx context.Context, hash string, sources []C
 
 	// Step 1: hash-keyed cross-node serialization. Lease name:
 	// nvsnap-promote-<short-hash>. First caller wins; others poll.
-	// Scoped to the workload's namespace so two workloads in
-	// different namespaces with the same hash each get their own
-	// L2 copy (K8s PVCs can't cross namespaces).
+	// One lease in the backend namespace protects publication of
+	// the hash owner across workload namespaces.
 	leaseName := "nvsnap-promote-" + ShortHash(hash)
-	acquired, holderID, err := b.acquireLease(ctx, ns, leaseName)
+	lease, err := b.acquireLease(ctx, hash)
 	if err != nil {
 		return Manifest{}, fmt.Errorf("acquire lease %s: %w", leaseName, err)
 	}
-	if !acquired {
+	if lease == nil {
 		log.WithField("lease", leaseName).Info("lost lease race; waiting on catalog state")
 		return b.waitForReady(ctx, ns, hash)
 	}
@@ -349,7 +358,7 @@ func (b *PerCapturePVCBackend) Put(ctx context.Context, hash string, sources []C
 	// they correctly skip release. The LeaseDuration TTL is only a
 	// backstop for a crashed holder, not the primary release mechanism.
 	defer func() {
-		if relErr := b.releaseLease(ctx, ns, leaseName, holderID); relErr != nil {
+		if relErr := deletePromoteLease(ctx, b.KubeClient, lease); relErr != nil {
 			log.WithError(relErr).Warn("lease release failed; lease will expire on its own")
 		}
 	}()
@@ -363,18 +372,42 @@ func (b *PerCapturePVCBackend) Put(ctx context.Context, hash string, sources []C
 
 	// Idempotency: if rox already exists (a prior Put completed but the
 	// caller didn't see the catalog row), short-circuit. Avoids
-	// reprovisioning storage on a retry. Existence is enough — under
-	// WaitForFirstConsumer (Hyperdisk-ML) the rox stays Pending until
+	// reprovisioning storage on a retry. Verify ownership even while pending:
+	// under WaitForFirstConsumer the rox stays Pending until
 	// the first restore-target pod mounts it, so gating on Bound would
 	// deadlock.
-	if existing, getErr := b.KubeClient.CoreV1().PersistentVolumeClaims(ns).Get(ctx, roxName, metav1.GetOptions{}); getErr == nil && existing != nil {
+	existing, getErr := b.KubeClient.CoreV1().PersistentVolumeClaims(ns).Get(ctx, roxName, metav1.GetOptions{})
+	if getErr != nil && !apierrors.IsNotFound(getErr) {
+		_ = b.setState(hash, pvcStateFailed, "")
+		return Manifest{}, fmt.Errorf("get reader PVC: %w", getErr)
+	}
+	if getErr == nil {
+		if readerErr := validateReader(existing, hash, b.StorageClass, b.Promoter.Caps()); readerErr != nil {
+			_ = b.setState(hash, pvcStateFailed, "")
+			return Manifest{}, readerErr
+		}
 		log.WithField("pvc", roxName).WithField("phase", existing.Status.Phase).Info("rox PVC already exists; treating as idempotent success")
-		_ = b.setState(hash, pvcStateReady, roxName)
+		if ownerErr := b.recordOwner(ctx, hash, m, true); ownerErr != nil {
+			_ = b.setState(hash, pvcStateFailed, "")
+			return Manifest{}, ownerErr
+		}
+		if err := b.ensureClaimsForStampedPods(ctx, hash, ns); err != nil {
+			_ = b.setState(hash, pvcStateFailed, "")
+			return Manifest{}, fmt.Errorf("claims for stamped followers: %w", err)
+		}
+		if stateErr := b.setState(hash, pvcStateReady, roxName); stateErr != nil {
+			return Manifest{}, stateErr
+		}
 		m.Hash = hash
 		return m, nil
 	}
 
-	rwxPVC, err := b.createRWXPVC(ctx, ns, rwxName, b.SizeBytesFor(hash, m))
+	// Reserve ownership before writing any bytes into the destination.
+	if ownerErr := b.recordOwner(ctx, hash, m, false); ownerErr != nil {
+		_ = b.setState(hash, pvcStateFailed, "")
+		return Manifest{}, ownerErr
+	}
+	rwxPVC, err := b.createRWXPVC(ctx, ns, rwxName, hash, b.SizeBytesFor(hash, m))
 	if err != nil {
 		_ = b.setState(hash, pvcStateFailed, "")
 		return Manifest{}, fmt.Errorf("create rwx PVC: %w", err)
@@ -424,6 +457,17 @@ func (b *PerCapturePVCBackend) Put(ctx context.Context, hash string, sources []C
 	publishName := res.SharedClaimName
 	if publishName == "" {
 		publishName = roxName
+	}
+	// Promotions can take minutes. Recheck before publishing ready.
+	if ownerErr := b.recordOwner(ctx, hash, m, true); ownerErr != nil {
+		_ = b.setState(hash, pvcStateFailed, "")
+		return Manifest{}, ownerErr
+	}
+	// Gated followers in other namespaces were admitted against
+	// rox-<hash> in their own namespace; make it exist before ready.
+	if err := b.ensureClaimsForStampedPods(ctx, hash, ns); err != nil {
+		_ = b.setState(hash, pvcStateFailed, "")
+		return Manifest{}, fmt.Errorf("claims for stamped followers: %w", err)
 	}
 	if err := b.setState(hash, pvcStateReady, publishName); err != nil {
 		return Manifest{}, fmt.Errorf("publish ready: %w", err)
@@ -517,13 +561,10 @@ func (b *PerCapturePVCBackend) retryTerminalState(hash, state, pvcName string) {
 	}
 }
 
-// acquireLease tries to take ownership of a hash-keyed Lease. Returns
-// (true, holderID) on success, (false, "") if another holder owns it
-// (caller should poll the catalog instead).
-//
-// Holder identity is set from b.HolderID (if non-empty) or a per-Put
-// UUID otherwise. Lease duration is b.LeaseDuration.
-func (b *PerCapturePVCBackend) acquireLease(ctx context.Context, _, name string) (acquired bool, holderID string, err error) {
+// acquireLease returns the lease version this Put acquired. A nil
+// lease with no error means another caller holds it.
+func (b *PerCapturePVCBackend) acquireLease(ctx context.Context, hash string) (*coordv1.Lease, error) {
+	name := "nvsnap-promote-" + ShortHash(hash)
 	holder := b.HolderID
 	if holder == "" {
 		holder = fmt.Sprintf("nvsnap-put-%d", time.Now().UnixNano())
@@ -533,8 +574,9 @@ func (b *PerCapturePVCBackend) acquireLease(ctx context.Context, _, name string)
 	// Try Create first (lease doesn't exist).
 	lease := &coordv1.Lease{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      name,
-			Namespace: b.Namespace,
+			Name:        name,
+			Namespace:   b.Namespace,
+			Annotations: map[string]string{captureHashAnnotation: hash},
 			Labels: map[string]string{
 				"app.kubernetes.io/managed-by": "nvsnap",
 				"nvsnap.io/lease-kind":         "pvc-promote",
@@ -547,58 +589,72 @@ func (b *PerCapturePVCBackend) acquireLease(ctx context.Context, _, name string)
 			RenewTime:            &metav1.MicroTime{Time: time.Now()},
 		},
 	}
-	_, err = b.KubeClient.CoordinationV1().Leases(b.Namespace).Create(ctx, lease, metav1.CreateOptions{})
-	if err == nil {
-		return true, holder, nil
-	}
+	leases := b.KubeClient.CoordinationV1().Leases(b.Namespace)
+	created, err := leases.Create(ctx, lease, metav1.CreateOptions{})
 	if !apierrors.IsAlreadyExists(err) {
-		return false, "", err
+		return created, err
 	}
-
-	// Lease exists. Try to take it over IF it's expired.
-	existing, getErr := b.KubeClient.CoordinationV1().Leases(b.Namespace).Get(ctx, name, metav1.GetOptions{})
-	if getErr != nil {
-		return false, "", fmt.Errorf("get existing lease: %w", getErr)
+	existing, err := leases.Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("get existing lease: %w", err)
 	}
-	if existing.Spec.RenewTime != nil && existing.Spec.LeaseDurationSeconds != nil {
-		exp := existing.Spec.RenewTime.Add(time.Duration(*existing.Spec.LeaseDurationSeconds) * time.Second)
-		if time.Now().Before(exp) {
-			// Still held by someone else.
-			return false, "", nil
-		}
+	if !isPromoteLease(existing, hash) {
+		return nil, fmt.Errorf("foreign promote lease %s/%s", existing.Namespace, name)
 	}
-	// Take it over.
-	existing.Spec.HolderIdentity = &holder
-	existing.Spec.LeaseDurationSeconds = &durationSeconds
-	existing.Spec.AcquireTime = &metav1.MicroTime{Time: time.Now()}
-	existing.Spec.RenewTime = &metav1.MicroTime{Time: time.Now()}
-	if _, err := b.KubeClient.CoordinationV1().Leases(b.Namespace).Update(ctx, existing, metav1.UpdateOptions{}); err != nil {
-		// Lost the race to another taker.
-		if apierrors.IsConflict(err) {
-			return false, "", nil
-		}
-		return false, "", err
+	if !expiredPromoteLease(existing) {
+		return nil, nil
 	}
-	return true, holder, nil
+	existing.Spec = lease.Spec
+	if existing.Annotations == nil {
+		existing.Annotations = map[string]string{}
+	}
+	existing.Annotations[captureHashAnnotation] = hash
+	updated, err := leases.Update(ctx, existing, metav1.UpdateOptions{})
+	if apierrors.IsConflict(err) {
+		return nil, nil
+	}
+	return updated, err
 }
 
-// releaseLease deletes the lease so the next Put doesn't have to wait
-// for the duration to expire. Safe if the lease was already deleted
-// or taken over by someone else.
-func (b *PerCapturePVCBackend) releaseLease(ctx context.Context, ns, name, holder string) error {
-	existing, err := b.KubeClient.CoordinationV1().Leases(ns).Get(ctx, name, metav1.GetOptions{})
+// Older promote leases predate the full hash annotation. They carry
+// both labels and the short hash in their name.
+func isPromoteLease(l *coordv1.Lease, hash string) bool {
+	h := l.Annotations[captureHashAnnotation]
+	return l.Name == "nvsnap-promote-"+ShortHash(hash) && (h == "" || h == hash) &&
+		l.Labels["app.kubernetes.io/managed-by"] == "nvsnap" && l.Labels["nvsnap.io/lease-kind"] == "pvc-promote"
+}
+
+func expiredPromoteLease(l *coordv1.Lease) bool {
+	spec := &l.Spec
+	return spec.HolderIdentity == nil || *spec.HolderIdentity == "" ||
+		(spec.RenewTime != nil && spec.LeaseDurationSeconds != nil &&
+			!time.Now().Before(spec.RenewTime.Add(time.Duration(*spec.LeaseDurationSeconds)*time.Second)))
+}
+
+// A node may reacquire an expired lease with the same holder identity.
+// Only this acquisition's exact version authorizes its release.
+func deletePromoteLease(ctx context.Context, kube kubernetes.Interface, l *coordv1.Lease) error {
+	pre := metav1.Preconditions{UID: &l.UID, ResourceVersion: &l.ResourceVersion}
+	return kube.CoordinationV1().Leases(l.Namespace).Delete(ctx, l.Name, metav1.DeleteOptions{Preconditions: &pre})
+}
+
+// DeleteExpiredPromoteLease discards only an abandoned promotion lock.
+// An active, replaced, or unrelated lease is never removed by retention.
+func DeleteExpiredPromoteLease(ctx context.Context, kube kubernetes.Interface, ns, hash string) (bool, error) {
+	l, err := kube.CoordinationV1().Leases(ns).Get(ctx, "nvsnap-promote-"+ShortHash(hash), metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return false, nil
+	}
 	if err != nil {
-		if apierrors.IsNotFound(err) {
-			return nil
-		}
-		return err
+		return false, err
 	}
-	if existing.Spec.HolderIdentity == nil || *existing.Spec.HolderIdentity != holder {
-		// Someone else took it over (or we crashed and another holder
-		// inherited). Don't delete it.
-		return nil
+	if !isPromoteLease(l, hash) || !expiredPromoteLease(l) {
+		return false, nil
 	}
-	return b.KubeClient.CoordinationV1().Leases(ns).Delete(ctx, name, metav1.DeleteOptions{})
+	if err = deletePromoteLease(ctx, kube, l); apierrors.IsNotFound(err) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 // waitForReady is the loser path. Polls the catalog row until state
@@ -616,7 +672,10 @@ func (b *PerCapturePVCBackend) waitForReady(ctx context.Context, ns, hash string
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
 		pvc, err := b.KubeClient.CoreV1().PersistentVolumeClaims(ns).Get(ctx, roxName, metav1.GetOptions{})
-		if err == nil && pvc.Status.Phase == corev1.ClaimBound {
+		if err == nil {
+			if err := validateReader(pvc, hash, b.StorageClass, b.Promoter.Caps()); err != nil {
+				return Manifest{}, err
+			}
 			return Manifest{Hash: hash}, nil
 		}
 		select {
@@ -625,7 +684,7 @@ func (b *PerCapturePVCBackend) waitForReady(ctx context.Context, ns, hash string
 		case <-time.After(b.PollInterval):
 		}
 	}
-	return Manifest{}, fmt.Errorf("timed out waiting for rox-%s to become Bound after %s", ShortHash(hash), timeout)
+	return Manifest{}, fmt.Errorf("timed out waiting for rox-%s to be created after %s", ShortHash(hash), timeout)
 }
 
 // createRWXPVC provisions the writer-mounted PVC. The "rwx-" name
@@ -642,7 +701,7 @@ func (b *PerCapturePVCBackend) waitForReady(ctx context.Context, ns, hash string
 // Idempotent: if the PVC already exists, returns the existing object.
 // Returns the (post-API-server) PVC so callers can use its UID for
 // OwnerReference back-pointers (e.g., MountHolder's GC-safety net).
-func (b *PerCapturePVCBackend) createRWXPVC(ctx context.Context, ns, name string, sizeBytes int64) (*corev1.PersistentVolumeClaim, error) {
+func (b *PerCapturePVCBackend) createRWXPVC(ctx context.Context, ns, name, hash string, sizeBytes int64) (*corev1.PersistentVolumeClaim, error) {
 	pvc := &corev1.PersistentVolumeClaim{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      name,
@@ -652,6 +711,7 @@ func (b *PerCapturePVCBackend) createRWXPVC(ctx context.Context, ns, name string
 				"nvsnap.io/per-capture":        "true",
 				"nvsnap.io/role":               "writer",
 			},
+			Annotations: map[string]string{captureHashAnnotation: hash},
 		},
 		Spec: corev1.PersistentVolumeClaimSpec{
 			AccessModes:      []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
@@ -665,6 +725,9 @@ func (b *PerCapturePVCBackend) createRWXPVC(ctx context.Context, ns, name string
 	}
 	created, err := b.KubeClient.CoreV1().PersistentVolumeClaims(ns).Create(ctx, pvc, metav1.CreateOptions{})
 	if err == nil {
+		if recordErr := recordCreatedClaim(ctx, b.KubeClient, b.Namespace, hash, ns, created); recordErr != nil {
+			return nil, fmt.Errorf("record writer claim: %w", recordErr)
+		}
 		return created, nil
 	}
 	if !apierrors.IsAlreadyExists(err) {
@@ -677,11 +740,36 @@ func (b *PerCapturePVCBackend) createRWXPVC(ctx context.Context, ns, name string
 	if getErr != nil {
 		return nil, fmt.Errorf("rwx PVC %s/%s exists but Get failed: %w", ns, name, getErr)
 	}
+	if why := b.foreignWriterPVC(existing, hash); why != "" {
+		return nil, fmt.Errorf("rwx PVC %s/%s exists but is not this capture's writer (%s); refusing to copy into it", ns, name, why)
+	}
 	return existing, nil
 }
 
+// captureHashAnnotation identifies a capture without truncation to the PVC name.
+const captureHashAnnotation = "nvsnap.io/capture-hash"
+
+// foreignWriterPVC returns why pvc, found under the writer name of hash,
+// is not the writer PVC this backend makes for hash, or "". The name
+// alone proves nothing: the capture's namespace is its tenant's to write.
+func (b *PerCapturePVCBackend) foreignWriterPVC(pvc *corev1.PersistentVolumeClaim, hash string) string {
+	switch {
+	case pvc.Labels["app.kubernetes.io/managed-by"] != "nvsnap" || pvc.Labels["nvsnap.io/role"] != "writer":
+		return "not labelled as an nvsnap writer"
+	case pvc.Annotations[captureHashAnnotation] == "":
+		// Agents before the annotation made writers without it. Their
+		// owner cannot be told from a tenant's, so it is not reused.
+		return "no " + captureHashAnnotation + " annotation; a writer from an older agent is deleted at upgrade, see docs/operate/INSTALL.md"
+	case pvc.Annotations[captureHashAnnotation] != hash:
+		return "made for another capture"
+	case pvc.Spec.StorageClassName == nil || *pvc.Spec.StorageClassName != b.StorageClass:
+		return "another storage class"
+	}
+	return ""
+}
+
 // runMountHolderCopy implements the v0.0.51 single-copy L2 writer
-// (docs/design/ROOTFS-EVERYWHERE.md). Replaces the legacy writer Job
+// (docs/ARCHITECTURE.md §2). Replaces the legacy writer Job
 // which couldn't run privileged in Kyverno-enforced source namespaces.
 //
 // Flow:
@@ -818,7 +906,7 @@ func (b *PerCapturePVCBackend) Stat(ctx context.Context, hash string) (Manifest,
 // would mis-report. The replicate path passes the workload namespace
 // from the pulled manifest's SourcePodMeta.
 //
-// Existence is enough. WaitForFirstConsumer storage classes
+// Require the expected reader, even before binding. WaitForFirstConsumer storage classes
 // (Hyperdisk-ML on GKE) keep the rox PVC Pending until the first
 // restore-target pod mounts it — gating on ClaimBound would lock
 // restore out of an already-promoted checkpoint. Mount() follows the
@@ -826,11 +914,14 @@ func (b *PerCapturePVCBackend) Stat(ctx context.Context, hash string) (Manifest,
 func (b *PerCapturePVCBackend) StatInNamespace(ctx context.Context, hash, namespace string) (Manifest, error) {
 	b.applyDefaults()
 	roxName := "rox-" + ShortHash(hash)
-	_, err := b.KubeClient.CoreV1().PersistentVolumeClaims(namespace).Get(ctx, roxName, metav1.GetOptions{})
+	pvc, err := b.KubeClient.CoreV1().PersistentVolumeClaims(namespace).Get(ctx, roxName, metav1.GetOptions{})
 	if err != nil {
 		if apierrors.IsNotFound(err) {
 			return Manifest{}, ErrNotFound
 		}
+		return Manifest{}, err
+	}
+	if err := validateReader(pvc, hash, b.StorageClass, b.Promoter.Caps()); err != nil {
 		return Manifest{}, err
 	}
 	return Manifest{Hash: hash}, nil
@@ -843,6 +934,32 @@ func (b *PerCapturePVCBackend) StatInNamespace(ctx context.Context, hash, namesp
 // exists (same as Stat).
 func (b *PerCapturePVCBackend) Get(ctx context.Context, hash, _ string) (Manifest, error) {
 	return b.Stat(ctx, hash)
+}
+
+// PendingMountSpec names the shared ReadOnlyMany claim for hash without
+// requiring it to exist. Only ROX-capable strategies (shared-volume, or
+// snapshot-clone with readOnlyMany) have a single deterministic claim;
+// per-pod clones are minted at mount time and cannot be named early.
+func (b *PerCapturePVCBackend) PendingMountSpec(hash string, vol VolumeMeta) (PodMount, bool) {
+	b.applyDefaults()
+	caps := b.Promoter.Caps()
+	if !caps.ReadOnlyMany && !caps.SharedVolume {
+		return PodMount{}, false
+	}
+	volName := "nvsnap-checkpoint"
+	if vol.Name != "" {
+		volName = vol.Name
+	}
+	claim := "rox-" + ShortHash(hash)
+	return PodMount{
+		Volume: corev1.Volume{
+			Name: volName,
+			VolumeSource: corev1.VolumeSource{
+				PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: claim, ReadOnly: true},
+			},
+		},
+		VolumeMount: corev1.VolumeMount{Name: volName, MountPath: vol.MountPath, ReadOnly: true},
+	}, true
 }
 
 // Mount returns the pod-spec fragments needed to mount the rox-<hash>
@@ -869,9 +986,90 @@ func (b *PerCapturePVCBackend) Mount(ctx context.Context, hash string, vol Volum
 	if vol.Namespace == "" {
 		vol.Namespace = b.Namespace
 	}
+	if !b.mayClaim(ctx, hash, vol.Namespace) {
+		return PodMount{}, ErrNotFound
+	}
 	// Storage-specific: shared-ROX returns the one rox-<hash> claim;
 	// per-pod clones a fresh RWO PVC; shared-volume binds a static PV.
+	pm, err := b.Promoter.MountSpec(ctx, hash, vol)
+	if !errors.Is(err, ErrNotFound) {
+		return pm, err
+	}
+	// No claim in this namespace. NVCF runs each chart in its own
+	// namespace, so a restore usually lands where the capture never was:
+	// mint the namespace-local claim from the promoted artifact and try
+	// again. ErrNotFound from EnsureClaim means nothing is promoted yet;
+	// ErrUnsupported means per-pod-clone storage, which has no shared
+	// claim to bind; both leave the caller on its cold path.
+	if eerr := b.Promoter.EnsureClaim(ctx, hash, vol.Namespace); eerr != nil {
+		if errors.Is(eerr, ErrNotFound) || errors.Is(eerr, ErrUnsupported) {
+			return PodMount{}, ErrNotFound
+		}
+		return PodMount{}, fmt.Errorf("ensure claim in %s: %w", vol.Namespace, eerr)
+	}
+	b.log().WithFields(logrus.Fields{"hash": ShortHash(hash), "namespace": vol.Namespace}).
+		Info("L2 claim minted in restore namespace")
 	return b.Promoter.MountSpec(ctx, hash, vol)
+}
+
+// claimRetryBackoff bounds the retries of a follower namespace's claim
+// before the promote gives up on publishing ready.
+var claimRetryBackoff = wait.Backoff{Steps: 5, Duration: 500 * time.Millisecond, Factor: 2, Jitter: 0.1}
+
+// ensureClaimsForStampedPods mints the namespace-local claim in every
+// namespace that already holds pods stamped with hash (election
+// followers waiting on their gate, admitted before the promote existed),
+// so they find rox-<hash> when nvsnap-server releases them. Existence is
+// the bar, not Bound: under WaitForFirstConsumer the claim binds only
+// once a released pod consumes it.
+//
+// It must succeed before ready is published. Ready ungates those
+// followers, and an existing Pending pod is never admitted again, so no
+// later Mount would mint a missing claim: the pod would stay Pending.
+// Transient errors are retried; what still fails is returned, and the
+// caller publishes failed instead, which evicts the followers so their
+// controller recreates them through a fresh admission.
+func (b *PerCapturePVCBackend) ensureClaimsForStampedPods(ctx context.Context, hash, captureNS string) error {
+	var pods *corev1.PodList
+	err := retry.OnError(claimRetryBackoff, func(error) bool { return ctx.Err() == nil }, func() error {
+		var lerr error
+		pods, lerr = b.KubeClient.CoreV1().Pods("").List(ctx, metav1.ListOptions{LabelSelector: "nvsnap.io/hash=" + ShortHash(hash)})
+		return lerr
+	})
+	if err != nil {
+		return fmt.Errorf("list stamped pods for cross-namespace claims: %w", err)
+	}
+	seen := map[string]bool{captureNS: true}
+	var errs []error
+	for i := range pods.Items {
+		ns := pods.Items[i].Namespace
+		if seen[ns] {
+			continue
+		}
+		// Any pod author can set the hash label: only election followers
+		// of this hash, in the capture's tenant, get a claim.
+		if b.IsFollower != nil && !b.IsFollower(&pods.Items[i], hash) {
+			continue
+		}
+		seen[ns] = true
+		if !b.mayClaim(ctx, hash, ns) {
+			continue
+		}
+		err := retry.OnError(claimRetryBackoff, func(err error) bool {
+			return ctx.Err() == nil && !errors.Is(err, ErrUnsupported)
+		}, func() error { return b.Promoter.EnsureClaim(ctx, hash, ns) })
+		if errors.Is(err, ErrUnsupported) {
+			continue
+		}
+		if err != nil {
+			b.log().WithError(err).WithFields(logrus.Fields{"hash": ShortHash(hash), "namespace": ns}).
+				Error("cross-namespace claim for stamped pods failed after retries")
+			errs = append(errs, fmt.Errorf("claim in %s: %w", ns, err))
+			continue
+		}
+		b.log().WithFields(logrus.Fields{"hash": ShortHash(hash), "namespace": ns}).Info("L2 claim minted for stamped pods")
+	}
+	return errors.Join(errs...)
 }
 
 // Delete removes the rox PVC + any leftover rwx PVC + snapshot from
@@ -895,7 +1093,7 @@ func (b *PerCapturePVCBackend) Delete(ctx context.Context, hash string) error {
 	}
 	// Lease cleanup is storage-agnostic (a crashed Put may have left it).
 	leaseName := "nvsnap-promote-" + ShortHash(hash)
-	if err := b.KubeClient.CoordinationV1().Leases(ns).Delete(ctx, leaseName, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+	if _, err := DeleteExpiredPromoteLease(ctx, b.KubeClient, ns, hash); err != nil {
 		errs = append(errs, fmt.Sprintf("lease %s: %v", leaseName, err))
 	}
 	if len(errs) > 0 {
@@ -912,3 +1110,72 @@ func (b *PerCapturePVCBackend) Delete(ctx context.Context, hash string) error {
 // with any in-flight Jobs from the legacy code path; that subcommand
 // is no longer reachable from production callers and is scheduled
 // for removal in a follow-up cleanup commit.
+
+// log returns the backend logger, or a discard logger when none is set.
+func (b *PerCapturePVCBackend) log() logrus.FieldLogger {
+	if b.Log != nil {
+		return b.Log
+	}
+	l := logrus.New()
+	l.SetOutput(io.Discard)
+	return l
+}
+
+// A name contains only the short hash. Reader PVCs must identify the complete
+// capture, be managed by this service and bind the expected storage source.
+// Do not require Bound. A WaitForFirstConsumer volume cannot bind until used.
+func readerIdentity(c *corev1.PersistentVolumeClaim, hash, role string, mode corev1.PersistentVolumeAccessMode) bool {
+	return hash != "" && c.Labels["app.kubernetes.io/managed-by"] == "nvsnap" &&
+		c.Labels["nvsnap.io/per-capture"] == "true" && c.Labels["nvsnap.io/role"] == role &&
+		c.Labels[labelHashShort] == ShortHash(hash) && c.Annotations[captureHashAnnotation] == hash &&
+		c.Spec.StorageClassName != nil && *c.Spec.StorageClassName != "" &&
+		len(c.Spec.AccessModes) == 1 && c.Spec.AccessModes[0] == mode &&
+		(c.Spec.VolumeMode == nil || *c.Spec.VolumeMode == corev1.PersistentVolumeFilesystem)
+}
+
+func snapshotSource(c *corev1.PersistentVolumeClaim, hash string) bool {
+	src := c.Spec.DataSource
+	if src == nil || src.APIGroup == nil || *src.APIGroup != volumeSnapshotGVR.Group ||
+		src.Kind != "VolumeSnapshot" || src.Name != "snap-"+ShortHash(hash) {
+		return false
+	}
+	ref := c.Spec.DataSourceRef
+	return ref == nil || (ref.APIGroup != nil && *ref.APIGroup == *src.APIGroup && ref.Kind == src.Kind &&
+		ref.Name == src.Name && (ref.Namespace == nil || *ref.Namespace == ""))
+}
+
+// IsCaptureClaim verifies the metadata recorded on a per-capture
+// writer or reader, including a Pending or Lost claim being retired.
+// Writers do not carry the reader's short-hash label.
+func IsCaptureClaim(c *corev1.PersistentVolumeClaim, hash string) bool {
+	if hash == "" || c.Labels["app.kubernetes.io/managed-by"] != "nvsnap" ||
+		c.Labels["nvsnap.io/per-capture"] != "true" || c.Annotations[captureHashAnnotation] != hash {
+		return false
+	}
+	switch c.Labels["nvsnap.io/role"] {
+	case "writer":
+		return c.Name == "rwx-"+ShortHash(hash)
+	case "reader":
+		return c.Name == sharedROXName(hash) && c.Labels[labelHashShort] == ShortHash(hash)
+	}
+	return false
+}
+
+// IsCaptureReader also guards the server's late catalog publication. Both a
+// snapshot reader and a statically bound read-only view may be valid there.
+func IsCaptureReader(c *corev1.PersistentVolumeClaim, hash string) bool {
+	if c.Name != sharedROXName(hash) || c.DeletionTimestamp != nil || c.Status.Phase == corev1.ClaimLost ||
+		!readerIdentity(c, hash, "reader", corev1.ReadOnlyMany) {
+		return false
+	}
+	return snapshotSource(c, hash) || (c.Spec.DataSource == nil && c.Spec.DataSourceRef == nil &&
+		(c.Spec.VolumeName == secondaryPVName(hash) || c.Spec.VolumeName == namespacedSecondaryPVName(hash, c.Namespace)))
+}
+
+func validateReader(c *corev1.PersistentVolumeClaim, hash, storageClass string, caps StorageCaps) error {
+	if !caps.ReadOnlyMany || !IsCaptureReader(c, hash) || *c.Spec.StorageClassName != storageClass ||
+		caps.SharedVolume == snapshotSource(c, hash) {
+		return fmt.Errorf("PVC %s/%s is not this capture's managed reader", c.Namespace, c.Name)
+	}
+	return nil
+}

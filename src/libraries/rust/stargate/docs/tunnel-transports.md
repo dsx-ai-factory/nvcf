@@ -40,8 +40,75 @@ QUIC listener. Use `reverse` where pylon must dial a Stargate reverse listener.
 - Reverse-tunnel backends advertise upstream HTTP URL and set
   `reverse_tunnel=true`.
 - Stargate opens one fresh request stream per proxied request.
+- Each request holds its stream on every tunnel hop until it finishes. pylon's
+  reverse-tunnel connection and every relay's upstream connection to Stargate
+  (`stargate-k8s-router` and the development peer relay) allow 16,384
+  concurrent streams; listeners keep the QUIC default of 100.
+- Upgrade pylon before `stargate-k8s-router` when either limit changes. A
+  router that accepts more streams than pylon holds requests at the router,
+  where routing no longer counts them.
 - `--direct-quic-connections` controls direct backend connection-set size and
   defaults to `1`.
+- Stargate's reverse listener sends a QUIC keep-alive every
+  `--reverse-tunnel-keep-alive-interval-ms` (default `5000`) and closes a
+  tunnel that stays silent for `--reverse-tunnel-max-idle-timeout-ms` (default
+  `15000`). QUIC uses the lower idle timeout of the two peers, so Stargate
+  notices a pylon that disappears without closing its tunnel after about that
+  timeout. It is not a strict deadline: the first ack-eliciting packet Stargate
+  sends after the pylon's last packet, such as a keep-alive, restarts the idle
+  timer, so detection can take up to one keep-alive interval longer (about 20 s
+  with the defaults when nothing else crosses the tunnel). Behind `stargate-k8s-router`, these settings cover the router to
+  Stargate connection; the pylon to router connection keeps the router's
+  `--relay-idle-timeout-ms` and `--relay-keep-alive-ms`.
+- These Stargate flags do not change the pylon to router connection. That
+  connection uses the router's relay settings, which default to a 15 s idle
+  timeout and a 5 s keep-alive on both router legs. The lower idle timeout of
+  router and pylon applies, so the router notices a pylon that disappears
+  without closing its tunnel after about 15 to 20 s, then closes its Stargate
+  connection. See the router liveness paragraph under Kubernetes.
+- If a pylon reconnects while its previous tunnel still appears open, Stargate
+  checks the registration and routing key, then probes the old tunnel once.
+  The old tunnel's handshake selects the probe, not the reconnecting pylon.
+  - For raw QUIC and HTTP/3, pylon advertises `supportsTunnelProbe` in the
+    handshake. For WebTransport, it sends `x-stargate-tunnel-probe: 1` on CONNECT.
+    Stargate sends `GET /_stargate/tunnel-probe` with that header and no model.
+    Pylon replies `204` locally. This does not test or change routing readiness.
+  - Without the advertisement, Stargate sends `GET /health` through pylon to
+    the backend. Periodic routing health checks always use this backend path.
+  - Any response headers, even a `503`, confirm that the path responds.
+    Stargate rejects the duplicate if setup stalls or the probe fails
+    without a header timeout and the old connection remains open.
+- Upgrade Stargate first for reconnect recovery with existing pylons. Update
+  the pylon image in the function launch specification and redeploy to enable
+  local probes. A pylon rollback or a relay that drops the advertisement
+  restores the backend probe on reconnect. Older Stargate versions still
+  reject duplicates while the previous tunnel appears open.
+- Stargate allows 200 ms for probe setup and another 200 ms for response
+  headers. If the headers time out, Stargate can replace the tunnel without
+  waiting for the QUIC idle timeout. A slow relay or pylon can miss either
+  probe's header deadline. A slow backend affects only `/health`. New requests use
+  the replacement. Existing streams can finish on the old connection.
+  Stargate does not replay them. `stargate_reverse_tunnel_replacements_total`
+  counts successful replacements after a probe header timeout.
+- `--quic-connect-timeout-ms` separately limits reverse HTTP/3 setup,
+  handshake replies and the WebTransport CONNECT response. Stargate reports
+  HTTP/3 setup errors as `tunnel setup failed`, not `duplicate connection`.
+  If the ACK fails, Stargate keeps the old tunnel if it is still open.
+  On a first install or if the old tunnel closed during the probe, Stargate
+  closes the newly installed tunnel so the next retry can connect.
+- When an installed reverse tunnel closes, Stargate removes its pylon from
+  routing at once and logs `reverse tunnel closed; removed from routing`. It
+  does not wait for the next registration update or the registration idle
+  timeout. The pylon's registration stays open, and the pylon's update after
+  it reconnects restores its routes. The close handler's warn log carries the
+  close reason. Behind `stargate-k8s-router`, the reason is the router's close
+  of the Stargate connection, not the original pylon failure.
+- `stargate_reverse_tunnel_closes_total` counts installed reverse tunnels that
+  closed by peer close or timeout while their registration held them. It does
+  not count a tunnel that Stargate closes itself: at shutdown, or when the
+  HTTP/3 layer of an `http3` tunnel closes it after a protocol error from the
+  pylon. Stargate still removes the pylon from routing
+  in that last case.
 
 ## Kubernetes
 
@@ -76,6 +143,26 @@ fallback when no dedicated upstream trust bundle is configured. Configure the
 dedicated bundle so serving-certificate rotation does not also change outbound
 trust. WebTransport requires the dedicated upstream trust bundle when
 verification is enabled.
+
+The router applies one QUIC liveness setting to both legs of a relayed tunnel,
+pylon to router and router to Stargate, in Raw QUIC and WebTransport modes.
+It sends a keep-alive after `--relay-keep-alive-ms` (default `5000`) without
+other traffic and closes a leg that stays silent for `--relay-idle-timeout-ms`
+(default `15000`). When one leg closes, the router closes the other, and
+Stargate removes that connection from the pylon's tunnel set and removes the
+pylon from routing at once. The pylon's update after it reconnects restores
+its routes. A pylon that still answers QUIC but stalls
+requests keeps its tunnel. QUIC uses the lower idle timeout of the two peers,
+so the bound holds for pylon and Stargate releases that keep the 30 s QUIC
+library default.
+It is not a strict deadline: the first packet the router sends after the last
+one it received restarts the timer, and QUIC never times out sooner than three
+probe timeouts. On a normal path, detection takes about 15 to 20 s with the
+defaults. When only `--relay-keep-alive-ms` is set, the idle timeout is the
+larger of `15000` and three keep-alive intervals. An explicit
+`--relay-idle-timeout-ms` must stay above `--relay-keep-alive-ms`. Earlier
+routers default the keep-alive to `10000`, so an idle-only override of `10000`
+or less needs an explicit keep-alive below it to survive a rollback.
 
 On GKE internal LoadBalancer Services, expose backend-facing gRPC/TCP and
 Raw QUIC/UDP with separate single-protocol Services. The active-development

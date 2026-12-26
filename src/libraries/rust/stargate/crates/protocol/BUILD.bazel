@@ -32,8 +32,24 @@ rust_library(
 
 rust_test(
     name = "stargate-protocol_test",
+    # The released-contract test reads the current Cap'n Proto schema.
+    compile_data = ["quic.capnp"],
     crate = ":stargate-protocol",
     deps = [
         "//src/libraries/rust/stargate/crates/stargate-tls:stargate-tls",
     ] + all_crate_deps(normal_dev = True),
+)
+
+# Own test binary: it installs a counting global allocator.
+rust_test(
+    name = "stopped_entries_test",
+    srcs = ["tests/stopped_entries.rs"],
+    edition = "2024",
+    deps = [
+        ":stargate-protocol",
+        "//src/libraries/rust/stargate/crates/stargate-tls:stargate-tls",
+    ] + all_crate_deps(
+        normal = True,
+        normal_dev = True,
+    ),
 )

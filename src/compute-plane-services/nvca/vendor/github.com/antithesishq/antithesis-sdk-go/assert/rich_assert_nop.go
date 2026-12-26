@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-// SPDX-License-Identifier: Apache-2.0
-
 //go:build !enable_antithesis_sdk
 
 package assert
@@ -20,7 +17,7 @@ func SometimesAll(named_bool []NamedBool, message string, details map[string]any
 func NumericGuidanceRaw[T Number](left, right T,
 	message, id string,
 	classname, funcname, filename string,
-	line int,
+	line int, column int,
 	behavior string,
 	hit bool,
 ) {
@@ -30,7 +27,7 @@ func BooleanGuidanceRaw(
 	named_bools []NamedBool,
 	message, id string,
 	classname, funcname, filename string,
-	line int,
+	line int, column int,
 	behavior string,
 	hit bool,
 ) {

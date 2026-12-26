@@ -23,7 +23,7 @@ use crate::secrets::secrets_config::CassandraSslCertificates;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use base64::Engine;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use futures::TryStreamExt as _;
 use openssl::ssl::{SslContextBuilder, SslMethod, SslVerifyMode};
 use scylla::client::session::Session;
@@ -34,6 +34,7 @@ use scylla::client::{
 use scylla::policies::retry::DefaultRetryPolicy;
 use scylla::policies::speculative_execution::SimpleSpeculativeExecutionPolicy;
 use scylla::statement::{Consistency, SerialConsistency, Statement};
+use scylla::value::{CqlValue, Row};
 use std::num::NonZero;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -41,6 +42,7 @@ use tracing::{self, Instrument};
 use uuid::Uuid;
 
 use super::cassandra_settings::CassandraSettings;
+use super::distributed_lock::LockRelease;
 use super::statements::*;
 use crate::secrets::secrets_file_watcher::SecretFileWatcher;
 pub const CASSANDRA_TOKEN_RANGE: [i64; 2] = [i64::MIN, i64::MAX];
@@ -118,6 +120,31 @@ fn health_check_cache_ttl(config: &CassandraSettings) -> Duration {
     Duration::from_secs(config.health_check_cache_ttl_seconds)
 }
 
+/// Classifies the LWT response row of the ownership-conditional lock delete.
+/// A non-applied response carries the current node_id/acquired_at only while the row
+/// still exists. Cassandra omits those columns for a missing row; Scylla may return them
+/// as nulls. Deciding on values rather than column presence handles both.
+fn lock_release_from_lwt_row(column_names: &[&str], row: &Row) -> Result<LockRelease> {
+    let value_of = |name: &str| {
+        column_names
+            .iter()
+            .position(|column| *column == name)
+            .and_then(|index| row.columns.get(index))
+            .and_then(Option::as_ref)
+    };
+    let applied = match value_of("[applied]") {
+        Some(CqlValue::Boolean(applied)) => *applied,
+        other => anyhow::bail!("LWT response has no boolean [applied] column: {:?}", other),
+    };
+    if applied {
+        Ok(LockRelease::Released)
+    } else if value_of("node_id").is_some() || value_of("acquired_at").is_some() {
+        Ok(LockRelease::Reacquired)
+    } else {
+        Ok(LockRelease::Expired)
+    }
+}
+
 impl CassandraServiceManager {
     pub async fn new(
         config: &CassandraSettings,
@@ -185,7 +212,7 @@ impl CassandraServiceManager {
         // Configure TLS only if SSL is enabled and certs are provided
         let tls_context = if self.config.ssl.enabled {
             if let Some(certs) = ssl_certs {
-                Some(Self::create_ssl_context(certs)?.build())
+                Some(Self::create_ssl_context(certs, self.config.ssl.verify_peer)?.build())
             } else {
                 return Err(anyhow::anyhow!(
                     "SSL is enabled but no certificates provided"
@@ -238,9 +265,12 @@ impl CassandraServiceManager {
             .map_err(|e| anyhow::anyhow!("Failed to build Cassandra session: {}", e))
     }
 
-    fn create_ssl_context(ssl_certs: &CassandraSslCertificates) -> Result<SslContextBuilder> {
+    fn create_ssl_context(
+        ssl_certs: &CassandraSslCertificates,
+        verify_peer: bool,
+    ) -> Result<SslContextBuilder> {
         use openssl::pkey::PKey;
-        use openssl::x509::X509;
+        use openssl::x509::{verify::X509VerifyFlags, X509};
 
         tracing::info!("Creating SSL context from memory");
 
@@ -266,7 +296,17 @@ impl CassandraServiceManager {
 
         context_builder.set_certificate(&client_cert)?;
         context_builder.set_private_key(&private_key)?;
-        context_builder.set_verify(SslVerifyMode::NONE);
+        if verify_peer {
+            context_builder
+                .verify_param_mut()
+                .set_flags(X509VerifyFlags::PARTIAL_CHAIN)?;
+            context_builder.set_verify(SslVerifyMode::PEER);
+        } else {
+            tracing::warn!(
+                "Cassandra server certificate verification is disabled (cassandra.ssl.verify_peer=false)"
+            );
+            context_builder.set_verify(SslVerifyMode::NONE);
+        }
 
         Ok(context_builder)
     }
@@ -516,7 +556,6 @@ impl CassandraServiceManager {
             prepared.set_consistency(Consistency::One);
             prepared.set_serial_consistency(Some(SerialConsistency::Serial));
             prepared.set_is_idempotent(true);
-            prepared.set_tracing(true);
             session
                 .execute_unpaged(
                     &prepared,
@@ -611,29 +650,39 @@ impl CassandraServiceManager {
         .await
     }
 
+    /// LWT delete: only applies if the lock still holds this acquisition's node_id and acquired_at.
+    /// Returns whether the lock was released, had already expired, or was re-acquired.
     #[tracing::instrument(skip(self))]
-    pub async fn delete_lock(&self, lock_name: &str) -> Result<()> {
+    pub async fn delete_lock_if_owner(
+        &self,
+        lock_name: &str,
+        node_id: &str,
+        acquired_at: DateTime<Utc>,
+    ) -> Result<LockRelease> {
         let session = self.get_session().await?;
-        let mut prepared_statement = session
-            .prepare(get_delete_locks_stmt(&self.config.keyspace))
-            .await?;
-        prepared_statement.set_is_idempotent(true);
-        let result = with_cassandra_timing("delete_lock", || async {
-            session
-                .execute_unpaged(&prepared_statement, (lock_name,))
-                .await
+        with_cassandra_timing("delete_lock_if_owner", || async {
+            let mut prepared = session
+                .prepare(get_stmt_delete_lock_if_owner(&self.config.keyspace))
+                .await?;
+            prepared.set_consistency(Consistency::LocalQuorum);
+            prepared.set_serial_consistency(Some(SerialConsistency::Serial));
+            prepared.set_is_idempotent(false);
+            let result = session
+                .execute_unpaged(&prepared, (lock_name, node_id, acquired_at))
+                .await?;
+            let rows = result.into_rows_result()?;
+            let column_names: Vec<&str> = rows
+                .column_specs()
+                .as_slice()
+                .iter()
+                .map(|spec| spec.name())
+                .collect();
+            let Some(row) = rows.rows::<Row>()?.next() else {
+                anyhow::bail!("LWT delete of lock {} returned no rows", lock_name);
+            };
+            lock_release_from_lwt_row(&column_names, &row?)
         })
-        .await;
-        match result {
-            Ok(_) => {
-                tracing::debug!("Successfully deleted lock {} from Cassandra", lock_name);
-            }
-            Err(e) => {
-                tracing::error!("Failed to delete lock {} from Cassandra: {}", lock_name, e);
-                return Err(e.into());
-            }
-        }
-        Ok(())
+        .await
     }
 
     #[tracing::instrument(skip(self))]
@@ -814,8 +863,10 @@ mod tests {
     use crate::cassandra::cassandra_settings::{
         ExecutionProfileSettings, PoolSettings, SslSettings,
     };
+    use crate::cassandra::distributed_lock::DistributedLockManager;
     use crate::secrets::secrets_file_watcher::SecretFileWatcher;
     use chrono::Utc;
+    use scylla::value::CqlTimestamp;
     use std::path::Path;
     use std::sync::{Once, OnceLock};
     use tempfile::TempDir;
@@ -832,6 +883,256 @@ mod tests {
         };
 
         assert_eq!(health_check_cache_ttl(&settings), Duration::from_secs(17));
+    }
+
+    mod tls {
+        use super::*;
+        use base64::Engine;
+        use openssl::asn1::Asn1Time;
+        use openssl::hash::MessageDigest;
+        use openssl::pkey::{PKey, Private};
+        use openssl::rsa::Rsa;
+        use openssl::ssl::{Ssl, SslContextBuilder, SslMethod};
+        use openssl::x509::extension::BasicConstraints;
+        use openssl::x509::{X509Builder, X509NameBuilder, X509};
+        use std::net::{TcpListener, TcpStream};
+
+        fn key() -> PKey<Private> {
+            PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap()
+        }
+
+        fn cert(
+            cn: &str,
+            key: &PKey<Private>,
+            issuer: Option<(&X509, &PKey<Private>)>,
+            ca: bool,
+        ) -> X509 {
+            let mut name = X509NameBuilder::new().unwrap();
+            name.append_entry_by_text("CN", cn).unwrap();
+            let name = name.build();
+            let mut builder = X509Builder::new().unwrap();
+            builder.set_version(2).unwrap();
+            builder.set_subject_name(&name).unwrap();
+            builder.set_pubkey(key).unwrap();
+            builder
+                .set_not_before(&Asn1Time::days_from_now(0).unwrap())
+                .unwrap();
+            builder
+                .set_not_after(&Asn1Time::days_from_now(1).unwrap())
+                .unwrap();
+            if ca {
+                builder
+                    .append_extension(BasicConstraints::new().critical().ca().build().unwrap())
+                    .unwrap();
+            }
+            match issuer {
+                Some((issuer_cert, issuer_key)) => {
+                    builder.set_issuer_name(issuer_cert.subject_name()).unwrap();
+                    builder.sign(issuer_key, MessageDigest::sha256()).unwrap();
+                }
+                None => {
+                    builder.set_issuer_name(&name).unwrap();
+                    builder.sign(key, MessageDigest::sha256()).unwrap();
+                }
+            }
+            builder.build()
+        }
+
+        fn b64(pem: Vec<u8>) -> String {
+            base64::engine::general_purpose::STANDARD.encode(pem)
+        }
+
+        struct Pki {
+            ca: X509,
+            ca_key: PKey<Private>,
+            client_certs: CassandraSslCertificates,
+        }
+
+        fn pki() -> Pki {
+            let ca_key = key();
+            let ca = cert("test-ca", &ca_key, None, true);
+            let client_key = key();
+            let client = cert("autoscaler", &client_key, Some((&ca, &ca_key)), false);
+            let client_certs = CassandraSslCertificates {
+                tls_cert: b64(ca.to_pem().unwrap()),
+                app_cert: b64(client.to_pem().unwrap()),
+                app_key: b64(client_key.private_key_to_pem_pkcs8().unwrap()),
+            };
+            Pki {
+                ca,
+                ca_key,
+                client_certs,
+            }
+        }
+
+        /// Runs one TLS handshake against a server presenting `server_cert`.
+        fn handshake(
+            client: &CassandraSslCertificates,
+            verify_peer: bool,
+            server_cert: &X509,
+            server_key: &PKey<Private>,
+        ) -> bool {
+            let mut server_ctx = SslContextBuilder::new(SslMethod::tls()).unwrap();
+            server_ctx.set_certificate(server_cert).unwrap();
+            server_ctx.set_private_key(server_key).unwrap();
+            let server_ctx = server_ctx.build();
+
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = std::thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                let _ = Ssl::new(&server_ctx).unwrap().accept(stream);
+            });
+
+            let client_ctx = CassandraServiceManager::create_ssl_context(client, verify_peer)
+                .unwrap()
+                .build();
+            let stream = TcpStream::connect(addr).unwrap();
+            let connected = Ssl::new(&client_ctx).unwrap().connect(stream).is_ok();
+            server.join().unwrap();
+            connected
+        }
+
+        #[test]
+        fn ssl_settings_verify_peer_by_default() {
+            assert!(SslSettings::default().verify_peer);
+            let parsed: SslSettings = serde_json::from_str(r#"{"enabled": true}"#).unwrap();
+            assert!(parsed.enabled);
+            assert!(parsed.verify_peer);
+        }
+
+        #[test]
+        fn tls_accepts_server_certificate_issued_by_configured_ca() {
+            let pki = pki();
+            let server_key = key();
+            let server_cert = cert(
+                "cassandra",
+                &server_key,
+                Some((&pki.ca, &pki.ca_key)),
+                false,
+            );
+            assert!(handshake(
+                &pki.client_certs,
+                true,
+                &server_cert,
+                &server_key
+            ));
+        }
+
+        #[test]
+        fn tls_trusts_only_the_configured_intermediate_ca() {
+            let mut pki = pki();
+            let root = (&pki.ca, &pki.ca_key);
+            let issuer_key = key();
+            let issuer = cert("cluster-ca", &issuer_key, Some(root), true);
+            pki.client_certs.tls_cert = b64(issuer.to_pem().unwrap());
+
+            let server_key = key();
+            let server = cert(
+                "cassandra",
+                &server_key,
+                Some((&issuer, &issuer_key)),
+                false,
+            );
+            assert!(handshake(&pki.client_certs, true, &server, &server_key));
+
+            let other_key = key();
+            let other = cert("other-cluster-ca", &other_key, Some(root), true);
+            let rogue = cert("cassandra", &server_key, Some((&other, &other_key)), false);
+            assert!(!handshake(&pki.client_certs, true, &rogue, &server_key));
+        }
+
+        #[test]
+        fn tls_rejects_server_certificate_from_unknown_issuer() {
+            let pki = pki();
+            let rogue_key = key();
+            let rogue_cert = cert("cassandra", &rogue_key, None, false);
+            assert!(!handshake(&pki.client_certs, true, &rogue_cert, &rogue_key));
+        }
+
+        #[test]
+        fn tls_verification_can_be_disabled_explicitly() {
+            let pki = pki();
+            let rogue_key = key();
+            let rogue_cert = cert("cassandra", &rogue_key, None, false);
+            assert!(handshake(&pki.client_certs, false, &rogue_cert, &rogue_key));
+        }
+    }
+
+    const LWT_DELETE_COLUMNS: [&str; 3] = ["[applied]", "node_id", "acquired_at"];
+
+    fn lwt_row(columns: Vec<Option<CqlValue>>) -> Row {
+        Row { columns }
+    }
+
+    fn owner_values() -> Vec<Option<CqlValue>> {
+        vec![
+            Some(CqlValue::Text("node-b".to_string())),
+            Some(CqlValue::Timestamp(CqlTimestamp(1_700_000_000_000))),
+        ]
+    }
+
+    #[test]
+    fn lock_release_applied_is_released() {
+        let row = lwt_row(vec![Some(CqlValue::Boolean(true))]);
+        assert_eq!(
+            lock_release_from_lwt_row(&["[applied]"], &row).unwrap(),
+            LockRelease::Released
+        );
+
+        // Some servers also return the condition columns on a successful apply.
+        let mut columns = vec![Some(CqlValue::Boolean(true))];
+        columns.extend(owner_values());
+        assert_eq!(
+            lock_release_from_lwt_row(&LWT_DELETE_COLUMNS, &lwt_row(columns)).unwrap(),
+            LockRelease::Released
+        );
+    }
+
+    #[test]
+    fn lock_release_not_applied_without_row_is_expired() {
+        let row = lwt_row(vec![Some(CqlValue::Boolean(false))]);
+        assert_eq!(
+            lock_release_from_lwt_row(&["[applied]"], &row).unwrap(),
+            LockRelease::Expired
+        );
+
+        // Some servers return the condition columns as nulls when the row does not exist.
+        let row = lwt_row(vec![Some(CqlValue::Boolean(false)), None, None]);
+        assert_eq!(
+            lock_release_from_lwt_row(&LWT_DELETE_COLUMNS, &row).unwrap(),
+            LockRelease::Expired
+        );
+    }
+
+    #[test]
+    fn lock_release_not_applied_with_live_row_is_reacquired() {
+        let mut columns = vec![Some(CqlValue::Boolean(false))];
+        columns.extend(owner_values());
+        assert_eq!(
+            lock_release_from_lwt_row(&LWT_DELETE_COLUMNS, &lwt_row(columns)).unwrap(),
+            LockRelease::Reacquired
+        );
+
+        // Lock columns carry independent TTLs, so one can be null while the row is live.
+        let row = lwt_row(vec![
+            Some(CqlValue::Boolean(false)),
+            None,
+            Some(CqlValue::Timestamp(CqlTimestamp(1_700_000_000_000))),
+        ]);
+        assert_eq!(
+            lock_release_from_lwt_row(&LWT_DELETE_COLUMNS, &row).unwrap(),
+            LockRelease::Reacquired
+        );
+    }
+
+    #[test]
+    fn lock_release_without_applied_column_is_an_error() {
+        let row = lwt_row(vec![Some(CqlValue::Text("node-b".to_string()))]);
+        assert!(lock_release_from_lwt_row(&["node_id"], &row).is_err());
+
+        let row = lwt_row(vec![None]);
+        assert!(lock_release_from_lwt_row(&["[applied]"], &row).is_err());
     }
 
     fn init_temp_dir() {
@@ -865,7 +1166,10 @@ mod tests {
             compression: "lz4".to_string(),
             keyspace: "nvcf_autoscaler".to_string(),
             connection_timeout: Duration::from_secs(5),
-            ssl: SslSettings { enabled: true },
+            ssl: SslSettings {
+                enabled: true,
+                ..Default::default()
+            },
             pool: PoolSettings { local_size: 1 },
             execution_profile: ExecutionProfileSettings::default(),
             is_development: true,
@@ -945,17 +1249,21 @@ mod tests {
         assert!(put_result.unwrap());
 
         // Test delete operation
-        let delete_result = manager.delete_lock(&lock.lock_name).await;
-        assert!(delete_result.is_ok());
+        let delete_result = manager
+            .delete_lock_if_owner(&lock.lock_name, &lock.node_id, lock.acquired_at)
+            .await;
+        assert_eq!(delete_result.unwrap(), LockRelease::Released);
 
         // Test get operation again- it should be None
         let get_result = manager.get_lock(&lock.lock_name).await;
         assert!(get_result.is_ok());
         assert!(get_result.unwrap().is_none());
 
-        // Test delete operation again- it should fail
-        let delete_result = manager.delete_lock(&lock.lock_name).await;
-        assert!(delete_result.is_ok());
+        // Test delete operation again- the row is gone, so it reports expired
+        let delete_result = manager
+            .delete_lock_if_owner(&lock.lock_name, &lock.node_id, lock.acquired_at)
+            .await;
+        assert_eq!(delete_result.unwrap(), LockRelease::Expired);
     }
 
     #[tokio::test]
@@ -994,7 +1302,223 @@ mod tests {
         };
         assert!(!manager.put_lock(&contender, ttl_seconds).await.unwrap());
 
-        manager.delete_lock(&lock.lock_name).await.unwrap();
+        // Refresh rewrites acquired_at, so release with the current value if the row is still live.
+        if let Some(current) = manager.get_lock(&lock.lock_name).await.unwrap() {
+            manager
+                .delete_lock_if_owner(&lock.lock_name, &lock.node_id, current.acquired_at)
+                .await
+                .unwrap();
+        }
+    }
+
+    /// Builds a manager against the local test Cassandra; requires a running cluster.
+    async fn create_test_manager() -> Arc<CassandraServiceManager> {
+        let settings = create_test_settings().await;
+        let secrets_path = get_test_secrets_path();
+        let secrets_watcher = Arc::new(
+            SecretFileWatcher::new(Path::new(&secrets_path))
+                .await
+                .unwrap(),
+        );
+        Arc::new(
+            CassandraServiceManager::new(&settings, secrets_watcher)
+                .await
+                .unwrap(),
+        )
+    }
+
+    /// Unique per test so ignored tests running in parallel do not share a lock row.
+    fn create_unique_test_lock() -> DistributedLock {
+        DistributedLock {
+            lock_name: format!("test_lock_{}", Uuid::new_v4()),
+            node_id: Uuid::new_v4().to_string(),
+            acquired_at: Utc::now(),
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "Requires running Cassandra"]
+    async fn test_delete_lock_if_owner_deletes_owned_lock() {
+        let manager = create_test_manager().await;
+        let lock = create_unique_test_lock();
+        assert!(manager.put_lock(&lock, 30).await.unwrap());
+
+        assert_eq!(
+            manager
+                .delete_lock_if_owner(&lock.lock_name, &lock.node_id, lock.acquired_at)
+                .await
+                .unwrap(),
+            LockRelease::Released
+        );
+        assert!(manager.get_lock(&lock.lock_name).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    #[ignore = "Requires running Cassandra"]
+    async fn test_delete_lock_if_owner_on_missing_lock_reports_expired() {
+        let manager = create_test_manager().await;
+        let lock = create_unique_test_lock();
+
+        assert_eq!(
+            manager
+                .delete_lock_if_owner(&lock.lock_name, &lock.node_id, lock.acquired_at)
+                .await
+                .unwrap(),
+            LockRelease::Expired
+        );
+        assert!(manager.get_lock(&lock.lock_name).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    #[ignore = "Requires running Cassandra"]
+    async fn test_delete_lock_if_owner_keeps_lock_acquired_by_another_node_after_expiry() {
+        let manager = create_test_manager().await;
+        let node_a = create_unique_test_lock();
+        assert!(manager.put_lock(&node_a, 2).await.unwrap());
+
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let node_b = DistributedLock {
+            node_id: Uuid::new_v4().to_string(),
+            acquired_at: Utc::now(),
+            ..node_a.clone()
+        };
+        assert!(manager.put_lock(&node_b, 30).await.unwrap());
+
+        assert_eq!(
+            manager
+                .delete_lock_if_owner(&node_a.lock_name, &node_a.node_id, node_a.acquired_at)
+                .await
+                .unwrap(),
+            LockRelease::Reacquired
+        );
+        let current = manager.get_lock(&node_a.lock_name).await.unwrap().unwrap();
+        assert_eq!(current.node_id, node_b.node_id);
+
+        manager
+            .delete_lock_if_owner(&node_b.lock_name, &node_b.node_id, node_b.acquired_at)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "Requires running Cassandra"]
+    async fn test_refresh_lock_ttl_by_stale_owner_does_not_take_over_new_owners_lock() {
+        let manager = create_test_manager().await;
+        let node_a = create_unique_test_lock();
+        assert!(manager.put_lock(&node_a, 2).await.unwrap());
+
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let node_b = DistributedLock {
+            node_id: Uuid::new_v4().to_string(),
+            acquired_at: Utc::now(),
+            ..node_a.clone()
+        };
+        assert!(manager.put_lock(&node_b, 30).await.unwrap());
+
+        assert!(!manager
+            .refresh_lock_ttl(&node_a.lock_name, &node_a.node_id, 30)
+            .await
+            .unwrap());
+        let current = manager.get_lock(&node_a.lock_name).await.unwrap().unwrap();
+        assert_eq!(current.node_id, node_b.node_id);
+
+        manager
+            .delete_lock_if_owner(&node_b.lock_name, &node_b.node_id, node_b.acquired_at)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "Requires running Cassandra"]
+    async fn test_lock_guard_drop_releases_owned_lock() {
+        let manager = create_test_manager().await;
+        let lock_manager = DistributedLockManager::new(manager.clone(), "node-a".to_string());
+        let lock_name = create_unique_test_lock().lock_name;
+
+        let guard = lock_manager
+            .try_acquire(lock_name.clone(), 30)
+            .await
+            .unwrap()
+            .expect("node-a should acquire the free lock");
+        drop(guard);
+
+        // Drop releases from a spawned task, so poll until it has run.
+        let mut released = false;
+        for _ in 0..50 {
+            if manager.get_lock(&lock_name).await.unwrap().is_none() {
+                released = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(released, "owner's guard drop should delete the lock");
+    }
+
+    #[tokio::test]
+    #[ignore = "Requires running Cassandra"]
+    async fn test_stale_lock_guard_drop_keeps_new_owners_lock() {
+        let manager = create_test_manager().await;
+        let node_a = DistributedLockManager::new(manager.clone(), "node-a".to_string());
+        let node_b = DistributedLockManager::new(manager.clone(), "node-b".to_string());
+        let lock_name = create_unique_test_lock().lock_name;
+
+        let stale_guard = node_a
+            .try_acquire(lock_name.clone(), 2)
+            .await
+            .unwrap()
+            .expect("node-a should acquire the free lock");
+
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let new_guard = node_b
+            .try_acquire(lock_name.clone(), 30)
+            .await
+            .unwrap()
+            .expect("node-b should acquire the expired lock");
+
+        drop(stale_guard);
+        // Give the spawned release task time to run before checking the row.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+
+        let current = manager
+            .get_lock(&lock_name)
+            .await
+            .unwrap()
+            .expect("node-b's lock must survive node-a's stale guard drop");
+        assert_eq!(current.node_id, "node-b");
+
+        drop(new_guard);
+    }
+
+    #[tokio::test]
+    #[ignore = "Requires running Cassandra"]
+    async fn test_stale_lock_guard_drop_keeps_same_nodes_reacquired_lock() {
+        let manager = create_test_manager().await;
+        let node_a = DistributedLockManager::new(manager.clone(), "node-a".to_string());
+        let lock_name = create_unique_test_lock().lock_name;
+
+        let stale_guard = node_a
+            .try_acquire(lock_name.clone(), 2)
+            .await
+            .unwrap()
+            .expect("node-a should acquire the free lock");
+
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let new_guard = node_a
+            .try_acquire(lock_name.clone(), 30)
+            .await
+            .unwrap()
+            .expect("node-a should re-acquire the expired lock");
+
+        drop(stale_guard);
+        // Give the spawned release task time to run before checking the row.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+
+        assert!(
+            manager.get_lock(&lock_name).await.unwrap().is_some(),
+            "node-a's re-acquired lock must survive its stale guard drop"
+        );
+
+        drop(new_guard);
     }
 
     #[tokio::test]

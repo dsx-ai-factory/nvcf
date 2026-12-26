@@ -8,8 +8,12 @@ SPDX-License-Identifier: Apache-2.0
 //	go run ./internal/manifests/gen            # write
 //	go run ./internal/manifests/gen -check     # report drift, write nothing
 //
-// -check is what the test uses, so a hand-edited placeholder fails CI instead
-// of silently diverging from its source.
+// -checkpoint-root and -bundle-root set the node paths the placeholders
+// mount; they must match the cluster's agent.dataRoot and bundle root.
+//
+// Use -check when regenerating a deployment. The checked-in examples
+// include site-specific mount paths and startup commands. Their shared
+// invariants are tested in internal/manifests/conformance_test.go.
 package main
 
 import (
@@ -19,12 +23,16 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvsnap/internal/manifests"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/manifests"
 )
 
 func main() {
 	check := flag.Bool("check", false, "report drift instead of writing")
 	dir := flag.String("dir", "deploy/k8s/workloads", "workload manifest directory")
+	ckpt := flag.String("checkpoint-root", manifests.DefaultRestorePaths.CheckpointRoot,
+		"host checkpoint directory of the cluster the placeholders run on (<agent.dataRoot>/checkpoints)")
+	bundle := flag.String("bundle-root", manifests.DefaultRestorePaths.BundleRoot,
+		"node bundle root of that cluster (agent.l2.hostBundleRoot)")
 	flag.Parse()
 
 	sources, err := filepath.Glob(filepath.Join(*dir, "*.yaml"))
@@ -46,7 +54,7 @@ func main() {
 		if !manifests.IsCRIUV2Source(body) {
 			continue
 		}
-		out, gerr := manifests.RenderRestore(body)
+		out, gerr := manifests.RenderRestoreWith(body, manifests.RestorePaths{CheckpointRoot: *ckpt, BundleRoot: *bundle})
 		if gerr != nil {
 			// Report and keep going: one workload that has not adopted the
 			// convention must not block regenerating the others.

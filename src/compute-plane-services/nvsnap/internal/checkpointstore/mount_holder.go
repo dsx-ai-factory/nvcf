@@ -16,7 +16,7 @@ limitations under the License.
 */
 
 // Mount-holder pod for the v0.0.51 L2 writer redesign
-// (docs/design/ROOTFS-EVERYWHERE.md). The mount-holder's sole job is
+// (docs/ARCHITECTURE.md §2). The mount-holder's sole job is
 // to satisfy kubelet's "PVC needs a referrer to attach+mount" rule:
 //
 //   - The pod schedules on the capturing agent's node (nodeName pin).
@@ -47,6 +47,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
+	"strings"
 	"time"
 
 	"github.com/sirupsen/logrus"
@@ -58,7 +60,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/kubernetes"
 
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvsnap/internal/tracing"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/tracing"
 )
 
 const (
@@ -101,6 +103,9 @@ type MountHolder struct {
 	// gets stuck in ImagePullBackOff and never reaches Running, so the
 	// copy times out. Empty = no secrets (preserves prior behavior).
 	pullSecrets []string
+	// readOnly mounts the claim read-only, as a ReadOnlyMany claim must
+	// be on drivers that attach it to several nodes at once.
+	readOnly bool
 
 	podUID string // populated by Create
 	pvName string // populated by WaitRunning
@@ -132,6 +137,13 @@ func NewMountHolder(kube kubernetes.Interface, log *logrus.Entry,
 		hostRoot:    hostRoot,
 		pullSecrets: pullSecrets,
 	}
+}
+
+// ReadOnly makes the holder mount its claim read-only. Call before
+// Create.
+func (h *MountHolder) ReadOnly() *MountHolder {
+	h.readOnly = true
+	return h
 }
 
 // Spec returns the corev1.Pod manifest the holder posts. Exposed so
@@ -249,6 +261,7 @@ func (h *MountHolder) Spec() *corev1.Pod {
 				VolumeMounts: []corev1.VolumeMount{{
 					Name:      "dest",
 					MountPath: MountHolderDestPath,
+					ReadOnly:  h.readOnly,
 				}},
 			}},
 			Volumes: []corev1.Volume{{
@@ -256,6 +269,7 @@ func (h *MountHolder) Spec() *corev1.Pod {
 				VolumeSource: corev1.VolumeSource{
 					PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{
 						ClaimName: h.rwxPVCName,
+						ReadOnly:  h.readOnly,
 					},
 				},
 			}},
@@ -285,6 +299,9 @@ func (h *MountHolder) Create(ctx context.Context) error {
 		existing, getErr := h.kube.CoreV1().Pods(h.namespace).Get(ctx, h.name, metav1.GetOptions{})
 		if getErr != nil {
 			return fmt.Errorf("mount-holder %s/%s exists but cannot Get: %w", h.namespace, h.name, getErr)
+		}
+		if why := h.foreign(existing); why != "" {
+			return fmt.Errorf("mount-holder %s/%s exists but is not this capture's holder (%s); refusing to copy through it", h.namespace, h.name, why)
 		}
 		h.podUID = string(existing.UID)
 		if h.log != nil {
@@ -408,3 +425,136 @@ func (h *MountHolder) PodUID() string { return h.podUID }
 
 // PVName returns the bound PV name, populated by WaitRunning.
 func (h *MountHolder) PVName() string { return h.pvName }
+
+// foreign returns why pod, found under this holder's name, is not the
+// holder Spec makes, or "". The agent copies into whatever volume the
+// holder mounts, and the capture's namespace is its tenant's to write: a
+// pod there under the holder's name must hold this capture's writer PVC,
+// on this node, and belong to that PVC.
+func (h *MountHolder) foreign(pod *corev1.Pod) string {
+	want := h.Spec()
+	switch {
+	case pod.Labels["nvsnap.io/mount-holder"] != h.rwxPVCName || pod.Labels["app.kubernetes.io/managed-by"] != "nvsnap-agent":
+		return "not labelled as this capture's holder"
+	case pod.Spec.NodeSelector["kubernetes.io/hostname"] != h.nodeName:
+		return "not pinned to this node"
+	}
+	owned := false
+	for _, ref := range pod.OwnerReferences {
+		if ref.Kind == "PersistentVolumeClaim" && ref.Name == h.rwxPVCName && ref.UID == h.rwxPVCUID {
+			owned = true
+		}
+	}
+	if !owned {
+		return "not owned by the writer PVC"
+	}
+	// Spec has one volume, the writer PVC. Admission adds a service
+	// account token volume when token automount is on; nothing else.
+	dest := want.Spec.Volumes[0].Name
+	var claim *corev1.PersistentVolumeClaimVolumeSource
+	token := ""
+	for i := range pod.Spec.Volumes {
+		v := &pod.Spec.Volumes[i]
+		switch {
+		case v.Name == dest:
+			claim = v.PersistentVolumeClaim
+		case token == "" && isServiceAccountTokenVolume(v):
+			token = v.Name
+		default:
+			return "not the holder's volumes"
+		}
+	}
+	if claim == nil || claim.ClaimName != h.rwxPVCName {
+		return "does not mount the writer PVC"
+	}
+	return holderPodMismatch(&pod.Spec, &want.Spec, token)
+}
+
+// serviceAccountMountPath is where admission mounts the token volume.
+const serviceAccountMountPath = "/var/run/secrets/kubernetes.io/serviceaccount"
+
+// holderPodMismatch compares what runs in a found holder with what Spec
+// makes (want), or returns "". The holder's process sits on the writer
+// volume while the agent copies into it, so it must be the holder's own
+// image, command and privileges. Admission may add only the service
+// account and the read-only mount of the token volume named token.
+func holderPodMismatch(got, want *corev1.PodSpec, token string) string {
+	switch {
+	case len(got.Containers) != 1 || len(got.InitContainers) != 0 || len(got.EphemeralContainers) != 0:
+		return "not the holder's containers"
+	case got.HostPID || got.HostIPC || got.HostNetwork || (got.ShareProcessNamespace != nil && *got.ShareProcessNamespace):
+		return "shares a host or process namespace"
+	case !reflect.DeepEqual(got.SecurityContext, want.SecurityContext):
+		return "not the holder's pod security context"
+	case got.ServiceAccountName != want.ServiceAccountName && got.ServiceAccountName != "default":
+		return "runs as another service account"
+	}
+	c, w := &got.Containers[0], &want.Containers[0]
+	switch {
+	case c.Image != w.Image || !reflect.DeepEqual(c.Command, w.Command) || len(c.Args) != len(w.Args) ||
+		(len(w.Args) > 0 && !reflect.DeepEqual(c.Args, w.Args)):
+		return "not the holder's image and command"
+	case c.Lifecycle != nil:
+		return "has lifecycle hooks"
+	case c.StartupProbe != nil || !sameProbeHandler(c.LivenessProbe, w.LivenessProbe) ||
+		!sameProbeHandler(c.ReadinessProbe, w.ReadinessProbe):
+		// An exec probe runs in the container next to the writer mount, so
+		// only the holder's own read-only probes are accepted.
+		return "not the holder's probes"
+	case !reflect.DeepEqual(c.SecurityContext, w.SecurityContext):
+		return "not the holder's container security context"
+	case len(c.VolumeDevices) != 0:
+		return "not the holder's volume mounts"
+	}
+	destMounts, tokenMounts := 0, 0
+	for _, m := range c.VolumeMounts {
+		switch {
+		case m == w.VolumeMounts[0]:
+			destMounts++
+		case token != "" && m == (corev1.VolumeMount{Name: token, MountPath: serviceAccountMountPath, ReadOnly: true}):
+			tokenMounts++
+		default:
+			return "not the holder's volume mounts"
+		}
+	}
+	if destMounts != 1 || tokenMounts > 1 {
+		return "not the holder's volume mounts"
+	}
+	return ""
+}
+
+// isServiceAccountTokenVolume reports whether v is the volume that the
+// ServiceAccount admission plugin adds: a kube-api-access-* projected
+// volume of the token, the cluster CA ConfigMap and the namespace.
+func isServiceAccountTokenVolume(v *corev1.Volume) bool {
+	p := v.Projected
+	if !strings.HasPrefix(v.Name, "kube-api-access-") || p == nil || len(p.Sources) == 0 {
+		return false
+	}
+	for _, src := range p.Sources {
+		rest := src
+		switch {
+		case src.ServiceAccountToken != nil:
+			rest.ServiceAccountToken = nil
+		case src.ConfigMap != nil && src.ConfigMap.Name == "kube-root-ca.crt":
+			rest.ConfigMap = nil
+		case src.DownwardAPI != nil:
+			rest.DownwardAPI = nil
+		default:
+			return false
+		}
+		if !reflect.DeepEqual(rest, corev1.VolumeProjection{}) {
+			return false // a second source in the same projection
+		}
+	}
+	return true
+}
+
+// sameProbeHandler compares what a probe runs. The API server fills in probe
+// timing defaults, so only the handler is compared.
+func sameProbeHandler(got, want *corev1.Probe) bool {
+	if got == nil || want == nil {
+		return got == nil && want == nil
+	}
+	return reflect.DeepEqual(got.ProbeHandler, want.ProbeHandler)
+}

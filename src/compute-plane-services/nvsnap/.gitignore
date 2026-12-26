@@ -11,10 +11,18 @@ dist/
 *.dll
 *.so
 *.dylib
-/restore-entrypoint
 /nvsnap-blobstore
 /nvsnap-server
 /nvsnap-agent
+# What `go build` leaves in a command's directory.
+/cmd/agent/agent
+/cmd/nvsnap/nvsnap
+/cmd/nvsnap-helper/nvsnap-helper
+/cmd/nvsnap-idle/nvsnap-idle
+/cmd/nvsnap-l2-wait/nvsnap-l2-wait
+/cmd/nvsnap-mount-prep/nvsnap-mount-prep
+/cmd/nvsnap-rootfs-restore/nvsnap-rootfs-restore
+/cmd/nvsnap-server/nvsnap-server
 
 # Test binary, built with `go test -c`
 *.test
@@ -109,7 +117,7 @@ lib/gpucr_intercept/tests/test_simple_checkpoint
 credentials
 /agent
 
-# Build-time copy of CRIU source (synced from docker/phase2/criu-src)
+# Local CRIU checkout
 docker/agent/criu-src/
 criu-src-local/
 
@@ -139,7 +147,6 @@ user.bazelrc
 /python3.12
 
 # Captured ioctl traces / generated binary fixtures (regenerate, don't commit)
-lib/nvsnap_intercept/*.bin
 /nvsnap-rootfs-restore
 /bazel-gpucr
 /tests/iouring/

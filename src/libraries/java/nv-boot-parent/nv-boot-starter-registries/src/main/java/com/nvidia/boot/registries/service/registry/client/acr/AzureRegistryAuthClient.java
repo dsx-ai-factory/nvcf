@@ -42,6 +42,7 @@ public class AzureRegistryAuthClient extends OciRegistryAuthClient {
 
     @Override
     protected String getCanonicalAuthTokenUrl(String registryHost, String name) {
+        AzureRegistryClient.requireAzureRegistryHost(registryHost, authBaseUrl);
         var baseUrl = toRegistryBaseUrl(registryHost, authBaseUrl) + "/oauth2/token";
         
         var queryParams = new LinkedHashMap<String, String>();

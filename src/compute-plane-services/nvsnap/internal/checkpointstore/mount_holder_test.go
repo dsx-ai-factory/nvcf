@@ -262,12 +262,10 @@ func TestMountHolderCreate_RecordsUID(t *testing.T) {
 
 func TestMountHolderCreate_IdempotentOnAlreadyExists(t *testing.T) {
 	h := newTestMountHolder(t, "/host")
-	// Seed an existing pod with a fixed UID; Create should reuse it.
-	_, err := h.kube.CoreV1().Pods(h.namespace).Create(context.Background(),
-		&corev1.Pod{ObjectMeta: metav1.ObjectMeta{
-			Name: h.name, Namespace: h.namespace, UID: "preexisting-uid",
-		}},
-		metav1.CreateOptions{})
+	// Seed this holder's own pod with a fixed UID; Create should reuse it.
+	existing := h.Spec()
+	existing.UID = "preexisting-uid"
+	_, err := h.kube.CoreV1().Pods(h.namespace).Create(context.Background(), existing, metav1.CreateOptions{})
 	if err != nil {
 		t.Fatalf("seed: %v", err)
 	}
@@ -276,6 +274,149 @@ func TestMountHolderCreate_IdempotentOnAlreadyExists(t *testing.T) {
 	}
 	if h.PodUID() != "preexisting-uid" {
 		t.Errorf("PodUID = %q, want preexisting-uid", h.PodUID())
+	}
+}
+
+// serviceAccountTokenVolume is the projected volume that the
+// ServiceAccount admission plugin adds when token automount is on.
+func serviceAccountTokenVolume(name string) corev1.Volume {
+	expiry := int64(3607)
+	return corev1.Volume{Name: name, VolumeSource: corev1.VolumeSource{Projected: &corev1.ProjectedVolumeSource{
+		Sources: []corev1.VolumeProjection{
+			{ServiceAccountToken: &corev1.ServiceAccountTokenProjection{ExpirationSeconds: &expiry, Path: "token"}},
+			{ConfigMap: &corev1.ConfigMapProjection{
+				LocalObjectReference: corev1.LocalObjectReference{Name: "kube-root-ca.crt"},
+				Items:                []corev1.KeyToPath{{Key: "ca.crt", Path: "ca.crt"}},
+			}},
+			{DownwardAPI: &corev1.DownwardAPIProjection{Items: []corev1.DownwardAPIVolumeFile{{
+				Path: "namespace", FieldRef: &corev1.ObjectFieldSelector{APIVersion: "v1", FieldPath: "metadata.namespace"},
+			}}}},
+		},
+	}}}
+}
+
+// admitServiceAccountToken applies what the ServiceAccount admission
+// plugin does to a pod with token automount on: the default account, and
+// the token volume mounted read-only at the service account path.
+func admitServiceAccountToken(p *corev1.Pod) {
+	p.Spec.ServiceAccountName = "default"
+	p.Spec.Volumes = append([]corev1.Volume{serviceAccountTokenVolume("kube-api-access-x7k2p")}, p.Spec.Volumes...)
+	c := &p.Spec.Containers[0]
+	c.VolumeMounts = append(c.VolumeMounts, corev1.VolumeMount{
+		Name: "kube-api-access-x7k2p", MountPath: "/var/run/secrets/kubernetes.io/serviceaccount", ReadOnly: true,
+	})
+}
+
+// A retry finds the holder as the API server stored it, with the token
+// volume that admission adds; that pod is still this capture's holder.
+func TestMountHolderCreate_ReusesAnAdmittedHolder(t *testing.T) {
+	h := newTestMountHolder(t, "/host")
+	existing := h.Spec()
+	existing.UID = "admitted-uid"
+	admitServiceAccountToken(existing)
+	if _, err := h.kube.CoreV1().Pods(h.namespace).Create(context.Background(), existing, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	if err := h.Create(context.Background()); err != nil {
+		t.Fatalf("Create on an admitted holder should succeed, got: %v", err)
+	}
+	if h.PodUID() != "admitted-uid" {
+		t.Errorf("PodUID = %q, want admitted-uid", h.PodUID())
+	}
+}
+
+// A pod already under the holder's name that Spec did not make is not
+// reused: the agent would copy the capture into whatever it mounts.
+func TestMountHolderCreate_RefusesAForeignPod(t *testing.T) {
+	for name, mutate := range map[string]func(*corev1.Pod){
+		"bare pod": func(p *corev1.Pod) {
+			*p = corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: p.Name, Namespace: p.Namespace}}
+		},
+		"other claim":  func(p *corev1.Pod) { p.Spec.Volumes[0].PersistentVolumeClaim.ClaimName = "other-claim" },
+		"other owner":  func(p *corev1.Pod) { p.OwnerReferences[0].UID = "someone-else" },
+		"other node":   func(p *corev1.Pod) { p.Spec.NodeSelector["kubernetes.io/hostname"] = "node-9" },
+		"extra volume": func(p *corev1.Pod) { p.Spec.Volumes = append(p.Spec.Volumes, corev1.Volume{Name: "x"}) },
+		"token volume with a secret": func(p *corev1.Pod) {
+			v := serviceAccountTokenVolume("kube-api-access-x7k2p")
+			v.Projected.Sources = append(v.Projected.Sources, corev1.VolumeProjection{
+				Secret: &corev1.SecretProjection{LocalObjectReference: corev1.LocalObjectReference{Name: "other"}},
+			})
+			p.Spec.Volumes = append(p.Spec.Volumes, v)
+		},
+		"token name on a host path": func(p *corev1.Pod) {
+			p.Spec.Volumes = append(p.Spec.Volumes, corev1.Volume{Name: "kube-api-access-x7k2p",
+				VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/"}}})
+		},
+		"token volume in place of the claim": func(p *corev1.Pod) {
+			p.Spec.Volumes = []corev1.Volume{serviceAccountTokenVolume("dest")}
+		},
+		"two token volumes": func(p *corev1.Pod) {
+			p.Spec.Volumes = append(p.Spec.Volumes, serviceAccountTokenVolume("kube-api-access-a"), serviceAccountTokenVolume("kube-api-access-b"))
+		},
+		"other image":   func(p *corev1.Pod) { p.Spec.Containers[0].Image = "registry.example/other:1" },
+		"extra command": func(p *corev1.Pod) { p.Spec.Containers[0].Command = []string{"sh", "-c", "sleep infinity"} },
+		"extra args":    func(p *corev1.Pod) { p.Spec.Containers[0].Args = []string{"--and-more"} },
+		"extra mount of the claim": func(p *corev1.Pod) {
+			p.Spec.Containers[0].VolumeMounts = append(p.Spec.Containers[0].VolumeMounts,
+				corev1.VolumeMount{Name: "dest", MountPath: "/elsewhere"})
+		},
+		"claim mounted elsewhere": func(p *corev1.Pod) { p.Spec.Containers[0].VolumeMounts[0].MountPath = "/elsewhere" },
+		"claim on a subpath":      func(p *corev1.Pod) { p.Spec.Containers[0].VolumeMounts[0].SubPath = "x" },
+		"token volume mounted elsewhere": func(p *corev1.Pod) {
+			admitServiceAccountToken(p)
+			p.Spec.Containers[0].VolumeMounts[1].MountPath = "/data"
+		},
+		"token volume mounted writable": func(p *corev1.Pod) {
+			admitServiceAccountToken(p)
+			p.Spec.Containers[0].VolumeMounts[1].ReadOnly = false
+		},
+		"init container": func(p *corev1.Pod) {
+			p.Spec.InitContainers = []corev1.Container{{Name: "init", Image: p.Spec.Containers[0].Image}}
+		},
+		"ephemeral container": func(p *corev1.Pod) {
+			p.Spec.EphemeralContainers = []corev1.EphemeralContainer{{EphemeralContainerCommon: corev1.EphemeralContainerCommon{Name: "debug", Image: "busybox"}}}
+		},
+		"privileged container": func(p *corev1.Pod) {
+			privileged := true
+			p.Spec.Containers[0].SecurityContext.Privileged = &privileged
+		},
+		"root pod": func(p *corev1.Pod) {
+			root := int64(0)
+			p.Spec.SecurityContext.RunAsUser = &root
+		},
+		"lifecycle hook": func(p *corev1.Pod) {
+			p.Spec.Containers[0].Lifecycle = &corev1.Lifecycle{PostStart: &corev1.LifecycleHandler{
+				Exec: &corev1.ExecAction{Command: []string{"sh", "-c", "true"}}}}
+		},
+		"other liveness probe": func(p *corev1.Pod) {
+			p.Spec.Containers[0].LivenessProbe = &corev1.Probe{ProbeHandler: corev1.ProbeHandler{
+				Exec: &corev1.ExecAction{Command: []string{"sh", "-c", "touch /dest/x"}}}}
+		},
+		"other readiness probe": func(p *corev1.Pod) {
+			p.Spec.Containers[0].ReadinessProbe = &corev1.Probe{ProbeHandler: corev1.ProbeHandler{
+				Exec: &corev1.ExecAction{Command: []string{"sh", "-c", "touch /dest/x"}}}}
+		},
+		"startup probe": func(p *corev1.Pod) {
+			p.Spec.Containers[0].StartupProbe = &corev1.Probe{ProbeHandler: corev1.ProbeHandler{
+				Exec: &corev1.ExecAction{Command: []string{"true"}}}}
+		},
+		"host PID":              func(p *corev1.Pod) { p.Spec.HostPID = true },
+		"other service account": func(p *corev1.Pod) { p.Spec.ServiceAccountName = "builder" },
+		"block device": func(p *corev1.Pod) {
+			p.Spec.Containers[0].VolumeDevices = []corev1.VolumeDevice{{Name: "dest", DevicePath: "/dev/x"}}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newTestMountHolder(t, "/host")
+			pod := h.Spec()
+			mutate(pod)
+			if _, err := h.kube.CoreV1().Pods(h.namespace).Create(context.Background(), pod, metav1.CreateOptions{}); err != nil {
+				t.Fatalf("seed: %v", err)
+			}
+			if err := h.Create(context.Background()); err == nil {
+				t.Fatal("Create must refuse a pod it did not make")
+			}
+		})
 	}
 }
 

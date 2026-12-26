@@ -23,7 +23,7 @@ Running more than one control plane — for site-level failover, capacity poolin
 
 ## Goals
 
-- **Survive single node or pod failure without disruption.** No failure inside a site interrupts service or requires an operator to intervene.
+- **Survive single node or pod failure without an outage.** After any single failure inside a site, new requests are still served without an operator intervening. Requests in flight on the lost pod may fail, and clients retry them.
 - **Make resilience adoptable, not a rebuild.** An existing deployment reaches the resilient topology by changing configuration, not by migrating to a new platform.
 
 ## Non-Goals
@@ -42,8 +42,8 @@ NVCF provides the control plane. The operator owns everything customer-facing ab
 
 | Tier | Components | Serving model | Target behavior |
 | :--- | :--- | :--- | :--- |
-| Tier-1 Stateless | All replica-safe serving services (nvcf-api, admin-token-issuer-proxy, llm-api-gateway, rateLimiter, nats-auth-callout, api-keys, icms, notary, reval, nvct-api and ess) | Active–active | ≥2 Ready replicas spread across nodes/AZs. On single pod/node loss: no sustained outage — surviving replicas keep serving; connections on the lost pod may reset and clients retry.<br /><br />ESS's scheduled crypto jobs (rotation, re-encryption, promotion) are `@ConditionalOnProperty(encryption.*.scheduled.enabled=true)` and default off. They run only in a separate ESS worker deployment that is not part of the self-hosted stack; the in-stack ESS API runs none of them, so it scales safely to 2. |
-| Named exceptions (single replica) | grpc-proxy, invocation-service (Envoy-gated) | Single replica for now | Held at 1 with documented limitations; join the convention once Envoy lands (grpc-proxy/IS) |
+| Tier-1 Stateless | All replica-safe serving services (nvcf-api, admin-token-issuer-proxy, llm-api-gateway, rateLimiter, nats-auth-callout, api-keys, icms, notary, reval, nvct-api, ess, grpc-proxy and invocation-service) | Active–active | ≥2 Ready replicas spread across nodes/AZs. On single pod/node loss: no sustained outage — surviving replicas keep serving; connections on the lost pod may reset and clients retry.<br /><br />ESS's scheduled crypto jobs (rotation, re-encryption, promotion) are `@ConditionalOnProperty(encryption.*.scheduled.enabled=true)` and default off. They run only in a separate ESS worker deployment that is not part of the self-hosted stack; the in-stack ESS API runs none of them, so it scales safely to 2. |
+| Named exceptions (single replica) | invocation-service with a fixed worker callback URL; grpc-proxy with a fixed worker callback URL and HTTP/3 off | Single replica | Not the default: applies only when an operator sets a fixed URL. Held at 1 while every replica would advertise the same callback URL. grpc-proxy under HTTP/3 still scales, because each pod puts its own IP in front of the base URL. Multi-cluster installs can use the worker callback proxy instead and keep ≥2 replicas |
 | Tier-2 Quorum | NATS JetStream, OpenBao (Raft), Cassandra | Quorum (NATS/OpenBao leader-elected; Cassandra masterless) | 3 members on distinct nodes and AZs |
 | Ops contract | All of the above | One Helmfile knob (`highAvailability.mode`) | zero-downtime Tier-1 upgrades; testable failure scenarios |
 
@@ -114,21 +114,20 @@ One Kubernetes cluster spanning one site, two AZs, multiple nodes in each AZ.
 
 Active-active, no leader election. Under HA the entire replica-safe serving set gets the convention together (2 replicas, PDB, surge rollout, mode-derived hostname anti-affinity and zone spread); a service is either in the convention or a named exception. The set:
 
-*nvcf-api, admin-token-issuer-proxy, llm-api-gateway (LLM addon), rateLimiter, nats-auth-callout, api-keys, icms, notary, reval, nvct-api*
+*nvcf-api, admin-token-issuer-proxy, llm-api-gateway (LLM addon), rateLimiter, nats-auth-callout, api-keys, icms, notary, reval, nvct-api, grpc-proxy, invocation-service*
 
-Named exceptions — held at `replicaCount: 1`:
+#### Worker callbacks: grpc-proxy and invocation-service
 
-- *grpc-proxy* and *invocation-service* — Envoy-gated (worker-callback host binding / cross-cluster routing)
+*grpc-proxy* and *invocation-service* join the convention with direct worker callbacks. HA controls their replicas and placement; callback routing is a separate concern.
 
-#### Envoy-gated exception: grpc-proxy and invocation-service
+- Both advertise a per-pod worker-callback address — *invocation-service* a per-pod DNS name (`<dashed-pod-ip>.invocation.<ns>.svc`), *grpc-proxy* a raw pod IP (`$POD_IP:10086`). In a single cluster the worker reaches the exact originating pod, so per-pod host binding works without a proxy or DNS changes. This is the default: the stack leaves `global.workerEndpoints.invocationServiceURL` and `invocation.env.WORKER_STREAM_PROPERTIES__SELF_ADDRESS` empty, so each invocation-service pod advertises `<dashed-pod-ip>.invocation.nvcf.svc.cluster.local` and HA runs it at ≥2 replicas.
+- The invocation-service name is a CoreDNS endpoint record, not part of the Kubernetes DNS specification. CoreDNS's `kubernetes` plugin answers it by default, including for a ClusterIP Service. It does not resolve with `endpoint_pod_names` enabled, or with a DNS provider that does not publish these records; that was already true at one replica. Such clusters set a fixed `global.workerEndpoints.invocationServiceURL`, which holds invocation-service at one replica.
+- A fixed worker callback URL (`global.workerEndpoints.invocationServiceURL`, `grpcProxyWorkerConnectURL`, `grpcproxy.workerConnectBaseURL`, or `invocation.env.WORKER_STREAM_PROPERTIES__SELF_ADDRESS`) is advertised by every replica. With one set, the affected service is a named exception held at `replicaCount: 1` with its HPA disabled: hostname anti-affinity and zone spread still render but are no-ops at one replica, and no HA PDB is set (a `minAvailable: 1` PDB on a singleton would block node drains). grpc-proxy under HTTP/3 (`grpcproxy.http3.enabled`, which the worker callback proxy turns on) is not held: each pod puts its own IP in front of the base URL, so it stays in the convention with `grpcProxyWorkerConnectURL` or `grpcproxy.workerConnectBaseURL` set.
+- With the HPA enabled, the HPA sets the pod count, so HA floors its `minReplicas` at 2 (and `maxReplicas` at that minimum), keeping the `minAvailable: 1` PDB consistent.
+- The decision reads the fully merged values, including `secrets/<env>-secrets.yaml`, which the releases apply after `global.yaml.gotmpl`. Sizing there that conflicts with the HA sizing fails render.
+- Workers in another cluster cannot reach in-cluster pod IPs or `*.svc.cluster.local`. For that topology the stack has an optional Envoy deployment, the worker callback proxy (`workerCallbackProxy.enabled`, off by default). Workers call the proxy, and it forwards each callback to the pod named in the callback address: grpc-proxy advertises `https://<dashed-pod-ip>.<workerDomain>` over HTTP/3, and invocation-service gives workers its pod address with the proxy at `https://invocation.<workerDomain>:10084`. Both services then stay in the convention at ≥2 replicas. Under HA the proxy itself runs ≥2 replicas with a PDB, hostname anti-affinity and zone spread, so losing one proxy pod does not stop callbacks. As for every Tier-1 service, the placement is hard only under `enforced`; under `preferred` both proxy replicas can share a node. The operator exposes the proxy to the compute cluster and points wildcard DNS for `*.<workerDomain>` at it. Workers trust the proxy's certificate through the stack CA (`workerCallbackCaPem` in the compute-plane stack), unless it comes from a public CA. The stack refuses to render when the proxy is enabled together with a fixed worker callback URL. See the [worker callback proxy design](../../docs/dev/sdd-worker-callback-proxy.md) and the [operator guide](../../docs/self-managed/worker-callback-proxy.md).
 
-*grpc-proxy* and *invocation-service* are replica-safe but are held at `replicaCount: 1` until Envoy is enabled in the self-hosted stack, and this is recorded here as a named exception with its limitation.
-
-- Both advertise a per-pod worker-callback address — *invocation-service* a per-pod DNS name (`<dashed-pod-ip>.invocation.<ns>.svc`, resolved by CoreDNS to the exact pod even on a plain ClusterIP Service), *grpc-proxy* a raw pod IP (`$POD_IP:10086`). In a single cluster the worker therefore reaches the exact originating pod, so per-pod host binding already works without Envoy.
-- Envoy is the prerequisite for the cross-cluster case (a worker in a different cluster cannot reach in-cluster pod IPs / `*.svc.cluster.local`), where a router must deliver each worker tunnel to the correct pod. Scaling these two to ≥2 is gated on Envoy enablement.
-- While deferred, hostname anti-affinity/zone spread still render but are no-ops at one replica, and no HA PDB is set (a `minAvailable: 1` PDB on a singleton would block node drains).
-
-**Caveat:** scaling to ≥2 does not make in-flight requests resilient. The callback is host-bound to the pod that accepted the request. If that pod dies after pushing work to NATS but before the worker callback completes, the callback state dies with it, the in-flight request fails and the client retries. A second replica serves new requests but cannot resume the dead pod's in-flight request. Reroutable callbacks (Envoy/router) are required for safe scaling and cross-cluster routing, but surviving an origin-pod death mid-request would additionally require replicated per-request state. In practice this remains a client-retry gap, not something scaling or rerouting alone closes.
+**Caveat:** scaling to ≥2 does not make in-flight requests resilient. The callback is host-bound to the pod that accepted the request. If that pod dies after pushing work to NATS but before the worker callback completes, the callback state dies with it, the in-flight request fails and the client retries. A second replica serves new requests but cannot resume the dead pod's in-flight request. Surviving an origin-pod death mid-request would require replicated per-request state. In practice this remains a client-retry gap, not something scaling or rerouting alone closes.
 
 #### Tier-2 Built-in quorum
 
@@ -299,9 +298,9 @@ The stack validates the effective rendered result, not the presence of the top-l
 
 | Test | Pass criteria |
 | :--- | :--- |
-| HA install, `mode: preferred` / `enforced` | Each in-convention Tier-1 Deployment ≥2 Ready; named exceptions (grpc-proxy, invocation-service) = 1 Ready; Tier-2 = 3 Ready |
+| HA install, `mode: preferred` / `enforced` | Each in-convention Tier-1 Deployment ≥2 Ready, including grpc-proxy and invocation-service with per-pod callback addresses or the worker callback proxy; with the proxy enabled, the proxy ≥2 Ready; invocation-service with a fixed worker callback URL, or grpc-proxy with one and HTTP/3 off, = 1 Ready; Tier-2 = 3 Ready |
 | Anti-affinity / zone spread (test under `enforced`) | No two Tier-2 peers on one node; Tier-1 replicas not confined to one AZ (best-effort under `preferred`) |
-| Tier-1 pod kill in AZ-A | Invocations continue on the surviving replica (AZ-B) |
+| Tier-1 pod kill in AZ-A | New invocations succeed on the surviving replica (AZ-B); invocations in flight on the killed pod may fail and succeed on client retry |
 | `kubectl drain` | PDB blocks eviction of the last Ready pod; service stays available |
 | Node failure | Service recovers and resumes serving; record the RTO (detection + election/promotion + reconnect) |
 | Rolling upgrade (`helm upgrade`) | No sustained Tier-1 invoke failure (guaranteed by `maxUnavailable: 0` / `maxSurge: 1`, not the PDB) |
@@ -314,7 +313,7 @@ Confirms the live cluster actually meets the HA guarantee for the intended mode.
 
 The invariants:
 
-- **Minimum replicas per role:** in-convention Tier-1 Deployments have `spec.replicas` ≥ 2 and Ready ≥ 2; the named exceptions (grpc-proxy, invocation-service) are exactly 1; Tier-2 StatefulSets are 3 Ready.
+- **Minimum replicas per role:** in-convention Tier-1 Deployments have `spec.replicas` ≥ 2 and Ready ≥ 2, including grpc-proxy and invocation-service when they use per-pod callback addresses or the worker callback proxy; invocation-service with a fixed worker callback URL, or grpc-proxy with one and HTTP/3 off, is exactly 1; Tier-2 StatefulSets are 3 Ready. Today the Tier-1 row checks only that Ready matches `spec.replicas`; the ≥2 floor per mode comes with the HA Guarantee row ([#2546](https://github.com/NVIDIA/nvcf/pull/2546)), which does not yet cover the worker callback proxy.
 - **PDBs:** present with the correct floor (`minAvailable: 1` stateless; one-disruption for quorum).
 - **Effective placement:** hostname anti-affinity present; zone `topologySpreadConstraints` present (and hard under `enforced`); nodes labelled `topology.kubernetes.io/zone`.
 - **Degraded-guarantee reporting:** flags any workload whose effective objects fall below what the intended mode requires (e.g. `mode: enforced` but `api` effective `replicaCount: 1`, a missing PDB, or anti-affinity removed by an escape hatch).
@@ -330,7 +329,7 @@ Run the check after initial install, after `highAvailability.mode` is enabled or
 | `enforced` zone spread leaves stateful pods Pending | Requires `WaitForFirstConsumer` SC + ≥3 AZs; `preferred` (soft) otherwise; preflight checks |
 | Cassandra data not zone-diverse despite pod spread | Document rack = AZ requirement; NATS/OpenBao unaffected |
 | Cassandra RF change (keyspace migration) | Explicit migration runbook |
-| grpc-proxy / invocation-service scaling needs Envoy | Named exception at `replicaCount: 1`; per-pod binding works in-cluster; Envoy for cross-cluster |
+| grpc-proxy / invocation-service callbacks from another cluster | Per-pod binding works in-cluster; across clusters the worker callback proxy routes each callback to its pod, so both keep ≥2 replicas; a fixed callback URL still holds invocation-service, and grpc-proxy with HTTP/3 off, at `replicaCount: 1` |
 | In-flight request tied to its originating pod | Client-retry gap; scaling adds availability for new requests, not in-flight survivability |
 | NATS JetStream write availability | RF=3 (odd); losing a majority pauses writes; prefer ≥3 AZs for zone spread |
 | Two-AZ topology only | Document residual AZ-loss risk; neither mode claims AZ-loss tolerance |
@@ -341,11 +340,11 @@ What this design does not do, stated so an operator can plan around it.
 
 - **Losing an entire AZ is not guaranteed to be survivable.** With only two AZs, three quorum members split 2+1, so the majority may sit in the AZ that failed. Surviving loss of the whole site (both AZs) needs a second site / DR — out of scope.
 - **Under `preferred`, replicas can end up packed onto one node.** Anti-affinity and zone spread are soft in that mode. A capacity preflight covers this; `enforced` makes both hard where the node pool supports it.
-- **The gRPC worker callback path is single-replica.** grpc-proxy and invocation-service are not covered by the Tier-1 active-active model.
+- **Multi-cluster scaling needs the worker callback proxy.** With workers in another cluster, the proxy is what routes each callback to the pod that holds the request, so it is how grpc-proxy and invocation-service run ≥2 replicas there. The operator owns its exposure and the `*.<workerDomain>` DNS record. With a fixed worker callback URL instead, invocation-service stays at one replica, and so does grpc-proxy with HTTP/3 off.
 
 ## Looking Ahead
 
-This design makes a single control plane resilient, so no failure within its site interrupts service. Beyond it, there is still only one control plane, and it sits at one site:
+This design makes a single control plane resilient, so no single pod or node failure within its site causes an outage. Beyond it, there is still only one control plane, and it sits at one site:
 
 - **Single point of failure** — lose it and every connected GPU cluster stops receiving work, however healthy those GPUs are.
 - **Stranded capacity** — a GPU cluster is bound to one control plane, so capacity elsewhere cannot absorb load or be pooled.

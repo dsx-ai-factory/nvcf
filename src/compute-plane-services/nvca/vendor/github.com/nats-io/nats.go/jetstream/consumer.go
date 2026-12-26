@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-// SPDX-License-Identifier: Apache-2.0
-
 // Copyright 2022-2025 The NATS Authors
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -56,6 +53,11 @@ type (
 		// requested messages unless the timeout is met earlier. Fetch timeout
 		// defaults to 30 seconds and can be configured using FetchMaxWait
 		// option.
+		//
+		// Use FetchMaxBytes to also limit the total size of delivered messages.
+		// The request completes when either limit is reached, or the timeout
+		// expires. For example, Fetch(500, FetchMaxBytes(32<<20)) retrieves up to
+		// 500 messages and up to 32 MiB, including subjects, reply subjects and headers.
 		//
 		// By default, Fetch uses a 5s idle heartbeat for requests longer than
 		// 10 seconds. For shorter requests, the idle heartbeat is disabled.
@@ -209,7 +211,7 @@ func (p *pullConsumer) Info(ctx context.Context) (*ConsumerInfo, error) {
 		return nil, ErrConsumerNotFound
 	}
 
-	p.info = resp.ConsumerInfo
+	p.info.Store(resp.ConsumerInfo)
 	return resp.ConsumerInfo, nil
 }
 
@@ -217,7 +219,7 @@ func (p *pullConsumer) Info(ctx context.Context) (*ConsumerInfo, error) {
 // This method does not perform any network requests. The cached
 // ConsumerInfo is updated on every call to Info and Update.
 func (p *pullConsumer) CachedInfo() *ConsumerInfo {
-	return p.info
+	return p.info.Load()
 }
 
 // Info fetches current ConsumerInfo from the server.
@@ -242,7 +244,7 @@ func (p *pushConsumer) Info(ctx context.Context) (*ConsumerInfo, error) {
 		return nil, ErrConsumerNotFound
 	}
 
-	p.info = resp.ConsumerInfo
+	p.info.Store(resp.ConsumerInfo)
 	return resp.ConsumerInfo, nil
 }
 
@@ -250,7 +252,7 @@ func (p *pushConsumer) Info(ctx context.Context) (*ConsumerInfo, error) {
 // This method does not perform any network requests. The cached
 // ConsumerInfo is updated on every call to Info and Update.
 func (p *pushConsumer) CachedInfo() *ConsumerInfo {
-	return p.info
+	return p.info.Load()
 }
 
 func upsertPullConsumer(ctx context.Context, js *jetStream, stream string, cfg ConsumerConfig, action string) (Consumer, error) {
@@ -259,14 +261,15 @@ func upsertPullConsumer(ctx context.Context, js *jetStream, stream string, cfg C
 		return nil, err
 	}
 
-	return &pullConsumer{
+	c := &pullConsumer{
 		js:      js,
 		stream:  stream,
 		name:    resp.Name,
 		durable: cfg.Durable != "",
-		info:    resp.ConsumerInfo,
 		subs:    syncx.Map[string, *pullSubscription]{},
-	}, nil
+	}
+	c.info.Store(resp.ConsumerInfo)
+	return c, nil
 }
 
 func upsertPushConsumer(ctx context.Context, js *jetStream, stream string, cfg ConsumerConfig, action string) (PushConsumer, error) {
@@ -279,12 +282,13 @@ func upsertPushConsumer(ctx context.Context, js *jetStream, stream string, cfg C
 		return nil, err
 	}
 
-	return &pushConsumer{
+	c := &pushConsumer{
 		js:     js,
 		stream: stream,
 		name:   resp.Name,
-		info:   resp.ConsumerInfo,
-	}, nil
+	}
+	c.info.Store(resp.ConsumerInfo)
+	return c, nil
 }
 
 func upsertConsumer(ctx context.Context, js *jetStream, stream string, cfg ConsumerConfig, action string) (*consumerInfoResponse, error) {
@@ -383,9 +387,9 @@ func getConsumer(ctx context.Context, js *jetStream, stream, name string) (Consu
 		stream:  stream,
 		name:    name,
 		durable: info.Config.Durable != "",
-		info:    info,
 		subs:    syncx.Map[string, *pullSubscription]{},
 	}
+	cons.info.Store(info)
 
 	return cons, nil
 }
@@ -404,8 +408,8 @@ func getPushConsumer(ctx context.Context, js *jetStream, stream, name string) (P
 		js:     js,
 		stream: stream,
 		name:   name,
-		info:   info,
 	}
+	cons.info.Store(info)
 
 	return cons, nil
 }
@@ -497,6 +501,37 @@ func pauseConsumer(ctx context.Context, js *jetStream, stream, consumer string, 
 
 func resumeConsumer(ctx context.Context, js *jetStream, stream, consumer string) (*ConsumerPauseResponse, error) {
 	return pauseConsumer(ctx, js, stream, consumer, nil)
+}
+
+func resetConsumer(ctx context.Context, js *jetStream, stream, consumer string, seq uint64) (*ConsumerResetResponse, error) {
+	ctx, cancel := js.wrapContextWithoutDeadline(ctx)
+	if cancel != nil {
+		defer cancel()
+	}
+	if err := validateConsumerName(consumer); err != nil {
+		return nil, err
+	}
+	subject := fmt.Sprintf(apiConsumerResetT, stream, consumer)
+
+	req, err := json.Marshal(consumerResetRequest{Seq: seq})
+	if err != nil {
+		return nil, err
+	}
+
+	var resp consumerResetApiResponse
+	if _, err := js.apiRequestJSON(ctx, subject, &resp, req); err != nil {
+		return nil, err
+	}
+	if resp.Error != nil {
+		if resp.Error.ErrorCode == JSErrCodeConsumerInvalidReset {
+			return nil, ErrConsumerInvalidReset
+		}
+		return nil, resp.Error
+	}
+	if resp.ConsumerInfo == nil {
+		return nil, ErrConsumerResetResponseEmpty
+	}
+	return &resp.ConsumerResetResponse, nil
 }
 
 func validateConsumerName(name string) error {

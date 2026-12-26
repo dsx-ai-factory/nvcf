@@ -23,6 +23,7 @@ import com.nvidia.nvcf.configuration.staticclientauth.StaticClientAuthConfigurat
 import com.nvidia.nvcf.service.apikeys.dto.ApiKeyValidationRequest;
 import com.nvidia.nvcf.service.apikeys.dto.ApiKeyValidationResponse;
 import com.nvidia.nvcf.util.NvcfOAuth2ClientUtils;
+import java.io.IOException;
 import java.time.Duration;
 import java.util.Optional;
 import lombok.extern.slf4j.Slf4j;
@@ -33,9 +34,11 @@ import org.springframework.http.MediaType;
 import org.springframework.stereotype.Service;
 import org.springframework.web.reactive.function.client.ExchangeFilterFunction;
 import org.springframework.web.reactive.function.client.WebClient;
+import org.springframework.web.reactive.function.client.WebClientResponseException;
 import reactor.core.publisher.Mono;
 import reactor.util.retry.Retry;
 import reactor.util.retry.RetryBackoffSpec;
+import tools.jackson.core.JacksonException;
 import tools.jackson.databind.json.JsonMapper;
 
 @Service
@@ -44,6 +47,11 @@ import tools.jackson.databind.json.JsonMapper;
 public class ApiKeysClient {
 
     private static final String CLIENT_REGISTRATION_ID = "api-keys";
+
+    public static final String MESG_UNREADABLE_RESULT =
+            "Authorization failed: unreadable API key validation result";
+    // The cause's message is logged but not returned: it can name the API Keys URL.
+    private static final String MESG_UNREADABLE_RESULT_CAUSE = MESG_UNREADABLE_RESULT + ": {}";
 
     private static final RetryBackoffSpec RETRY_SPEC = Retry.backoff(2, Duration.ofMillis(200))
             .jitter(0.75)
@@ -61,6 +69,9 @@ public class ApiKeysClient {
     private final JsonMapper jsonMapper;
     private final String evaluationUri;
     private final String requestPropertyName;
+    private final String llmEvaluationUri;
+    private final String accountRateLimitEvaluationUri;
+    private final String accountRateLimitRequestPropertyName;
 
     // We could have used OAuth2AuthorizedClientManager and relied on Spring Security to
     // pick up the configuration properties using ClientRegistrationRepository directly. However,
@@ -75,6 +86,12 @@ public class ApiKeysClient {
             String evaluationUri,
             @Value("${nvcf.api-keys.request-property-name:apiKey}")
             String requestPropertyName,
+            @Value("${nvcf.api-keys.llm-evaluation-uri:/v1/namespaces/nvcf/evaluations/apikey.llm_allow}")
+            String llmEvaluationUri,
+            @Value("${nvcf.api-keys.account-rate-limit-evaluation-uri:/v1/namespaces/nvcf/evaluations/apikey.account_rate_limit}")
+            String accountRateLimitEvaluationUri,
+            @Value("${nvcf.api-keys.account-rate-limit-request-property-name:tiered_rate_key}")
+            String accountRateLimitRequestPropertyName,
             @Value("${spring.security.oauth2.client.registration.api-keys.client-id}")
             String clientId,
             @Value("${spring.security.oauth2.client.registration.api-keys.client-secret}")
@@ -86,6 +103,9 @@ public class ApiKeysClient {
             JsonMapper jsonMapper) {
         this.evaluationUri = evaluationUri;
         this.requestPropertyName = requestPropertyName;
+        this.llmEvaluationUri = llmEvaluationUri;
+        this.accountRateLimitEvaluationUri = accountRateLimitEvaluationUri;
+        this.accountRateLimitRequestPropertyName = accountRateLimitRequestPropertyName;
         this.jsonMapper = jsonMapper;
         var authFilter = oauthFilter(staticClientApiKeysProperties, webClientBuilder,
                                      clientId, clientSecret, scope, tokenUri);
@@ -111,31 +131,75 @@ public class ApiKeysClient {
     }
 
     public ApiKeyValidationResult fetchApiKeyValidationResult(String apiKey) {
-        return webClient
-                .post()
-                .uri(evaluationUri)
-                .accept(MediaType.APPLICATION_JSON)
-                .bodyValue(ApiKeyValidationRequest.builder()
-                                   .jsonField(requestPropertyName, apiKey)
-                                   .build())
-                .retrieve()
-                .onStatus(HttpStatusCode::is4xxClientError, response -> {
-                    log.error("4xx error from NAK: {}", response.statusCode());
-                    return response.createException();
-                })
-                .onStatus(HttpStatusCode::is5xxServerError, response -> {
-                    log.error("Error response code from NAK: {}", response.statusCode());
-                    return Mono.error(new UpstreamException("NAK returned 5xx error"));
-                })
-                .bodyToMono(ApiKeyValidationResponse.class)
-                .retryWhen(RETRY_SPEC)
-                .switchIfEmpty(
-                        Mono.error(() -> new UpstreamException("No response from NAK")))
-                .map(apiKeysResponse -> jsonMapper.convertValue(apiKeysResponse.getResult(),
-                                                                ApiKeyValidationResult.class))
+        return validate(evaluationUri, requestPropertyName, apiKey);
+    }
+
+    // LLM-invocation-specific evaluation; its result also carries the account token rate limit.
+    public ApiKeyValidationResult fetchLlmApiKeyValidationResult(String apiKey) {
+        return validate(llmEvaluationUri, requestPropertyName, apiKey);
+    }
+
+    // Unlike the API-key rules, an empty/absent result means no tier configured, not forbidden.
+    public ApiKeyValidationResult.RateLimitAttributes fetchTieredRateLimit(String ncaId) {
+        return evaluate(accountRateLimitEvaluationUri, accountRateLimitRequestPropertyName, ncaId)
+                .mapNotNull(response -> jsonMapper.convertValue(
+                        response.getResult(), ApiKeyValidationResult.RateLimitAttributes.class))
+                .defaultIfEmpty(new ApiKeyValidationResult.RateLimitAttributes(null, null))
+                .block();
+    }
+
+    private ApiKeyValidationResult validate(String uri, String propertyName, String apiKey) {
+        return evaluate(uri, propertyName, apiKey)
+                .mapNotNull(apiKeysResponse -> jsonMapper.convertValue(apiKeysResponse.getResult(),
+                                                                       ApiKeyValidationResult.class))
+                .onErrorMap(ApiKeysClient::unreadableResult, ApiKeysClient::unreadableResultDenied)
                 .filter(ApiKeyValidationResult::valid)
                 .switchIfEmpty(Mono.error(() -> new ForbiddenException("Authorization failed")))
                 .block();
+    }
+
+    // API Keys answered, but its body is not JSON, is malformed JSON, has a result of the wrong
+    // shape, or is too large to read. The key is not confirmed, so this is treated as a denial, not
+    // an outage. The first three fail in the JSON mapper. A body that cannot be read fails as a
+    // WebClientResponseException with the 2xx status, unless the cause is a network error.
+    private static boolean unreadableResult(Throwable ex) {
+        return ex instanceof JacksonException
+                || ex instanceof WebClientResponseException response
+                        && response.getStatusCode().is2xxSuccessful()
+                        && !(response.getCause() instanceof IOException);
+    }
+
+    private static ForbiddenException unreadableResultDenied(Throwable ex) {
+        log.error(MESG_UNREADABLE_RESULT_CAUSE, ex.getMessage());
+        return new ForbiddenException(MESG_UNREADABLE_RESULT, ex);
+    }
+
+    private Mono<ApiKeyValidationResponse> evaluate(String uri, String propertyName, String value) {
+        return webClient
+                .post()
+                .uri(uri)
+                .accept(MediaType.APPLICATION_JSON)
+                .bodyValue(ApiKeyValidationRequest.builder()
+                                   .jsonField(propertyName, value)
+                                   .build())
+                .retrieve()
+                .onStatus(HttpStatusCode::is4xxClientError, response -> {
+                    log.error("4xx error from ApiKeys Svc for {}: {}", uri, response.statusCode());
+                    return response.createException();
+                })
+                .onStatus(HttpStatusCode::is5xxServerError, response -> {
+                    log.error("Error response code from ApiKeys Svc for {}: {}", uri,
+                              response.statusCode());
+                    return Mono.error(new UpstreamException("ApiKeys Svc returned 5xx error"));
+                })
+                // Read as text so that a zero-length body (no answer, an outage) stays distinct
+                // from a JSON null (an answer without a result, a denial). A JSON decoder turns
+                // both into an empty Mono.
+                .bodyToMono(String.class)
+                .retryWhen(RETRY_SPEC)
+                .switchIfEmpty(Mono.error(
+                        () -> new UpstreamException("No response from ApiKeys Svc for " + uri)))
+                .mapNotNull(body -> jsonMapper.readValue(body, ApiKeyValidationResponse.class));
     }
 
 }

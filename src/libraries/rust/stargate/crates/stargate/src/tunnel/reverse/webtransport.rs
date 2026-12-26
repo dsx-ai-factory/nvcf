@@ -20,9 +20,11 @@ use tokio_util::task::TaskTracker;
 use tracing::{info, warn};
 
 use stargate_protocol::tunnel_contract::{
-    HEADER_INFERENCE_SERVER_ID, HEADER_REVERSE_AUTH_TOKEN, WEBTRANSPORT_TUNNEL_PATH,
+    HEADER_INFERENCE_SERVER_ID, HEADER_REVERSE_AUTH_TOKEN, HEADER_TUNNEL_PROBE,
+    WEBTRANSPORT_TUNNEL_PATH,
 };
 
+use crate::metrics::StargateMetrics;
 use crate::routing_state::StargateState;
 use crate::tunnel::QuicHttpProxy;
 
@@ -36,6 +38,7 @@ pub(super) async fn handle_reverse_webtransport_connect(
     proxy: &QuicHttpProxy,
     state: &StargateState,
     task_tracker: &TaskTracker,
+    metrics: &StargateMetrics,
 ) -> Result<()> {
     let mut h3_connection = h3::server::builder()
         .enable_webtransport(true)
@@ -115,15 +118,30 @@ pub(super) async fn handle_reverse_webtransport_connect(
         bail!("QUIC routing_key does not match gRPC registration: {inference_server_id}");
     }
 
-    let Some(install) = registration.begin_reverse_connection_install() else {
+    let Some(install) = registration.begin_reverse_connection_install().await else {
         send_webtransport_connect_response(&mut stream, StatusCode::CONFLICT).await?;
         bail!("pending duplicate reverse WebTransport connection for: {inference_server_id}");
     };
+    if !install.is_current(state) {
+        drop(install);
+        send_webtransport_connect_response(&mut stream, StatusCode::NOT_FOUND).await?;
+        bail!("registration ended during reverse WebTransport probe: {inference_server_id}");
+    }
 
-    let tunnel_connection = TunnelConnection::WebTransport(
-        build_webtransport_server_connection(connection.clone(), h3_connection, stream).await?,
-    );
-    if !install.finish(tunnel_connection) {
+    let supports_tunnel_probe = request
+        .headers()
+        .get(HEADER_TUNNEL_PROBE)
+        .is_some_and(|value| value == "1");
+    let session = tokio::time::timeout(
+        proxy.config.connect_timeout,
+        build_webtransport_server_connection(connection.clone(), h3_connection, stream),
+    )
+    .await
+    .with_context(|| {
+        format!("reverse WebTransport CONNECT response timed out for: {inference_server_id}")
+    })??;
+    let tunnel_connection = TunnelConnection::WebTransport(session);
+    if !install.finish(state, tunnel_connection, supports_tunnel_probe, metrics) {
         bail!("duplicate reverse WebTransport connection for: {inference_server_id}");
     }
 
@@ -133,6 +151,7 @@ pub(super) async fn handle_reverse_webtransport_connect(
         registration,
         connection,
         ReverseConnectionCleanupKind::WebTransport,
+        metrics,
     );
 
     Ok(())

@@ -1,106 +1,99 @@
 # NvSnap Helm chart
 
-GPU checkpoint/restore for Kubernetes. Deploys the nvsnap-agent DaemonSet on GPU nodes plus the nvsnap-server REST API/UI, the nvsnap-blobstore durable backstop, and an in-agent mutating admission webhook.
+GPU checkpoint/restore for Kubernetes. The chart deploys the nvsnap agent
+DaemonSet on GPU nodes (it also serves the mutating admission webhook), the
+nvsnap server (REST API, web UI and catalog), the webhook registration and its
+cert-manager certificate, and optionally cert-manager, the NVIDIA GPU Operator,
+Jaeger, Prometheus and Grafana as subcharts.
 
-## Prerequisites
+Install, configuration choices, upgrade, uninstall and troubleshooting are in
+[docs/operate/INSTALL.md](../../../docs/operate/INSTALL.md). Every value is
+documented in [values.yaml](values.yaml); what the components do is in
+[docs/ARCHITECTURE.md](../../../docs/ARCHITECTURE.md).
 
-- Kubernetes 1.25+
-- GPU nodes labeled `nvidia.com/gpu.present=true` (NVIDIA GPU operator sets this; GKE GPU node pools too)
-- A pull secret named `nvsnap-pull-secret` in the install namespace, authorized for `nvcr.io/0651155215864979/ncp-dev/*`. See [docs/PULL-SECRET-SETUP.md](../../../docs/PULL-SECRET-SETUP.md) for setup.
-- cert-manager — only if you keep `webhook.enabled=true` (default). The chart's webhook block creates a self-signed Issuer + Certificate; cert-manager reconciles them into the TLS Secret the agent mounts.
+## Templates
 
-## Install
+| Template | Renders | When |
+|---|---|---|
+| `agent-daemonset.yaml`, `agent-rbac.yaml` | The agent DaemonSet, its headless Service and its RBAC | `agent.enabled` |
+| `agent-daemonset.yaml` | The node-local Service `nvsnap-agent-local` (its own guard, outside the `agent.enabled` block) | `agent.hostNetwork: false` |
+| `agent-token-secret.yaml` | The agent API token | `agent.auth.enabled` |
+| `agent-servicemonitor.yaml` | Agent scrape config | `agent.enabled` and `agent.metrics.serviceMonitor.enabled` (`auto`: when the ServiceMonitor CRD exists) |
+| `prometheus-rules.yaml` | Agent alert rules | `agent.enabled` and `agent.metrics.prometheusRule.enabled` (`auto`: when the PrometheusRule CRD exists) |
+| `prometheus-rules.yaml` (`nvsnap-health`) | Agent health alerts (`files/prometheus-rules-health.yaml`) | as above |
+| `server.yaml` | The server Deployment, Service, RBAC and, with `server.persistence.enabled`, the catalog PVC. See [temporary catalog](../../../docs/operate/INSTALL.md#server-pending-after-a-node-drain). | `server.enabled` |
+| `nvsnapfunction-crd.yaml` | The `NvsnapFunction` CRD and a ClusterRole for it | `server.enabled` |
+| `webhook.yaml` | The webhook Service, certificate and, with `webhook.inject`, the MutatingWebhookConfiguration | `webhook.enabled` |
+| `ephemeral-container-policy.yaml` | A ValidatingAdmissionPolicy that keeps ephemeral containers off nvsnap volumes | `webhook.enabled` and `webhook.ephemeralContainerPolicy.enabled` |
+| `cachedir-env-configmap.yaml` | The cachedir environment template the webhook reads | `agent.podCacheDir` set |
+| `network-policy-restore-pods.yaml` | Lets restore pods in `agent.l2.restoreNamespaces` reach the server, and the agent under `webhook.restorePrepStrategy: init-container` (see [below](#init-container-restores-in-namespaces-that-deny-egress)) | `webhook.enabled` and that list set |
+| `rails.yaml` | The shared secret of the rails fetch tier, and its RDMA claim template when `agent.rails.nicMode: claim` | `agent.rails.enabled` |
+| `grafana-dashboard.yaml` | Overview dashboard ConfigMap from `files/` | `grafana.enabled` |
+| `grafana-dashboard-history.yaml` | History dashboard ConfigMap from `files/` | `agent.metrics.dashboard.enabled` |
+| `post-install-smoke.yaml` | The post-install health probe Job | `postInstallSmoke.enabled` |
 
-```bash
-# Namespace (chart does not create it — set up the pull-secret first)
-kubectl create namespace nvsnap-system
-kubectl create secret docker-registry nvsnap-pull-secret \
-  --namespace=nvsnap-system \
-  --docker-server=nvcr.io \
-  --docker-username='$oauthtoken' \
-  --docker-password='<NGC API key>'
+`_helpers.tpl` holds shared template helpers and `NOTES.txt` the install
+notes.
 
-# Install
-helm install nvsnap deploy/helm/nvsnap --namespace nvsnap-system
-```
+## Bundled image overrides
 
-Verify:
+The standalone chart keeps the upstream image settings in
+[values.yaml](values.yaml). Pass overrides with `-f images.yaml`. If two files
+set the same key, the last file wins. `nvsnap.imageRegistry` applies only to
+NvSnap images. Set `cert-manager.enabled` or `gpu-operator.enabled` to
+`false` for an existing installation of that component.
 
-```bash
-kubectl -n nvsnap-system get pods
-kubectl -n nvsnap-system rollout status ds/nvsnap-agent
-kubectl -n nvsnap-system get svc nvsnap-server   # external IP if LoadBalancer
-```
-
-## Configuration
-
-The defaults in `values.yaml` are the conventional production setup (all four components + cert-manager-backed webhook). Common overrides:
-
-| Override | What it does |
+| Component | Keys under the component in `values.yaml` |
 |---|---|
-| `--set global.imagePullSecrets[0]=my-secret` | Use a different pull-secret name |
-| `--set agent.enabled=false` | Server-only install (no agents on GPU nodes) |
-| `--set server.enabled=false --set blobstore.enabled=false` | Agent-only install (no UI, no durable backstop) |
-| `--set webhook.enabled=false` | Skip cert-manager + admission webhook; agent runs without auto-inject |
-| `--set server.service.type=ClusterIP` | Use port-forward instead of LoadBalancer |
-| `--set agent.runtime=crio` | CRI-O variant (default: containerd) |
-| `--set server.persistence.storageClassName=my-sc` | Override storage class for the SQLite DB PVC |
-| `--set agent.features.streamCheckpoint=true` | Turn on streaming checkpoint (experimental; see issue #46) |
+| `cert-manager` | `image`, `webhook.image`, `cainjector.image`, `startupapicheck.image` and `acmesolver.image` accept a qualified `repository` or a `registry` and host-free `repository` together. Empty tags inherit this chart dependency's appVersion. |
+| `gpu-operator` | Set `repository` (including the registry), `image` and `version` per component. Include `operator` for the hooks and `driver.manager` for the manager image. `node-feature-discovery.image` uses a qualified `repository` and `tag`. |
+| `jaeger` | `allInOne.image` supports `registry`, `repository`, `tag` and `digest`. |
+| `prometheus` | `server.image` and `configmapReload.prometheus.image` use a qualified `repository` with `tag` or `digest`. |
+| `grafana` | `image`, `sidecar.image`, `initChownData.image`, `downloadDashboardsImage` and `testFramework.image` accept `registry`, `repository` and `tag`. All except the test image also accept `sha` as the plain SHA-256 hex value. |
+| `postInstallSmoke` | Keep using `image.repository` and `image.tag`, or set `image.registry` to replace the repository host. An `image.digest` such as `sha256:...` takes precedence over the tag. |
 
-All values:
+The GPU Operator creates workloads from the rendered `ClusterPolicy`. Mirror
+the driver variants for each node OS and supply the licensed image before
+enabling vGPU Manager. The chart tests verify image references and policy
+fields. Check availability and driver compatibility on the target nodes
+before changing versions.
 
-```bash
-helm show values deploy/helm/nvsnap
-```
+## Init-container restores in namespaces that deny egress
 
-## What it deploys
+With `webhook.restorePrepStrategy: init-container`, the webhook adds a
+`nvsnap-mount-prep` init container to each restore pod, and it calls the agent
+on its node (port `webhook.agentHostPort`, default 8081). In a namespace whose
+NetworkPolicies deny egress, that call needs the chart's egress policy:
 
-With defaults (nvsnap-system namespace, all components enabled):
+- List the namespace in `agent.l2.restoreNamespaces`.
+- With the default `agent.hostNetwork: true`, also set `webhook.agentHostCIDR`
+  to the cluster's node-IP range. A host-network agent has the node's
+  identity, which a pod selector does not match, so the policy allows that
+  CIDR instead. If `webhook.agentHostCIDR` is empty, the agent policy is not
+  rendered and restore pods stay in `Init`.
+- With `agent.hostNetwork: false`, the policy selects the agent pods and needs
+  no CIDR.
 
-- 1 DaemonSet (`nvsnap-agent`)
-- 2 Deployments (`nvsnap-server`, `nvsnap-blobstore`)
-- 4 Services (`nvsnap-agent` headless, `nvsnap-server`, `nvsnap-blobstore`, `nvsnap-webhook`)
-- 2 PVCs (`nvsnap-server-db`, `nvsnap-blobstore-data`)
-- 2 ServiceAccounts + 2 ClusterRoles + 2 ClusterRoleBindings (agent, server)
-- 1 cert-manager Issuer + Certificate
-- 1 MutatingWebhookConfiguration
+The default `inline` strategy prepares mounts in the webhook and needs no
+traffic from the restore pod to the agent.
 
-That's 18 resources total. With `agent-only` (`server.enabled=false`, `blobstore.enabled=false`, `webhook.enabled=false`) you get just 4: the agent ServiceAccount, ClusterRole, ClusterRoleBinding, DaemonSet, and headless Service.
+## Other directories
 
-## Uninstall
-
-```bash
-helm uninstall nvsnap --namespace nvsnap-system
-```
-
-PVCs are NOT deleted by `helm uninstall` (Helm leaves them so you don't lose checkpoint data on accident). To wipe storage too:
-
-```bash
-kubectl -n nvsnap-system delete pvc nvsnap-server-db nvsnap-blobstore-data
-```
-
-## Upgrading
-
-```bash
-helm upgrade nvsnap deploy/helm/nvsnap --namespace nvsnap-system
-```
-
-Rolling upgrade. The agent DaemonSet does a rolling update by default; nvsnap-server and nvsnap-blobstore use Recreate (PVCs are RWO, can't run two pods on one).
+- `crds/`: the `GPUCheckpoint` and `GPURestore` CRDs; must match
+  [`deploy/crds/nvsnap.io_gpucheckpoints.yaml`](../../crds/)
+  (checked by `scripts/test-helm-chart.sh`).
+- `files/`: the Grafana dashboards and the alert rules read by the
+  templates above, the rules' promtool tests, and `test-rules.sh`, which runs
+  them.
 
 ## Development
 
-The templates live in `templates/`. After editing:
-
 ```bash
-# Lint
-helm lint deploy/helm/nvsnap
-
-# Render to stdout (sanity check; no API server needed)
-helm template nvsnap deploy/helm/nvsnap --namespace nvsnap-system
-
-# Dry-run install against a real cluster (catches schema errors,
-# admission webhook rejections, etc.)
-helm install nvsnap deploy/helm/nvsnap --namespace nvsnap-system --dry-run
+helm dependency build deploy/helm/nvsnap
+helm lint deploy/helm/nvsnap --set agent.dataRoot=/var/lib/kubelet/nvsnap
+helm template nvsnap deploy/helm/nvsnap --namespace nvsnap-system \
+  --set agent.dataRoot=/var/lib/kubelet/nvsnap
+scripts/test-helm-chart.sh
 ```
 
-When the agent or any image version moves, bump it in `Chart.yaml`'s `appVersion` (or override per-component via `image.tag`).
+When an image version moves, bump its tag in `values.yaml`.

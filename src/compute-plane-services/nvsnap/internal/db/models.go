@@ -56,7 +56,7 @@ type Checkpoint struct {
 	ImageRef          string   `json:"imageRef,omitempty"`
 	ImageDigest       string   `json:"imageDigest,omitempty"`
 	ModelID           string   `json:"modelId,omitempty"`
-	EngineFlags       []string `json:"engineFlags,omitempty"`
+	EngineFlags       []string `json:"-"` // Internal lookup input. May contain credentials.
 	GPUType           string   `json:"gpuType,omitempty"`
 	GPUCount          int      `json:"gpuCount,omitempty"`
 	DriverVersion     string   `json:"driverVersion,omitempty"`
@@ -69,14 +69,14 @@ type Checkpoint struct {
 	// L2 per-capture PVC (nvsnap#63). Driven by the
 	// PerCapturePVCBackend's Put state machine; the agent's register
 	// call never sets these. See migration 5 for the column semantics
-	// and docs/L2-PVC-CRIU-DESIGN.md for the lifecycle.
+	// and docs/ARCHITECTURE.md §6 for the lifecycle.
 	PVCName         string `json:"pvcName,omitempty"`
 	PVCPromoteState string `json:"pvcPromoteState,omitempty"`
 }
 
 // PVC promote-state values. Restore-side polls these via
 // /api/v1/checkpoints/lookup; the nvsnap-init container blocks until it
-// sees "ready" or "failed" before exec'ing restore-entrypoint. Exact
+// sees "ready" or "failed" before the restore proceeds. Exact
 // strings are part of the wire contract — don't rename without bumping
 // the migration.
 const (
@@ -96,6 +96,7 @@ const (
 // See nvsnap#59 for the design rationale; NVCA's Hook A uses this
 // to dedup checkpoints across function-version-IDs.
 type LookupCriteria struct {
+	Namespace   string   // target namespace for restore candidates
 	ImageRef    string   // required
 	ModelID     string   // optional
 	EngineFlags []string // optional, canonicalized server-side

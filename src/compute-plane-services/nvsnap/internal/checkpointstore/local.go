@@ -25,13 +25,14 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvsnap/internal/treecopy"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/treecopy"
 )
 
 // Compile-time assertion that *Local satisfies Backend (Store + Mounter).
@@ -55,7 +56,8 @@ type Local struct {
 	// putMu serializes Put for the same hash so two concurrent captures
 	// don't both succeed (the first wins, second sees ErrExists). Map
 	// keyed by hash; values are *sync.Mutex.
-	putMu sync.Map
+	putMu                 sync.Map
+	beforeFileCopyForTest func()
 }
 
 // NewLocal returns a Local Store rooted at dir. The directory is created
@@ -100,11 +102,22 @@ func (l *Local) Stat(_ context.Context, hash string) (Manifest, error) {
 // handled by the shared treecopy.Copier. The orchestrator hands paths
 // over and gets a populated manifest back.
 func (l *Local) Put(ctx context.Context, hash string, sources []CaptureSource, m Manifest) (Manifest, error) {
-	muAny, _ := l.putMu.LoadOrStore(hash, &sync.Mutex{})
-	mu := muAny.(*sync.Mutex)
+	mu := l.publicationLock(hash)
 	mu.Lock()
 	defer mu.Unlock()
+	return l.putLocked(ctx, hash, sources, m, false)
+}
 
+func (l *Local) publicationLock(hash string) *sync.Mutex {
+	v, _ := l.putMu.LoadOrStore(hash, &sync.Mutex{})
+	return v.(*sync.Mutex)
+}
+
+// PendingPublicationFile is local registry state at the capture root.
+// A workload file with this name under tree/ is ordinary data.
+const PendingPublicationFile = ".publication-pending"
+
+func (l *Local) putLocked(ctx context.Context, hash string, sources []CaptureSource, m Manifest, pending bool) (Manifest, error) {
 	finalDir := filepath.Join(l.root, hash)
 	if _, err := os.Stat(finalDir); err == nil {
 		return Manifest{}, ErrExists
@@ -128,6 +141,7 @@ func (l *Local) Put(ctx context.Context, hash string, sources []CaptureSource, m
 	}
 
 	var totalSize, totalFiles int64
+	filtered := false
 	for _, src := range sources {
 		// Reject before the Join: filepath.Join resolves "../" instead of
 		// refusing it, so an escaping DstSubpath would write outside the
@@ -138,9 +152,27 @@ func (l *Local) Put(ctx context.Context, hash string, sources []CaptureSource, m
 		}
 		dst := filepath.Join(treeRoot, src.DstSubpath)
 		copier := treecopy.NewCopier(src.Excludes, nil)
+		copier.BeforeFileCopyForTest = l.beforeFileCopyForTest
+		if src.SkipCredentials {
+			copier.SetCachedir(src.CheckedFiles, src.BeforeCommit)
+		}
 		bytes, files, copyErr := copier.Copy(ctx, src.SrcPath, dst)
 		if copyErr != nil {
 			return Manifest{}, fmt.Errorf("copy %s → %s: %w", src.SrcPath, src.DstSubpath, copyErr)
+		}
+		if src.SkipCredentials {
+			// The pre-copy scan counted regular files, including credentials
+			// and live writes that the filtered copy did not commit.
+			files = copier.CachedirFileCount()
+			if !filtered {
+				m.Volumes = slices.Clone(m.Volumes)
+				filtered = true
+			}
+			for i, v := range m.Volumes {
+				if sub, ok := VolumeSubpath(v); ok && filepath.Clean(sub) == filepath.Clean(src.DstSubpath) {
+					m.Volumes[i].SizeBytes, m.Volumes[i].FileCount = bytes, files
+				}
+			}
 		}
 		totalSize += bytes
 		totalFiles += files
@@ -153,10 +185,10 @@ func (l *Local) Put(ctx context.Context, hash string, sources []CaptureSource, m
 	if m.CaptureFormatVersion == 0 {
 		m.CaptureFormatVersion = CaptureFormatVersion
 	}
-	if m.TotalSizeBytes == 0 {
+	if filtered || m.TotalSizeBytes == 0 {
 		m.TotalSizeBytes = totalSize
 	}
-	if m.FileCount == 0 {
+	if filtered || m.FileCount == 0 {
 		m.FileCount = totalFiles
 	}
 	// Refuse to commit an artifact that contradicts its own manifest. Every
@@ -170,6 +202,14 @@ func (l *Local) Put(ctx context.Context, hash string, sources []CaptureSource, m
 
 	if err := writeManifest(filepath.Join(tmpDir, "manifest.json"), m); err != nil {
 		return Manifest{}, fmt.Errorf("write manifest: %w", err)
+	}
+
+	// Install the retry marker atomically with the tree. It is outside tree/
+	// and never part of the workload or a normal peer transfer.
+	if pending {
+		if err := os.WriteFile(filepath.Join(tmpDir, PendingPublicationFile), nil, 0o600); err != nil {
+			return Manifest{}, err
+		}
 	}
 
 	if err := os.Rename(tmpDir, finalDir); err != nil {
@@ -216,6 +256,9 @@ func verifyTreeMatchesManifest(treeRoot string, m Manifest) error {
 
 // Get copies the stored capture tree for hash into dstDir and returns its manifest.
 func (l *Local) Get(ctx context.Context, hash, dstDir string) (Manifest, error) {
+	mu := l.publicationLock(hash)
+	mu.Lock()
+	defer mu.Unlock()
 	src := filepath.Join(l.root, hash, "tree")
 	if _, err := os.Stat(src); err != nil {
 		if os.IsNotExist(err) {
@@ -452,6 +495,9 @@ func sanitizeName(s string) string {
 
 // Delete removes the stored capture tree for hash from the local root.
 func (l *Local) Delete(_ context.Context, hash string) error {
+	mu, _ := l.putMu.LoadOrStore(hash, &sync.Mutex{})
+	mu.(*sync.Mutex).Lock()
+	defer mu.(*sync.Mutex).Unlock()
 	dir := filepath.Join(l.root, hash)
 	if _, err := os.Stat(dir); err != nil {
 		if os.IsNotExist(err) {
@@ -550,4 +596,96 @@ func copyRegular(src, dst string, mode os.FileMode) (int64, error) {
 	}
 	defer func() { _ = out.Close() }()
 	return io.Copy(out, in)
+}
+
+// CanRefreshFilesystemCapture checks both generations before replacing
+// a hash directory. A hash alone cannot authorize replacing another
+// tenant's files or exposing a new tenant's files at an old mount path.
+func CanRefreshFilesystemCapture(old, next Manifest) bool {
+	meta := next.SourcePodMeta
+	owner := FilesystemScope{
+		Namespace: meta[SourceNamespaceMetaKey],
+		UID:       meta[SourceNamespaceUIDMetaKey],
+		Function:  meta[SourceFunctionMetaKey],
+		Tenant:    meta[SourceTenantMetaKey],
+	}
+	return IsHash(next.Hash) && old.Hash == next.Hash && old.CaptureMethod == next.CaptureMethod &&
+		(next.CaptureMethod == "rootfs" || next.CaptureMethod == "cachedir") &&
+		!old.CapturedAt.IsZero() && old.CapturedAt.Before(next.CapturedAt) && owner.Allows(old.SourcePodMeta)
+}
+
+// WithStaleCapture serializes the agent's atomic exchange with local
+// publication, Get and retirement. Both directories must still contain
+// exactly the generations observed before the exchange. Extra entries
+// include the marker for an unfinished registry publication.
+func (l *Local) WithStaleCapture(ctx context.Context, old, next Manifest, stage string, exchange func() error) error {
+	hash := next.Hash
+	if !CanRefreshFilesystemCapture(old, next) ||
+		filepath.Dir(stage) != filepath.Clean(l.root) || !strings.HasPrefix(filepath.Base(stage), hash+".tmp.") {
+		return errors.New("cannot verify stale capture identity")
+	}
+	mu := l.publicationLock(hash)
+	if !mu.TryLock() {
+		return errors.New("capture in use")
+	}
+	defer mu.Unlock()
+	for dir, expected := range map[string]*Manifest{filepath.Join(l.root, hash): &old, stage: &next} {
+		if st, err := os.Lstat(dir); err != nil || !st.IsDir() {
+			return errors.New("cannot verify capture directory")
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil || len(entries) != 2 || entries[0].Name() != "manifest.json" || !entries[0].Type().IsRegular() ||
+			entries[1].Name() != "tree" || !entries[1].IsDir() {
+			return errors.New("capture incomplete or publication pending")
+		}
+		actual, err := readManifest(filepath.Join(dir, "manifest.json"))
+		if err != nil || !SameFilesystemCapture(actual, *expected) {
+			return errors.New("capture generation changed")
+		}
+	}
+	if err := verifyTreeMatchesManifest(filepath.Join(stage, "tree"), next); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return exchange()
+}
+
+// RetireGeneration withdraws one registered copy under the same lock as
+// Put. A retry for an old generation cannot retire a new one.
+func (l *Local) RetireGeneration(ctx context.Context, hash string, capturedAt time.Time) error {
+	if !IsHash(hash) || capturedAt.IsZero() {
+		return errors.New("missing capture identity")
+	}
+	mu := l.publicationLock(hash)
+	if !mu.TryLock() {
+		return errors.New("capture in progress")
+	}
+	defer mu.Unlock()
+	return l.retireLocked(ctx, hash, capturedAt)
+}
+
+func (l *Local) retireLocked(ctx context.Context, hash string, capturedAt time.Time) error {
+	dir := filepath.Join(l.root, hash)
+	st, err := os.Lstat(dir)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil || !st.IsDir() {
+		return errors.New("cannot verify capture directory")
+	}
+	m, err := l.Stat(ctx, hash)
+	if err != nil || m.Hash != hash || !m.CapturedAt.Equal(capturedAt) {
+		return errors.New("capture generation changed")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// Keep the manifest until the tree is gone so a partial removal is
+	// retryable. No new Put can acquire the hash until removal finishes.
+	if err := os.RemoveAll(filepath.Join(dir, "tree")); err != nil {
+		return err
+	}
+	return os.RemoveAll(dir)
 }

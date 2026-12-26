@@ -33,10 +33,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/core"
-	"github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/common"
-	"github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/function"
-	"github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/task"
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/core"
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/common"
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/function"
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/task"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
@@ -70,27 +70,27 @@ import (
 	"k8s.io/client-go/util/workqueue"
 	ctrlfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 
-	nvcaauth "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/internal/auth"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/internal/icms"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/internal/kubeclients"
-	nvcametrics "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/internal/metrics"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/internal/util/envutil"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/internal/util/k8sutil"
-	k8smock "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/internal/util/k8sutil/mock"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/apis/nvca/v1alpha1"
-	nvcav2beta1 "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/apis/nvca/v2beta1"
-	fakebartclient "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/client/clientset/versioned/fake"
-	nvcainformers "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/client/informers/externalversions"
-	nvcav2beta1listers "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/client/listers/nvca/v2beta1"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/featureflag"
-	featureflagmock "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/featureflag/mock"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/nodefeatures"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/nvca/enforce"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/queue"
-	queuemock "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/queue/mock"
-	queuesqs "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/queue/sqs"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/types"
-	nvcatypes "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/types"
+	nvcaauth "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/auth"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/icms"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/kubeclients"
+	nvcametrics "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/metrics"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/util/envutil"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/util/k8sutil"
+	k8smock "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/util/k8sutil/mock"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/apis/nvca/v1alpha1"
+	nvcav2beta1 "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/apis/nvca/v2beta1"
+	fakebartclient "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/client/clientset/versioned/fake"
+	nvcainformers "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/client/informers/externalversions"
+	nvcav2beta1listers "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/client/listers/nvca/v2beta1"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/featureflag"
+	featureflagmock "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/featureflag/mock"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/nodefeatures"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/nvca/enforce"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/queue"
+	queuemock "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/queue/mock"
+	queuesqs "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/queue/sqs"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/types"
+	nvcatypes "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/types"
 	"k8s.io/client-go/kubernetes"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 )
@@ -726,6 +726,92 @@ func TestBackendK8sCacheStartRemovesLegacyIntraNamespaceEgressPolicy(t *testing.
 		ctx, k8sutil.AllowEgressIntraNamespaceNetworkPolicyName, metav1.GetOptions{},
 	)
 	assert.True(t, apierrors.IsNotFound(err))
+}
+
+// objectMetaWithManagedFields returns object metadata with managedFields
+// entries from two field managers.
+func objectMetaWithManagedFields(namespace, name string, objLabels map[string]string) metav1.ObjectMeta {
+	return metav1.ObjectMeta{
+		Namespace: namespace,
+		Name:      name,
+		Labels:    objLabels,
+		ManagedFields: []metav1.ManagedFieldsEntry{
+			{Manager: "creator", Operation: metav1.ManagedFieldsOperationUpdate},
+			{Manager: "status-writer", Operation: metav1.ManagedFieldsOperationUpdate, Subresource: "status"},
+		},
+	}
+}
+
+func TestBackendK8sCacheStartStripsManagedFields(t *testing.T) {
+	ctx, cancel := context.WithCancel(newTestContext())
+	t.Cleanup(cancel)
+
+	pod := &v1.Pod{ObjectMeta: objectMetaWithManagedFields(RequestsNamespace, "pod-1", nil)}
+	node := &v1.Node{ObjectMeta: objectMetaWithManagedFields("", "node-1", map[string]string{
+		"nvidia.com/gpu.present": "true",
+	})}
+	instanceNamespace := &v1.Namespace{ObjectMeta: objectMetaWithManagedFields("", "instance-ns", map[string]string{
+		nvcatypes.WorkloadInstanceTypeLabel: nvcatypes.WorkloadInstanceTypeValueMiniService,
+	})}
+	icmsRequest := &nvcav2beta1.ICMSRequest{
+		ObjectMeta: objectMetaWithManagedFields(RequestsNamespace, "request-1", nil),
+	}
+	storageRequest := &nvcav2beta1.StorageRequest{
+		ObjectMeta: objectMetaWithManagedFields(RequestsNamespace, "storage-1", nil),
+	}
+
+	clients := mockKubeClients(pod, node, instanceNamespace)
+	clients.BART = fakebartclient.NewSimpleClientset(icmsRequest, storageRequest)
+	bc, _, err := NewBackendk8sCacheBuilder().
+		WithNamespaceLabels(labels.Set{"foo": "bar"}).
+		WithClients(clients).
+		Start(ctx)
+	require.NoError(t, err)
+
+	listers := []struct {
+		name string
+		get  func() (metav1.Object, error)
+	}{
+		{"pod", func() (metav1.Object, error) { return bc.podLister.Pods(pod.Namespace).Get(pod.Name) }},
+		{"node", func() (metav1.Object, error) { return bc.nodeLister.Get(node.Name) }},
+		{"instance namespace", func() (metav1.Object, error) {
+			return bc.instanceNamespaceLister.Get(instanceNamespace.Name)
+		}},
+		{"ICMS request", func() (metav1.Object, error) {
+			return bc.icmsRequestLister.ICMSRequests(icmsRequest.Namespace).Get(icmsRequest.Name)
+		}},
+		{"storage request", func() (metav1.Object, error) {
+			return bc.storageRequestLister.StorageRequests(storageRequest.Namespace).Get(storageRequest.Name)
+		}},
+	}
+	for _, l := range listers {
+		cached, err := l.get()
+		require.NoError(t, err, l.name)
+		assert.Nil(t, cached.GetManagedFields(), "cached %s", l.name)
+	}
+}
+
+func TestStartSecretMirroringInformerStripsManagedFields(t *testing.T) {
+	ctx, cancel := context.WithCancel(newTestContext())
+	t.Cleanup(cancel)
+
+	secret := &v1.Secret{ObjectMeta: objectMetaWithManagedFields("mirror-source", "secret-1", map[string]string{
+		"mirror": "true",
+	})}
+	c := &BackendK8sCache{
+		clients:                     &kubeclients.KubeClients{K8s: fakek8sclient.NewSimpleClientset(secret)},
+		secretMirrorSourceNamespace: secret.Namespace,
+		secretMirrorLabelSelector:   "mirror=true",
+		resyncPeriod:                ResyncInterval,
+	}
+	require.NoError(t, c.startSecretMirroringInformer(ctx))
+	syncCtx, syncCancel := context.WithTimeout(ctx, 30*time.Second)
+	defer syncCancel()
+	require.True(t, cache.WaitForCacheSync(syncCtx.Done(), c.syncedFuncs...))
+
+	cached, err := c.secretLister.Secrets(secret.Namespace).Get(secret.Name)
+	require.NoError(t, err)
+	assert.Nil(t, cached.ManagedFields)
 }
 
 func TestCleanupFailedButNoInstances(t *testing.T) {
@@ -1673,8 +1759,11 @@ func TestCreateICMSRequestLaunchSpec(t *testing.T) {
 	// Container function.
 	containerFuncMsgBYOO := decodeCM(t, creationgMsgFunctionContainerLaunchSpecBYOO)
 
-	_, err = bc.CreateICMSCreationMessageRequest(ctx, containerFuncMsgBYOO, "mrecpt", "msg", "")
-	require.EqualError(t, err, "telemetries is set but required features are disabled: BYOObservability, UseFunctionTranslator")
+	rejectedSR, err := bc.CreateICMSCreationMessageRequest(ctx, containerFuncMsgBYOO, "mrecpt", "msg", "")
+	require.NoError(t, err)
+	assert.Contains(t, GetCreationRejectionReason(rejectedSR), "BYOObservability, UseFunctionTranslator")
+	err = clients.BART.NvcaV2beta1().ICMSRequests(bc.requestsNamespace).Delete(ctx, rejectedSR.Name, metav1.DeleteOptions{})
+	require.NoError(t, err)
 
 	fff.EnabledFFs = append(fff.EnabledFFs,
 		featureflag.BYOObservability,
@@ -1691,8 +1780,11 @@ func TestCreateICMSRequestLaunchSpec(t *testing.T) {
 	fff.EnabledFFs = nil
 	helmFuncMsgBYOO := decodeCM(t, creationgMsgFunctionHelmLaunchSpecBYOO)
 
-	_, err = bc.CreateICMSCreationMessageRequest(ctx, helmFuncMsgBYOO, "mrecpt", "msg", "")
-	require.EqualError(t, err, "telemetries is set but required features are disabled: BYOObservability, UseFunctionTranslator")
+	rejectedSR, err = bc.CreateICMSCreationMessageRequest(ctx, helmFuncMsgBYOO, "mrecpt", "msg", "")
+	require.NoError(t, err)
+	assert.Contains(t, GetCreationRejectionReason(rejectedSR), "BYOObservability, UseFunctionTranslator")
+	err = clients.BART.NvcaV2beta1().ICMSRequests(bc.requestsNamespace).Delete(ctx, rejectedSR.Name, metav1.DeleteOptions{})
+	require.NoError(t, err)
 
 	fff.EnabledFFs = append(fff.EnabledFFs,
 		featureflag.BYOObservability,
@@ -3661,6 +3753,139 @@ func TestReconcileSpanRequestStatus(t *testing.T) {
 	}
 }
 
+// A write that changes the stored request status ends the span of the listed status and starts the
+// next one, also when it is retried after a conflict. A write that leaves the stored status as it is,
+// such as a status another writer stored after the request was listed, records no transition, so
+// the stored span keeps its start.
+func TestApplyICMSRequestStatusChangeSpans(t *testing.T) {
+	pending, caching := nvcav2beta1.ICMSRequestStatusPending, nvcav2beta1.ICMSRequestStatusCachingInProgress
+	listedAt := metav1.NewTime(time.Date(2026, time.January, 1, 10, 0, 0, 0, time.UTC))
+	storedAt := metav1.NewTime(time.Date(2026, time.January, 1, 11, 0, 0, 0, time.UTC))
+	spanContexts := func(starts map[nvcav2beta1.RequestStatus]metav1.Time) map[nvcav2beta1.RequestStatus]nvcav2beta1.ICMSRequestSpanContextConfig {
+		contexts := map[nvcav2beta1.RequestStatus]nvcav2beta1.ICMSRequestSpanContextConfig{}
+		for rs, at := range starts {
+			contexts[rs] = nvcav2beta1.ICMSRequestSpanContextConfig{SpanName: "nvca.ICMSRequest." + string(rs), StartTime: at}
+		}
+		return contexts
+	}
+	setStatus := func(rs nvcav2beta1.RequestStatus) func(*nvcav2beta1.ICMSRequest) {
+		return func(sr *nvcav2beta1.ICMSRequest) { sr.Status.RequestStatus = rs }
+	}
+	tests := []struct {
+		name           string
+		listed, stored nvcav2beta1.RequestStatus
+		storedSpans    map[nvcav2beta1.RequestStatus]metav1.Time
+		modify         func(*nvcav2beta1.ICMSRequest)
+		// changeOnFirstWrite changes the stored request when the helper first writes it, and fails
+		// that write with a conflict.
+		changeOnFirstWrite func(*nvcav2beta1.ICMSRequest)
+		wantEnded          []string
+		// wantStarted is the status whose span the write starts, and wantKept one whose stored span
+		// keeps its start.
+		wantStarted, wantKept nvcav2beta1.RequestStatus
+	}{
+		{
+			name:        "the first status starts its span",
+			modify:      setStatus(pending),
+			wantStarted: pending,
+		},
+		{
+			name:        "a change ends the listed span and starts the next",
+			listed:      pending,
+			stored:      pending,
+			storedSpans: map[nvcav2beta1.RequestStatus]metav1.Time{pending: listedAt},
+			modify:      setStatus(caching),
+			wantEnded:   []string{"nvca.ICMSRequest.RequestPending"},
+			wantStarted: caching,
+		},
+		{
+			name:               "a change retried after a conflict is recorded",
+			listed:             pending,
+			stored:             pending,
+			storedSpans:        map[nvcav2beta1.RequestStatus]metav1.Time{pending: listedAt},
+			modify:             setStatus(caching),
+			changeOnFirstWrite: func(sr *nvcav2beta1.ICMSRequest) { sr.Status.LastACKTimestamp = &storedAt },
+			wantEnded:          []string{"nvca.ICMSRequest.RequestPending"},
+			wantStarted:        caching,
+		},
+		{
+			name:        "a status another writer stored keeps its span",
+			listed:      pending,
+			stored:      caching,
+			storedSpans: map[nvcav2beta1.RequestStatus]metav1.Time{pending: listedAt, caching: storedAt},
+			modify:      setStatus(caching),
+			wantKept:    caching,
+		},
+		{
+			name:        "a write that leaves the status keeps the stored span",
+			listed:      pending,
+			stored:      caching,
+			storedSpans: map[nvcav2beta1.RequestStatus]metav1.Time{pending: listedAt, caching: storedAt},
+			modify:      func(sr *nvcav2beta1.ICMSRequest) { sr.Status.LastACKTimestamp = &storedAt },
+			wantKept:    caching,
+		},
+		{
+			name:               "a change seen only on the retry is recorded",
+			listed:             pending,
+			stored:             caching,
+			storedSpans:        map[nvcav2beta1.RequestStatus]metav1.Time{pending: listedAt, caching: storedAt},
+			modify:             setStatus(caching),
+			changeOnFirstWrite: setStatus(nvcav2beta1.ICMSRequestStatusInProgress),
+			wantEnded:          []string{"nvca.ICMSRequest.RequestPending"},
+			wantStarted:        caching,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := newTestContext()
+			stored := &nvcav2beta1.ICMSRequest{
+				ObjectMeta: metav1.ObjectMeta{Name: "sr-spans", Namespace: RequestsNamespace},
+				Status: nvcav2beta1.ICMSRequestStatus{
+					RequestStatus:              tt.stored,
+					RequestStatusTraceContexts: spanContexts(tt.storedSpans),
+				},
+			}
+			bart := fakebartclient.NewSimpleClientset(stored)
+			changeErr := func() error { return nil }
+			if tt.changeOnFirstWrite != nil {
+				changeErr = conflictOnStatusWrite(bart, tt.changeOnFirstWrite)
+			}
+			spans := tracetest.NewSpanRecorder()
+			bc := &BackendK8sCache{
+				clients: &kubeclients.KubeClients{BART: bart},
+				tracer:  sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(spans)).Tracer("test"),
+			}
+			listed := stored.DeepCopy()
+			listed.Status.RequestStatus = tt.listed
+			listed.Status.RequestStatusTraceContexts = spanContexts(map[nvcav2beta1.RequestStatus]metav1.Time{})
+			if tt.listed != "" {
+				listed.Status.RequestStatusTraceContexts = spanContexts(map[nvcav2beta1.RequestStatus]metav1.Time{tt.listed: listedAt})
+			}
+
+			require.True(t, bc.applyICMSRequestStatusChange(ctx, listed,
+				func(_ context.Context, sr *nvcav2beta1.ICMSRequest) { tt.modify(sr) }))
+
+			require.NoError(t, changeErr())
+			var ended []string
+			for _, s := range spans.Ended() {
+				ended = append(ended, s.Name())
+			}
+			assert.ElementsMatch(t, tt.wantEnded, ended)
+			got, err := bart.NvcaV2beta1().ICMSRequests(RequestsNamespace).Get(ctx, stored.Name, metav1.GetOptions{})
+			require.NoError(t, err)
+			if tt.wantStarted != "" {
+				started, ok := got.Status.RequestStatusTraceContexts[tt.wantStarted]
+				require.True(t, ok, "the %s span is started", tt.wantStarted)
+				assert.False(t, started.StartTime.Equal(&storedAt), "the %s span starts with this write", tt.wantStarted)
+			}
+			if tt.wantKept != "" {
+				kept := got.Status.RequestStatusTraceContexts[tt.wantKept]
+				assert.True(t, kept.StartTime.Equal(&storedAt), "the %s span keeps its start, got %v", tt.wantKept, kept.StartTime)
+			}
+		})
+	}
+}
+
 func TestSecretInformerSetup(t *testing.T) {
 	ctx := newTestContext()
 
@@ -5120,6 +5345,9 @@ func (noopICMSRequestHelper) GetICMSRequestUpdatesForCreateRequest(context.Conte
 func (noopICMSRequestHelper) ComputeCleanupCacheReferences(context.Context, []string) error {
 	return nil
 }
+func (noopICMSRequestHelper) RetryFailedModelCacheCleanup(context.Context, *nvcav2beta1.ICMSRequest) error {
+	return nil
+}
 func (noopICMSRequestHelper) AllInstancesTerminatedAndReported(context.Context, *nvcav2beta1.ICMSRequest) bool {
 	return false
 }
@@ -5708,6 +5936,44 @@ func TestEnsureModelCacheNamespaceLabel_Envtest(t *testing.T) {
 					}
 				}
 			}
+		})
+	}
+}
+
+func TestCreateICMSRequestsReusedMessageID(t *testing.T) {
+	for _, termination := range []bool{false, true} {
+		t.Run(fmt.Sprintf("termination=%t", termination), func(t *testing.T) {
+			ctx := newTestContext()
+			clients := mockKubeClients()
+			bc := &BackendK8sCache{clients: clients, requestsNamespace: RequestsNamespace, featureFlagFetcher: featureflag.DefaultFetcher}
+			old := &nvcav2beta1.ICMSRequest{
+				ObjectMeta: metav1.ObjectMeta{Name: "original", Namespace: RequestsNamespace, Labels: map[string]string{SQSMessageIDKey: "reused-message-id"}},
+				Spec:       nvcav2beta1.ICMSRequestSpec{RequestID: "old-request"},
+			}
+			_, err := clients.BART.NvcaV2beta1().ICMSRequests(RequestsNamespace).Create(ctx, old, metav1.CreateOptions{})
+			require.NoError(t, err)
+			for attempt := 0; attempt < 2; attempt++ {
+				if termination {
+					err = bc.CreateICMSTerminationMessageRequest(ctx, types.ICMSTerminationMessage{RequestID: "new-request", NCAId: "test-org"}, "new-receipt", "reused-message-id")
+					require.NoError(t, err)
+				} else {
+					var payload map[string]any
+					require.NoError(t, json.Unmarshal([]byte(goodCM), &payload))
+					payload["requestId"] = "new-request"
+					body, err := json.Marshal(payload)
+					require.NoError(t, err)
+					created, err := bc.CreateICMSCreationMessageRequest(ctx, decodeCM(t, string(body)), "new-receipt", "reused-message-id", "creation")
+					require.NoError(t, err)
+					if attempt == 0 {
+						require.NotNil(t, created)
+					} else {
+						require.Nil(t, created, "redelivery must remain idempotent")
+					}
+				}
+			}
+			requests, err := clients.BART.NvcaV2beta1().ICMSRequests(RequestsNamespace).List(ctx, metav1.ListOptions{})
+			require.NoError(t, err)
+			require.Len(t, requests.Items, 2)
 		})
 	}
 }

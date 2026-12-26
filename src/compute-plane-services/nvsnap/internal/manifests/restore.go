@@ -72,6 +72,25 @@ type restoreParams struct {
 	PrepDirs         []string
 	CarryEnv         []envVar
 	PullSecrets      []string
+	GPUShare         bool
+	Paths            RestorePaths
+}
+
+// RestorePaths are the node paths a placeholder mounts: the agent's
+// checkpoint host directory (<agent.dataRoot>/checkpoints, or
+// agent.hostPaths.checkpoints) and the node bundle root
+// (agent.l2.hostBundleRoot). They must match the cluster the placeholder
+// runs on.
+type RestorePaths struct {
+	CheckpointRoot string
+	BundleRoot     string
+}
+
+// DefaultRestorePaths are the recommended agent.dataRoot's checkpoint
+// directory and the chart's bundle root.
+var DefaultRestorePaths = RestorePaths{
+	CheckpointRoot: "/var/lib/kubelet/nvsnap/checkpoints",
+	BundleRoot:     "/var/lib/containerd/nvsnap-bundle",
 }
 
 type envVar struct{ Name, Value string }
@@ -102,8 +121,25 @@ func IsCRIUV2Source(src []byte) bool {
 	return p.Metadata.Annotations["nvsnap.io/path"] == "criu"
 }
 
-// RenderRestore derives the restore placeholder for a criu-v2 source pod.
+// RenderRestore derives the restore placeholder for a criu-v2 source pod,
+// with DefaultRestorePaths.
 func RenderRestore(src []byte) ([]byte, error) {
+	return RenderRestoreWith(src, DefaultRestorePaths)
+}
+
+// RenderRestoreWith derives the restore placeholder for a criu-v2 source
+// pod, mounting the node paths given.
+func RenderRestoreWith(src []byte, paths RestorePaths) ([]byte, error) {
+	for _, p := range []string{paths.CheckpointRoot, paths.BundleRoot} {
+		if !strings.HasPrefix(p, "/") {
+			return nil, fmt.Errorf("node path %q is not absolute", p)
+		}
+		if strings.Trim(p, "/") == "" {
+			return nil, fmt.Errorf("node path %q is the filesystem root", p)
+		}
+	}
+	paths.CheckpointRoot = strings.TrimSuffix(paths.CheckpointRoot, "/")
+	paths.BundleRoot = strings.TrimSuffix(paths.BundleRoot, "/")
 	var p sourcePod
 	if err := yaml.Unmarshal(src, &p); err != nil {
 		return nil, fmt.Errorf("parse source pod: %w", err)
@@ -188,6 +224,8 @@ func RenderRestore(src []byte) ([]byte, error) {
 		PrepDirs:         prep,
 		CarryEnv:         carried,
 		PullSecrets:      pullSecrets,
+		GPUShare:         p.Metadata.Annotations["nvsnap.io/gpushare"] == "true",
+		Paths:            paths,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("render %s: %w", p.Metadata.Name, err)
@@ -275,16 +313,32 @@ spec:
       volumeMounts:
         - { name: checkpoints, mountPath: /checkpoints }
         - { name: dev-shm, mountPath: /dev/shm }
+{{- if .GPUShare }}
+        # gpushare: the shim at the path the processes mapped it from, and
+        # the checkpoint's chunk store where they saved their GPU memory.
+        - { name: nvsnap-gpushare-lib, mountPath: /nvsnap, readOnly: true }
+        - { name: nvsnap-gpushare-store, mountPath: /nvsnap-gpushare }
+{{- end }}
 
   volumes:
     - name: checkpoints
       hostPath:
-        path: /var/lib/containerd/nvsnap-checkpoints
+        path: {{ printf "%q" .Paths.CheckpointRoot }}
         type: Directory
     - name: dev-shm
       emptyDir:
         medium: Memory
         sizeLimit: 16Gi
+{{- if .GPUShare }}
+    - name: nvsnap-gpushare-lib
+      hostPath:
+        path: {{ printf "%q" (printf "%s/nvsnap" .Paths.BundleRoot) }}
+        type: Directory
+    - name: nvsnap-gpushare-store
+      hostPath:
+        path: {{ printf "%q" (printf "%s/__CHECKPOINT_ID__/gpushare" .Paths.CheckpointRoot) }}
+        type: Directory
+{{- end }}
 
   restartPolicy: Never
 `))

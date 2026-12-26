@@ -21,8 +21,8 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	"github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/common"
-	translateutil "github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/util"
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/common"
+	translateutil "github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/util"
 )
 
 type TranslateConfig struct {
@@ -41,7 +41,7 @@ func Translate(t CreationQueueMessage, tcfg TranslateConfig) (objs []metav1.Obje
 	tcfg.Default()
 
 	switch {
-	case t.LaunchSpecification.HelmChartLaunchSpecification != nil:
+	case t.LaunchSpecification.HelmChartLaunchSpecification.Defined():
 		objs, err = translateHelmChart(t, tcfg)
 	default:
 		objs, err = translateContainer(t, tcfg)

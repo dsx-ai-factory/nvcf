@@ -32,7 +32,9 @@ fi
 # Verify deployed agent matches expected version
 source "$SCRIPT_DIR/versions.sh"
 source "$SCRIPT_DIR/lib/agent-auth.sh"
+source "$SCRIPT_DIR/lib/wait-progress.sh"
 source "$SCRIPT_DIR/lib/restore-guard.sh"
+source "$SCRIPT_DIR/lib/e2e.sh"
 DEPLOYED=$(kubectl get ds nvsnap-agent -n nvsnap-system -o jsonpath='{.spec.template.spec.containers[0].image}' 2>/dev/null)
 EXPECTED="${NVSNAP_REGISTRY}/nvsnap-agent:${NVSNAP_APP_VERSION}"
 if [ "$DEPLOYED" != "$EXPECTED" ]; then
@@ -74,6 +76,10 @@ if [ -z "$WORKLOAD" ]; then
     echo "  nim-llama-8b      Llama-3.1-8B on NVIDIA NIM"
     echo "  e5-mistral        e5-mistral-7B-instruct on vLLM (embedding)"
     echo ""
+    echo "Workloads (gpushare CRIU, default NCCL settings):"
+    echo "  vllm-small-gpushare  TinyLlama 1.1B on vLLM (single GPU)"
+    echo "  vllm-tp4-gpushare    Qwen2.5-7B on vLLM (TP=4)"
+    echo ""
     echo "Workloads (multi-GPU rootfs):"
     echo "  vllm-70b          Llama-3.1-70B on vLLM (TP=4)"
     echo "  nim-qwen3-32b     Qwen3-32B on NVIDIA NIM (TP=2)"
@@ -93,6 +99,21 @@ case "$WORKLOAD" in
         POST_INFER_DATA='{"model":"TinyLlama/TinyLlama-1.1B-Chat-v1.0","prompt":"The meaning of life is","max_tokens":10}'
         SOURCE_MANIFEST="$PROJECT_ROOT/deploy/k8s/workloads/vllm-small.yaml"
         RESTORE_MANIFEST_TEMPLATE="$PROJECT_ROOT/deploy/k8s/workloads/vllm-small-restore.yaml"
+        ;;
+    vllm-small-gpushare|vllm-tp4-gpushare)
+        # gpushare: criu-v2 with libnvsnap_gpushare.so, default NCCL settings
+        # (TP=1 regression on any GPU node; TP=4 needs a node with 4 GPUs).
+        POD_NAME="$WORKLOAD"
+        CONTAINER_NAME="vllm"
+        RESTORE_POD_NAME="${WORKLOAD}-restored"
+        RESTORE_CONTAINER_NAME="restore"
+        PORT=8000
+        if [ "$WORKLOAD" = vllm-tp4-gpushare ]; then MODEL="Qwen/Qwen2.5-7B-Instruct"; else MODEL="TinyLlama/TinyLlama-1.1B-Chat-v1.0"; fi
+        INFER_ENDPOINT="/v1/completions"
+        INFER_DATA="{\"model\":\"$MODEL\",\"prompt\":\"Hello\",\"max_tokens\":5}"
+        POST_INFER_DATA="{\"model\":\"$MODEL\",\"prompt\":\"The meaning of life is\",\"max_tokens\":10}"
+        SOURCE_MANIFEST="$PROJECT_ROOT/deploy/k8s/workloads/${WORKLOAD}.yaml"
+        RESTORE_MANIFEST_TEMPLATE="$PROJECT_ROOT/deploy/k8s/workloads/${WORKLOAD}-restore.yaml"
         ;;
     vllm-mp)
         # E0 multi-GPU ladder: TinyLlama TP=1, multi-process EngineCore.
@@ -275,28 +296,31 @@ esac
 # General configuration
 NAMESPACE="nvsnap-system"
 
-# Timeouts (seconds) — 70B needs longer for model download + GPU memory dump/restore
-if [[ "$WORKLOAD" == *"70b"* ]]; then
-    POD_READY_TIMEOUT=1800      # 30min: 70B model download + load
-    MODELS_POLL_TIMEOUT=1200    # 20min
-    INFERENCE_POLL_TIMEOUT=300
-    RESTORE_READY_TIMEOUT=1200  # 20min: CRIU + 4x GPU memory restore
-elif [[ "$WORKLOAD" == trtllm-* ]]; then
-    POD_READY_TIMEOUT=1800      # 30min: ~25GB image pull + TRT engine compilation
-    MODELS_POLL_TIMEOUT=1200    # 20min
-    INFERENCE_POLL_TIMEOUT=300
-    RESTORE_READY_TIMEOUT=600   # 10min
-elif [[ "$WORKLOAD" == *"qwen32b"* ]]; then
-    POD_READY_TIMEOUT=1800      # 30min: ~64GB fp16 model download + load
-    MODELS_POLL_TIMEOUT=1200    # 20min
-    INFERENCE_POLL_TIMEOUT=300
-    RESTORE_READY_TIMEOUT=1200  # 20min: CRIU restore of ~64GB host-staged GPU memory
-else
-    POD_READY_TIMEOUT=600       # 10min
-    MODELS_POLL_TIMEOUT=600
-    INFERENCE_POLL_TIMEOUT=300
-    RESTORE_READY_TIMEOUT=600   # 10min
-fi
+# Readiness is progress-based, not deadline-based: see scripts/lib/wait-progress.sh.
+# There is deliberately no per-workload timeout table here. The old one keyed
+# fixed deadlines off substrings of the workload name, matched only 3 of the 13
+# workloads, and reported every miss as "Pod ready FAIL" -- which reads like a
+# capture bug. A pod that is still downloading a 64GB model is making progress
+# and is allowed to continue; a pod that has stopped changing is failed after
+# NVSNAP_STALL_TIMEOUT regardless of how large the model is.
+#
+#   NVSNAP_STALL_TIMEOUT       no observable progress this long = hung (default 600)
+#   NVSNAP_PULL_STALL_TIMEOUT  the same, while an image pull is in flight, since
+#                              Kubernetes reports no byte-level pull progress
+#                              and a large pull is indistinguishable from a hang
+#                              (default 1800)
+#   NVSNAP_MAX_WAIT            absolute ceiling, a backstop only (default 5400)
+#
+# The HTTP polls below run against an already-ready pod, so a plain deadline is
+# appropriate there. They are single generous defaults rather than a table.
+MODELS_POLL_TIMEOUT="${NVSNAP_MODELS_POLL_TIMEOUT:-1200}"
+INFERENCE_POLL_TIMEOUT="${NVSNAP_INFERENCE_POLL_TIMEOUT:-300}"
+for _tv in NVSNAP_MODELS_POLL_TIMEOUT:"$MODELS_POLL_TIMEOUT" NVSNAP_INFERENCE_POLL_TIMEOUT:"$INFERENCE_POLL_TIMEOUT"; do
+    if ! [[ "${_tv#*:}" =~ ^[1-9][0-9]*$ ]]; then
+        echo "ERROR: ${_tv%%:*} must be a positive integer number of seconds, got '${_tv#*:}'" >&2
+        exit 2
+    fi
+done
 MODELS_POLL_INTERVAL=30
 INFERENCE_POLL_INTERVAL=30
 POST_MODELS_TIMEOUT=120
@@ -366,8 +390,8 @@ print_summary() {
 # Usage: pod_curl <pod> <container> <method> <path> [data] [timeout]
 #
 # Tries curl first; falls back to python3 urllib for containers that
-# don't ship curl (e.g. NIM images). Clears LD_PRELOAD so the nvsnap
-# intercept library doesn't load into the probe binary.
+# don't ship curl (e.g. NIM images). Clears LD_PRELOAD so a workload's own
+# preloads don't load into the probe binary.
 pod_curl() {
     local pod="$1" container="$2" method="$3" path="$4" data="${5:-}" timeout="${6:-10}"
 
@@ -424,7 +448,7 @@ poll_api() {
     while [ "$(date +%s)" -lt "$deadline" ]; do
         attempt=$((attempt + 1))
         POLL_RESULT=$(pod_curl "$pod" "$container" "$method" "$path" "$data" 30 || true)
-        if echo "$POLL_RESULT" | grep -q "$pattern"; then
+        if inference_response_ok "$pattern" <<< "$POLL_RESULT"; then
             log_info "  $desc OK (attempt $attempt)"
             return 0
         fi
@@ -517,26 +541,8 @@ if [ -z "$SELECTED_NODE" ]; then
 fi
 log_info "Pre-flight: pinning to node $SELECTED_NODE (needs $GPU_REQ GPU)"
 
-# Multi-GPU pods (TP>=2) can't be checkpointed via CRIU + cuda-checkpoint
-# (libcudart wall) — they use the rootfs-only path: agent's watcher
-# captures the container's overlay diff after a warmup window, keyed by
-# pod identity (image + mounts + env). Restore goes through the webhook
-# via nvsnap.io/restore-from: <hash> annotation, not a hostPath checkpoint
-# volume. Single-GPU keeps the CRIU + agent /v1/checkpoint flow.
-# An explicit CAPTURE_PATH in the environment wins — needed for single-GPU
-# workloads on a cachedir/rootfs-default agent, which redirects the CRIU
-# /v1/checkpoint call to the rootfs path (HTTP 422) so the hardcoded
-# default below would otherwise fail. Otherwise: multi-GPU → rootfs,
-# single-GPU → criu.
-if [ -n "${CAPTURE_PATH:-}" ]; then
-    : # respect caller override
-elif [ "$GPU_REQ" -ge 2 ]; then
-    CAPTURE_PATH="rootfs"
-else
-    # criu-v2 is the default single-GPU engine (the legacy CRIU injection path
-    # is retired). rootfs stays for multi-GPU / arm above.
-    CAPTURE_PATH="criu-v2"
-fi
+GPUSHARE=$(yq -r '.metadata.annotations."nvsnap.io/gpushare" // "false"' "$SOURCE_MANIFEST")
+CAPTURE_PATH=$(capture_path_for_workload "$GPU_REQ" "$GPUSHARE" "${CAPTURE_PATH:-}")
 log_info "Capture path: $CAPTURE_PATH"
 
 # RESTORE_CONTAINER_NAME defaults to "restore" per workload, which is right
@@ -552,21 +558,7 @@ if [ "$CAPTURE_PATH" = "rootfs" ]; then
     RESTORE_CONTAINER_NAME="$CONTAINER_NAME"
 fi
 
-# On the rootfs/cachedir path, prefer a dedicated <workload>-rootfs-restore.yaml
-# if one exists: the CRIU restore template chains restore-entrypoint and waits
-# for a CRIU dump that never appears on the rootfs path. The rootfs variant is a
-# plain pod with a nvsnap.io/restore-from annotation the webhook acts on.
-if [ "$CAPTURE_PATH" = "rootfs" ]; then
-    _rootfs_tmpl="${RESTORE_MANIFEST_TEMPLATE%-restore.yaml}-rootfs-restore.yaml"
-    if [ -f "$_rootfs_tmpl" ]; then
-        RESTORE_MANIFEST_TEMPLATE="$_rootfs_tmpl"
-        log_info "Using rootfs restore manifest: $(basename "$RESTORE_MANIFEST_TEMPLATE")"
-        # The rootfs restore pod runs the plain engine container (named like
-        # the source), not a CRIU 'restore' wrapper — post-restore exec/verify
-        # must target it.
-        RESTORE_CONTAINER_NAME="$CONTAINER_NAME"
-    fi
-fi
+RESTORE_MANIFEST_TEMPLATE=$(restore_template_for_workload "$CAPTURE_PATH" "$RESTORE_MANIFEST_TEMPLATE")
 
 # ─── Step 2: Deploy source pod ───────────────────────────────────────────────
 log_info "Step 2: Deploying $WORKLOAD pod..."
@@ -586,8 +578,8 @@ kubectl apply -f "$SOURCE_RENDERED"
 
 # ─── Step 3: Wait for pod ready (readiness probe checks /v1/models) ──────────
 step_start
-log_info "Step 3: Waiting for pod ready (up to ${POD_READY_TIMEOUT}s)..."
-if kubectl wait --for=condition=ready pod/$POD_NAME -n $NAMESPACE --timeout=${POD_READY_TIMEOUT}s; then
+log_info "Step 3: Waiting for pod ready (progress-based; stall after ${NVSNAP_STALL_TIMEOUT:-600}s)..."
+if wait_pod_ready "$POD_NAME" "$NAMESPACE"; then
     step_done "Pod ready" "OK"
 else
     kubectl logs $POD_NAME -n $NAMESPACE -c $CONTAINER_NAME --tail=20 || true
@@ -711,7 +703,7 @@ else
     log_info "Step 7: Creating checkpoint..."
     # criu-v2 must be requested explicitly per checkpoint — the agent only
     # takes the in-namespace engine via capturePath (or its own
-    # NVSNAP_CRIU_V2=1 env). Plain criu keeps the no-override behavior.
+    # criu-v2 engine). Plain criu keeps the no-override behavior.
     # The `|| CHECKPOINT_RC=$?` guard matters: under set -e a plain failing
     # command substitution kills the whole script before any diagnostics
     # below can print (first criu-v2 run died silently this way).
@@ -736,13 +728,7 @@ else
         fail "Checkpoint (backend mismatch — use rootfs path)"
     fi
 
-    # Pipefail kills the whole script if grep finds nothing (the typical
-    # failure mode), which silently swallows checkpoint.sh's error
-    # output. Guard the extraction so the diagnostic block below
-    # actually runs and the user sees what checkpoint.sh said.
-    CHECKPOINT_ID=$(printf '%s\n' "$CHECKPOINT_OUTPUT" | grep "Checkpoint ID:" | awk '{print $NF}' || true)
-
-    if [ -z "$CHECKPOINT_ID" ]; then
+    if ! CHECKPOINT_ID=$(checkpoint_id_from_output <<< "$CHECKPOINT_OUTPUT"); then
         log_error "Failed to create checkpoint"
         echo "$CHECKPOINT_OUTPUT"
         fail "Checkpoint"
@@ -787,34 +773,7 @@ log_info "Step 9: Restoring on node $POD_NODE..."
 RESTORE_MANIFEST=$(mktemp)
 trap "rm -f $RESTORE_MANIFEST" EXIT
 
-# Substitute the CHECKPOINT_ID env value AND the nodeName.
-#
-# We use a literal placeholder __CHECKPOINT_ID__ in restore manifests
-# (cf. vllm-small-restore.yaml etc.) rather than a "find name: then
-# rewrite the next line" sed dance, because the latter only handles
-# block-style YAML — flow-style entries like `- { name: FOO, value: "x" }`
-# break it by clobbering the wrong line. Direct placeholder substitution
-# is style-agnostic and matches the same pattern we use for __NODE_NAME__.
-#
-# For backwards compatibility we ALSO keep the old block-style rewrite
-# for any restore manifest that hasn't yet adopted the placeholder.
-if [ "$CAPTURE_PATH" = "rootfs" ]; then
-    # Rootfs restore manifests use __CAPTURE_HASH__ in a nvsnap.io/restore-from
-    # annotation; the webhook injects the storage. No nodeName pin —
-    # webhook may add nodeAffinity based on backend.CapturedOnNodes
-    # (Local) or pull via cascade (peer / blobstore) on any node.
-    # __NODE_NAME__ is shared with the CRIU template; pin it to the
-    # capture node (the local copy lives there — the fast path; the
-    # webhook can still cascade-fetch if scheduled elsewhere).
-    sed -e "s|__CAPTURE_HASH__|$CHECKPOINT_ID|g" \
-        -e "s|__NODE_NAME__|$POD_NODE|g" \
-        "$RESTORE_MANIFEST_TEMPLATE" > "$RESTORE_MANIFEST"
-else
-    sed -e "s|__CHECKPOINT_ID__|$CHECKPOINT_ID|g" \
-        -e "/name: CHECKPOINT_ID/{n; s|value: \"__CHECKPOINT_ID__\"|value: \"$CHECKPOINT_ID\"|;}" \
-        -e "s|nodeName: .*|nodeName: $POD_NODE|" \
-        "$RESTORE_MANIFEST_TEMPLATE" > "$RESTORE_MANIFEST"
-fi
+render_restore_manifest "$CAPTURE_PATH" "$CHECKPOINT_ID" "$POD_NODE" "$RESTORE_MANIFEST_TEMPLATE" > "$RESTORE_MANIFEST"
 
 # See scripts/lib/restore-guard.sh: a surviving placeholder leaves the webhook
 # nothing to resolve, so the pod cold-starts while looking like a slow restore.
@@ -840,13 +799,11 @@ if [ "$CAPTURE_PATH" = "criu-v2" ]; then
         --field-selector "spec.nodeName=$POD_NODE" -o jsonpath='{.items[0].metadata.name}')
     [ -n "$AGENT_POD" ] || fail "criu-v2 restore (no agent pod on $POD_NODE)"
     log_info "criu-v2: agent-driven restore via $AGENT_POD (synchronous, up to 21min)..."
-    # curl runs in the pod, but these args are expanded by the local shell
-    # (no sh -c), so the token comes from the Secret rather than the
-    # container's NVSNAP_AGENT_TOKEN. Empty unless auth is enabled.
-    nvsnap_agent_auth_args "$NAMESPACE"
-    RESTORE_RESP=$(kubectl exec -n $NAMESPACE "$AGENT_POD" -c agent -- \
-        curl -s --max-time 1260 -X POST "http://localhost:8081/v1/restore" \
-        "${NVSNAP_AUTH_ARGS[@]}" \
+    # curl runs in the pod and reads the token from the Secret on stdin, so
+    # it is on no command line here or in the pod. Empty unless auth is
+    # enabled.
+    RESTORE_RESP=$(nvsnap_agent_exec_curl "$NAMESPACE" "$AGENT_POD" agent \
+        -s --max-time 1260 -X POST "http://localhost:8081/v1/restore" \
         -H 'Content-Type: application/json' \
         -d "{\"checkpointId\":\"$CHECKPOINT_ID\",\"placeholderPodName\":\"$RESTORE_POD_NAME\",\"placeholderNamespace\":\"$NAMESPACE\"}") || true
     if ! printf '%s' "$RESTORE_RESP" | grep -q '"newContainerId"'; then
@@ -877,9 +834,9 @@ if [ "$CAPTURE_PATH" = "rootfs" ]; then
     log_info "  verified: $POD_CACHE_DIR is mounted and the cache env points into it"
 fi
 
-log_info "Waiting for restore pod ready (up to ${RESTORE_READY_TIMEOUT}s)..."
+log_info "Waiting for restore pod ready (progress-based)..."
 log_info "  (readiness probe polls /v1/models — succeeds only when serving)"
-if kubectl wait --for=condition=ready pod/$RESTORE_POD_NAME -n $NAMESPACE --timeout=${RESTORE_READY_TIMEOUT}s; then
+if wait_pod_ready "$RESTORE_POD_NAME" "$NAMESPACE"; then
     step_done "Restore pod ready" "OK"
 else
     log_warn "Restore pod not ready, checking status..."
@@ -916,7 +873,7 @@ fi
 echo ""
 log_info "Key restore events:"
 kubectl logs $RESTORE_POD_NAME -n $NAMESPACE -c $RESTORE_CONTAINER_NAME 2>&1 | \
-    grep -E "wakeRestoredThreads|uv_loop_fork|libzmq.*CRIU|ETERM|reinit completed|RESTORE_COMPLETE" | head -10 || true
+    grep -E "Restoring FAILED|Tasks resumed|restore.*complete|RESTORE_COMPLETE" | head -10 || true
 
 # ─── Summary ─────────────────────────────────────────────────────────────────
 echo ""

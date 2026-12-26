@@ -18,7 +18,7 @@ limitations under the License.
 // Package webhook implements the customer-facing surface for transparent
 // rootfs-only restore: a mutating admission webhook that injects cache
 // volumes + mounts into pods marked with the nvsnap.io/restore-from
-// annotation. See docs/MULTI-GPU-ROOTFS-FANOUT-DESIGN.md §3.5.
+// annotation. See docs/ARCHITECTURE.md §2.
 //
 // This file is the pure-logic Mutator (pod in → JSON Patch ops out). The
 // HTTPS / cert / AdmissionReview transport layer lives separately so the
@@ -30,16 +30,24 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"regexp"
+	"slices"
 	"strings"
+	"time"
 
 	"github.com/sirupsen/logrus"
 	"go.opentelemetry.io/otel/attribute"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/client-go/kubernetes"
 
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvsnap/internal/rootfsonly"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvsnap/internal/tracing"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/election"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/metrics"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/modelid"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/modelvolume"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/rootfsonly"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/tracing"
 )
 
 // RestoreFromAnnotation is the customer-facing opt-in. Value forms:
@@ -49,15 +57,24 @@ import (
 //	"<short-hash>"   12-hex-char prefix; resolved by the backend
 const RestoreFromAnnotation = "nvsnap.io/restore-from"
 
+// InjectLabel on a pod (or, via the registration's namespaceSelector, on
+// its namespace) set to InjectDisabled opts the pod out of every nvsnap
+// mutation. The MutatingWebhookConfiguration filters on it so labelled
+// pods are never sent here; Mutate checks it again so a stale
+// registration still admits them unchanged.
+const InjectLabel = "nvsnap.io/inject"
+
+// InjectDisabled is the InjectLabel value that opts a pod out.
+const InjectDisabled = "false"
+
 // TargetNodeAnnotation overrides the auto-pin to manifest.CapturedOnNodes.
 // When set, the webhook injects nodeAffinity to this single node instead.
 // Used for cross-node restore demos (showcases tier-2/tier-3 cascade fetch)
 // and any case where the operator wants control over scheduling rather than
 // letting nvsnap pin to the capture-source node.
 //
-// If the named node does not actually have the capture cached, the agent's
-// EnsureCaptureLocal cascade kicks in: tier-2 peer fetch from a node in
-// CapturedOnNodes, falling back to tier-3 blobstore.
+// A direct hostPath mount cannot fetch or validate the capture on the
+// destination node. Such a restore starts cold if the node is not a holder.
 const TargetNodeAnnotation = "nvsnap.io/target-node"
 
 // CaptureLabel is the opt-in marker for capture-side injection. cachedir
@@ -85,7 +102,7 @@ type PatchOp struct {
 }
 
 // mergeableArrayRe matches the per-container appendable arrays whose
-// bootstrap (`add <array> []`) the auto-inject and restore builders each
+// bootstrap (`add <array> []`) the inject and restore builders each
 // compute independently from the original pod.
 var mergeableArrayRe = regexp.MustCompile(`^/spec/containers/\d+/(volumeMounts|env)$`)
 
@@ -95,9 +112,44 @@ func isMergeableArray(path string) bool {
 	return path == "/spec/volumes" || path == "/spec/initContainers" || mergeableArrayRe.MatchString(path)
 }
 
+// sliceElems returns the elements of a slice value of any element type:
+// patchers write typed slices ([]corev1.EnvVar, []corev1.Volume), and a
+// second whole-array add of the same path must become appends, not replace
+// the first (the gpushare variables were lost to the debug variables on a
+// container with no env of its own).
+func sliceElems(v any) ([]any, bool) {
+	rv := reflect.ValueOf(v)
+	if rv.Kind() != reflect.Slice {
+		return nil, false
+	}
+	out := make([]any, rv.Len())
+	for i := range out {
+		out[i] = rv.Index(i).Interface()
+	}
+	return out, true
+}
+
+// patchElementKey is what makes two elements of array arr the same
+// element. A volume, an env var or an init container is one per name. A
+// volume mount is the whole mount: one volume can be mounted at several
+// paths (cachedir's subdirectories), and two builders' mounts of one name
+// must not be merged into whichever came first, dropping the other's
+// path, subPath, subPathExpr or read-only flag. Mounts that clash on a
+// path are left for the API to refuse.
+func patchElementKey(arr string, v any) string {
+	if strings.HasSuffix(arr, "/volumeMounts") {
+		b, err := json.Marshal(v)
+		if err != nil {
+			return ""
+		}
+		return string(b)
+	}
+	return patchElementName(v)
+}
+
 // patchElementName pulls the "name" field out of a patch value (volume,
 // volumeMount, initContainer, env). JSON round-trip so it works for both
-// map[string]any (auto-inject) and typed corev1 values (restore builders).
+// map[string]any and typed corev1 values (restore builders).
 // Returns "" when there's no name (then the element can't be deduped).
 func patchElementName(v any) string {
 	b, err := json.Marshal(v)
@@ -113,12 +165,12 @@ func patchElementName(v any) string {
 	return named.Name
 }
 
-// mergePatchPlan reconciles the concatenation of auto-inject + restore
+// mergePatchPlan reconciles the concatenation of inject + restore
 // patches so they don't clobber each other (nvsnap#93). Both sides build
 // array bootstraps from the ORIGINAL pod, so a pod with empty spec.volumes
 // (or empty main-container volumeMounts/env) gets TWO `add <array> [..]`
 // ops — and under JSON Patch the second REPLACES the first, dropping the
-// auto-injected nvsnap-lib volume/mount. The same arrays can also receive a
+// injected volume/mount. The same arrays can also receive a
 // duplicate element (two nvsnap-lib volumes).
 //
 // Normalization, preserving order:
@@ -127,10 +179,25 @@ func patchElementName(v any) string {
 //   - any LATER bootstrap of the same array is rewritten into per-element
 //     `add <array>/- <elem>` appends;
 //   - `add <array>/- <elem>` ops are dropped when an element of that name
-//     was already emitted for the array.
+//     was already emitted for the array;
+//   - an `add` of a label or annotation already added with the same value
+//     is dropped (two parts of one plan stamping the same key).
 //
 // Non-mergeable paths (command, args, securityContext, annotations, …) and
 // non-add ops pass through untouched.
+// isMetadataMap reports whether path is one of the pod metadata maps a
+// metaPatcher bootstraps.
+func isMetadataMap(path string) bool {
+	return path == "/metadata/labels" || path == "/metadata/annotations"
+}
+
+// metaConflict is called when one plan adds a label or annotation twice
+// with different values. Tests make it fail.
+var metaConflict = func(path, first, second string) {
+	logrus.WithFields(logrus.Fields{"path": path, "first": first, "second": second}).
+		Warn("webhook: two admission patches set one key to different values; the later wins")
+}
+
 func mergePatchPlan(patches []PatchOp) []PatchOp {
 	bootstrapped := map[string]bool{}    // array path -> already has a bootstrap add
 	seen := map[string]map[string]bool{} // array path -> element names emitted
@@ -143,15 +210,53 @@ func mergePatchPlan(patches []PatchOp) []PatchOp {
 		}
 		seen[arr][name] = true
 	}
+	metaAdded := map[string]string{} // label or annotation path -> value added
+	metaKey := func(path string) bool {
+		return strings.HasPrefix(path, "/metadata/annotations/") || strings.HasPrefix(path, "/metadata/labels/")
+	}
 	out := make([]PatchOp, 0, len(patches))
 	for _, p := range patches {
 		if p.Op != "add" {
+			// A remove or replace of a key ends what an earlier add set.
+			if metaKey(p.Path) {
+				delete(metaAdded, p.Path)
+			}
+			out = append(out, p)
+			continue
+		}
+		if metaKey(p.Path) {
+			if v, ok := p.Value.(string); ok {
+				if prev, seen := metaAdded[p.Path]; seen {
+					if prev == v {
+						continue
+					}
+					// Two parts of one plan disagree on a key: the later
+					// wins, as JSON Patch applies it; a bug to surface.
+					metaConflict(p.Path, prev, v)
+				}
+				metaAdded[p.Path] = v
+			}
+		}
+		// Metadata maps: a patcher bootstraps /metadata/labels or
+		// /metadata/annotations with an empty map when the pod has none.
+		// Several patchers take part in one admission (model volume, cache
+		// set, election), and a second bootstrap would replace the map and
+		// drop every key the first one set (a Deployment pod with no
+		// annotations lost nvsnap.io/model-uri, OCI FSS 2026-10-02). Keep
+		// the first bootstrap only.
+		if isMetadataMap(p.Path) {
+			if m, ok := p.Value.(map[string]string); ok && len(m) == 0 {
+				if bootstrapped[p.Path] {
+					continue
+				}
+				bootstrapped[p.Path] = true
+			}
 			out = append(out, p)
 			continue
 		}
 		// Element-append form: /spec/volumes/- etc.
 		if base := strings.TrimSuffix(p.Path, "/-"); base != p.Path && isMergeableArray(base) {
-			name := patchElementName(p.Value)
+			name := patchElementKey(base, p.Value)
 			if name != "" && seen[base][name] {
 				continue // duplicate element (e.g. a second nvsnap-lib) — drop
 			}
@@ -161,7 +266,7 @@ func mergePatchPlan(patches []PatchOp) []PatchOp {
 		}
 		// Whole-array bootstrap form: /spec/volumes with a slice value.
 		if isMergeableArray(p.Path) {
-			elems, ok := p.Value.([]any)
+			elems, ok := sliceElems(p.Value)
 			if !ok {
 				out = append(out, p) // not the bootstrap shape we manage
 				continue
@@ -170,7 +275,7 @@ func mergePatchPlan(patches []PatchOp) []PatchOp {
 				bootstrapped[p.Path] = true
 				kept := make([]any, 0, len(elems))
 				for _, e := range elems {
-					name := patchElementName(e)
+					name := patchElementKey(p.Path, e)
 					if name != "" && seen[p.Path][name] {
 						continue
 					}
@@ -183,7 +288,7 @@ func mergePatchPlan(patches []PatchOp) []PatchOp {
 			// Array already exists — append each fresh element instead of
 			// replacing the array.
 			for _, e := range elems {
-				name := patchElementName(e)
+				name := patchElementKey(p.Path, e)
 				if name != "" && seen[p.Path][name] {
 					continue
 				}
@@ -217,7 +322,7 @@ type Mutator struct {
 	L2Backend checkpointstore.Backend
 
 	// L2MountPath is where the rox-<hash> PVC mounts inside the
-	// restored pod's main container. restore-entrypoint reads from
+	// restored pod's main container. The restore reads from
 	// $CHECKPOINT_PATH, which the mutator points at this directory.
 	// Default "/nvsnap-checkpoint".
 	L2MountPath string
@@ -239,6 +344,51 @@ type Mutator struct {
 	// the agent's --cachedir-env-file flag (a mounted ConfigMap).
 	CacheEnvFile string
 
+	// StorageProfile is the profile resolved for the L2 StorageClass
+	// (nil when L2 is off or nothing matched). The cachedir restore takes
+	// its page-cache prewarm policy from here: whether to add the
+	// nvsnap-prewarm init container and how many readers it runs. A pod's
+	// own NVSNAP_PREWARM=0/1 overrides the profile either way.
+	StorageProfile *checkpointstore.StorageProfile
+
+	// Elector, when set, turns on the one-downloader-per-hash election
+	// for model workloads that carry no nvsnap.io/restore-from: the
+	// webhook composes the hash, restores when a promoted capture exists,
+	// otherwise elects a leader to capture and gates the followers'
+	// scheduling until the promote binds. nil keeps the label-driven
+	// capture and explicit-hash restore paths only. See election.go.
+	Elector election.Elector
+	// ArchScope establishes the GPU architecture an elected pod will run
+	// on; the election needs it, and is off without it.
+	ArchScope election.ArchScope
+
+	// ModelVolume, when set, turns on the write-once model volume for
+	// Helm-function pods (docs/design/helm-shared-model-volume.md):
+	// the download lands in a per-identity shared volume, one writer,
+	// readers wait for the completion marker. Takes precedence over the
+	// gate-and-promote election above. Groups resolves identity for
+	// group members that name no model (LWS workers); may be nil.
+	// ModelWaitDeadline bounds a reader's wait before it downloads itself.
+	ModelVolume *modelvolume.Provisioner
+	// NodeModelCache, when set, seeds a cold pod's model download from
+	// the node's local copy (docs/design/node-model-cache.md). Never
+	// together with ModelVolume.
+	NodeModelCache *NodeModelCache
+	// CacheVolume shares compile caches between Helm pods on block storage
+	// (KindCache provisioner); nil disables.
+	CacheVolume       *modelvolume.Provisioner
+	Groups            modelid.GroupResolver
+	ModelWaitDeadline time.Duration
+	// ModelHostRoot is the host directory where hostPath-mode readers get
+	// their landing and the agent binds completed model volumes:
+	// <root>/<identity key>.
+	ModelHostRoot string
+	// ViewMinter exposes a primary volume in the admitted pod's namespace:
+	// the read-only view readers mount, and on storage shared while
+	// written the read-write view the download Job writes through. nil
+	// leaves readers pending for the agent to serve.
+	ViewMinter ViewMinter
+
 	// L2WaitImage is the nvsnap-l2-wait init-container image ref
 	// (nvsnap#147). When non-empty, tryL2Mount prepends a
 	// nvsnap-l2-wait init container that polls nvsnap-server's
@@ -251,6 +401,59 @@ type Mutator struct {
 	// until the rox PVC binds, which works on already-promoted
 	// hashes but stalls on in-flight ones.
 	L2WaitImage string
+
+	// AgentPlacement is the agent DaemonSet's node placement; the download
+	// Job runs within it.
+	AgentPlacement AgentPlacement
+
+	// DynamoNamespace is the fixed Dynamo namespace the webhook gives
+	// every Dynamo component whose etcd and NATS are its instance's own
+	// (dynamo.go). Empty leaves the operator's.
+	DynamoNamespace string
+	// DynamoLeaseTTL, in seconds, is the etcd lease TTL (ETCD_LEASE_TTL)
+	// those components get unless they set one; 0 leaves Dynamo's default.
+	DynamoLeaseTTL int
+	// KeepsDynamoNamespace reports a Dynamo component that keeps its own
+	// Dynamo namespace and prefix (dynamoNamespacePatches):
+	// with the agent's identity restore on, every component that registers
+	// in an etcd it names, worker and frontend alike, so a worker restored
+	// as itself and the frontend that routes to it never resolve
+	// differently. Nil: none does.
+	KeepsDynamoNamespace func(pod *corev1.Pod) bool
+	// KeepsDynamoIdentity reports, among the components that keep their
+	// Dynamo namespace, a worker the agent's identity restore captures
+	// alone with its registry identity: it keeps its own lease TTL too.
+	// Every other one gets DynamoLeaseTTL, so a capture that freezes it
+	// does not let its lease expire. Nil: none does.
+	KeepsDynamoIdentity func(pod *corev1.Pod) bool
+	// CaptureLivenessBudget, in seconds, is the silence the liveness
+	// probes of a pod a capture may freeze are widened to tolerate, so the
+	// freeze does not get the pod restarted (liveness.go); 0 leaves probes
+	// as they are.
+	CaptureLivenessBudget int
+	// CaptureCandidate reports whether a pod without GPUs may be frozen by
+	// a capture: a companion of an instance opted into capture. A GPU pod
+	// is a candidate whenever it is set. Nil (captures do not freeze
+	// processes: the capture method is not CRIU) widens no probe.
+	CaptureCandidate func(ctx context.Context, pod *corev1.Pod) bool
+	// CaptureHold keeps a pod a capture may freeze out of service until
+	// the agent settles its capture (capture_hold.go). It needs the
+	// agent of the pod's node to release the pod.
+	CaptureHold bool
+	// CaptureHoldAdmits reports whether pod may be held for its capture:
+	// not a pod of a StatefulSet that creates its pods in order. Nil
+	// admits.
+	CaptureHoldAdmits func(ctx context.Context, pod *corev1.Pod) (bool, string)
+
+	// CRIUCompanionAdmits reports whether a pod without GPUs may be admitted
+	// as a companion of group g's restore: not while a GPU rank of its
+	// namespace already runs (one g lists as leaving does not). Nil admits.
+	CRIUCompanionAdmits func(ctx context.Context, pod *corev1.Pod, g CRIUGroup) (bool, string)
+	// CRIUCompanionSlot claims for pod one of slots, the slots of identical
+	// companions of group g, that no other placeholder of its instance
+	// holds; two pods admitted together never get the same one. Nil
+	// leaves identical companions to start cold.
+	CRIUCompanionSlot func(ctx context.Context, pod *corev1.Pod, g CRIUGroup, slots []int) (int, error)
 
 	// NvSnapServerURL is the in-cluster URL the nvsnap-l2-wait init
 	// container POSTs to. Typically
@@ -268,7 +471,7 @@ type Mutator struct {
 	// DaemonSet stages the restore bundle. Function pods mount
 	// {root}/nvsnap + {root}/nvsnap-lib via hostPath. Empty → default
 	// "/var/lib/nvsnap/bundle" (DefaultHostBundleRoot in
-	// restore_entrypoint.go).
+	// bundle_mount.go).
 	//
 	// Changing this path requires coordinated edits in:
 	//   - the agent DaemonSet's host-bundle hostPath volume
@@ -277,6 +480,14 @@ type Mutator struct {
 	// Operators don't get a Helm knob, by design: a single
 	// config value can't safely span all three.
 	HostBundleRoot string
+	// BundleID is the node bundle version the agent staged
+	// (<root>/current-bundle); pods mount <root>/versions/<BundleID>.
+	// Empty mounts the legacy <root>/nvsnap.
+	BundleID string
+
+	// GPUShareHostRoot is the node directory holding per-pod gpushare chunk
+	// stores (gpushare.go). Empty = DefaultGPUShareHostRoot.
+	GPUShareHostRoot string
 
 	// Composer translates a pod spec to a checkpointstore.HashInput when
 	// the annotation value is "auto". Required for "auto" handling; if
@@ -287,6 +498,78 @@ type Mutator struct {
 	// MainContainer is the index of the container the cache is injected
 	// into. Most nvsnap workloads are single-container (0).
 	MainContainer int
+
+	// CheckpointHostRoot is the node directory holding CRIU checkpoints;
+	// a CRIU restore pod mounts it at /checkpoints.
+	CheckpointHostRoot string
+	// CRIURestoreBlocked reports a checkpoint that failed to restore; its
+	// pods start fresh instead. Nil: none is blocked.
+	CRIURestoreBlocked func(ctx context.Context, checkpointID string) bool
+	// CRIUGPUShareOptedOut reports a verified late opt-out of this
+	// checkpoint by the pod's controller. The replacement must start
+	// without either the captured library or a fresh preload.
+	CRIUGPUShareOptedOut func(ctx context.Context, pod *corev1.Pod, checkpointID string, group *CRIUGroup) bool
+	// GPUShareByDefault puts every GPU pod under the gpushare library
+	// unless it is annotated nvsnap.io/gpushare: "false" (CRIU clusters).
+	GPUShareByDefault bool
+	// NIXLPause honors NIXLPauseAnnotation (the cluster's switch, chart
+	// webhook.nixlPause.enabled, off by default): an opted-in gpushare pod
+	// gets the env nixl-pause needs. Off, the annotation is ignored.
+	NIXLPause bool
+	// CRIUCapture is set when the cluster captures with CRIU (agent
+	// captureMethod criu): a restore brings the whole process back, so the
+	// cachedir capture and its compile-cache set do not run, and GPU pods
+	// carry the identity an instance capture keys on (criu_identity.go).
+	CRIUCapture bool
+	// Kube reads what admission needs beyond the pod: the replicas of the
+	// StatefulSet that owns it. Nil: such a pod counts as a group of one.
+	Kube kubernetes.Interface
+	// AdmissionContext lets the agent share a single namespace read
+	// among the decisions for this pod. It runs once per Mutate call.
+	AdmissionContext func(context.Context, string) context.Context
+	// CRIUGroups returns the complete group capture recorded under a
+	// configuration key (criu_group.go). Nil: multi-pod instances are not
+	// restored with CRIU.
+	// processConfig is the pod's (ProcessConfig): a configuration with an
+	// identity pool restores only from a slot of the same one.
+	// A pool with no available slot returns just its base key and false
+	// so a late opt-out also covers that cold admission.
+	CRIUGroups func(ctx context.Context, namespace, cacheURI, processConfig string) (CRIUGroup, bool)
+	// CRIUFallback returns why a configuration CRIU cannot serve falls
+	// back to the caches, and the cachedir capture of the pod's rank
+	// (criu_fallback.go). Nil: none does.
+	CRIUFallback func(ctx context.Context, namespace, cacheURI string, ordinal int, processConfig string) (CRIUFallback, bool)
+	// CachedirSeed returns the complete cold namespace capture of rank
+	// ordinal of configuration cacheURI in namespace's scope, with the
+	// bytes and the source it recorded, for a GPU pod namespace capture
+	// admitted cold although its function version has a record
+	// (FallbackNSCold, nscold.go); a zero seed for none yet. ok is false
+	// when the scope cannot be read: the pod is then admitted as it would
+	// be without this. Nil: such pods get no cachedir.
+	CachedirSeed func(ctx context.Context, namespace, cacheURI string, ordinal int) (seed CachedirSeed, ok bool)
+	// CRIUScope returns the tenant scope of a namespace, the value a CRIU
+	// capture records under checkpointstore.CRIUScopeMetaKey. Nil: the
+	// scope is the namespace itself.
+	CRIUScope func(ctx context.Context, namespace string) (string, error)
+	// SecretEnvKey enables scoped checks of Secret-backed environment values.
+	// An unset key keeps the existing reference-only comparison.
+	SecretEnvKey []byte
+	// RestoreScope reads the destination namespace's live identity for
+	// rootfs and cachedir admission. Without it a pod starts cold.
+	RestoreScope func(ctx context.Context, namespace string) (checkpointstore.FilesystemScope, error)
+
+	// CRIUGroupAdmits reports whether pod's instance of several ranks can
+	// restore as a group, and why not: a group restore needs every rank to
+	// arrive as a placeholder together (a pod g lists as leaving is not
+	// running). Not asked for a single pod. nil admits.
+	CRIUGroupAdmits func(ctx context.Context, pod *corev1.Pod, g CRIUGroup) (bool, string)
+	// NamespaceCapture, when set (agent.namespaceCapture), admits the pods
+	// of function namespaces for namespace capture v2 (ns_capture.go): the
+	// v1 capture hold and group restore do not act on them. Nil: v1 only.
+	NamespaceCapture *NamespaceCaptureAdmission
+	// DebugEnv sets debug variables on the GPU containers of matching
+	// pods (debug_env.go).
+	DebugEnv []DebugEnv
 
 	// EnsureLocal makes the capture's bytes available to the local
 	// Backend BEFORE Backend.Mount is called. Without this, a webhook
@@ -300,12 +583,6 @@ type Mutator struct {
 
 	// Log is the structured logger; nil disables logging.
 	Log logrus.FieldLogger
-
-	// AutoInject configures the image refs used when the webhook
-	// auto-injects sitecustomize plumbing for pods carrying the
-	// nvsnap.io/auto-inject: "true" annotation. Empty/zero = the
-	// auto-inject branch is a no-op (failing open).
-	AutoInject AutoInjectImages
 
 	// OverlayPreparer hands the webhook a per-restore-pod writable
 	// OverlayFS union layered on top of any captured volume — both
@@ -345,6 +622,10 @@ type Mutator struct {
 	// otherwise. Typically matches the nvsnap-agent version so the
 	// init binary and agent API are in lockstep.
 	MountPrepInitImage string
+
+	// SignMountPrep returns the credential for one admitted prep job.
+	// Absent when agent authentication is off.
+	SignMountPrep func(*corev1.Pod, string, string, string, []checkpointstore.VolumeMeta) (string, error)
 
 	// AgentHostPort is the agent's HTTP listen port (default 8081).
 	// The nvsnap-mount-prep init container reads it from NVSNAP_AGENT_URL
@@ -387,6 +668,27 @@ type OverlayPreparer interface {
 	MountpointFor(podUID string, vol checkpointstore.VolumeMeta) (string, error)
 }
 
+// admissionIdentityPatches are the patches that make a pod's admission
+// identity: what its processes, and a container that starts cold in a
+// restored pod (a native sidecar, which CRIU does not restore), read from
+// its spec and metadata. They are the configuration the pod was admitted
+// with (nvsnap.io/admitted-config, which a workload reads through the
+// downward API; nvsnap.io/process-config), the debug environment, the
+// fixed and the shared Dynamo namespace, and GODEBUG multipathtcp=0. Every
+// path of Mutate that admits a pod, cold or as a restore placeholder (v1
+// single, v1 group, namespace capture v2), takes them from here, so a
+// placeholder's identity is the captured pod's by construction.
+func (m *Mutator) admissionIdentityPatches(ctx context.Context, pod *corev1.Pod) []PatchOp {
+	var out []PatchOp
+	out = append(out, m.admittedConfigPatches(pod)...)
+	out = append(out, m.processConfigPatches(ctx, pod)...)
+	out = append(out, m.debugEnvPatches(pod)...)
+	out = append(out, m.dynamoNamespacePatches(ctx, pod)...)
+	out = append(out, m.sharedNamespacePatches(ctx, pod)...)
+	out = append(out, m.mptcpPatches(ctx, pod)...)
+	return out
+}
+
 // Mutate returns the patch ops to apply to pod, or nil patches when the
 // pod should be admitted unchanged.
 //
@@ -394,16 +696,61 @@ type OverlayPreparer interface {
 // layer logs and admits the pod unchanged. The customer's pod must
 // always be admittable; the webhook is an *optimization*, never a gate.
 //
-// Returns nil patches (no error) when:
-//   - annotation absent or empty
-//   - annotation is "auto" but Composer is nil (misconfig — fail open)
-//   - resolved hash has no matching capture in the backend (cold start path)
+// Every path that admits the pod builds on its cold admission, computed
+// once (admission_plan.go). Returns nil patches (no error) when the pod
+// opts out (nvsnap.io/inject=false), mounts a volume it does not declare,
+// or its cold admission is empty.
+//
+// A patch that would make the pod invalid (patchedPodProblems: two
+// volumes of one name, two mounts at one path in a container) is an
+// error: the pod is admitted unchanged rather than refused by the API
+// server.
 func (m *Mutator) Mutate(ctx context.Context, pod *corev1.Pod) ([]PatchOp, error) {
+	if pod == nil {
+		return nil, nil
+	}
+	if m.AdmissionContext != nil {
+		ctx = m.AdmissionContext(ctx, pod.Namespace)
+	}
+	admitted := pod.DeepCopy()
+	patches, err := m.mutate(ctx, pod)
+	if err != nil || len(patches) == 0 {
+		return patches, err
+	}
+	if err := patchedPodProblems(admitted, patches); err != nil {
+		reason := metrics.PatchDroppedInvalidPod
+		if errors.Is(err, errPatchUnappliable) {
+			reason = metrics.PatchDroppedUnappliable
+		}
+		metrics.CountDroppedPatch(reason)
+		return nil, fmt.Errorf("webhook: the patch would make pod %s/%s invalid; not patching it: %w", pod.Namespace, pod.Name, err)
+	}
+	return patches, nil
+}
+
+// mutate is Mutate without the check of the patched pod.
+func (m *Mutator) mutate(ctx context.Context, pod *corev1.Pod) ([]PatchOp, error) {
 	if pod == nil {
 		return nil, nil
 	}
 	if m.Backend == nil {
 		return nil, errors.New("webhook: Mutator.Backend is nil")
+	}
+	// One shared-Dynamo-namespace decision for the whole admission
+	// (dynamo_shared_namespace.go).
+	ctx = withSharedNamespaceDecision(ctx, pod)
+	if pod.Labels[InjectLabel] == InjectDisabled {
+		m.logger().WithField("pod", pod.Namespace+"/"+pod.Name).
+			Info("nvsnap.io/inject=false; admitting pod unchanged")
+		return nil, nil
+	}
+	// No placement for a pod that mounts a volume it does not declare
+	// (tools_mount.go): only a volume the webhook adds could make that
+	// mount valid. Unchanged, the API refuses it.
+	if why := undeclaredMount(pod); why != "" {
+		m.logger().WithField("pod", pod.Namespace+"/"+pod.Name).WithField("reason", why).
+			Warn("the pod mounts a volume it does not declare; admitting it unchanged")
+		return nil, nil
 	}
 
 	ctx, span := tracing.Tracer().Start(ctx, "webhook.mutate")
@@ -412,30 +759,142 @@ func (m *Mutator) Mutate(ctx context.Context, pod *corev1.Pod) ([]PatchOp, error
 		span.SetAttributes(attribute.String("nvsnap.pod", pod.Namespace+"/"+pod.Name))
 	}
 
-	// Auto-inject sitecustomize plumbing first so the restore-from
-	// branch sees a pod that already has /nvsnap-lib volume + mounts
-	// + env vars. Both can run on the same pod (auto-injected
-	// boilerplate + restore mounts).
-	injectPatches := m.autoInjectPatches(pod)
+	// Namespace capture v2 decides a pod without restore-from first: it may
+	// be its slot's restore placeholder.
+	if m.Kube != nil && (m.CRIUCapture || pod.Annotations[RestoreFromAnnotation] != "") {
+		ctx = context.WithValue(ctx, admissionProcessKey{}, m.resolvedProcessConfig(ctx, pod))
+	}
+	var nsa nsAdmission
+	if raw := pod.Annotations[RestoreFromAnnotation]; raw == "" {
+		nsa = m.nsCaptureAdmission(ctx, pod)
+	}
+
+	// The pod's cold admission, computed once (admission_plan.go). Every
+	// path below builds on it: a cold one takes every part, a restore
+	// placeholder every part but those placeholderReplaces lists, ahead of
+	// its own patches.
+	plan := &admissionPlan{}
+	// A configuration CRIU cannot serve falls back to the caches; one that
+	// does not start under the gpushare library goes without it. Decided
+	// once, by the first part that asks.
+	var (
+		fallback        CRIUFallback
+		isFallback      bool
+		fallbackDecided bool
+		gpushareDecided bool
+		gpushareOps     []PatchOp
+		gpushareBundled bool
+	)
+	decideFallback := func() {
+		if fallbackDecided {
+			return
+		}
+		fallbackDecided = true
+		fallback, isFallback = m.criuFallback(ctx, pod, nsa)
+		if isFallback {
+			ctx = withCRIUFallback(ctx, fallback)
+			m.logger().WithFields(logrus.Fields{"pod": election.PodIdentity(pod), "reason": fallback.Reason, "capture": fallback.Capture}).
+				Info("CRIU fallback: the configuration falls back to the cachedir")
+			metrics.CountAdmission(metrics.AdmitFallback, fallback.Reason)
+		}
+	}
+	// gpushare placement rides along with the cold patches. Whether the pod
+	// already runs from the node's nvsnap bundle (the gpushare library):
+	// only then may the model cache add the helper, which comes from the
+	// same bundle.
+	decideGPUShare := func() {
+		if gpushareDecided {
+			return
+		}
+		gpushareDecided = true
+		decideFallback()
+		if !plan.skipGPUShare && (!isFallback || (fallback.Reason != FallbackGPUShareFailed && fallback.Reason != FallbackDriver)) {
+			gpushareOps = m.gpusharePatches(ctx, pod)
+			_, helperBundle := m.bundleHelperVolume(pod)
+			gpushareBundled = len(gpushareOps) > 0 || podHasVolume(pod, gpushareLibVolume) || helperBundle
+		}
+	}
+	plan.build[partIdentity] = func() []PatchOp { return m.admissionIdentityPatches(ctx, pod) }
+	plan.build[partGPUShare] = func() []PatchOp { decideGPUShare(); return gpushareOps }
+	plan.build[partCaptureHold] = func() []PatchOp {
+		decideGPUShare()
+		if plan.skipGPUShare || nsa.owned || (isFallback && (fallback.Reason == FallbackGPUShareFailed || fallback.Reason == FallbackDriver)) {
+			return nil
+		}
+		return m.captureHoldPatches(ctx, pod, len(gpushareOps) > 0)
+	}
+	plan.build[partNamespace] = func() []PatchOp { return nsa.patches }
+	plan.build[partLivenessBudget] = func() []PatchOp { return m.livenessBudgetPatches(ctx, pod) }
+	plan.build[partCompanionTools] = func() []PatchOp { return m.companionToolsPatches(ctx, pod) }
+	plan.build[partCRIUIdentity] = func() []PatchOp { return m.criuIdentityPatches(ctx, pod) }
+	plan.build[partModelCache] = func() []PatchOp { decideGPUShare(); return m.nodeModelCachePatches(ctx, pod, gpushareBundled) }
+	plan.build[partCacheDir] = func() []PatchOp {
+		decideFallback()
+		if isFallback {
+			return m.fallbackCacheDirPatches(pod, fallback)
+		}
+		return m.cacheDirCapturePatches(ctx, pod)
+	}
+
+	// Namespace capture v2: a member admitted as its slot's restore
+	// placeholder.
+	if nsa.placeholder != nil {
+		return mergePatchPlan(append(plan.placeholder(), nsa.placeholder...)), nil
+	}
+	// Every other path reads the fallback decision from ctx.
+	decideFallback()
 
 	raw, ok := pod.Annotations[RestoreFromAnnotation]
 	if !ok || raw == "" {
-		// No restore-from — this is a CAPTURE/cold pod. In cachedir mode,
-		// inject the cache/model env vars + the /opt/nvsnap emptyDir so the
-		// engine funnels its caches there and the agent captures that dir.
-		// No-op when cachedir mode is off. (Restore pods get the rox mount
-		// + env from the cachedir restore path below, not this.)
-		injectPatches = append(injectPatches, m.cacheDirCapturePatches(pod)...)
-		// Return whatever auto-inject + cachedir-capture produced (may be
-		// nil, which is fine — pod admitted unchanged).
-		if len(injectPatches) > 0 {
-			m.logger().WithField("pod", pod.Namespace+"/"+pod.Name).
-				WithField("patches", len(injectPatches)).
-				Info("auto-inject only")
+		// A rank of an instance whose group capture exists becomes its
+		// restore placeholder; that carries the model volume too.
+		var gp []PatchOp
+		if !nsa.owned {
+			gp = m.criuGroupRestorePatches(ctx, plan, pod)
 		}
-		return injectPatches, nil
+		if gp != nil {
+			return mergePatchPlan(append(plan.placeholder(), gp...)), nil
+		}
+		// One downloader per hash for chart-shaped workloads. Handles the
+		// pod fully (restore, leader or follower) or declines with nil so
+		// the label-driven capture inject below keeps its behaviour. An
+		// error is logged and admits the pod cold: the election is an
+		// optimisation, never a gate.
+		if vp, err := m.modelVolumePatches(ctx, pod); err != nil {
+			m.logger().WithError(err).WithField("pod", election.PodIdentity(pod)).
+				Warn("model volume decision failed; admitting the pod cold")
+		} else if vp != nil {
+			return mergePatchPlan(append(plan.except(sourceReplaces), vp...)), nil
+		}
+		if ep, err := m.electionPatches(ctx, pod); err != nil {
+			m.logger().WithError(err).WithField("pod", election.PodIdentity(pod)).
+				Warn("election failed; admitting the pod cold")
+		} else if ep != nil {
+			return mergePatchPlan(append(plan.except(sourceReplaces), ep...)), nil
+		}
+		// No restore-from: a cold pod, with every part, its model download
+		// seeding from the node's copy (node_model_cache.go) and, in
+		// cachedir mode, the cache env and emptyDir the agent captures.
+		patches := plan.cold()
+		if len(patches) == 0 {
+			return nil, nil
+		}
+		m.logger().WithField("pod", pod.Namespace+"/"+pod.Name).
+			WithField("patches", len(patches)).
+			Info("inject only")
+		return mergePatchPlan(patches), nil
 	}
 
+	// coldStart admits a stamped pod that restores nothing: it keeps the
+	// placement every cold pod gets, its model download seeding from the
+	// node's copy among it.
+	coldStart := func() ([]PatchOp, error) {
+		patches := plan.except(coldStartReplaces)
+		if len(patches) == 0 {
+			return nil, nil
+		}
+		return mergePatchPlan(patches), nil
+	}
 	span.SetAttributes(attribute.Bool("nvsnap.restore", true))
 	resolveCtx, resolveSpan := tracing.Tracer().Start(ctx, "webhook.resolve_hash")
 	hash, err := m.resolveHash(resolveCtx, pod, raw)
@@ -446,26 +905,82 @@ func (m *Mutator) Mutate(ctx context.Context, pod *corev1.Pod) ([]PatchOp, error
 	}
 	resolveSpan.End()
 	if hash == "" {
-		return nil, nil
+		// Nothing to resolve the stamp with (auto without a composer).
+		return coldStart()
 	}
 	span.SetAttributes(attribute.String("nvsnap.hash", hash))
+
+	// A CRIU capture: the pod becomes the placeholder the agent restores
+	// the captured process into.
+	plog := m.logger().WithFields(logrus.Fields{"pod": pod.Namespace + "/" + pod.Name, "hash": checkpointstore.ShortHash(hash)})
+	id, cman := m.criuRestoreFor(ctx, pod, hash, plog)
+	// A scoped manifest still identifies the replacement when, for
+	// example, another restore has since blocked the checkpoint.
+	if checkpoint := criuCheckpointID(cman); checkpoint != "" && cman.SourcePodMeta["gpushare"] != "false" &&
+		m.CRIUGPUShareOptedOut != nil && m.CRIUGPUShareOptedOut(ctx, pod, checkpoint, nil) {
+		plan.skipGPUShare = true
+		return coldStart()
+	}
+	if id != "" {
+		cp, err := m.criuRestorePatches(pod, id, cman)
+		if err != nil {
+			plog.WithError(err).Warn("CRIU restore: cannot prepare the pod; cold start")
+			return coldStart()
+		}
+		// The restored process keeps the mounts it was dumped with, so the
+		// placeholder gets the model landing the captured pod had, as a
+		// group rank's does (criuGroupRestorePatches); without it CRIU
+		// cannot recreate the landing's mount and the restore fails. The
+		// model gone: start cold rather than fail the restore.
+		vp, err := m.placeholderModelPatches(ctx, pod)
+		if err != nil {
+			plog.WithError(err).Warn("CRIU restore: the captured pod's model landing is not available; cold start")
+			return coldStart()
+		}
+		plog.WithField("checkpoint", id).Info("CRIU restore: pod admitted as the restore placeholder")
+		cp = append(cp, m.placeholderModelCachePatches(ctx, pod, cp)...)
+		return mergePatchPlan(withPIDReserve(pod, append(append(plan.placeholder(), cp...), vp...))), nil
+	}
+
+	// Build the rootfs or cachedir injection only after CRIU has had
+	// the chance to decline a preload for an opted-out replacement.
+	injectPatches := plan.except(sourceReplaces)
 
 	// Resolve the manifest so the L2 dispatch can branch on the capture
 	// TYPE, not merely on "does a rox PVC exist". A rootfs capture
 	// promoted to an L2 PVC is a filesystem tree, NOT a CRIU dump —
-	// routing it to the CRIU restore-entrypoint hangs the pod forever
-	// waiting for inventory.img. See docs/design/ROOTFS-RESTORE-INJECTION.md.
+	// routing it through the CRIU branch would hang the restore waiting
+	// for inventory.img. See docs/ARCHITECTURE.md §2.
 	//
 	// ErrNotFound is tolerated here, NOT fatal: a CRIU capture lives only
 	// on the L2 PVC, so the L1/ConfigMap Backend may legitimately not have
 	// a manifest. In that case we can't read the type — preserve the
-	// historical behavior (treat as CRIU: tryL2Mount → restore-entrypoint),
-	// and only cold-admit after the L2 path also misses.
+	// historical behavior (treat as CRIU) and only cold-admit after the L2
+	// path also misses.
 	manifest, statErr := m.Backend.Stat(ctx, hash)
 	if statErr != nil && !errors.Is(statErr, checkpointstore.ErrNotFound) {
 		return nil, fmt.Errorf("backend stat: %w", statErr)
 	}
 	haveManifest := statErr == nil
+	// A CRIU capture that criuRestoreFor did not restore (it failed to
+	// restore before, belongs to another scope, or the pod opted out)
+	// leaves a cold start. Its record holds no volumes to mount, only the
+	// capture node: the paths below would pin the pod there with a
+	// required node affinity and nothing else, and a pod pinned to a busy
+	// node never schedules (the platform kills it as "no capacity").
+	if haveManifest && criuCheckpointID(manifest) != "" {
+		plog.Info("CRIU capture not restored; cold start")
+		return coldStart()
+	}
+	// The restore-from value is the pod author's to write, so the capture
+	// it names must belong to the pod's tenant before any of its trees is
+	// mounted, on the L2 and the L1 path alike.
+	if haveManifest {
+		if why := m.restoreScopeMismatch(ctx, pod, manifest); why != "" {
+			plog.WithField("reason", why).Warn("restore refused: " + why + "; cold start")
+			return coldStart()
+		}
+	}
 	// Dispatch on the AUTHORITATIVE capture method stamped at capture
 	// time (v0.0.56). Fall back to the shape heuristic only for
 	// pre-v0.0.56 manifests with no CaptureMethod set.
@@ -479,8 +994,8 @@ func (m *Mutator) Mutate(ctx context.Context, pod *corev1.Pod) ([]PatchOp, error
 	// ReadOnlyMany so the SAME PVC mounts into N restore pods across N
 	// nodes, with NO node pin and no per-node copy. Two capture types,
 	// two restore mechanisms off the same PVC:
-	//   - CRIU dump: read-only at restore (restore-entrypoint mmaps the
-	//     image files) → mount the rox at /nvsnap-checkpoint directly.
+	//   - CRIU dump: restored by the agent into a placeholder pod from the
+	//     node-local checkpoint dir; no L2 inject (see default branch).
 	//   - rootfs: the engine WRITES into its warmed cache/model dirs, so
 	//     wrap the rox in a per-pod OverlayFS (rox RO lower + emptyDir
 	//     upper) — fan-out AND writable. See rootfs_l2_overlay.go.
@@ -498,7 +1013,20 @@ func (m *Mutator) Mutate(ctx context.Context, pod *corev1.Pod) ([]PatchOp, error
 			path = "l2-pvc-rootfs-overlay"
 			patches, l2err = m.tryL2RootfsOverlay(ctx, pod, hash, manifest)
 		default:
-			patches, l2err = m.tryL2Mount(ctx, pod, hash)
+			// CRIU dump: there is no in-pod consumer for the rox PVC any
+			// more (the go-criu restore-entrypoint is retired). criu-v2
+			// images restore through the agent and the placeholder pod
+			// (L1 below), so skip the L2 inject for this capture type.
+			path = "l2-pvc-criu-skipped"
+			m.logger().WithField("hash", checkpointstore.ShortHash(hash)).
+				Debug("CRIU capture: L2 rox PVC not injected; agent restores criu-v2 via placeholder")
+		}
+		if errors.Is(l2err, errCachedirNotDecorated) {
+			// Refused, not unavailable: no other restore of the capture,
+			// the L1 mount at the cachedir included.
+			m.logger().WithError(l2err).WithFields(logrus.Fields{"hash": checkpointstore.ShortHash(hash), "pod": pod.Namespace + "/" + pod.Name}).
+				Info("cachedir restore refused; cold start")
+			return coldStart()
 		}
 		if l2err == nil && patches != nil {
 			patches = mergePatchPlan(append(injectPatches, patches...))
@@ -521,9 +1049,15 @@ func (m *Mutator) Mutate(ctx context.Context, pod *corev1.Pod) ([]PatchOp, error
 	// L1 path needs the manifest. If L1 doesn't have it (CRIU-only-on-L2
 	// that also missed the L2 branch, or a truly absent capture), cold-start.
 	if !haveManifest {
+		// Nothing to restore yet, but the pod is still what the first
+		// capture will be taken from: keep the placement every cold pod
+		// gets (the gpushare library and store, the tools, the admitted
+		// configuration). Dropped, the platform's restore-from stamp on
+		// a first deployment admits the pod bare and no capture can ever
+		// be taken from it.
 		m.logger().WithField("hash", checkpointstore.ShortHash(hash)).
-			Info("no capture for hash; admitting pod unchanged (cold start)")
-		return nil, nil
+			Info("no capture for hash; cold start")
+		return coldStart()
 	}
 
 	// Note: we do NOT peer-fetch the capture bytes here. The webhook
@@ -549,21 +1083,25 @@ func (m *Mutator) Mutate(ctx context.Context, pod *corev1.Pod) ([]PatchOp, error
 	}
 
 	patches, err := m.buildPatches(ctx, pod, hash, manifest)
+	if errors.Is(err, ErrRestoreScope) {
+		plog.WithError(err).Warn("restore mount refused; cold start")
+		return coldStart()
+	}
 	if err != nil {
 		return nil, err
 	}
-	// Prepend any auto-inject patches so they're applied first by the
+	// Prepend any inject patches so they're applied first by the
 	// API server (in-order JSON Patch application). Restore mount
-	// patches reference indices that auto-inject may also touch
+	// patches reference indices that the inject may also touch
 	// (initContainers list, env list); doing inject-then-restore keeps
 	// path math straightforward.
 	patches = mergePatchPlan(append(injectPatches, patches...))
 	if len(patches) > 0 {
 		m.logger().WithFields(logrus.Fields{
-			"hash":        checkpointstore.ShortHash(hash),
-			"pod":         pod.Namespace + "/" + pod.Name,
-			"patches":     len(patches),
-			"auto_inject": len(injectPatches),
+			"hash":           checkpointstore.ShortHash(hash),
+			"pod":            pod.Namespace + "/" + pod.Name,
+			"patches":        len(patches),
+			"inject_patches": len(injectPatches),
 		}).Info("rootfs-only mutation applied")
 	}
 	return patches, nil
@@ -671,8 +1209,6 @@ func (m *Mutator) buildPatches(
 			Value: []any{},
 		})
 	}
-	needInitArray := pod.Spec.InitContainers == nil
-	bootstrappedInit := false
 
 	// addedVolumes dedupes spec.volumes entries by Volume.Name. K8s
 	// kubelet pod-worker treats each spec.volumes entry independently, but
@@ -683,6 +1219,7 @@ func (m *Mutator) buildPatches(
 	// loops "unmounted volumes=[<name>]" forever. Dedupe by name; emit
 	// the volumeMount (with its subPath) every time.
 	addedVolumes := map[string]struct{}{}
+	directHostPath := false
 
 	emitMount := func(vm checkpointstore.VolumeMeta) error {
 		// Conflict check: customer already mounts something here? Skip.
@@ -700,6 +1237,7 @@ func (m *Mutator) buildPatches(
 			return fmt.Errorf("backend mount %s (%s): %w", vm.Name, vm.MountPath, err)
 		}
 		if _, dupe := addedVolumes[pm.Volume.Name]; !dupe {
+			directHostPath = directHostPath || pm.Volume.HostPath != nil
 			patches = append(patches, PatchOp{Op: "add", Path: "/spec/volumes/-", Value: pm.Volume})
 			addedVolumes[pm.Volume.Name] = struct{}{}
 		}
@@ -708,26 +1246,14 @@ func (m *Mutator) buildPatches(
 			Path:  fmt.Sprintf("/spec/containers/%d/volumeMounts/-", m.MainContainer),
 			Value: pm.VolumeMount,
 		})
-		for i := range pm.InitContainers {
-			if needInitArray && !bootstrappedInit {
-				patches = append(patches, PatchOp{
-					Op: "add", Path: "/spec/initContainers", Value: []any{},
-				})
-				bootstrappedInit = true
-			}
-			patches = append(patches, PatchOp{Op: "add", Path: "/spec/initContainers/-", Value: pm.InitContainers[i]})
-		}
+		patches = appendInits(pod, patches, pm.InitContainers...)
 		// Track what we just added so a duplicate (e.g. extract path
 		// matching a user-data path) doesn't double-mount.
 		customerMountPaths[vm.MountPath] = struct{}{}
 		return nil
 	}
 
-	// pod.UID is NOT populated in mutating admission webhooks for
-	// CREATE (despite some K8s docs suggesting otherwise — empirically
-	// confirmed 2026-06-05 on GCP-H100-a). Fall back to ns/name as
-	// the overlay key; the pod-delete watcher uses the same mapping.
-	overlayKey := overlayKeyFor(pod)
+	overlayKey := restorePodKey(ctx, pod)
 
 	// targetNode is the node where the captured tree lives. The pod
 	// will be nodeAffinity-pinned to the same list via step 3, so
@@ -754,17 +1280,17 @@ func (m *Mutator) buildPatches(
 	// OverlayFS union and emit a writable bind. Returns true when the
 	// overlay was successfully injected. Returns false (without erroring)
 	// when there's no OverlayPreparer wired, the overlay key is empty,
-	// or the prepare call fails — caller falls back to RO emitMount.
-	tryOverlayMount := func(vm checkpointstore.VolumeMeta) bool {
+	// or the prepare call fails. Only a scope refusal forbids a RO fallback.
+	tryOverlayMount := func(vm checkpointstore.VolumeMeta) (bool, error) {
 		if m.OverlayPreparer == nil || overlayKey == "" {
-			return false
+			return false, nil
 		}
 		if _, conflict := customerMountPaths[vm.MountPath]; conflict {
 			m.logger().WithFields(logrus.Fields{
 				"hash":      checkpointstore.ShortHash(hash),
 				"mountPath": vm.MountPath,
 			}).Info("skip overlay injection: customer pod already mounts this path")
-			return true // treated as handled; caller skips
+			return true, nil // treated as handled; caller skips
 		}
 		// init-container path: predict the merged mountpoint with
 		// MountpointFor (pure function), emit the hostPath volume
@@ -779,15 +1305,18 @@ func (m *Mutator) buildPatches(
 					"volumeType": vm.Type,
 					"mountPath":  vm.MountPath,
 				}).Warn("MountpointFor failed; falling back to RO bind for this path")
-				return false
+				return false, nil
 			}
 			m.emitOverlayMount(&patches, addedVolumes, vm, mp)
 			initMounts = append(initMounts, vm)
-			return true
+			return true, nil
 		}
 		// Inline path: do the mount syscall now. See RestorePrepStrategy
 		// for why this is the not-default path going forward.
 		mp, err := m.OverlayPreparer.PrepareOverlay(overlayKey, hash, vm, overlayTargetNode)
+		if errors.Is(err, ErrRestoreScope) {
+			return false, err
+		}
 		if err != nil {
 			m.logger().WithError(err).WithFields(logrus.Fields{
 				"hash":       checkpointstore.ShortHash(hash),
@@ -795,7 +1324,7 @@ func (m *Mutator) buildPatches(
 				"volumeType": vm.Type,
 				"mountPath":  vm.MountPath,
 			}).Warn("overlay prepare failed; falling back to RO bind for this path")
-			return false
+			return false, nil
 		}
 		m.logger().WithFields(logrus.Fields{
 			"overlayKey": overlayKey,
@@ -804,7 +1333,7 @@ func (m *Mutator) buildPatches(
 			"mountpoint": mp,
 		}).Info("nvsnap#88: overlay prepared, injecting writable bind")
 		m.emitOverlayMount(&patches, addedVolumes, vm, mp)
-		return true
+		return true, nil
 	}
 
 	// 1. Captured user-data volumes (hostPath / emptyDir). Whole-rootfs
@@ -817,7 +1346,11 @@ func (m *Mutator) buildPatches(
 		if vm.Type == "rootfs" {
 			continue
 		}
-		if tryOverlayMount(vm) {
+		handled, err := tryOverlayMount(vm)
+		if err != nil {
+			return nil, err
+		}
+		if handled {
 			continue
 		}
 		if err := emitMount(vm); err != nil {
@@ -840,7 +1373,11 @@ func (m *Mutator) buildPatches(
 			SizeBytes: p.SizeBytes,
 			FileCount: p.FileCount,
 		}
-		if tryOverlayMount(vm) {
+		handled, err := tryOverlayMount(vm)
+		if err != nil {
+			return nil, err
+		}
+		if handled {
 			continue
 		}
 		if err := emitMount(vm); err != nil {
@@ -858,7 +1395,7 @@ func (m *Mutator) buildPatches(
 	//     would be a no-op so we just skip emitting it.
 	if useInitContainer && len(initMounts) > 0 {
 		if err := m.emitMountPrepInitContainer(
-			&patches, &bootstrappedInit, needInitArray,
+			pod, &patches,
 			overlayKey, hash, overlayTargetNode, initMounts,
 		); err != nil {
 			return nil, fmt.Errorf("emit nvsnap-mount-prep init container: %w", err)
@@ -870,20 +1407,21 @@ func (m *Mutator) buildPatches(
 		}).Info("nvsnap#202: nvsnap-mount-prep init container injected")
 	}
 
-	// 3. Pin FRESH pod to a node where the cache data lives (only
-	//    relevant for per-node-storage backends like Local; for
-	//    shared-storage backends manifest.CapturedOnNodes is empty
-	//    and this is a no-op).
-	//
-	//    nvsnap.io/target-node overrides the auto-pin: when set, the
-	//    pod is pinned to that single node instead, and the agent's
-	//    EnsureCaptureLocal cascade fetches the bytes if they aren't
-	//    already cached locally.
-	affinityNodes := manifest.CapturedOnNodes
-	if target := pod.Annotations[TargetNodeAnnotation]; target != "" {
-		affinityNodes = []string{target}
+	// A bare hostPath requires a verified holder even when the manifest
+	// lists none. Shared PVC mounts have no such requirement.
+	if directHostPath {
+		pin, err := directHostPathAffinity(pod, manifest.CapturedOnNodes)
+		if err != nil {
+			return nil, err
+		}
+		patches = append(patches, pin)
+	} else {
+		affinityNodes := manifest.CapturedOnNodes
+		if target := pod.Annotations[TargetNodeAnnotation]; target != "" {
+			affinityNodes = []string{target}
+		}
+		patches = append(patches, m.nodeAffinityPatches(pod, affinityNodes)...)
 	}
-	patches = append(patches, m.nodeAffinityPatches(pod, affinityNodes)...)
 
 	// 4. securityContext: runAsUser=0 for rootfs warm restore.
 	//    The captured tree is root-owned, and the engine WRITES into its
@@ -906,6 +1444,56 @@ func (m *Mutator) buildPatches(
 	}
 
 	return patches, nil
+}
+
+// A bare hash path may still hold a retired generation on a nonholder.
+// Match the Node name exactly in every customer term (terms are ORed).
+// spec.nodeName bypasses the scheduler, so check it at admission too.
+func directHostPathAffinity(pod *corev1.Pod, holders []string) (PatchOp, error) {
+	op := "replace"
+	affinity := pod.Spec.Affinity.DeepCopy()
+	if affinity == nil {
+		op = "add"
+		affinity = &corev1.Affinity{}
+	}
+	if affinity.NodeAffinity == nil {
+		affinity.NodeAffinity = &corev1.NodeAffinity{}
+	}
+	required := affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution
+	terms := []corev1.NodeSelectorTerm{{}}
+	if required != nil {
+		terms = required.NodeSelectorTerms
+	}
+	target := pod.Annotations[TargetNodeAnnotation]
+	pinned := &corev1.NodeSelector{}
+	for _, node := range holders {
+		if node == "" || (target != "" && target != node) || (pod.Spec.NodeName != "" && pod.Spec.NodeName != node) {
+			continue
+		}
+		// A metadata.name field selector accepts one name per term.
+	alternatives:
+		for i := range terms {
+			term := terms[i].DeepCopy()
+			if required != nil && len(term.MatchExpressions)+len(term.MatchFields) == 0 {
+				continue // An empty term matches no nodes.
+			}
+			for _, field := range term.MatchFields {
+				if field.Key == "metadata.name" && ((field.Operator == corev1.NodeSelectorOpIn && !slices.Contains(field.Values, node)) ||
+					(field.Operator == corev1.NodeSelectorOpNotIn && slices.Contains(field.Values, node))) {
+					continue alternatives
+				}
+			}
+			term.MatchFields = append(term.MatchFields, corev1.NodeSelectorRequirement{
+				Key: "metadata.name", Operator: corev1.NodeSelectorOpIn, Values: []string{node},
+			})
+			pinned.NodeSelectorTerms = append(pinned.NodeSelectorTerms, *term)
+		}
+	}
+	if len(pinned.NodeSelectorTerms) == 0 {
+		return PatchOp{}, fmt.Errorf("%w: direct hostPath requires a current capture holder", ErrRestoreScope)
+	}
+	affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution = pinned
+	return PatchOp{Op: op, Path: "/spec/affinity", Value: affinity}, nil
 }
 
 // nodeAffinityPatches produces JSON Patch ops that ensure the FRESH pod
@@ -1044,27 +1632,18 @@ func (m *Mutator) emitOverlayMount(
 	})
 }
 
-// overlayKeyFor returns a stable per-restore-pod identifier suitable for
-// keying the OverlayManager's per-pod scratch tree. Mutating admission
-// webhooks for CREATE don't get pod.UID populated, so we fall back to
-// ns/name. Filesystem-safe (underscore separator) since the manager
-// uses it as a directory name.
-func overlayKeyFor(pod *corev1.Pod) string {
-	if pod == nil {
-		return ""
-	}
-	if uid := string(pod.UID); uid != "" {
-		return uid
-	}
-	if pod.Name == "" || pod.Namespace == "" {
-		return ""
-	}
-	return pod.Namespace + "_" + pod.Name
-}
-
 func (m *Mutator) logger() logrus.FieldLogger {
 	if m.Log != nil {
 		return m.Log
 	}
 	return logrus.NewEntry(logrus.New()).WithField("subsys", "webhook.mutate")
+}
+
+// ViewMinter exposes a primary volume in a namespace as a static view PV
+// pre-bound to a claim there (checkpointstore.SharedVolumePromoter
+// implements it): read-only for readers, read-write for a download Job.
+type ViewMinter interface {
+	MintReadOnlyFromPV(ctx context.Context, primaryPV, roPVName, roClaim, ns, labelKey string) error
+	MintReadOnlyFromPVLabels(ctx context.Context, primaryPV, roPVName, roClaim, ns string, labels map[string]string) error
+	MintViewFromPVLabels(ctx context.Context, primaryPV, pvName, claim, ns string, labels map[string]string, readOnly bool) error
 }

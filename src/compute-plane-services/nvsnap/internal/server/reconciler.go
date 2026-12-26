@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/sirupsen/logrus"
@@ -29,8 +30,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvsnap/internal/db"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/db"
 )
 
 // Reconciler ingests rootfs-only captures from cluster state into the
@@ -43,11 +44,15 @@ import (
 // The CRIU path doesn't need this because CRIU checkpoints are created
 // via the server's own /checkpoint API, which writes the DB row directly.
 type Reconciler struct {
+	manifestMu *sync.RWMutex
 	KubeClient kubernetes.Interface
 	Catalog    *db.DB
 	Namespace  string        // nvsnap-system; where capture CMs live
 	Interval   time.Duration // default 30s
 	Log        logrus.FieldLogger
+	// Elections, when set, is checked every tick for leaders that died or
+	// overran their deadline (election_release.go).
+	Elections *electionReleaser
 }
 
 // Run blocks reconciling on every Interval until ctx is cancelled. Errors
@@ -81,6 +86,13 @@ func (r *Reconciler) Run(ctx context.Context) {
 // Idempotent: existing rows by ID are skipped (CreateCheckpoint returns
 // an error for duplicates; we treat it as no-op).
 func (r *Reconciler) reconcileOnce(ctx context.Context) {
+	r.Elections.reconcile(ctx)
+	// Finish ingesting this snapshot before a delete can remove both
+	// the source manifest and its row. Ignore terminating manifests.
+	if r.manifestMu != nil {
+		r.manifestMu.RLock()
+		defer r.manifestMu.RUnlock()
+	}
 	selector := fmt.Sprintf("%s=%s", checkpointstore.CMLabelKind, checkpointstore.CMLabelKindCapture)
 	cms, err := r.KubeClient.CoreV1().ConfigMaps(r.Namespace).List(ctx, metav1.ListOptions{LabelSelector: selector})
 	if err != nil {
@@ -89,7 +101,7 @@ func (r *Reconciler) reconcileOnce(ctx context.Context) {
 	}
 	ingested := 0
 	for i := range cms.Items {
-		if r.ingestCM(&cms.Items[i]) {
+		if cms.Items[i].DeletionTimestamp == nil && r.ingestCM(&cms.Items[i]) {
 			ingested++
 		}
 	}
@@ -162,6 +174,9 @@ func (r *Reconciler) ingestCM(cm *corev1.ConfigMap) bool {
 		HasGPU:         true,
 		Message:        fmt.Sprintf("rootfs-only capture (%d files)", m.FileCount),
 		CreatedAt:      m.CapturedAt,
+	}
+	if m.SourcePodMeta[checkpointstore.InstanceCaptureMetaKey] == "true" {
+		c.WorkloadType = checkpointstore.InstanceCaptureWorkloadType
 	}
 	// GPU count + driver major (agent records these in SourcePodMeta at
 	// capture time; older manifests omit them → stay zero).

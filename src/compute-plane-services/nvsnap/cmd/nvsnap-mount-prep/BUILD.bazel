@@ -1,9 +1,9 @@
-load("@rules_go//go:def.bzl", "go_binary", "go_library")
+load("@rules_go//go:def.bzl", "go_binary", "go_library", "go_test")
 
 go_library(
     name = "nvsnap-mount-prep_lib",
     srcs = ["main.go"],
-    importpath = "github.com/NVIDIA/nvcf/src/compute-plane-services/nvsnap/cmd/nvsnap-mount-prep",
+    importpath = "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/cmd/nvsnap-mount-prep",
     visibility = ["//visibility:private"],
 )
 
@@ -11,4 +11,10 @@ go_binary(
     name = "nvsnap-mount-prep",
     embed = [":nvsnap-mount-prep_lib"],
     visibility = ["//visibility:public"],
+)
+
+go_test(
+    name = "nvsnap-mount-prep_test",
+    srcs = ["main_test.go"],
+    embed = [":nvsnap-mount-prep_lib"],
 )

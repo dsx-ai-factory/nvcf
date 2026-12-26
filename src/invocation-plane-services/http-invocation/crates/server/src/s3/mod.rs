@@ -13,6 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod credentials;
 mod non_jitter_cache;
 
 use crate::metrics::record_aws_request_status;
@@ -171,29 +172,27 @@ impl Intercept for MetricsInterceptor {
 
 impl S3Service {
     pub async fn new(s3_properties: &S3Properties) -> anyhow::Result<Self> {
-        let test = s3_properties.endpoint_override.is_some();
-        let credentials_provider = if test {
-            SharedCredentialsProvider::new(Credentials::for_tests())
-        } else {
-            aws_config::load_from_env()
-                .await
-                .credentials_provider()
-                .context("Failed to load credentials")?
-        };
-        let sdk_config = if let Some(endpoint_override) = &s3_properties.endpoint_override {
-            SdkConfig::builder()
-                .behavior_version(BehaviorVersion::latest())
-                .endpoint_url(endpoint_override.clone())
-        } else {
-            aws_config::load_from_env().await.into_builder()
-        }
-        .region(Some(Region::new(s3_properties.provisioned_region.clone())))
-        .credentials_provider(credentials_provider)
-        .identity_cache(
-            // keep a buffer for the max time that the credentials must be valid for signing any given request
-            NonJitterTTLIdentityCache::new(PRESIGNED_URL_EXPIRY),
-        )
-        .build();
+        let (sdk_config, credentials_provider) =
+            if let Some(endpoint_override) = &s3_properties.endpoint_override {
+                (
+                    SdkConfig::builder()
+                        .behavior_version(BehaviorVersion::latest())
+                        .endpoint_url(endpoint_override.clone()),
+                    SharedCredentialsProvider::new(Credentials::for_tests()),
+                )
+            } else {
+                let base = aws_config::load_from_env().await;
+                let credentials_provider = credentials::credentials_provider(&base).await?;
+                (base.into_builder(), credentials_provider)
+            };
+        let sdk_config = sdk_config
+            .region(Some(Region::new(s3_properties.provisioned_region.clone())))
+            .credentials_provider(credentials_provider)
+            .identity_cache(
+                // keep a buffer for the max time that the credentials must be valid for signing any given request
+                NonJitterTTLIdentityCache::new(PRESIGNED_URL_EXPIRY),
+            )
+            .build();
         // A custom endpoint cannot be combined with S3 Accelerate
         let config = if s3_properties.endpoint_override.is_none() {
             aws_sdk_s3::Config::new(&sdk_config)

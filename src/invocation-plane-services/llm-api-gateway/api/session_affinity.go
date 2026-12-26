@@ -27,19 +27,19 @@ import (
 
 	echo "github.com/labstack/echo/v4"
 
-	openairesponses "github.com/NVIDIA/nvcf/src/invocation-plane-services/llm-gateway/api/adapters/openairesponses"
-	"github.com/NVIDIA/nvcf/src/invocation-plane-services/llm-gateway/models"
-	"github.com/NVIDIA/nvcf/src/invocation-plane-services/llm-gateway/requestctx"
+	openairesponses "github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/api/adapters/openairesponses"
+	"github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/models"
+	"github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/requestctx"
 )
 
 const (
 	HeaderMultiTurnSessionID = "x-multi-turn-session-id"
 
 	sessionIDMaxLen              = 256
-	sessionAffinitySourceHeader  = "header"
-	sessionAffinitySourcePayload = "payload"
-	sessionAffinitySourcePrompt  = "prompt_cache_key"
-	sessionAffinitySourceConv    = "conversation_id"
+	sessionAffinitySourceHeader  = requestctx.SessionSourceHeader
+	sessionAffinitySourcePayload = requestctx.SessionSourcePayload
+	sessionAffinitySourcePrompt  = requestctx.SessionSourcePromptCacheKey
+	sessionAffinitySourceConv    = requestctx.SessionSourceConversationID
 	sessionAffinitySourceSession = "session"
 )
 
@@ -60,16 +60,20 @@ func applyResponsesSessionAffinity(
 		return err
 	}
 
-	if value := stringPtrValue(request.PromptCacheKey); value != "" {
+	if value := bodySessionID(request.PromptCacheKey); value != "" {
 		return setSessionAffinity(reqCtx, sessionAffinitySourcePrompt, value)
 	}
 	if request.Conversation != nil {
-		if value := stringPtrValue(request.Conversation.ID); value != "" {
+		if value := bodySessionID(request.Conversation.ID); value != "" {
 			return setSessionAffinity(reqCtx, sessionAffinitySourceConv, value)
 		}
 	}
 	if headerSessionID != "" {
 		return setSessionAffinity(reqCtx, sessionAffinitySourceHeader, headerSessionID)
+	}
+	// Without input every request would hash to the same key and pin to one replica.
+	if len(request.Input.Items) == 0 {
+		return nil
 	}
 
 	payload, err := json.Marshal(request.Input)
@@ -96,7 +100,7 @@ func applyChatSessionAffinity(
 	if err != nil {
 		return err
 	}
-	if value := stringPtrValue(request.PromptCacheKey); value != "" {
+	if value := bodySessionID(request.PromptCacheKey); value != "" {
 		return setSessionAffinity(reqCtx, sessionAffinitySourcePrompt, value)
 	}
 	if headerSessionID != "" {
@@ -135,12 +139,9 @@ func setSessionAffinity(
 	}
 	reqCtx.SessionID = sessionID
 	reqCtx.SessionSource = source
-	reqCtx.CacheAffinityKey = affinityKey(sessionAffinitySourceSession, []byte(sessionID))
-	// A header may contain a derived key returned by an earlier request. Body
-	// identifiers are always hashed so their raw values never become router headers.
-	if source == sessionAffinitySourceHeader {
-		reqCtx.CacheAffinityKey = affinityKeyForSessionID(sessionID)
-	}
+	// Every source derives the key the same way, so a returned session ID keeps
+	// its key when the client sends it back in the header or in a body field.
+	reqCtx.CacheAffinityKey = affinityKeyForSessionID(sessionID)
 	return nil
 }
 
@@ -166,13 +167,16 @@ func affinityKeyForSessionID(sessionID string) string {
 	return affinityKey(sessionAffinitySourceSession, []byte(sessionID))
 }
 
+// Only the forms the gateway issues pass through unchanged. Any other value is
+// hashed, so Stargate never receives client text or a non-ASCII key.
 func isAffinityKey(value string) bool {
-	parts := strings.Split(value, ":")
-	if len(parts) != 4 || parts[0] != "mt" || parts[1] != "v1" || len(parts[3]) != sha256.Size*2 {
-		return false
+	for _, source := range []string{sessionAffinitySourcePayload, sessionAffinitySourceSession} {
+		if digest, ok := strings.CutPrefix(value, "mt:v1:"+source+":"); ok {
+			_, err := hex.DecodeString(digest)
+			return err == nil && len(digest) == sha256.Size*2 && digest == strings.ToLower(digest)
+		}
 	}
-	_, err := hex.DecodeString(parts[3])
-	return err == nil
+	return false
 }
 
 func validateSessionID(value string) error {
@@ -188,6 +192,15 @@ func validateSessionID(value string) error {
 		}
 	}
 	return nil
+}
+
+// Trimmed like the header, because HTTP drops outer whitespace from the
+// returned x-multi-turn-session-id that the client sends back.
+func bodySessionID(value *string) string {
+	if value == nil {
+		return ""
+	}
+	return strings.TrimSpace(*value)
 }
 
 func stringPtrValue(value *string) string {

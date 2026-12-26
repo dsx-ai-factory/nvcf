@@ -18,19 +18,30 @@ limitations under the License.
 package provider
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	echo "github.com/labstack/echo/v4"
+	"github.com/rs/zerolog"
+	zlog "github.com/rs/zerolog/log"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -39,12 +50,11 @@ import (
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 
-	"github.com/NVIDIA/nvcf/src/invocation-plane-services/llm-gateway/config"
-	"github.com/NVIDIA/nvcf/src/invocation-plane-services/llm-gateway/internal/ptr"
-	"github.com/NVIDIA/nvcf/src/invocation-plane-services/llm-gateway/internal/servicetier"
-	"github.com/NVIDIA/nvcf/src/invocation-plane-services/llm-gateway/models"
-	"github.com/NVIDIA/nvcf/src/invocation-plane-services/llm-gateway/requestctx"
-	"github.com/NVIDIA/nvcf/src/invocation-plane-services/llm-gateway/telemetry"
+	"github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/config"
+	"github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/internal/ptr"
+	"github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/models"
+	"github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/requestctx"
+	"github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/telemetry"
 )
 
 func TestStargateProviderMetricsIncludeFunctionID(t *testing.T) {
@@ -241,7 +251,8 @@ func TestStargateProviderCompleteForwardsChatPayloadAndRoutingHeaders(t *testing
 		require.Equal(t, stargateChatCompletionsPath, r.URL.Path)
 		require.Equal(t, contentTypeJSON, r.Header.Get(headerContentType))
 		require.Equal(t, contentTypeSSE, r.Header.Get(headerAccept))
-		require.Equal(t, "Bearer secret-token", r.Header.Get(headerAuthorization))
+		// The caller's NVCF key authorizes the gateway, never the model server.
+		require.Empty(t, r.Header.Values(headerAuthorization))
 		require.Equal(t, "req-123", r.Header.Get(headerRequestID))
 		require.Equal(t, "us-west1", r.Header.Get(headerTargetRegion))
 		require.Equal(t, "us-west1", r.Header.Get(headerLegacyTargetRegion))
@@ -278,7 +289,7 @@ func TestStargateProviderCompleteForwardsChatPayloadAndRoutingHeaders(t *testing
 				Object:      models.ObjectChatCompletionChunk,
 				CreatedAt:   123,
 				Model:       "upstream-model",
-				ServiceTier: servicetier.Auto,
+				ServiceTier: "auto",
 				Choices: []models.ChatCompletionChunkChoice{
 					{
 						Index: 0,
@@ -294,7 +305,7 @@ func TestStargateProviderCompleteForwardsChatPayloadAndRoutingHeaders(t *testing
 				Object:      models.ObjectChatCompletionChunk,
 				CreatedAt:   123,
 				Model:       "upstream-model",
-				ServiceTier: servicetier.Auto,
+				ServiceTier: "auto",
 				Choices: []models.ChatCompletionChunkChoice{
 					{
 						Index: 0,
@@ -534,7 +545,7 @@ func TestStargateProviderCompleteAggregatesMultipleChoicesAndReasoning(t *testin
 					CreatedAt:         123,
 					Model:             "choice-model",
 					SystemFingerprint: ptr.To(fingerprint),
-					ServiceTier:       servicetier.Auto,
+					ServiceTier:       "auto",
 					Choices: []models.ChatCompletionChunkChoice{
 						{
 							Index: 1,
@@ -585,7 +596,7 @@ func TestStargateProviderCompleteAggregatesMultipleChoicesAndReasoning(t *testin
 	require.Equal(t, int64(123), response.CreatedAt)
 	require.Equal(t, "choice-model", response.Model)
 	require.Equal(t, fingerprint, ptr.Deref(response.SystemFingerprint))
-	require.Equal(t, servicetier.Auto, response.ServiceTier)
+	require.Equal(t, "auto", response.ServiceTier)
 	require.Len(t, response.Choices, 2)
 	require.Equal(t, uint32(0), response.Choices[0].Index)
 	require.Equal(t, models.ChatCompletionRoleAssistant, response.Choices[0].Message.Role)
@@ -643,6 +654,64 @@ func TestStargateProviderCompletePropagatesStreamingHTTPError(t *testing.T) {
 	require.Error(t, err)
 	require.Nil(t, response)
 	require.Contains(t, err.Error(), "stream denied")
+}
+
+func TestStargateProviderKeepsUpstreamErrorTextOutOfLogs(t *testing.T) {
+	// Not parallel: it captures the global logger.
+	const sentinel = "prompt-sentinel-7f3a"
+	var logs bytes.Buffer
+	oldLogger := zlog.Logger
+	zlog.Logger = zerolog.New(&logs)
+	t.Cleanup(func() { zlog.Logger = oldLogger })
+
+	for _, status := range []int{http.StatusBadRequest, http.StatusInternalServerError} {
+		logs.Reset()
+		request := &NormalizedRequest{
+			ChatRequest: &models.ChatCompletionRequest{
+				Model: "error-model",
+				Messages: &[]models.ChatMessage{
+					{Role: models.ChatCompletionRoleUser, Content: models.SingleTextContent("fail")},
+				},
+			},
+		}
+		reqCtx := &requestctx.RequestContext{RequestID: "req-error", RoutingKey: "fn-error", Model: "error-model"}
+		provider, err := NewStargateProvider(config.StargateConfig{URL: "http://stargate.example"})
+		require.NoError(t, err)
+		provider.client = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: status,
+				Header:     http.Header{headerContentType: []string{contentTypeJSON}},
+				Body:       io.NopCloser(strings.NewReader(`{"error":{"message":"bad input: ` + sentinel + `"}}`)),
+				Request:    r,
+			}, nil
+		})}
+
+		_, err = provider.Complete(context.Background(), reqCtx, request)
+
+		// The client still gets the upstream message; the log does not.
+		var httpErr *echo.HTTPError
+		require.ErrorAs(t, err, &httpErr)
+		require.Equal(t, status, httpErr.Code)
+		require.Contains(t, httpErr.Message, sentinel)
+		require.Contains(t, logs.String(), "completed upstream request")
+		require.NotContains(t, logs.String(), sentinel, "status %d", status)
+	}
+}
+
+func TestCheckHTTPErrorKeepsStargateErrorCodeForLogs(t *testing.T) {
+	t.Parallel()
+
+	err := checkHTTPError(&http.Response{
+		StatusCode: http.StatusNotFound,
+		Header:     http.Header{headerStargateErrorCode: []string{"no_eligible_candidates"}},
+		Body:       io.NopCloser(strings.NewReader(`{"error":"no eligible candidates","code":"no_eligible_candidates"}`)),
+	})
+
+	var httpErr *echo.HTTPError
+	require.ErrorAs(t, err, &httpErr)
+	require.Equal(t, http.StatusNotFound, httpErr.Code)
+	require.Equal(t, "no eligible candidates", httpErr.Message)
+	require.EqualError(t, httpErr.Internal, "stargate error code no_eligible_candidates")
 }
 
 func TestStargateProviderCompletePropagatesMalformedStreamChunk(t *testing.T) {
@@ -764,6 +833,72 @@ func TestStargateProviderReadStreamDoesNotBlockOnFullEventChannelAfterCancellati
 	}
 }
 
+// A client that goes away while an event is still buffered must not be
+// recorded as an upstream failure.
+func TestStargateProviderReadStreamReportsCancellationBeforeTrailingData(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	events := make(chan StreamEvent, 1)
+	// The first line of a multi-line event, cut off when the client went away.
+	body := io.NopCloser(strings.NewReader(`data: {"id":`))
+	(&StargateProvider{}).readStream(ctx, cancel, body, events)
+
+	event, ok := <-events
+	require.True(t, ok, "the stream closed without reporting the cancellation")
+	require.ErrorIs(t, event.Err, context.Canceled)
+	require.NotErrorIs(t, event.Err, ErrStreamIncomplete)
+}
+
+// A missed request deadline must reach a reader that is behind, or the stream
+// ends like a finished one ([DONE] or a partial 200).
+func TestStargateProviderReadStreamDeliversDeadlineToSlowReader(t *testing.T) {
+	t.Parallel()
+
+	chunk := sseChatBody(t, models.ChatCompletionChunk{
+		ID:      "chatcmpl-deadline",
+		Object:  models.ObjectChatCompletionChunk,
+		Choices: []models.ChatCompletionChunkChoice{{Delta: models.ChatCompletionChunkDelta{Content: ptr.To("hi")}}},
+	})
+	tests := []struct {
+		name string
+		body string
+	}{
+		{name: "deadline while sending a chunk", body: chunk},
+		{name: "deadline at end of stream", body: ""},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+			t.Cleanup(cancel)
+			// A full buffer stands for a reader that has not caught up yet.
+			events := make(chan StreamEvent, 1)
+			events <- StreamEvent{Chunk: &models.ChatCompletionChunk{}}
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				(&StargateProvider{}).readStream(ctx, cancel, io.NopCloser(strings.NewReader(tt.body)), events)
+			}()
+			// Read only after readStream has returned or is waiting to send, so the
+			// reader is behind when the deadline is reported.
+			select {
+			case <-done:
+			case <-time.After(100 * time.Millisecond):
+			}
+
+			<-events
+			event, ok := <-events
+			require.True(t, ok, "the stream closed without reporting the deadline")
+			require.ErrorIs(t, event.Err, context.DeadlineExceeded)
+			require.ErrorIs(t, event.Err, ErrStreamIncomplete)
+		})
+	}
+}
+
 func TestStargateProviderCompletePropagatesTraceContext(t *testing.T) {
 	oldPropagator := otel.GetTextMapPropagator()
 	otel.SetTextMapPropagator(propagation.TraceContext{})
@@ -863,7 +998,7 @@ func TestStargateProviderStreamParsesSSE(t *testing.T) {
 				Object:      models.ObjectChatCompletionChunk,
 				CreatedAt:   123,
 				Model:       "stream-model",
-				ServiceTier: servicetier.Auto,
+				ServiceTier: "auto",
 				Choices: []models.ChatCompletionChunkChoice{
 					{
 						Index: 0,
@@ -879,7 +1014,7 @@ func TestStargateProviderStreamParsesSSE(t *testing.T) {
 				Object:      models.ObjectChatCompletionChunk,
 				CreatedAt:   123,
 				Model:       "stream-model",
-				ServiceTier: servicetier.Auto,
+				ServiceTier: "auto",
 				Choices: []models.ChatCompletionChunkChoice{
 					{
 						Index: 0,
@@ -1069,72 +1204,72 @@ func TestStargateProviderNewOutboundRequestOmitsFieldsTheClientDidNotSend(t *tes
 			name:       "unary chat",
 			body:       `{"model":"m","messages":[{"role":"user","content":"hi"}],"max_tokens":50}`,
 			stream:     false,
-			wantFields: []string{"messages", "model", "max_tokens", "service_tier", "stream"},
+			wantFields: []string{"messages", "model", "max_tokens", "stream"},
 		},
 		{
 			name:       "unary chat forced to stream upstream",
 			body:       `{"model":"m","messages":[{"role":"user","content":"hi"}],"max_tokens":50}`,
 			stream:     true,
-			wantFields: []string{"messages", "model", "max_tokens", "service_tier", "stream", "stream_options"},
+			wantFields: []string{"messages", "model", "max_tokens", "stream", "stream_options"},
 		},
 		{
 			name:       "streaming chat",
 			body:       `{"model":"m","messages":[{"role":"user","content":"hi"}],"stream":true}`,
 			stream:     true,
-			wantFields: []string{"messages", "model", "service_tier", "stream"},
+			wantFields: []string{"messages", "model", "stream", "stream_options"},
 		},
 		{
 			name:       "explicit reasoning fields",
 			body:       `{"model":"m","messages":[{"role":"user","content":"hi"}],"include_reasoning":false,"reasoning_format":"parsed","prompt_cache_key":"k"}`,
 			stream:     false,
-			wantFields: []string{"messages", "model", "include_reasoning", "reasoning_format", "prompt_cache_key", "service_tier", "stream"},
+			wantFields: []string{"messages", "model", "include_reasoning", "reasoning_format", "prompt_cache_key", "stream"},
 		},
 		{
 			name:       "explicit null fields",
 			body:       `{"model":"m","messages":[{"role":"user","content":"hi"}],"temperature":null,"stop":null}`,
 			stream:     false,
-			wantFields: []string{"messages", "model", "service_tier", "stream"},
+			wantFields: []string{"messages", "model", "stream"},
 		},
 		{
 			name:       "explicit empty stop list",
 			body:       `{"model":"m","messages":[{"role":"user","content":"hi"}],"stop":[]}`,
 			stream:     false,
-			wantFields: []string{"messages", "model", "stop", "service_tier", "stream"},
+			wantFields: []string{"messages", "model", "stop", "stream"},
 			wantValues: map[string]string{"stop": `[]`},
 		},
 		{
 			name:       "stop string",
 			body:       `{"model":"m","messages":[{"role":"user","content":"hi"}],"stop":"END"}`,
 			stream:     false,
-			wantFields: []string{"messages", "model", "stop", "service_tier", "stream"},
+			wantFields: []string{"messages", "model", "stop", "stream"},
 			wantValues: map[string]string{"stop": `["END"]`},
 		},
 		{
 			name:       "explicit zero and false values",
 			body:       `{"model":"m","messages":[{"role":"user","content":"hi"}],"temperature":0,"seed":0,"parallel_tool_calls":false,"logit_bias":{}}`,
 			stream:     false,
-			wantFields: []string{"messages", "model", "temperature", "seed", "parallel_tool_calls", "logit_bias", "service_tier", "stream"},
+			wantFields: []string{"messages", "model", "temperature", "seed", "parallel_tool_calls", "logit_bias", "stream"},
 			wantValues: map[string]string{"temperature": `0`, "seed": `0`, "parallel_tool_calls": `false`, "logit_bias": `{}`},
 		},
 		{
 			name:       "json schema without optional members",
 			body:       `{"model":"m","messages":[{"role":"user","content":"hi"}],"response_format":{"type":"json_schema","json_schema":{"name":"s"}}}`,
 			stream:     false,
-			wantFields: []string{"messages", "model", "response_format", "service_tier", "stream"},
+			wantFields: []string{"messages", "model", "response_format", "stream"},
 			wantValues: map[string]string{"response_format": `{"type":"json_schema","json_schema":{"name":"s"}}`},
 		},
 		{
 			name:       "json schema with explicit strict false and empty schema",
 			body:       `{"model":"m","messages":[{"role":"user","content":"hi"}],"response_format":{"type":"json_schema","json_schema":{"name":"s","schema":{},"strict":false}}}`,
 			stream:     false,
-			wantFields: []string{"messages", "model", "response_format", "service_tier", "stream"},
+			wantFields: []string{"messages", "model", "response_format", "stream"},
 			wantValues: map[string]string{"response_format": `{"type":"json_schema","json_schema":{"name":"s","schema":{},"strict":false}}`},
 		},
 		{
 			name:       "tool without optional members",
 			body:       `{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f"}}]}`,
 			stream:     false,
-			wantFields: []string{"messages", "model", "tools", "service_tier", "stream"},
+			wantFields: []string{"messages", "model", "tools", "stream"},
 		},
 	}
 	for _, tt := range tests {
@@ -1341,6 +1476,93 @@ func TestStargateProviderProxyOmitsPriorityWhenUnset(t *testing.T) {
 	require.Equal(t, http.StatusOK, response.StatusCode)
 }
 
+// Stargate checks its size limit against the declared length, so a known body
+// length must reach it as Content-Length, not chunked.
+func TestStargateProviderProxyRejectsBodyOverOutboundLimit(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name          string
+		limit         int64
+		bodySize      int
+		wantForwarded bool
+	}{
+		{name: "at the limit", limit: 16, bodySize: 16, wantForwarded: true},
+		{name: "one byte over the limit", limit: 16, bodySize: 17, wantForwarded: false},
+		{name: "no limit", limit: 0, bodySize: 17, wantForwarded: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			var hits atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				hits.Add(1)
+				w.Header().Set(headerContentType, contentTypeJSON)
+				_, _ = w.Write([]byte(`{}`))
+			}))
+			t.Cleanup(server.Close)
+
+			provider, err := NewStargateProvider(config.StargateConfig{URL: server.URL})
+			require.NoError(t, err)
+
+			body := strings.Repeat("a", tt.bodySize)
+			reqCtx := &requestctx.RequestContext{RequestID: "req-outbound-limit", MaxOutboundBodyBytes: tt.limit}
+			response, err := provider.Proxy(context.Background(), reqCtx, &ProxyRequest{
+				Method:        http.MethodPost,
+				Path:          "/v1/embeddings",
+				Body:          io.NopCloser(strings.NewReader(body)),
+				ContentLength: int64(len(body)),
+			})
+			if tt.wantForwarded {
+				require.NoError(t, err)
+				require.NoError(t, response.Body.Close())
+				require.Equal(t, int32(1), hits.Load())
+				return
+			}
+			var httpErr *echo.HTTPError
+			require.ErrorAs(t, err, &httpErr)
+			require.Equal(t, http.StatusRequestEntityTooLarge, httpErr.Code)
+			require.ErrorIs(t, err, ErrOutboundBodyTooLarge, "callers must be able to tell the body was not sent")
+			require.Zero(t, hits.Load(), "the body was forwarded")
+		})
+	}
+}
+
+func TestStargateProviderProxy_ContentLength_SendsFixedLengthBody(t *testing.T) {
+	t.Parallel()
+
+	body := `{"model":"proxy-model","input":"hello"}`
+	var gotContentLength int64
+	var gotTransferEncoding []string
+	var gotBody string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotContentLength = r.ContentLength
+		gotTransferEncoding = r.TransferEncoding
+		raw, _ := io.ReadAll(r.Body)
+		gotBody = string(raw)
+		w.Header().Set(headerContentType, contentTypeJSON)
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	t.Cleanup(server.Close)
+
+	provider, err := NewStargateProvider(config.StargateConfig{URL: server.URL})
+	require.NoError(t, err)
+
+	response, err := provider.Proxy(context.Background(), &requestctx.RequestContext{RequestID: "req-proxy"}, &ProxyRequest{
+		Method:        http.MethodPost,
+		Path:          "/v1/responses",
+		Body:          io.NopCloser(strings.NewReader(body)),
+		ContentLength: int64(len(body)),
+	})
+	require.NoError(t, err)
+	defer response.Body.Close()
+
+	require.Empty(t, gotTransferEncoding)
+	require.Equal(t, int64(len(body)), gotContentLength)
+	require.Equal(t, body, gotBody)
+}
+
 func sseChatBody(t *testing.T, chunks ...models.ChatCompletionChunk) string {
 	t.Helper()
 
@@ -1377,4 +1599,943 @@ func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
 		req.URL = &url.URL{}
 	}
 	return f(req)
+}
+
+func TestStargateProxyCredentialsStopBeforeWorkerOnEveryRoute(t *testing.T) {
+	// The last path stands for any route added later: the rule has no route list.
+	for _, path := range []string{
+		"/v1/responses", "/v1/embeddings", "/v1/messages", "/v1/decisions", "/v1/systemone", "/v1/future-route",
+	} {
+		t.Run(path, func(t *testing.T) {
+			p, err := NewStargateProvider(config.StargateConfig{URL: "http://stargate.example"})
+			require.NoError(t, err)
+			var got http.Header
+			p.client = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				got = r.Header.Clone()
+				return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{}`)), Request: r}, nil
+			})}
+			resp, err := p.Proxy(context.Background(),
+				&requestctx.RequestContext{BearerToken: "caller-secret", RoutingKey: "fn-route"},
+				&ProxyRequest{Method: "POST", Path: path, Header: http.Header{
+					"Authorization": {"Bearer caller-secret"}, "X-Api-Key": {"secret"},
+					"Proxy-Authorization": {"secret"}, "Cookie": {"session=secret"},
+					"X-Vendor": {"kept"},
+				}, Body: io.NopCloser(strings.NewReader(`{}`))})
+			require.NoError(t, err)
+			defer resp.Body.Close()
+
+			for _, name := range []string{"Authorization", "X-Api-Key", "Proxy-Authorization", "Cookie"} {
+				require.Empty(t, got.Values(name), name)
+			}
+			require.Equal(t, "kept", got.Get("X-Vendor"))
+			require.Equal(t, "fn-route", got.Get(headerRoutingKey))
+		})
+	}
+}
+
+func TestStargateProviderRetryBudget(t *testing.T) {
+	const header = "X-Stargate-Max-Wait-Ms"
+	for _, tc := range []struct {
+		name                     string
+		parent, timeout, elapsed time.Duration
+		want                     []string
+		wantErr                  error
+	}{
+		{"no deadline", 0, 0, 0, nil, nil},
+		{"provider timeout", 0, 5 * time.Second, 0, []string{"5000"}, nil},
+		{"earlier parent", 5 * time.Second, 10 * time.Second, 2 * time.Second, []string{"3000"}, nil},
+		{"earlier provider", 10 * time.Second, 3 * time.Second, 0, []string{"3000"}, nil},
+		{"fractional millisecond", 500 * time.Microsecond, 0, 0, []string{"0"}, nil},
+		{"expired", time.Second, 5 * time.Second, time.Second, nil, context.DeadlineExceeded},
+	} {
+		for _, method := range []string{"Complete", "Stream", "Proxy"} {
+			t.Run(method+"/"+tc.name, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					ctx := context.Background()
+					if tc.parent > 0 {
+						var cancel context.CancelFunc
+						ctx, cancel = context.WithTimeout(ctx, tc.parent)
+						defer cancel()
+						time.Sleep(tc.elapsed)
+						synctest.Wait()
+					}
+					p, err := NewStargateProvider(config.StargateConfig{
+						URL: "http://stargate.example", RequestTimeout: tc.timeout,
+					})
+					require.NoError(t, err)
+					sent := errors.New("reached transport")
+					calls := 0
+					p.client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+						calls++
+						require.NoError(t, r.Body.Close())
+						require.Equal(t, tc.want, r.Header.Values(header))
+						require.NotContains(t, r.Header, "x-stargate-max-wait-ms")
+						return nil, sent
+					})
+					reqCtx := &requestctx.RequestContext{Model: "chat"}
+					chat := &NormalizedRequest{ChatRequest: &models.ChatCompletionRequest{Model: "chat"}}
+					switch method {
+					case "Complete":
+						_, err = p.Complete(ctx, reqCtx, chat)
+					case "Stream":
+						_, err = p.Stream(ctx, reqCtx, chat)
+					case "Proxy":
+						_, err = p.Proxy(ctx, reqCtx, &ProxyRequest{
+							Method: http.MethodPost, Path: "/v1/responses",
+							Header: http.Header{header: {"999999", "bad"}, "x-stargate-max-wait-ms": {"1"}},
+							Body:   io.NopCloser(strings.NewReader("{}")),
+						})
+					}
+					if tc.wantErr != nil {
+						require.Zero(t, calls)
+						require.ErrorIs(t, err, tc.wantErr)
+						return
+					}
+					require.Equal(t, 1, calls)
+					require.ErrorIs(t, err, sent)
+				})
+			})
+		}
+	}
+}
+
+type trackedRequestBody struct {
+	io.Reader
+	closes int
+}
+
+func (b *trackedRequestBody) Close() error {
+	b.closes++
+	return io.ErrClosedPipe
+}
+
+// The deadline can pass before the context timer delivers cancellation.
+type elapsedDeadlineContext struct{ context.Context }
+
+func (elapsedDeadlineContext) Deadline() (time.Time, bool) {
+	return time.Now(), true
+}
+
+func TestStargateProviderStopsBeforeSend(t *testing.T) {
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	for _, tc := range []struct {
+		name string
+		ctx  context.Context
+		want error
+	}{
+		{"canceled", canceled, context.Canceled},
+		{"deadline before cancellation", elapsedDeadlineContext{context.Background()}, context.DeadlineExceeded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := &trackedRequestBody{Reader: strings.NewReader("{}")}
+			req, err := http.NewRequestWithContext(tc.ctx, http.MethodPost, "http://stargate.example", body)
+			require.NoError(t, err)
+			transport := roundTripFunc(func(*http.Request) (*http.Response, error) {
+				t.Fatal("unexpected transport call")
+				return nil, nil
+			})
+			p := &StargateProvider{client: &http.Client{Transport: transport}}
+			_, err = p.do(req)
+			require.ErrorIs(t, err, tc.want)
+			require.Equal(t, 1, body.closes)
+		})
+	}
+}
+
+func TestStargateProviderRequestLifetime(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		delay   time.Duration
+		wantErr error
+	}{
+		{"response before deadline", 999 * time.Millisecond, nil},
+		{"stalled response", 2 * time.Second, context.DeadlineExceeded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				p, err := NewStargateProvider(config.StargateConfig{
+					URL: "http://stargate.example", RequestTimeout: time.Second,
+				})
+				require.NoError(t, err)
+				p.client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					select {
+					case <-r.Context().Done():
+						return nil, r.Context().Err()
+					case <-time.After(tc.delay):
+						return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+					}
+				})
+				resp, err := p.Proxy(context.Background(), nil, &ProxyRequest{
+					Method: http.MethodPost, Path: "/v1/embeddings",
+				})
+				require.ErrorIs(t, err, tc.wantErr)
+				if tc.wantErr == nil {
+					require.NoError(t, resp.Body.Close())
+				}
+			})
+		})
+	}
+}
+
+func TestStargateProxyRemovesCallerControlHeadersOnEveryRoute(t *testing.T) {
+	removed := []string{
+		"X-Max-Wait-Ms", "X-Request-Slo-Ms", "X-Stargate-Max-Wait-Ms", "X-Stargate-Future-Control",
+	}
+	// The last path stands for any route added later: the rule has no route list.
+	for _, path := range []string{
+		"/v1/responses", "/v1/embeddings", "/v1/messages", "/v1/decisions", "/v1/systemone", "/v1/future-route",
+	} {
+		for _, tc := range []struct {
+			name         string
+			gatewayKey   string
+			wantAffinity []string
+		}{
+			{"no gateway affinity key", "", nil},
+			{"gateway affinity key", "gateway-key", []string{"gateway-key"}},
+		} {
+			t.Run(path+"/"+tc.name, func(t *testing.T) {
+				p, err := NewStargateProvider(config.StargateConfig{URL: "http://stargate.example"})
+				require.NoError(t, err)
+				var got http.Header
+				p.client = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					got = r.Header.Clone()
+					return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{}`)), Request: r}, nil
+				})}
+				header := http.Header{"X-Cache-Affinity-Key": {"caller-key"}, "X-Input-Tokens": {"not-a-number"},
+					"X-Token-Estimate": {"not-a-number"}, "X-Vendor": {"kept"}}
+				for _, name := range removed {
+					header.Set(name, "not-a-number")
+				}
+				// A key set directly in the map skips canonical form.
+				header["x-stargate-raw-key"] = []string{"not-a-number"}
+				header["x-max-wait-ms"] = []string{"not-a-number"}
+				resp, err := p.Proxy(context.Background(),
+					&requestctx.RequestContext{RoutingKey: "fn-route", CacheAffinityKey: tc.gatewayKey},
+					&ProxyRequest{Method: "POST", Path: path, Header: header,
+						Body: io.NopCloser(strings.NewReader(`{}`)), InputTokens: 7, TokenEstimate: 11})
+				require.NoError(t, err)
+				defer resp.Body.Close()
+
+				for _, name := range removed {
+					require.Empty(t, got.Values(name), name)
+				}
+				require.NotContains(t, got, "x-stargate-raw-key")
+				require.NotContains(t, got, "x-max-wait-ms")
+				require.Equal(t, tc.wantAffinity, got.Values(headerCacheAffinityKey))
+				require.Equal(t, []string{"7"}, got.Values(headerInputTokens))
+				require.Equal(t, []string{"11"}, got.Values(headerTokenEstimate))
+				require.Equal(t, "kept", got.Get("X-Vendor"))
+			})
+		}
+	}
+}
+
+func TestStargateDecisionRouteControlHeaders(t *testing.T) {
+	for _, path := range []string{"/v1/decisions", "/v1/systemone"} {
+		for _, tc := range []struct {
+			name       string
+			estimate   int
+			wantTokens string
+		}{
+			{"positive estimate is sent", 42, "42"},
+			{"zero estimate is sent as one", 0, "1"},
+		} {
+			t.Run(path+"/"+tc.name, func(t *testing.T) {
+				p, err := NewStargateProvider(config.StargateConfig{URL: "http://stargate.example"})
+				require.NoError(t, err)
+				var got http.Header
+				p.client = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					got = r.Header.Clone()
+					return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{}`)), Request: r}, nil
+				})}
+				resp, err := p.Proxy(context.Background(),
+					&requestctx.RequestContext{RoutingKey: "fn-decisions"},
+					&ProxyRequest{Method: "POST", Path: path, Header: http.Header{
+						"X-Input-Tokens":       {"999999"},
+						"X-Token-Estimate":     {"999999"},
+						"X-Max-Wait-Ms":        {"abc"},
+						"X-Request-Slo-Ms":     {"abc"},
+						"X-Cache-Affinity-Key": {"client-key"},
+						"Accept-Encoding":      {"gzip, br"},
+						"X-Vendor":             {"kept"},
+					}, Body: io.NopCloser(strings.NewReader(`{}`)), InputTokens: tc.estimate, TokenEstimate: tc.estimate})
+				require.NoError(t, err)
+				defer resp.Body.Close()
+
+				require.Equal(t, []string{tc.wantTokens}, got.Values(headerInputTokens))
+				require.Equal(t, []string{tc.wantTokens}, got.Values(headerTokenEstimate))
+				for _, name := range []string{"X-Max-Wait-Ms", "X-Request-Slo-Ms", headerCacheAffinityKey} {
+					require.Empty(t, got.Values(name), name)
+				}
+				// Identity keeps the response readable for the usage observer.
+				require.Equal(t, []string{"identity"}, got.Values("Accept-Encoding"))
+				require.Equal(t, "kept", got.Get("X-Vendor"))
+			})
+		}
+	}
+}
+
+func TestStargateNonDecisionRouteSendsZeroEstimate(t *testing.T) {
+	p, err := NewStargateProvider(config.StargateConfig{URL: "http://stargate.example"})
+	require.NoError(t, err)
+	var got http.Header
+	p.client = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		got = r.Header.Clone()
+		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{}`)), Request: r}, nil
+	})}
+	resp, err := p.Proxy(context.Background(), &requestctx.RequestContext{RoutingKey: "fn"},
+		&ProxyRequest{Method: "POST", Path: "/v1/embeddings", Header: http.Header{
+			"Accept-Encoding": {"gzip"}, "X-Input-Tokens": {"7"},
+		}, Body: io.NopCloser(strings.NewReader(`{}`))})
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	// Stargate requires X-Input-Tokens and accepts 0, so the gateway's own
+	// zero estimate replaces the caller's value.
+	require.Equal(t, []string{"0"}, got.Values(headerInputTokens))
+	require.Equal(t, []string{"0"}, got.Values(headerTokenEstimate))
+	require.Equal(t, "gzip", got.Get("Accept-Encoding"))
+}
+
+func TestStargateProviderDoesNotFollowRedirects(t *testing.T) {
+	t.Parallel()
+
+	var targetHits atomic.Int32
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		targetHits.Add(1)
+		w.Header().Set(headerContentType, contentTypeSSE)
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	}))
+	t.Cleanup(target.Close)
+	stargate := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+r.URL.Path, http.StatusTemporaryRedirect)
+	}))
+	t.Cleanup(stargate.Close)
+
+	provider, err := NewStargateProvider(config.StargateConfig{URL: stargate.URL})
+	require.NoError(t, err)
+	reqCtx := &requestctx.RequestContext{RequestID: "req-redirect", RoutingKey: "fn-redirect", Model: "redirect-model"}
+	chat := func() *NormalizedRequest {
+		return &NormalizedRequest{ChatRequest: &models.ChatCompletionRequest{
+			Model: "redirect-model",
+			Messages: &[]models.ChatMessage{
+				{Role: models.ChatCompletionRoleUser, Content: models.SingleTextContent("hi")},
+			},
+		}}
+	}
+
+	_, err = provider.Complete(context.Background(), reqCtx, chat())
+	require.ErrorIs(t, err, errStargateRedirect, "Complete")
+	_, err = provider.Stream(context.Background(), reqCtx, chat())
+	require.ErrorIs(t, err, errStargateRedirect, "Stream")
+	response, err := provider.Proxy(context.Background(), reqCtx, &ProxyRequest{
+		Method: http.MethodPost,
+		Path:   "/v1/embeddings",
+		Body:   io.NopCloser(strings.NewReader(`{"model":"redirect-model","input":"hi"}`)),
+	})
+	if response != nil {
+		_ = response.Body.Close()
+	}
+	require.ErrorIs(t, err, errStargateRedirect, "Proxy")
+	require.Nil(t, response)
+
+	require.Zero(t, targetHits.Load(), "the gateway must not follow a redirect from Stargate")
+}
+
+func TestStargateProviderRejectsRedirectStatusWithoutLocation(t *testing.T) {
+	t.Parallel()
+
+	stargate := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusFound)
+	}))
+	t.Cleanup(stargate.Close)
+
+	provider, err := NewStargateProvider(config.StargateConfig{URL: stargate.URL})
+	require.NoError(t, err)
+	response, err := provider.Proxy(context.Background(), &requestctx.RequestContext{}, &ProxyRequest{
+		Method: http.MethodGet,
+		Path:   "/v1/models",
+	})
+	if response != nil {
+		_ = response.Body.Close()
+	}
+	require.ErrorIs(t, err, errStargateRedirect)
+	require.Nil(t, response)
+}
+
+func TestStargateProviderRedirectErrorsOmitTheLocation(t *testing.T) {
+	t.Parallel()
+
+	// Built from parts so no literal user:password@host sits in the source
+	// for a secret scanner to report.
+	userinfo := "redirect-user" + ":" + "redirect-secret"
+	for name, tc := range map[string]struct {
+		status   int
+		location string
+	}{
+		"valid Location": {
+			status:   http.StatusTemporaryRedirect,
+			location: "https://" + userinfo + "@198.51.100.9:8443/elsewhere?token=redirect-token",
+		},
+		// net/http fails to parse this Location before CheckRedirect runs
+		// and quotes it in the error it returns.
+		"malformed Location": {
+			status:   http.StatusFound,
+			location: "https://" + userinfo + "@198.51.100.9/%zz?token=redirect-token",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			stargate := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Location", tc.location)
+				w.WriteHeader(tc.status)
+			}))
+			t.Cleanup(stargate.Close)
+
+			provider, err := NewStargateProvider(config.StargateConfig{URL: stargate.URL})
+			require.NoError(t, err)
+			var logs bytes.Buffer
+			ctx := zerolog.New(&logs).WithContext(context.Background())
+			reqCtx := &requestctx.RequestContext{RequestID: "req-redirect-log", RoutingKey: "fn-redirect"}
+			chat := &NormalizedRequest{ChatRequest: &models.ChatCompletionRequest{
+				Model: "redirect-model",
+				Messages: &[]models.ChatMessage{
+					{Role: models.ChatCompletionRoleUser, Content: models.SingleTextContent("hi")},
+				},
+			}}
+
+			_, completeErr := provider.Complete(ctx, reqCtx, chat)
+			_, streamErr := provider.Stream(ctx, reqCtx, chat)
+			response, proxyErr := provider.Proxy(ctx, reqCtx, &ProxyRequest{
+				Method: http.MethodPost,
+				Path:   "/v1/embeddings",
+				Body:   io.NopCloser(strings.NewReader(`{"input":"hi"}`)),
+			})
+			if response != nil {
+				_ = response.Body.Close()
+			}
+
+			errs := map[string]error{"Complete": completeErr, "Stream": streamErr, "Proxy": proxyErr}
+			for op, err := range errs {
+				require.ErrorIs(t, err, errStargateRedirect, op)
+				require.Contains(t, err.Error(), fmt.Sprintf("status %d", tc.status), op)
+			}
+			logged := logs.String()
+			require.Contains(t, logged, "completed upstream request")
+			require.Contains(t, logged, fmt.Sprintf(`"upstream_status":"%d"`, tc.status))
+			for _, leaked := range []string{"redirect-secret", "redirect-token", "redirect-user", "198.51.100.9"} {
+				for op, err := range errs {
+					require.NotContains(t, err.Error(), leaked, op)
+				}
+				require.NotContains(t, logged, leaked)
+			}
+		})
+	}
+}
+
+// stargateProviderWithoutRedirectTransport returns a provider whose client
+// lacks rejectRedirectTransport, so 3xx responses reach CheckRedirect and the
+// status check in do, the second layer.
+func stargateProviderWithoutRedirectTransport(t *testing.T, stargateURL string) *StargateProvider {
+	t.Helper()
+	provider, err := NewStargateProvider(config.StargateConfig{URL: stargateURL})
+	require.NoError(t, err)
+	wrapped, ok := provider.client.Transport.(rejectRedirectTransport)
+	require.True(t, ok, "the client must wrap its transport in rejectRedirectTransport")
+	provider.client.Transport = wrapped.next
+	return provider
+}
+
+func TestStargateProviderCheckRedirectRefusesRedirectWithoutTransport(t *testing.T) {
+	t.Parallel()
+
+	var targetHits atomic.Int32
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		targetHits.Add(1)
+		w.Header().Set(headerContentType, contentTypeSSE)
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	}))
+	t.Cleanup(target.Close)
+	targetURL, err := url.Parse(target.URL)
+	require.NoError(t, err)
+	// Built from parts so no literal user:password@host sits in the source
+	// for a secret scanner to report.
+	location := "http://" + "redirect-user" + ":" + "redirect-secret" + "@" + targetURL.Host +
+		"/elsewhere?token=redirect-token"
+	stargate := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Location", location)
+		w.WriteHeader(http.StatusTemporaryRedirect)
+	}))
+	t.Cleanup(stargate.Close)
+
+	// Complete sends a replayable body, so net/http would follow the 307
+	// and calls CheckRedirect first.
+	provider := stargateProviderWithoutRedirectTransport(t, stargate.URL)
+	_, err = provider.Complete(context.Background(), &requestctx.RequestContext{RequestID: "req-check-redirect"},
+		&NormalizedRequest{ChatRequest: &models.ChatCompletionRequest{
+			Model: "redirect-model",
+			Messages: &[]models.ChatMessage{
+				{Role: models.ChatCompletionRoleUser, Content: models.SingleTextContent("hi")},
+			},
+		}})
+
+	require.ErrorIs(t, err, errStargateRedirect)
+	require.Contains(t, err.Error(), "status 307")
+	// do unwraps the *url.Error, which names the redirect target.
+	var urlErr *url.Error
+	require.False(t, errors.As(err, &urlErr), "the error must not be a *url.Error naming the Location")
+	for _, leaked := range []string{"redirect-user", "redirect-secret", "redirect-token", "/elsewhere"} {
+		require.NotContains(t, err.Error(), leaked)
+	}
+	require.Zero(t, targetHits.Load(), "CheckRedirect must stop the client from following the redirect")
+}
+
+func TestStargateProviderDoRejectsRedirectStatusWithoutTransport(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		status   int
+		location string
+		method   string
+		body     io.ReadCloser
+	}{
+		// net/http returns a 307 unfollowed when the body cannot be replayed.
+		"307 with a body that cannot be replayed": {
+			status:   http.StatusTemporaryRedirect,
+			location: "/elsewhere",
+			method:   http.MethodPost,
+			body:     io.NopCloser(strings.NewReader(`{"input":"hi"}`)),
+		},
+		// net/http returns any 3xx without a Location unfollowed.
+		"302 without Location": {
+			status: http.StatusFound,
+			method: http.MethodGet,
+		},
+		"304": {
+			status: http.StatusNotModified,
+			method: http.MethodGet,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			var stargateHits atomic.Int32
+			stargate := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if stargateHits.Add(1) > 1 {
+					t.Errorf("unexpected follow-up request to %s", r.URL.Path)
+				}
+				if tc.location != "" {
+					w.Header().Set("Location", tc.location)
+				}
+				w.WriteHeader(tc.status)
+			}))
+			t.Cleanup(stargate.Close)
+
+			provider := stargateProviderWithoutRedirectTransport(t, stargate.URL)
+			response, err := provider.Proxy(context.Background(), &requestctx.RequestContext{}, &ProxyRequest{
+				Method: tc.method,
+				Path:   "/v1/embeddings",
+				Body:   tc.body,
+			})
+			if response != nil {
+				_ = response.Body.Close()
+			}
+			require.ErrorIs(t, err, errStargateRedirect)
+			require.Contains(t, err.Error(), fmt.Sprintf("status %d", tc.status))
+			require.Nil(t, response, "Proxy must not relay a 3xx to the caller")
+			require.Equal(t, int32(1), stargateHits.Load())
+		})
+	}
+}
+
+func TestStargateProviderRecordsRefusedRedirectStatus(t *testing.T) {
+	t.Parallel()
+
+	stargate := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Location", "/elsewhere")
+		w.WriteHeader(http.StatusTemporaryRedirect)
+	}))
+	t.Cleanup(stargate.Close)
+
+	for _, method := range []string{"complete", "stream", "proxy"} {
+		t.Run(method, func(t *testing.T) {
+			t.Parallel()
+
+			reader := sdkmetric.NewManualReader()
+			meterProvider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+			t.Cleanup(func() { _ = meterProvider.Shutdown(context.Background()) })
+			meter := meterProvider.Meter("refused-redirect")
+			p, err := NewStargateProvider(config.StargateConfig{URL: stargate.URL})
+			require.NoError(t, err)
+			p.upstreamRequestsTotal, err = meter.Int64Counter("upstream_requests")
+			require.NoError(t, err)
+			p.upstreamRequestDuration, err = meter.Float64Histogram("upstream_duration")
+			require.NoError(t, err)
+
+			request := &NormalizedRequest{ChatRequest: &models.ChatCompletionRequest{Model: "model-a"}}
+			reqCtx := &requestctx.RequestContext{RequestID: "request-a", Model: "model-a"}
+			switch method {
+			case "complete":
+				_, err = p.Complete(context.Background(), reqCtx, request)
+			case "stream":
+				_, err = p.Stream(context.Background(), reqCtx, request)
+			case "proxy":
+				var response *ProxyResponse
+				response, err = p.Proxy(context.Background(), reqCtx, &ProxyRequest{Method: http.MethodPost, Path: "/v1/embeddings"})
+				if response != nil {
+					_ = response.Body.Close()
+				}
+			}
+			require.ErrorIs(t, err, errStargateRedirect)
+
+			var metrics metricdata.ResourceMetrics
+			require.NoError(t, reader.Collect(context.Background(), &metrics))
+			recorded := map[string][]attribute.Set{}
+			for _, scope := range metrics.ScopeMetrics {
+				for _, metric := range scope.Metrics {
+					switch data := metric.Data.(type) {
+					case metricdata.Sum[int64]:
+						for _, point := range data.DataPoints {
+							recorded[metric.Name] = append(recorded[metric.Name], point.Attributes)
+						}
+					case metricdata.Histogram[float64]:
+						for _, point := range data.DataPoints {
+							recorded[metric.Name] = append(recorded[metric.Name], point.Attributes)
+						}
+					}
+				}
+			}
+			for _, name := range []string{"upstream_requests", "upstream_duration"} {
+				require.Len(t, recorded[name], 1, name)
+				status, ok := recorded[name][0].Value(attribute.Key("status"))
+				require.True(t, ok, name)
+				require.Equal(t, "307", status.AsString(), name)
+				result, ok := recorded[name][0].Value(attribute.Key("result"))
+				require.True(t, ok, name)
+				require.Equal(t, "error", result.AsString(), name)
+			}
+		})
+	}
+}
+
+// proxyTestRequest holds its body in memory, as the gateway's handlers do.
+func proxyTestRequest(body string) *ProxyRequest {
+	return &ProxyRequest{
+		Method:        http.MethodPost,
+		Path:          "/v1/responses",
+		Body:          BytesBody([]byte(body)),
+		ContentLength: int64(len(body)),
+	}
+}
+
+func readProxyResponse(t *testing.T, response *ProxyResponse) {
+	t.Helper()
+	// Closes the body when a failed read ends the test too; a second Close is harmless.
+	defer func() { _ = response.Body.Close() }()
+	_, err := io.Copy(io.Discard, response.Body)
+	require.NoError(t, err)
+	require.NoError(t, response.Body.Close())
+	require.Equal(t, http.StatusOK, response.StatusCode)
+}
+
+// retryCounts injects a retry counter into p and returns the counts recorded
+// on it by reason.
+func retryCounts(t *testing.T, p *StargateProvider) func() map[string]int64 {
+	t.Helper()
+	reader := sdkmetric.NewManualReader()
+	meterProvider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	t.Cleanup(func() { _ = meterProvider.Shutdown(context.Background()) })
+	var err error
+	p.upstreamRetriesTotal, err = meterProvider.Meter("retries").Int64Counter("upstream_retries")
+	require.NoError(t, err)
+	return func() map[string]int64 {
+		var metrics metricdata.ResourceMetrics
+		require.NoError(t, reader.Collect(context.Background(), &metrics))
+		counts := map[string]int64{}
+		for _, scope := range metrics.ScopeMetrics {
+			for _, metric := range scope.Metrics {
+				data, ok := metric.Data.(metricdata.Sum[int64])
+				if !ok {
+					continue
+				}
+				for _, point := range data.DataPoints {
+					reason, _ := point.Attributes.Value(attribute.Key("reason"))
+					counts[reason.AsString()] += point.Value
+				}
+			}
+		}
+		return counts
+	}
+}
+
+// A router that reads a request and closes the connection unanswered may
+// already have forwarded it, so the gateway does not send it again. That holds
+// when the caller sent an idempotency key too: net/http would replay such a
+// request, and Stargate does not deduplicate on the key.
+func TestStargateProviderDoesNotResendARequestTheRouterRead(t *testing.T) {
+	t.Parallel()
+
+	for name, header := range map[string]http.Header{
+		"no idempotency key": nil,
+		"Idempotency-Key":    {"Idempotency-Key": {"key-1"}},
+		"X-Idempotency-Key":  {"X-Idempotency-Key": {"key-1"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			const body = `{"model":"proxy-model","input":"hello"}`
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if raw, err := io.ReadAll(r.Body); err != nil || string(raw) != body {
+					t.Errorf("request body = %q, err %v", raw, err)
+				}
+				if calls.Add(1) == 2 {
+					// The second request reuses the first one's connection. Close
+					// it unanswered after reading the request.
+					conn, _, err := http.NewResponseController(w).Hijack()
+					if err != nil {
+						t.Errorf("hijack: %v", err)
+						return
+					}
+					_ = conn.Close()
+					return
+				}
+				w.Header().Set(headerContentType, contentTypeJSON)
+				_, _ = w.Write([]byte(`{}`))
+			}))
+			t.Cleanup(server.Close)
+
+			provider, err := NewStargateProvider(config.StargateConfig{URL: server.URL})
+			require.NoError(t, err)
+			reqCtx := &requestctx.RequestContext{RequestID: "req-proxy"}
+			request := func() *ProxyRequest {
+				proxied := proxyTestRequest(body)
+				proxied.Header = header.Clone()
+				return proxied
+			}
+			response, err := provider.Proxy(context.Background(), reqCtx, request())
+			require.NoError(t, err)
+			readProxyResponse(t, response)
+
+			_, err = provider.Proxy(context.Background(), reqCtx, request())
+			require.Error(t, err)
+			require.EqualValues(t, 2, calls.Load(), "a request the router read must not be sent again")
+		})
+	}
+}
+
+// writeFailingConn fails its second write without writing anything, as a
+// write to a connection the router has already reset can.
+type writeFailingConn struct {
+	net.Conn
+	writes atomic.Int32
+}
+
+func (c *writeFailingConn) Write(b []byte) (int, error) {
+	if c.writes.Add(1) == 2 {
+		return 0, syscall.EPIPE
+	}
+	return c.Conn.Write(b)
+}
+
+// A request that failed on a reused connection before any of it was written
+// never reached the router, so net/http sends it again, body included, and
+// the gateway counts the resend.
+func TestStargateProviderResendsARequestNothingWasWrittenFor(t *testing.T) {
+	t.Parallel()
+
+	const body = `{"model":"proxy-model","input":"hello"}`
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if raw, err := io.ReadAll(r.Body); err != nil || string(raw) != body {
+			t.Errorf("request body = %q, err %v", raw, err)
+		}
+		calls.Add(1)
+		w.Header().Set(headerContentType, contentTypeJSON)
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	t.Cleanup(server.Close)
+
+	provider, err := NewStargateProvider(config.StargateConfig{URL: server.URL})
+	require.NoError(t, err)
+	retries := retryCounts(t, provider)
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	dialer := &net.Dialer{}
+	transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+		conn, err := dialer.DialContext(ctx, network, address)
+		if err != nil {
+			return nil, err
+		}
+		return &writeFailingConn{Conn: conn}, nil
+	}
+	provider.client.Transport = transport
+
+	reqCtx := &requestctx.RequestContext{RequestID: "req-proxy"}
+	for range 2 {
+		response, err := provider.Proxy(context.Background(), reqCtx, proxyTestRequest(body))
+		require.NoError(t, err)
+		readProxyResponse(t, response)
+	}
+	require.EqualValues(t, 2, calls.Load())
+	require.Equal(t, map[string]int64{retryReasonResend: 1}, retries())
+}
+
+// refusingAddress binds a TCP socket without listening on it. On Linux, dials
+// to the address are refused, and no other test can take the port meanwhile.
+// listen starts listening on the same socket.
+func refusingAddress(t *testing.T) (address string, listen func() net.Listener) {
+	t.Helper()
+	if runtime.GOOS != "linux" {
+		t.Skip("needs Linux, which refuses a connection to a bound socket that is not listening; macOS drops it")
+	}
+	fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_STREAM, 0)
+	require.NoError(t, err)
+	file := os.NewFile(uintptr(fd), "refusing-socket")
+	t.Cleanup(func() { _ = file.Close() })
+	require.NoError(t, syscall.Bind(fd, &syscall.SockaddrInet4{Addr: [4]byte{127, 0, 0, 1}}))
+	bound, err := syscall.Getsockname(fd)
+	require.NoError(t, err)
+	inet4, ok := bound.(*syscall.SockaddrInet4)
+	require.True(t, ok)
+	return fmt.Sprintf("127.0.0.1:%d", inet4.Port), func() net.Listener {
+		require.NoError(t, syscall.Listen(fd, 16))
+		listener, err := net.FileListener(file)
+		require.NoError(t, err)
+		return listener
+	}
+}
+
+// The provider's own transport dials a refused router again until it
+// listens.
+func TestStargateProviderRedialsARefusedRouter(t *testing.T) {
+	t.Parallel()
+
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set(headerContentType, contentTypeJSON)
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	require.NoError(t, server.Listener.Close())
+	// Nothing listens on the address until the server starts below.
+	address, listen := refusingAddress(t)
+
+	provider, err := NewStargateProvider(config.StargateConfig{URL: "http://" + address})
+	require.NoError(t, err)
+	retries := retryCounts(t, provider)
+	type result struct {
+		response *ProxyResponse
+		err      error
+	}
+	done := make(chan result, 1)
+	go func() {
+		response, err := provider.Proxy(context.Background(), &requestctx.RequestContext{RequestID: "req-proxy"}, proxyTestRequest(`{}`))
+		done <- result{response, err}
+	}()
+
+	time.Sleep(400 * time.Millisecond)
+	server.Listener = listen()
+	server.Start()
+	t.Cleanup(server.Close)
+
+	proxied := <-done
+	require.NoError(t, proxied.err)
+	readProxyResponse(t, proxied.response)
+	require.Positive(t, retries()[retryReasonRefusedDial])
+}
+
+// net/http keeps dialing after the request that started the dial ends, so a
+// redial after that still counts.
+func TestStargateProviderCountsRedialsAfterTheRequestEnds(t *testing.T) {
+	t.Parallel()
+
+	// Nothing listens on the address, so every dial is refused.
+	address, _ := refusingAddress(t)
+
+	provider, err := NewStargateProvider(config.StargateConfig{URL: "http://" + address})
+	require.NoError(t, err)
+	retries := retryCounts(t, provider)
+	// The provider's dial wrapper on a transport whose dials the test can
+	// join. net/http does not cancel a dial when its request ends, so cleanup
+	// waits for it before the meter and the socket close, also after a
+	// failed assertion.
+	var dials sync.WaitGroup
+	t.Cleanup(dials.Wait)
+	redial := redialRefused((&net.Dialer{}).DialContext, provider.countRefusedRedial)
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+		dials.Add(1)
+		defer dials.Done()
+		return redial(ctx, network, address)
+	}
+	provider.client.Transport = transport
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	_, err = provider.Proxy(ctx, &requestctx.RequestContext{RequestID: "req-proxy"}, proxyTestRequest(`{}`))
+	require.Error(t, err)
+
+	// Redials 50, 150, 350 and 750 ms after the first refusal; the request
+	// ended at 100 ms.
+	require.Eventually(t, func() bool { return retries()[retryReasonRefusedDial] == 4 }, 3*time.Second, 50*time.Millisecond)
+	dials.Wait()
+	require.Equal(t, int64(4), retries()[retryReasonRefusedDial])
+}
+
+// A router that shuts down refuses new connections until kube-proxy stops
+// sending it traffic. Nothing was sent on a refused connection, so the gateway
+// dials again for about 1.5 s.
+func TestRedialRefused(t *testing.T) {
+	t.Parallel()
+
+	refused := &net.OpError{Op: "dial", Net: "tcp", Err: os.NewSyscallError("connect", syscall.ECONNREFUSED)}
+	for name, tc := range map[string]struct {
+		errs           []error
+		firstDialDelay time.Duration
+		wantDials      int
+		wantErr        error
+	}{
+		"refused, then accepted":        {errs: []error{refused, nil}, wantDials: 2},
+		"other errors are not redialed": {errs: []error{context.DeadlineExceeded}, wantDials: 1, wantErr: context.DeadlineExceeded},
+		"gives up after about 1.5 s": {
+			errs: []error{refused, refused, refused, refused, refused}, wantDials: 5, wantErr: syscall.ECONNREFUSED,
+		},
+		// Redials at 1.30 and 1.40 s; the next would come at 1.60 s.
+		"a slow first refusal counts toward the 1.5 s": {
+			errs: []error{refused, refused, refused, refused, refused}, firstDialDelay: 1250 * time.Millisecond,
+			wantDials: 3, wantErr: syscall.ECONNREFUSED,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			client, server := net.Pipe()
+			t.Cleanup(func() {
+				_ = client.Close()
+				_ = server.Close()
+			})
+			dials, redials := 0, 0
+			dial := redialRefused(func(context.Context, string, string) (net.Conn, error) {
+				if dials == 0 {
+					time.Sleep(tc.firstDialDelay)
+				}
+				err := tc.errs[dials]
+				dials++
+				if err != nil {
+					return nil, err
+				}
+				return client, nil
+			}, func(context.Context) { redials++ })
+
+			conn, err := dial(context.Background(), "tcp", "llm-request-router:8000")
+			require.Equal(t, tc.wantDials, dials)
+			require.Equal(t, tc.wantDials-1, redials)
+			if tc.wantErr != nil {
+				require.ErrorIs(t, err, tc.wantErr)
+				require.Nil(t, conn)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, client, conn)
+		})
+	}
 }

@@ -18,7 +18,8 @@ use std::net::SocketAddr;
 
 use anyhow::{Context, Result};
 use stargate::registration::{
-    DEFAULT_REGISTRATION_UPDATE_IDLE_TIMEOUT, DEFAULT_REGISTRATION_UPDATE_MAX_IDLE_TIMEOUT,
+    DEFAULT_DEREGISTERED_MODEL_GRACE, DEFAULT_REGISTRATION_UPDATE_IDLE_TIMEOUT,
+    DEFAULT_REGISTRATION_UPDATE_MAX_IDLE_TIMEOUT,
 };
 use stargate_protocol::parse_explicit_http_uri;
 use stargate_protocol::{BackendConnectivity, TunnelTransportProtocol};
@@ -30,6 +31,8 @@ mod startup;
 
 use startup::runtime_from_args;
 
+const MAX_DEREGISTERED_MODEL_GRACE_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+
 mod built_info {
     include!(concat!(env!("OUT_DIR"), "/built.rs"));
 }
@@ -39,6 +42,14 @@ const BUILD_VERSION: &str = match option_env!("STARGATE_BUILD_VERSION") {
     None => match built_info::GIT_COMMIT_HASH {
         Some(commit) => commit,
         None => "unknown",
+    },
+};
+// Bazel stamps the commit; a cargo build takes it from the checkout.
+const BUILD_REVISION: &str = match option_env!("STARGATE_BUILD_COMMIT") {
+    Some(commit) => commit,
+    None => match built_info::GIT_COMMIT_HASH_SHORT {
+        Some(commit) => commit,
+        None => "",
     },
 };
 const DEFAULT_PROXY_MAX_REPLAY_BODY_BYTES: usize = 64 * 1024 * 1024;
@@ -161,10 +172,35 @@ struct Args {
         value_name = "MS"
     )]
     registration_update_max_idle_timeout_ms: u64,
+    /// Minimum soft TTL for a routing reservation. The soft TTL is the
+    /// selected backend's RTT clamped to the min and max; after it, the
+    /// backend's next registration update ends the reservation. Settlement
+    /// already waits for that update, so a larger floor only adds time in
+    /// which the request is counted twice.
+    #[arg(long, default_value_t = 1, value_name = "MS")]
+    routing_reservation_ttl_min_ms: u64,
+    /// Maximum soft TTL for a routing reservation. It bounds the effect of a
+    /// bad RTT sample and never ends a reservation on its own; a backend that
+    /// stops reporting keeps its reservations until it reports or is removed.
+    #[arg(long, default_value_t = 1000, value_name = "MS")]
+    routing_reservation_ttl_max_ms: u64,
+    /// How long a model stays known after its last backend deregisters.
+    /// Requests in this window get a retryable `503` with `Retry-After`
+    /// instead of `404`, covering backend replacement. 0 disables; at most
+    /// 7 days.
+    #[arg(
+        long,
+        default_value_t = DEFAULT_DEREGISTERED_MODEL_GRACE.as_millis() as u64,
+        env = "STARGATE_DEREGISTERED_MODEL_GRACE_MS",
+        value_name = "MS",
+        value_parser = clap::value_parser!(u64).range(..=MAX_DEREGISTERED_MODEL_GRACE_MS)
+    )]
+    deregistered_model_grace_ms: u64,
     /// Grace period for shutdown tasks after Stargate starts draining.
     #[arg(long, default_value_t = 30000, value_name = "MS")]
     shutdown_drain_timeout_ms: u64,
-    /// Timeout for establishing outbound direct QUIC connections and development-only peer relays.
+    /// Timeout for direct QUIC connections, development-only peer relays,
+    /// reverse HTTP/3 setup, handshake replies and WebTransport CONNECT responses.
     #[arg(long, default_value_t = 2000, value_name = "MS")]
     quic_connect_timeout_ms: u64,
     /// Timeout for response headers on each proxied request over an
@@ -189,7 +225,7 @@ struct Args {
         value_name = "N"
     )]
     proxy_max_connect_retries: u32,
-    /// Maximum retries for explicit retryable upstream responses
+    /// Maximum retries shared by retryable upstream responses and opted-in tunnel loss
     #[arg(
         long,
         default_value_t = 2,
@@ -197,6 +233,17 @@ struct Args {
         value_name = "N"
     )]
     proxy_max_request_retries: u32,
+    /// Maximum retries of a buffered POST on another backend after its tunnel
+    /// fails before response headers. Each retry also counts toward
+    /// --proxy-max-request-retries. 0 disables; 1 is recommended. The original
+    /// backend may already have processed the request.
+    #[arg(
+        long,
+        default_value_t = 0,
+        env = "STARGATE_PROXY_MAX_TUNNEL_LOSS_RETRIES",
+        value_name = "N"
+    )]
+    proxy_max_tunnel_loss_retries: u32,
     /// Maximum request body bytes buffered for proxy retry replay
     #[arg(
         long,
@@ -258,6 +305,12 @@ struct Args {
     /// Timeout waiting for a reverse tunnel connection after registration.
     #[arg(long, default_value_t = 10000, value_name = "MS")]
     reverse_tunnel_connect_timeout_ms: u64,
+    /// QUIC keep-alive interval Stargate sends on reverse tunnels; must be below the max idle timeout.
+    #[arg(long, default_value_t = 5000, value_parser = parse_nonzero_millis, value_name = "MS")]
+    reverse_tunnel_keep_alive_interval_ms: u64,
+    /// QUIC max idle timeout for reverse tunnels; bounds how long a Pylon that vanished without closing its tunnel keeps receiving requests.
+    #[arg(long, default_value_t = 15000, value_parser = parse_nonzero_millis, value_name = "MS")]
+    reverse_tunnel_max_idle_timeout_ms: u64,
     /// Tunnel protocol used for proxied request streams; must match pylon.
     #[arg(long, default_value_t = TunnelTransportProtocol::RawQuic, value_name = "PROTOCOL")]
     tunnel_protocol: TunnelTransportProtocol,
@@ -422,7 +475,7 @@ async fn run(args: Args) -> Result<()> {
 fn log_startup(args: &Args) {
     info!(
         version = BUILD_VERSION,
-        commit_short_sha = built_info::GIT_COMMIT_HASH_SHORT.unwrap_or("unknown"),
+        commit_short_sha = BUILD_REVISION,
         config = ?args,
         "starting stargate"
     );
@@ -452,7 +505,7 @@ mod tests {
     use std::time::Duration;
 
     use parking_lot::Mutex;
-    use stargate::proxy::{ProxyRetryConfig, ProxyTransportConfig};
+    use stargate::proxy::{ProxyRetryConfig, ProxyTransportConfig, ReverseTunnelLiveness};
     use stargate_tls::ServerTlsIdentity;
 
     use super::startup::{
@@ -461,6 +514,120 @@ mod tests {
         proxy_transport_config_from_args, runtime_config_from_args, worker_auth_startup_from_args,
     };
     use super::*;
+
+    // Long options and environment variables listed by `stargate --help` in
+    // v0.19.2 (d12dd96dfbefb63c7c405baa0d1feba4e14f397b), the oldest supported
+    // release. Released launch specifications may pass any of them. Do not
+    // regenerate from the candidate; retire entries only after the release
+    // leaves the support window and no retained release needs them.
+    const V0_19_2_LONG_OPTIONS: &[&str] = &[
+        "advertise-addr",
+        "advertised-hostname-template",
+        "allow-insecure-remote-watch-http",
+        "backend-connectivity",
+        "direct-quic-connections",
+        "disable-dns-discovery",
+        "dns-poll-ms",
+        "dns-resolver-ttl-ms",
+        "enable-dev-peer-forwarding",
+        "grpc-pylon-dial-addr",
+        "http-listen-addr",
+        "lb-config-path",
+        "listen-addr",
+        "metrics-port",
+        "metrics-prefix",
+        "model-discovery-listen-addr",
+        "oauth2-provider-host",
+        "otel-endpoint",
+        "otel-service-name",
+        "pod-name",
+        "pod-namespace",
+        "proxy-max-connect-retries",
+        "proxy-max-replay-body-bytes",
+        "proxy-max-request-retries",
+        "proxy-require-pylon-retry-signal",
+        "proxy-retry-budget-header",
+        "quic-connect-timeout-ms",
+        "quic-insecure",
+        "quic-request-timeout-ms",
+        "readiness-stabilization-sample-interval-ms",
+        "readiness-stabilization-window",
+        "readiness-warmup-ms",
+        "registration-update-idle-timeout-ms",
+        "registration-update-max-idle-timeout-ms",
+        "remote-stargate-url",
+        "reverse-tunnel-connect-timeout-ms",
+        "reverse-tunnel-listen-addr",
+        "reverse-tunnel-pylon-dial-addr",
+        "secrets-json-path",
+        "secrets-path",
+        "shutdown-drain-timeout-ms",
+        "stargate-discovery-dns-name",
+        "stargate-id",
+        "tls-cert-path",
+        "tls-key-path",
+        "tunnel-protocol",
+        "version",
+        "watch-heartbeat-ms",
+        "worker-auth-endpoint",
+    ];
+    const V0_19_2_ENV_VARS: &[&str] = &[
+        "OAUTH2_PROVIDER_HOST",
+        "OTEL_EXPORTER_OTLP_ENDPOINT",
+        "POD_NAME",
+        "POD_NAMESPACE",
+        "SECRETS_JSON_PATH",
+        "SECRETS_PATH",
+        "STARGATE_ALLOW_INSECURE_REMOTE_WATCH_HTTP",
+        "STARGATE_DIRECT_QUIC_CONNECTIONS",
+        "STARGATE_PROXY_MAX_CONNECT_RETRIES",
+        "STARGATE_PROXY_MAX_REPLAY_BODY_BYTES",
+        "STARGATE_PROXY_MAX_REQUEST_RETRIES",
+        "STARGATE_PROXY_REQUIRE_PYLON_RETRY_SIGNAL",
+        "STARGATE_PROXY_RETRY_BUDGET_HEADER",
+        "STARGATE_QUIC_INSECURE",
+        "STARGATE_READINESS_STABILIZATION_SAMPLE_INTERVAL_MS",
+        "STARGATE_READINESS_STABILIZATION_WINDOW",
+        "STARGATE_READINESS_WARMUP_MS",
+        "STARGATE_REGISTRATION_UPDATE_IDLE_TIMEOUT_MS",
+        "STARGATE_REGISTRATION_UPDATE_MAX_IDLE_TIMEOUT_MS",
+        "STARGATE_REMOTE_WATCH_URLS",
+        "STARGATE_TLS_CERT_PATH",
+        "STARGATE_TLS_KEY_PATH",
+    ];
+
+    #[test]
+    fn released_cli_options_remain_accepted() {
+        let mut command = <Args as clap::CommandFactory>::command();
+        // Building adds the generated --help and --version options.
+        command.build();
+        let mut options = std::collections::BTreeSet::new();
+        let mut env_vars = std::collections::BTreeSet::new();
+        for arg in command.get_arguments() {
+            options.extend(arg.get_long());
+            options.extend(arg.get_all_aliases().into_iter().flatten());
+            if let Some(name) = arg.get_env() {
+                env_vars.insert(name.to_string_lossy().into_owned());
+            }
+        }
+        let missing_options: Vec<_> = V0_19_2_LONG_OPTIONS
+            .iter()
+            .filter(|option| !options.contains(**option))
+            .collect();
+        assert!(
+            missing_options.is_empty(),
+            "released stargate options are no longer accepted: {missing_options:?}; \
+             keep them as hidden deprecated options"
+        );
+        let missing_env_vars: Vec<_> = V0_19_2_ENV_VARS
+            .iter()
+            .filter(|name| !env_vars.contains(**name))
+            .collect();
+        assert!(
+            missing_env_vars.is_empty(),
+            "released stargate environment variables are no longer read: {missing_env_vars:?}"
+        );
+    }
 
     #[derive(Clone)]
     struct TestLogWriter(Arc<Mutex<Vec<u8>>>);
@@ -577,6 +744,46 @@ mod tests {
         assert!(config.quic.quic_insecure);
     }
 
+    #[test]
+    fn reverse_tunnel_liveness_defaults_and_overrides_parse() {
+        assert_eq!(
+            proxy_transport(&parse_args(""))
+                .quic
+                .reverse_tunnel_liveness,
+            ReverseTunnelLiveness {
+                keep_alive_interval: Duration::from_secs(5),
+                max_idle_timeout: Duration::from_secs(15),
+            }
+        );
+        let args = parse_args(
+            "--reverse-tunnel-keep-alive-interval-ms 250 \
+             --reverse-tunnel-max-idle-timeout-ms 1000",
+        );
+        assert_eq!(
+            proxy_transport(&args).quic.reverse_tunnel_liveness,
+            ReverseTunnelLiveness {
+                keep_alive_interval: Duration::from_millis(250),
+                max_idle_timeout: Duration::from_millis(1000),
+            }
+        );
+    }
+
+    #[test]
+    fn reverse_tunnel_liveness_rejects_zero_and_late_keep_alive() {
+        assert_parse_error(
+            "--reverse-tunnel-keep-alive-interval-ms 0",
+            "greater than 0",
+        );
+        assert_parse_error("--reverse-tunnel-max-idle-timeout-ms 0", "greater than 0");
+        let args = parse_args(
+            "--reverse-tunnel-keep-alive-interval-ms 1000 \
+             --reverse-tunnel-max-idle-timeout-ms 1000",
+        );
+        let err = proxy_transport_config_from_args(&args)
+            .expect_err("keep-alive at the idle timeout cannot keep the tunnel open");
+        assert_error_contains(&err, "must be less than");
+    }
+
     fn make_discovery_with_resolver(
         args: &Args,
         make_resolver: impl FnOnce(Duration) -> Result<hickory_resolver::TokioAsyncResolver>,
@@ -620,7 +827,7 @@ mod tests {
              --secrets-json-path auth.token",
         );
         let (_, output) = capture_logs(tracing::Level::INFO, || log_startup(&args));
-        let expected_commit = built_info::GIT_COMMIT_HASH_SHORT.unwrap_or("unknown");
+        let expected_commit = BUILD_REVISION;
         for expected in [
             format!("version=\"{BUILD_VERSION}\""),
             format!("commit_short_sha=\"{expected_commit}\""),
@@ -677,6 +884,68 @@ mod tests {
         assert_eq!(
             Duration::from_millis(args.registration_update_max_idle_timeout_ms),
             DEFAULT_REGISTRATION_UPDATE_MAX_IDLE_TIMEOUT
+        );
+    }
+
+    #[test]
+    fn routing_reservation_ttl_defaults_and_bounds_are_validated() {
+        let args = parse_args("");
+        assert_eq!(args.routing_reservation_ttl_min_ms, 1);
+        assert_eq!(args.routing_reservation_ttl_max_ms, 1000);
+        let args = parse_args("--routing-reservation-ttl-max-ms 5");
+        let config = runtime_config_from_args(&args, proxy_transport(&args))
+            .expect("a maximum above the default minimum should reach runtime config");
+        assert_eq!(config.routing_reservation_ttl_min, Duration::from_millis(1));
+        assert_eq!(config.routing_reservation_ttl_max, Duration::from_millis(5));
+        let args =
+            parse_args("--routing-reservation-ttl-min-ms 20 --routing-reservation-ttl-max-ms 200");
+        let config = runtime_config_from_args(&args, proxy_transport(&args))
+            .expect("valid TTL bounds should reach runtime config");
+        assert_eq!(
+            config.routing_reservation_ttl_min,
+            Duration::from_millis(20)
+        );
+        assert_eq!(
+            config.routing_reservation_ttl_max,
+            Duration::from_millis(200)
+        );
+
+        let args =
+            parse_args("--routing-reservation-ttl-min-ms 20 --routing-reservation-ttl-max-ms 10");
+        let error = runtime_config_from_args(&args, proxy_transport(&args))
+            .err()
+            .expect("minimum TTL above maximum should fail startup config");
+        assert!(
+            error
+                .to_string()
+                .contains("minimum must not exceed maximum")
+        );
+    }
+
+    #[test]
+    fn deregistered_model_grace_default_and_override_reach_runtime_config() {
+        let args = parse_args("");
+        let config = runtime_config_from_args(&args, proxy_transport(&args))
+            .expect("runtime config should parse");
+        assert_eq!(
+            config.deregistered_model_grace,
+            DEFAULT_DEREGISTERED_MODEL_GRACE
+        );
+
+        let args = parse_args("--deregistered-model-grace-ms 0");
+        let config = runtime_config_from_args(&args, proxy_transport(&args))
+            .expect("runtime config should parse");
+        assert_eq!(config.deregistered_model_grace, Duration::ZERO);
+
+        let args = parse_args("--deregistered-model-grace-ms 604800000");
+        assert_eq!(
+            args.deregistered_model_grace_ms,
+            MAX_DEREGISTERED_MODEL_GRACE_MS
+        );
+        assert_parse_error("--deregistered-model-grace-ms 604800001", "604800001");
+        assert_parse_error(
+            "--deregistered-model-grace-ms 18446744073709551615",
+            "18446744073709551615",
         );
     }
 
@@ -866,6 +1135,10 @@ mod tests {
         let args = parse_args("");
         let retry = proxy_retry_config_from_args(&args).expect("retry config should parse");
         assert_eq!(
+            retry.max_tunnel_loss_retries, 0,
+            "tunnel-loss replay is opt-in"
+        );
+        assert_eq!(
             retry_values(&retry),
             retry_values(&ProxyRetryConfig::default())
         );
@@ -875,11 +1148,13 @@ mod tests {
     fn proxy_retry_cli_overrides_are_applied() {
         let args = parse_args(
             "--proxy-max-connect-retries 7 --proxy-max-request-retries 9 \
+             --proxy-max-tunnel-loss-retries 3 \
              --proxy-max-replay-body-bytes 12345 \
              --proxy-require-pylon-retry-signal=false \
              --proxy-retry-budget-header x-test-budget-ms",
         );
         let retry = proxy_retry_config_from_args(&args).expect("retry config should parse");
+        assert_eq!(retry.max_tunnel_loss_retries, 3);
         assert_eq!(
             retry_values(&retry),
             (7, 9, 12345, false, Some("x-test-budget-ms"))

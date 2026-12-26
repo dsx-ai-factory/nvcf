@@ -19,8 +19,14 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"reflect"
 	"regexp"
+	"strings"
 	"testing"
 	"time"
 
@@ -29,7 +35,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
 
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore"
 )
 
 func TestExtractModelID(t *testing.T) {
@@ -231,8 +237,13 @@ func TestComputeHash_Determinism(t *testing.T) {
 		DriverVersion: "550.91.99", // same major
 		GPUType:       "ignored-by-hash",
 	}
-	if computeHash(a) != computeHash(b) {
-		t.Errorf("expected equal hashes; a=%s b=%s", computeHash(a), computeHash(b))
+	if computeHash(a, "tenant:nca-id=acct-1") != computeHash(b, "tenant:nca-id=acct-1") {
+		t.Errorf("expected equal hashes; a=%s b=%s", computeHash(a, "tenant:nca-id=acct-1"), computeHash(b, "tenant:nca-id=acct-1"))
+	}
+	// The same capture of another tenant has another hash: no tenant
+	// restores or reuses another's.
+	if computeHash(a, "tenant:nca-id=acct-1") == computeHash(a, "tenant:nca-id=acct-2") {
+		t.Error("two tenants share a catalog hash")
 	}
 }
 
@@ -247,9 +258,10 @@ func TestComputeHash_DriverMajorParse(t *testing.T) {
 		{"notanumber", 0},
 	}
 	for _, tc := range cases {
-		got := computeHash(CatalogInfo{DriverVersion: tc.drv})
+		got := computeHash(CatalogInfo{DriverVersion: tc.drv}, "namespace:fn")
 		want := checkpointstore.ComputeHash(checkpointstore.HashInput{
 			CUDADriverMajor:      tc.want,
+			Tenant:               "namespace:fn",
 			CaptureFormatVersion: catalogFormatVersion,
 		})
 		if got != want {
@@ -440,5 +452,27 @@ func TestCollectCatalogInfo_GKELabelFallbacks(t *testing.T) {
 	}
 	if info.DriverVersion != "550.90.07" {
 		t.Errorf("DriverVersion composed: got %q", info.DriverVersion)
+	}
+}
+
+func TestInventoryOmitsConfidentialArguments(t *testing.T) {
+	const secret = "ArgumentCanary"
+	dir := t.TempDir()
+	a := &Agent{config: Config{CheckpointDir: dir}}
+	md := CheckpointMetadata{ID: "demo", CatalogInfo: &CatalogInfo{EngineFlags: []string{"--api-key", secret}}}
+	data, err := json.Marshal(md)
+	if err != nil || strings.Contains(string(data), secret) {
+		t.Errorf("raw flags in new metadata, err = %v", err)
+	}
+	if err := os.Mkdir(filepath.Join(dir, "demo"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "demo", "metadata.json"), []byte(`{"id":"demo","catalogInfo":{"engineFlags":["--api-key","ArgumentCanary"]}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	w := httptest.NewRecorder()
+	a.listCheckpointsHandler(w, httptest.NewRequestWithContext(t.Context(), "GET", "/v1/checkpoints", http.NoBody))
+	if w.Code != 200 || !strings.Contains(w.Body.String(), "demo") || strings.Contains(w.Body.String(), secret) {
+		t.Error("unsafe or missing legacy inventory")
 	}
 }

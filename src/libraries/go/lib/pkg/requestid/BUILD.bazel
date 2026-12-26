@@ -1,0 +1,17 @@
+# SPDX-FileCopyrightText: Copyright (c) NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "requestid",
+    srcs = ["requestid.go"],
+    importpath = "github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/requestid",
+    visibility = ["//visibility:public"],
+)
+
+go_test(
+    name = "requestid_test",
+    srcs = ["requestid_test.go"],
+    embed = [":requestid"],
+)

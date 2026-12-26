@@ -14,6 +14,7 @@
 .license-baseline.txt
 .oss-allowlist
 Makefile
+NOTICE
 README.md
 go.mod
 go.sum

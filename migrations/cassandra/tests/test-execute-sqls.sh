@@ -53,6 +53,24 @@ if grep -R -n -F 'envOrDefault "REPLICA_COUNT"' "${keyspaces}"; then
   fail "keyspace migrations contain templates unsupported by stock golang-migrate"
 fi
 
+if ! python3 - "${keyspaces}" <<'PY'
+from pathlib import Path
+import sys
+
+keyspaces = Path(sys.argv[1])
+invalid = False
+for pattern in ("*.sql", "*.cql"):
+    for path in sorted(keyspaces.glob(f"*/{pattern}")):
+        for number, line in enumerate(path.read_text().splitlines(), 1):
+            if "--" in line and ";" in line.split("--", 1)[1]:
+                print(f"{path}:{number}: semicolon in CQL line comment", file=sys.stderr)
+                invalid = True
+sys.exit(1 if invalid else 0)
+PY
+then
+  fail "keyspace migrations contain comment semicolons that golang-migrate splits"
+fi
+
 envsubst_vars=$(sed -n "s/^ENVSUBST_VARS='\\(.*\\)'$/\\1/p" "${script}")
 # shellcheck disable=SC2016
 if [ "${envsubst_vars}" != '$SERVICE_ROLE_PASSWORD $REPLICA_COUNT' ]; then
@@ -288,6 +306,27 @@ nvct_health_migration="${keyspaces}/nvct_api/04_add_health.up.sql"
 if ! grep -F -q 'ALTER TABLE nvct_api.tasks_v2 ADD IF NOT EXISTS health TEXT;' \
   "${nvct_health_migration}"; then
   fail "NVCT upgrade migration does not add tasks_v2.health idempotently"
+fi
+
+api_keys_dir="${keyspaces}/api_keys_api"
+api_keys_migration="${api_keys_dir}/04_add_nca_id_and_keys_by_account.up.sql"
+for table in keys keys_by_owner_and_service; do
+  if ! grep -F -q "ALTER TABLE api_keys_api.${table} ADD IF NOT EXISTS nca_id TEXT;" \
+    "${api_keys_migration}"; then
+    fail "API Keys upgrade migration does not add ${table}.nca_id idempotently"
+  fi
+done
+for table in keys_by_owner_and_account_and_service lock; do
+  if ! grep -F -q "CREATE TABLE IF NOT EXISTS api_keys_api.${table}" "${api_keys_migration}"; then
+    fail "API Keys upgrade migration does not create ${table} idempotently"
+  fi
+  if ! grep -F -q "CREATE TABLE IF NOT EXISTS api_keys_api.${table}" \
+    "${api_keys_dir}/03_init_tables.up.sql"; then
+    fail "API Keys fresh schema is missing ${table}"
+  fi
+done
+if [ "$(grep -c 'nca_id' "${api_keys_dir}/03_init_tables.up.sql")" -lt 3 ]; then
+  fail "API Keys fresh schema is missing nca_id columns"
 fi
 
 exit "${status}"

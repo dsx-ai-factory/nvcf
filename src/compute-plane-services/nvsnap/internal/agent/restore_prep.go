@@ -17,7 +17,7 @@ limitations under the License.
 
 // restore_prep.go implements the async overlay-prep
 // job manager that backs the nvsnap-mount-prep init container
-// (docs/proposals/init-container-mount-prep.md, nvsnap#202).
+// (docs/ARCHITECTURE.md §2, nvsnap#202).
 //
 // Architectural note: the webhook used to call OverlayPreparer.PrepareOverlay
 // SYNCHRONOUSLY during K8s admission, which forced hundreds of
@@ -37,12 +37,15 @@ package agent
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"sync"
 	"time"
 
 	"github.com/sirupsen/logrus"
 
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/redact"
 )
 
 // PrepState is the lifecycle of one per-pod overlay-prep job.
@@ -106,6 +109,8 @@ type PrepStatusFailure struct {
 // Protected by its own mutex; the outer PrepJobManager.jobs sync.Map
 // handles cross-pod concurrency.
 type prepJob struct {
+	requestHash [sha256.Size]byte
+	done        chan struct{}
 	mu          sync.Mutex
 	id          string
 	state       PrepState
@@ -114,6 +119,7 @@ type prepJob struct {
 	failures    []PrepStatusFailure
 	startedAt   time.Time
 	completedAt *time.Time
+	owner       prepOwner // immutable after publication
 }
 
 func (j *prepJob) snapshot() PrepStatus {
@@ -161,7 +167,7 @@ type PrepJobManager struct {
 // moved off the admission path.
 func NewPrepJobManager(prep preparer, log logrus.FieldLogger) *PrepJobManager {
 	if log == nil {
-		log = logrus.New()
+		log = redact.NewLogger()
 	}
 	return &PrepJobManager{prep: prep, log: log, workersPerJob: 16}
 }
@@ -177,17 +183,28 @@ func NewPrepJobManager(prep preparer, log logrus.FieldLogger) *PrepJobManager {
 // they'd race on the same merged/upper/work paths inside
 // OverlayManager. We use sync.Map.LoadOrStore for that guarantee.
 func (m *PrepJobManager) Start(ctx context.Context, req PrepRequest) PrepStatus {
-	job := &prepJob{
-		id:        req.PodUID + "@" + checkpointstore.ShortHash(req.CaptureHash),
-		state:     PrepStatePreparing,
-		total:     len(req.Mounts),
-		startedAt: time.Now().UTC(),
+	raw, err := json.Marshal(req)
+	if err != nil {
+		return PrepStatus{State: PrepStateFailed, Failures: []PrepStatusFailure{{Error: err.Error()}}}
 	}
+	job := &prepJob{
+		requestHash: sha256.Sum256(raw),
+		done:        make(chan struct{}),
+		id:          req.PodUID + "@" + checkpointstore.ShortHash(req.CaptureHash),
+		state:       PrepStatePreparing,
+		total:       len(req.Mounts),
+		startedAt:   time.Now().UTC(),
+	}
+	job.owner = ownerFromContext(ctx)
 	existing, loaded := m.jobs.LoadOrStore(req.PodUID, job)
 	if loaded {
 		// Second POST for the same pod. Return the current
 		// state without starting another goroutine.
-		return existing.(*prepJob).snapshot()
+		prior := existing.(*prepJob)
+		if prior.requestHash != job.requestHash || (job.owner != (prepOwner{}) && prior.owner != job.owner) {
+			return PrepStatus{State: PrepStateFailed, Failures: []PrepStatusFailure{{Error: "conflicting overlay preparation for this pod"}}}
+		}
+		return prior.snapshot()
 	}
 
 	// Empty Mounts is a valid case (manifest had no rootfs-extract
@@ -199,6 +216,7 @@ func (m *PrepJobManager) Start(ctx context.Context, req PrepRequest) PrepStatus 
 		job.state = PrepStateReady
 		job.completedAt = &t
 		job.mu.Unlock()
+		close(job.done)
 		return job.snapshot()
 	}
 
@@ -210,6 +228,7 @@ func (m *PrepJobManager) Start(ctx context.Context, req PrepRequest) PrepStatus 
 // the job state as each one completes. Runs in its own goroutine
 // (spawned by Start) — no caller waits on this.
 func (m *PrepJobManager) runJob(req PrepRequest, job *prepJob) {
+	defer close(job.done)
 	sem := make(chan struct{}, m.workersPerJob)
 	var wg sync.WaitGroup
 	log := m.log.WithFields(logrus.Fields{
@@ -267,8 +286,14 @@ func (m *PrepJobManager) runJob(req PrepRequest, job *prepJob) {
 // container should treat that as "not started yet, retry" rather
 // than as a hard failure.
 func (m *PrepJobManager) Status(podUID string) (PrepStatus, bool) {
+	return m.statusFor(podUID, prepOwner{})
+}
+
+// Recheck the same job we snapshot. Cleanup and a new POST can replace
+// a job between request authorization and this load.
+func (m *PrepJobManager) statusFor(podUID string, owner prepOwner) (PrepStatus, bool) {
 	v, ok := m.jobs.Load(podUID)
-	if !ok {
+	if !ok || owner != (prepOwner{}) && v.(*prepJob).owner != owner {
 		return PrepStatus{}, false
 	}
 	return v.(*prepJob).snapshot(), true
@@ -279,7 +304,12 @@ func (m *PrepJobManager) Status(podUID string) (PrepStatus, bool) {
 // (existing handleOverlayPodDelete) so prep state doesn't leak after
 // the pod's gone.
 func (m *PrepJobManager) Cleanup(podUID string) error {
-	m.jobs.Delete(podUID)
+	// Let in-flight mounts finish before unmounting. A late cleanup must
+	// never delete the entry of a subsequent job.
+	if v, ok := m.jobs.Load(podUID); ok {
+		<-v.(*prepJob).done
+		defer m.jobs.CompareAndDelete(podUID, v)
+	}
 	if m.prep != nil {
 		return m.prep.CleanupOverlayForPod(podUID)
 	}

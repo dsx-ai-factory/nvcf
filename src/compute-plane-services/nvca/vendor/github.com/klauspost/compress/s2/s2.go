@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-// SPDX-License-Identifier: Apache-2.0
-
 // Copyright 2011 The Snappy-Go Authors. All rights reserved.
 // Copyright (c) 2019 Klaus Post. All rights reserved.
 // Use of this source code is governed by a BSD-style
@@ -38,7 +35,6 @@
 package s2
 
 import (
-	"bytes"
 	"hash/crc32"
 
 	"github.com/klauspost/compress/internal/race"
@@ -146,9 +142,3 @@ func literalExtraSize(n int64) int64 {
 		return 5
 	}
 }
-
-type byter interface {
-	Bytes() []byte
-}
-
-var _ byter = &bytes.Buffer{}

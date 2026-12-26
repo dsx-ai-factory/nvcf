@@ -77,6 +77,12 @@ end note
 BackendCli -> ClusterIP: WatchStargates
 ClusterIP -> GrpcA: (routed to any pod)
 GrpcA --> BackendCli: StargateInfo snapshots\n(Pod A + Pod B hostnames)
+note right of BackendCli
+  Pylon reconnects a watch that sends nothing
+  for --watch-idle-timeout-ms (default 15 s).
+  A watch that ends, fails, or times out keeps
+  its last snapshot until the new watch sends one.
+end note
 
 == Development-Only gRPC Registration Relay ==
 note over BackendCli
@@ -97,6 +103,11 @@ GrpcB -> HeadlessSvc: DNS resolves only ready endpoints
 GrpcB -> GrpcA: open gRPC channel to peer\nrelay protobuf streams
 GrpcA --> GrpcB: InferenceServerAck stream
 GrpcB --> BackendCli: relayed InferenceServerAck
+note right of BackendCli
+  Pylon reconnects a registration stream that
+  gets no ack for --registration-ack-timeout-ms
+  (default 60 s).
+end note
 
 note over GrpcA
   Pod A now has the registration

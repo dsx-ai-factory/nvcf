@@ -4,19 +4,19 @@
 
 set -eu
 
-NETTY_VERSION=4.1.137.Final
+NETTY_VERSION=4.1.141.Final
 # MAVEN_REPOSITORY_BASE lets a release build route the downloads through a
 # caching repository manager; the artifact paths and checksums do not change.
 MAVEN_CENTRAL_URL=${MAVEN_REPOSITORY_BASE:-https://repo1.maven.org/maven2}
 MAVEN_CENTRAL_URL=${MAVEN_CENTRAL_URL%/}/io/netty
-NETTY_ARTIFACTS='netty-buffer f474b14c7734f15e0540394cb6f39d67777b7581a42919e4ac89d253d4efd929
-netty-codec 9987b6a660b0a6b1f0d791485dae33180b3d1c63687c006fe6d3fd025e9e3798
-netty-codec-http 0535bb5a736472bef5c948d15eb273c4ab9f796656fc7c5d6b982ad92bddbd49
-netty-common d31926b01adcc07af86f5e27b81b6d6c115df17d366e835d1fc3f5a1924e7e52
-netty-handler d0e4c6ee4779f59f6ab2fb5d388e4f57147c82270164b37945764bb9bda96a44
-netty-resolver b4cf2aeedd9fc7c8c439bbfe574f63cfe5b83392e88bbc07ca0e8424b7cff955
-netty-transport 6251adc2a2921572382732a2db188d4f4f2251fd6ebb49c5d44bbf33d6bfb1a7
-netty-transport-native-unix-common 8056e7637f9948f953314894cf995ab664711b66c73c4cd5b593ae84f0b1048c'
+NETTY_ARTIFACTS='netty-buffer 1d9fbe43dd93c5a447ec13a9f877cfdaac17dc1da947b87439cb7d8ffbd731e3
+netty-codec a4e8bcd07e74ce3300ec18af52d1c4aa46b5a33ae25a6fe9ae281f812cb131b0
+netty-codec-http 2be71653e7a0214978282d95c3b41781a4386f3119ace935c9eeb52a7260812b
+netty-common 27ea9204a986e08cec79ba7bedb7e9c486efdd524323d519f6ed32f7a556e3aa
+netty-handler 7074ebb3e72dad0ed9fecb6ebb3f85537d263429d7812dabf5bc9bfecfe38b1b
+netty-resolver 22b830f044f9c3431d18eae317036cab097ccc75f8f498673d9dc32e84226b86
+netty-transport f25fec715e9d3a423df9086f5813b4b86aba53798031cb7ebac80d09188ea5cd
+netty-transport-native-unix-common eb0c6fd8134ab04d4abfe9aced91ded318473322ffcefe415b76680c4e8bee02'
 
 usage() {
     echo "usage: $0 <input-exporter.jar> <output-exporter.jar>" >&2

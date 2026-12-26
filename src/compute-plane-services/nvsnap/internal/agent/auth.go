@@ -24,7 +24,8 @@ import (
 	"strings"
 	"sync/atomic"
 
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvsnap/internal/metrics"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/metrics"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 	"github.com/sirupsen/logrus"
 )
 
@@ -81,14 +82,17 @@ func ParseAuthMode(s string) (AuthMode, error) {
 // unauthenticatedPaths bypass the token check.
 //
 // Probes and scraping must keep working without distributing the token to the
-// kubelet and to Prometheus. Both are information-free: /health reports
-// liveness, /metrics reports counters. Everything else, pprof included, is
+// kubelet and to Prometheus. They are information-free: /health reports
+// liveness, /ready readiness, /metrics reports counters. Everything else, pprof included, is
 // gated -- profiles leak memory contents and goroutine state, so an endpoint
 // that is merely inconvenient to exploit is still not one to leave open.
 var unauthenticatedPaths = map[string]bool{
 	"/health":  true,
+	"/ready":   true,
 	"/metrics": true,
 }
+
+func bypassesTokenGuard(path string) bool { return unauthenticatedPaths[path] }
 
 // tokenGuard returns middleware enforcing mode against token.
 //
@@ -100,7 +104,7 @@ var unauthenticatedPaths = map[string]bool{
 // silently becomes a no-op when misconfigured is the wrong shape: any future
 // caller that builds a guard without going through main() would open the API
 // and nothing would say so. Fail closed, and say why in the log.
-func tokenGuard(mode AuthMode, token string, log *logrus.Logger) func(http.Handler) http.Handler {
+func tokenGuard(mode AuthMode, token string, log *logrus.Logger, checkPrep func(*http.Request) bool) func(http.Handler) http.Handler {
 	if mode == AuthDisabled {
 		return nil
 	}
@@ -115,11 +119,14 @@ func tokenGuard(mode AuthMode, token string, log *logrus.Logger) func(http.Handl
 	}
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if unauthenticatedPaths[r.URL.Path] {
+			if bypassesTokenGuard(r.URL.Path) {
 				next.ServeHTTP(w, r)
 				return
 			}
 			result := checkToken(r, token)
+			if result == authInvalid && checkPrep != nil && checkPrep(r) {
+				result = authOK
+			}
 			metrics.AgentAuthTotal.WithLabelValues(result).Inc()
 			if result == authOK {
 				next.ServeHTTP(w, r)
@@ -139,7 +146,7 @@ func tokenGuard(mode AuthMode, token string, log *logrus.Logger) func(http.Handl
 			}
 			entry.Warn("Rejected unauthenticated request")
 			w.Header().Set("WWW-Authenticate", "Bearer")
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			fail(w, http.StatusUnauthorized, codeUnauthorized, report.Msg("unauthorized"))
 		})
 	}
 }
@@ -149,13 +156,13 @@ func tokenGuard(mode AuthMode, token string, log *logrus.Logger) func(http.Handl
 // open.
 func denyAll(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if unauthenticatedPaths[r.URL.Path] {
+		if bypassesTokenGuard(r.URL.Path) {
 			next.ServeHTTP(w, r)
 			return
 		}
 		metrics.AgentAuthTotal.WithLabelValues(authMissing).Inc()
 		w.Header().Set("WWW-Authenticate", "Bearer")
-		http.Error(w, "unauthorized: agent has no token configured", http.StatusUnauthorized)
+		fail(w, http.StatusUnauthorized, codeUnauthorized, report.Msg("unauthorized: agent has no token configured"))
 	})
 }
 

@@ -25,7 +25,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/NVIDIA/nvcf/src/control-plane-services/event-ledger/internal/config"
+	"github.com/dsx-ai-factory/nvcf/src/control-plane-services/event-ledger/internal/config"
 )
 
 func TestConfigFilesFromEnvUsesEventLedgerConfig(t *testing.T) {
@@ -40,6 +40,22 @@ func TestConfigDefaultsAuthenticationEnabled(t *testing.T) {
 
 	require.NoError(t, v.Unmarshal(&cfg))
 	assert.True(t, cfg.Auth.Enabled)
+}
+
+func TestV3RetentionConfigFromFlags(t *testing.T) {
+	v := newConfigViper()
+	cmd := &cobra.Command{Use: "test"}
+	config.NewCliArgs(cmd, v, nil).SetupV3()
+	var cfg config.Config
+	require.NoError(t, v.Unmarshal(&cfg))
+	assert.Equal(t, config.DefaultGrpcProxyEventTTLSeconds, cfg.V3.GrpcProxyEventTTLSeconds)
+	assert.Equal(t, config.DefaultGrpcProxyStatsTTLSeconds, cfg.V3.GrpcProxyStatsTTLSeconds)
+
+	require.NoError(t, cmd.Flags().Set("v3.grpc-proxy-event-ttl-seconds", "7"))
+	require.NoError(t, cmd.Flags().Set("v3.grpc-proxy-stats-ttl-seconds", "12"))
+	require.NoError(t, v.Unmarshal(&cfg))
+	assert.Equal(t, 7, cfg.V3.GrpcProxyEventTTLSeconds)
+	assert.Equal(t, 12, cfg.V3.GrpcProxyStatsTTLSeconds)
 }
 
 func TestConfigAllowsAuthenticationToBeExplicitlyDisabled(t *testing.T) {

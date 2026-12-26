@@ -28,7 +28,7 @@ import (
 
 	"github.com/sirupsen/logrus"
 
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore"
 )
 
 // fakePreparer is an in-memory stub. Each PrepareOverlay sleeps `delay`
@@ -283,3 +283,21 @@ func TestPrepJobManager_PendingJobs(t *testing.T) {
 
 // guard against accidental use of stdlib errors.Is on the sentinel.
 var _ = errors.Is
+
+func TestPrepJobRejectsConflictingReplay(t *testing.T) {
+	m := NewPrepJobManager(&fakePreparer{}, nil)
+	req := PrepRequest{PodUID: "pod", CaptureHash: "hash", Mounts: makeMounts(1)}
+	m.Start(t.Context(), req)
+	waitFor(t, m, req.PodUID, PrepStateReady, 2*time.Second)
+	for _, conflict := range []PrepRequest{
+		{PodUID: req.PodUID, CaptureHash: "other", Mounts: req.Mounts},
+		{PodUID: req.PodUID, CaptureHash: "hash", Mounts: makeMounts(2)},
+	} {
+		if status := m.Start(t.Context(), conflict); status.State != PrepStateFailed {
+			t.Errorf("conflicting request reused job: %+v", status)
+		}
+	}
+	if m.Start(t.Context(), req).State != PrepStateReady {
+		t.Fatal("conflict damaged original job")
+	}
+}

@@ -19,15 +19,138 @@ package installlock_test
 
 import (
 	"context"
+	"errors"
+	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	coordv1 "k8s.io/api/coordination/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	k8svalidation "k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
 
 	"nvcf-cli/internal/selfhosted/installlock"
 )
+
+func TestLockAcquirePreservesAPIErrors(t *testing.T) {
+	for _, tc := range []struct{ name, verb, want string }{
+		{name: "create", verb: "create", want: "create lease"},
+		{name: "read existing", verb: "get", want: "get lease"},
+		{name: "takeover", verb: "update", want: "take over expired lease"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			kube := fake.NewSimpleClientset(&coordv1.Lease{ObjectMeta: metav1.ObjectMeta{
+				Name: "nvcf-cli-up-fixture", Namespace: installlock.DefaultNamespace,
+			}})
+			cause := errors.New("fixture lease API failure")
+			calls := 0
+			kube.PrependReactor(tc.verb, "leases", func(ktesting.Action) (bool, runtime.Object, error) {
+				calls++
+				return true, nil, cause
+			})
+			lock := installlock.NewLock(kube, "fixture", installlock.Options{})
+			err := lock.Acquire(context.Background())
+			require.ErrorIs(t, err, cause)
+			assert.ErrorContains(t, err, tc.want)
+			assert.Equal(t, 1, calls)
+		})
+	}
+}
+
+func TestLockNamespaceAPIErrorsRemainBestEffort(t *testing.T) {
+	for _, verb := range []string{"get", "create"} {
+		t.Run(verb, func(t *testing.T) {
+			kube := fake.NewSimpleClientset()
+			calls := 0
+			kube.PrependReactor(verb, "namespaces", func(ktesting.Action) (bool, runtime.Object, error) {
+				calls++
+				return true, nil, errors.New("fixture namespace API failure")
+			})
+			lock := installlock.NewLock(kube, "fixture", installlock.Options{})
+			t.Cleanup(func() { require.NoError(t, lock.Release(context.Background())) })
+			require.NoError(t, lock.Acquire(context.Background()))
+			assert.Equal(t, 1, calls)
+			leases, err := kube.CoordinationV1().Leases(installlock.DefaultNamespace).List(context.Background(), metav1.ListOptions{})
+			require.NoError(t, err)
+			assert.Len(t, leases.Items, 1)
+		})
+	}
+}
+
+func TestLockReleasePreservesAPIError(t *testing.T) {
+	kube := fake.NewSimpleClientset()
+	cause := errors.New("fixture lease deletion failure")
+	calls := 0
+	kube.PrependReactor("delete", "leases", func(ktesting.Action) (bool, runtime.Object, error) {
+		calls++
+		return true, nil, cause
+	})
+	err := installlock.NewLock(kube, "fixture", installlock.Options{}).Release(context.Background())
+	require.ErrorIs(t, err, cause)
+	assert.ErrorContains(t, err, "delete lease")
+	assert.Equal(t, 1, calls)
+}
+
+func TestLockAcquireEncodesLeaseNameBoundaries(t *testing.T) {
+	for _, tc := range []struct{ name, key, want string }{
+		{name: "mixed characters", key: "Team_12.--Worker", want: "nvcf-cli-up-team-12---worker"},
+		{name: "length limit", key: strings.Repeat("A", 300), want: "nvcf-cli-up-" + strings.Repeat("a", 241)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			kube := fake.NewSimpleClientset()
+			lock := installlock.NewLock(kube, tc.key, installlock.Options{})
+			t.Cleanup(func() { require.NoError(t, lock.Release(context.Background())) })
+			require.NoError(t, lock.Acquire(context.Background()))
+			leases, err := kube.CoordinationV1().Leases(installlock.DefaultNamespace).List(context.Background(), metav1.ListOptions{})
+			require.NoError(t, err)
+			require.Len(t, leases.Items, 1)
+			assert.Equal(t, tc.want, leases.Items[0].Name)
+			assert.Empty(t, k8svalidation.IsDNS1123Subdomain(leases.Items[0].Name))
+		})
+	}
+}
+
+func TestLockRecoversLeaseWithoutRenewalMetadata(t *testing.T) {
+	kube := fake.NewSimpleClientset(&coordv1.Lease{ObjectMeta: metav1.ObjectMeta{
+		Name: "nvcf-cli-up-fixture", Namespace: installlock.DefaultNamespace,
+	}})
+	now := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
+	holder := installlock.HolderIdentity{Hostname: "fixture", PID: 42, Started: now}
+	lock := installlock.NewLock(kube, "fixture", installlock.Options{
+		LeaseTTL: 3 * time.Minute, RenewPeriod: time.Hour, Holder: holder, NowFunc: func() time.Time { return now },
+	})
+	t.Cleanup(func() { require.NoError(t, lock.Release(context.Background())) })
+	require.NoError(t, lock.Acquire(context.Background()))
+	got, err := kube.CoordinationV1().Leases(installlock.DefaultNamespace).Get(context.Background(), "nvcf-cli-up-fixture", metav1.GetOptions{})
+	require.NoError(t, err)
+	require.NotNil(t, got.Spec.LeaseDurationSeconds)
+	assert.Equal(t, int32(180), *got.Spec.LeaseDurationSeconds)
+	require.NotNil(t, got.Spec.HolderIdentity)
+	assert.Equal(t, holder.String(), *got.Spec.HolderIdentity)
+	require.NotNil(t, got.Spec.RenewTime)
+	assert.True(t, got.Spec.RenewTime.Time.Equal(now))
+	require.NotNil(t, got.Spec.AcquireTime)
+	assert.True(t, got.Spec.AcquireTime.Time.Equal(now))
+}
+
+func TestLockDoesNotTakeOverLeaseWithUnknownDuration(t *testing.T) {
+	now := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
+	kube := fake.NewSimpleClientset(&coordv1.Lease{
+		ObjectMeta: metav1.ObjectMeta{Name: "nvcf-cli-up-fixture", Namespace: installlock.DefaultNamespace},
+		Spec:       coordv1.LeaseSpec{RenewTime: &metav1.MicroTime{Time: now.Add(-time.Hour)}},
+	})
+	lock := installlock.NewLock(kube, "fixture", installlock.Options{NowFunc: func() time.Time { return now }})
+	err := lock.Acquire(context.Background())
+	require.ErrorIs(t, err, installlock.ErrAlreadyHeld)
+	for _, action := range kube.Actions() {
+		assert.NotEqual(t, "update", action.GetVerb(), "a lease with unknown expiry must not be taken over")
+	}
+}
 
 // TestLock_Acquire_FirstCallSucceeds verifies that the first Acquire on a key
 // succeeds and the lock can be cleanly released.
@@ -116,4 +239,50 @@ func TestLock_DifferentKeysDontConflict(t *testing.T) {
 
 	require.NoError(t, b.Acquire(context.Background()), "distinct keys must not conflict")
 	defer func() { _ = b.Release(context.Background()) }()
+}
+func TestLeaseRenewerRefreshesAndRetainsForeignHolder(t *testing.T) {
+	for _, mode := range []string{"renew", "deleted", "foreign holder"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				kube := fake.NewSimpleClientset()
+				lock := installlock.NewLock(kube, "fixture-renew", installlock.Options{RenewPeriod: time.Millisecond})
+				require.NoError(t, lock.Acquire(context.Background()))
+				defer func() { require.NoError(t, lock.Release(context.Background())) }()
+
+				// Advance the fake clock, then let the renewer finish its iteration.
+				time.Sleep(time.Millisecond)
+				synctest.Wait()
+				updates := 0
+				for _, action := range kube.Actions() {
+					if action.GetVerb() == "update" && action.GetResource().Resource == "leases" {
+						updates++
+					}
+				}
+				require.Positive(t, updates, "the background renewer must refresh its lease")
+				leases, err := kube.CoordinationV1().Leases(installlock.DefaultNamespace).List(context.Background(), metav1.ListOptions{})
+				require.NoError(t, err)
+				require.Len(t, leases.Items, 1)
+				lease := leases.Items[0]
+				switch mode {
+				case "deleted":
+					require.NoError(t, kube.CoordinationV1().Leases(lease.Namespace).Delete(context.Background(), lease.Name, metav1.DeleteOptions{}))
+				case "foreign holder":
+					foreign := "fixture-other-owner"
+					lease.Spec.HolderIdentity = &foreign
+					_, err = kube.CoordinationV1().Leases(lease.Namespace).Update(context.Background(), &lease, metav1.UpdateOptions{})
+					require.NoError(t, err)
+				}
+				time.Sleep(time.Millisecond)
+				synctest.Wait()
+				got, err := kube.CoordinationV1().Leases(lease.Namespace).Get(context.Background(), lease.Name, metav1.GetOptions{})
+				if mode == "deleted" {
+					require.Error(t, err, "renewal must not recreate a deleted lease")
+				} else {
+					require.NoError(t, err)
+					require.NotNil(t, got.Spec.HolderIdentity)
+					assert.Equal(t, *lease.Spec.HolderIdentity, *got.Spec.HolderIdentity)
+				}
+			})
+		})
+	}
 }

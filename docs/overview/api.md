@@ -13,7 +13,7 @@ The OpenAPI spec linked above documents the full NVCF API surface. Replace the h
 
 </Note>
 
-The NVCF API is divided into the following sets of APIs:
+The self-hosted API surface is divided into the following sets of APIs:
 
 | APIs                  | Usage                                                                                 |
 | --------------------- | ------------------------------------------------------------------------------------- |
@@ -22,26 +22,34 @@ The NVCF API is divided into the following sets of APIs:
 | Function Management   | The creation, modification and deletion of functions                                  |
 | Function Deployment   | Endpoints for creating and managing function deployments.                             |
 | Task Management       | GPU-backed batch jobs via NVIDIA Cloud Tasks (NVCT).                                  |
+| Event Ledger          | Latest function deployment state and stored event occurrences.                        |
 
-**API Versioning**
+## API versioning
 
 All API endpoints include versioning in the path prefix.
 
 ```bash
 /v2/nvcf
+/v3/ledger
 ```
+
+The NVCF OpenAPI specification does not include the separate Event Ledger v3
+API. See [Event Ledger](./event-ledger.md#http-api) for its supported endpoints,
+query parameters, response fields, and producer interfaces.
 
 ## Authorization
 
-Self-hosted NVCF uses three bearer credential types:
+Self-hosted NVCF uses five bearer credential types:
 
 | Credential | CLI source | Typical use |
 | --- | --- | --- |
 | `NVCF_TOKEN` | `nvcf-cli init` | Default CLI credential for management operations and self-hosted cluster management |
 | `NVCF_API_KEY` | `nvcf-cli api-key generate` | Default CLI credential for function invocation, function discovery, and queue status |
 | `NVCF_NVCT_API_KEY` | `nvcf-cli api-key generate` | Credential for task commands (`task create`, `task list`, etc.) |
+| `EVENT_LEDGER_API_KEY` | `nvcf-cli api-key generate --for event-ledger` | Credential for Event Ledger read commands and v3 read endpoints |
+| `NVCF_ICMS_API_KEY` | `nvcf-cli api-key generate --for icms` | Credential for `cluster list` against ICMS |
 
-All three credential types are sent as bearer credentials:
+All five credential types are sent as bearer credentials:
 
 ```bash
 Authorization: Bearer <credential>
@@ -84,6 +92,7 @@ The function API key (`NVCF_API_KEY`) is created with these default scopes:
 - `list_functions`
 - `queue_details`
 - `list_functions_details`
+- `manage_telemetries`
 
 The task API key (`NVCF_NVCT_API_KEY`) is created with these default scopes:
 
@@ -95,6 +104,10 @@ The task API key (`NVCF_NVCT_API_KEY`) is created with these default scopes:
 - `list_events`
 - `list_results`
 - `update_secrets`
+
+The Event Ledger API key (`EVENT_LEDGER_API_KEY`) is created with the
+`fnds:getEvents` scope. It has an Event Ledger-specific audience. Function and
+task API keys are not used as fallbacks for Event Ledger reads.
 
 NVCF API authorization is scope-based. For the NVCF API endpoints below, either
 `NVCF_TOKEN` or `NVCF_API_KEY` can be used if that bearer includes the required
@@ -116,6 +129,7 @@ bearer" means which saved CLI credential type can be sent as
 | Function invocation | `POST /v2/nvcf/pexec/functions/{functionId}` | `NVCF_TOKEN` or `NVCF_API_KEY` | `invoke_function` |
 | Function invocation | `POST /v2/nvcf/pexec/functions/{functionId}/versions/{versionId}` | `NVCF_TOKEN` or `NVCF_API_KEY` | `invoke_function` |
 | Function invocation | `GET /v2/nvcf/pexec/status/{requestId}` | `NVCF_TOKEN` or `NVCF_API_KEY` | `invoke_function` |
+| Function invocation | `GET /v2/nvcf/invocable/functions/versions/ids` | `NVCF_TOKEN` or `NVCF_API_KEY` | `list_functions` |
 | Queue details | `GET /v2/nvcf/queues/{requestId}/position` | `NVCF_TOKEN` or `NVCF_API_KEY` | `queue_details` |
 | Queue details | `GET /v2/nvcf/queues/functions/{functionId}` | `NVCF_TOKEN` or `NVCF_API_KEY` | `queue_details` |
 | Queue details | `GET /v2/nvcf/queues/functions/{functionId}/versions/{versionId}` | `NVCF_TOKEN` or `NVCF_API_KEY` | `queue_details` |
@@ -169,15 +183,32 @@ endpoints require `NVCF_NVCT_API_KEY` with the listed scope.
 | `GET /v1/nvct/tasks/{taskId}/results` | `NVCF_NVCT_API_KEY` | `list_results` |
 | `PUT /v1/nvct/secrets/tasks/{taskId}` | `NVCF_NVCT_API_KEY` | `update_secrets` |
 
+Event Ledger uses v3 endpoints served through the `events.<domain>` gateway
+route. Read endpoints require `EVENT_LEDGER_API_KEY` with the `fnds:getEvents`
+scope. Service credentials that publish events require `fnds:createEvent`.
+An authorized NVCA projected token can also publish after its cluster identity
+is verified.
+
+| Method and endpoint | Accepted bearer | Scope |
+| --- | --- | --- |
+| `GET /v3/ledger/namespace/{namespace}/stats` | `EVENT_LEDGER_API_KEY` | `fnds:getEvents` |
+| `GET /v3/ledger/namespace/{namespace}/events` | `EVENT_LEDGER_API_KEY` | `fnds:getEvents` |
+| `POST /v3/ledger/cloudevents` | Service bearer or authorized NVCA projected token | `fnds:createEvent` or verified NVCA identity |
+| `POST /v3/ledger/k8s-events` | Service bearer or authorized NVCA projected token | `fnds:createEvent` or verified NVCA identity |
+
+See [Event Ledger](./event-ledger.md) for context matching and filtering rules.
+
 ### Direct API key creation
 
 The CLI calls the API Keys service for you. If you need to call it directly,
-set `expires_at` and the `scopes` array explicitly.
+set `expires_at` and the `scopes` array explicitly. Existing keys and requests
+that use the longer legacy service IDs keep working. To upgrade an existing
+installation, see [Upgrading API Keys](../self-managed/api-keys-upgrade.md).
 
 ```bash
 GATEWAY_ADDR=<your-gateway-address>
 EXPIRES_AT=$(date -u -v+1d '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || date -u -d '+1 day' '+%Y-%m-%dT%H:%M:%SZ')
-SERVICE_ID="nvidia-cloud-functions-ncp-service-id-aketm"
+SERVICE_ID="cloud-functions"
 
 curl -s -X POST "http://${GATEWAY_ADDR}/v1/keys" \
   -H "Host: api-keys.${GATEWAY_ADDR}" \

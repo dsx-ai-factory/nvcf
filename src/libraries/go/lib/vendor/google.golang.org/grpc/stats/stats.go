@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-// SPDX-License-Identifier: Apache-2.0
-
 /*
  *
  * Copyright 2016 gRPC authors.
@@ -193,6 +190,9 @@ type OutHeader struct {
 	Compression string
 	// Header contains the header metadata sent.
 	Header metadata.MD
+	// Authority is the :authority pseudo-header sent for the RPC.
+	// It is valid only if Client is true.
+	Authority string
 
 	// The following fields are valid only if Client is true.
 	// FullMethod is the full RPC method string, i.e., /package.service/method.

@@ -24,7 +24,7 @@ import (
 
 	"github.com/go-jose/go-jose/v4"
 
-	"github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/nvkit/errors"
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/nvkit/errors"
 )
 
 // JOSEEncryptionProvider provides the complete interface necessary to manage JOSE encryption/decryption
@@ -60,7 +60,8 @@ func (a *AesJOSEEncryption) Encrypt(bytes []byte) (string, error) {
 
 // Decrypt implements JOSEDecrypter interface for AesJOSEEncryption
 func (a *AesJOSEEncryption) Decrypt(encData string) ([]byte, error) {
-	jweData, err := jose.ParseEncrypted(encData, []jose.KeyAlgorithm{jose.A256GCMKW}, []jose.ContentEncryption{jose.A256GCM})
+	// ParseEncrypted keeps accepting both compact and JSON serializations.
+	jweData, err := jose.ParseEncrypted(encData, []jose.KeyAlgorithm{jose.A256GCMKW}, []jose.ContentEncryption{jose.A256GCM}) //nolint:staticcheck // SA1019
 	if err != nil {
 		return nil, errors.ErrEncryptionFailed(err, "cannot parse encrypted data")
 	}

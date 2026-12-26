@@ -22,9 +22,7 @@ namespace on its REST API port.
 Why required: NVCA function pods admit into nvcf-backend by default,
 which carries restrictive default NetworkPolicies. Without this rule,
 nvsnap-l2-wait's HTTP GET to nvsnap-server times out and the init chain
-stalls in `Init:N/M`. We observed this on GCP-H100-a 2026-06-03:
-DNS resolved fine (10.56.1.82) but TCP egress was denied by the
-namespace's stock `allow-egress-internet-no-internal-no-api` policy.
+stalls in `Init:N/M`. DNS resolution alone does not guarantee TCP egress.
 
 This policy is opt-in via `agent.l2.restoreNamespaces` so operators
 who keep restore pods in nvsnap-system itself (single-namespace dev

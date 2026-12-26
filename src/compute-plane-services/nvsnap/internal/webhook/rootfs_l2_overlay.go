@@ -68,8 +68,8 @@ import (
 
 	"go.opentelemetry.io/otel/attribute"
 
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvsnap/internal/tracing"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/tracing"
 )
 
 // Captured-tree layout inside the rox PVC. The agent's rootfsonly
@@ -167,6 +167,7 @@ func (m *Mutator) tryL2RootfsOverlay(ctx context.Context, pod *corev1.Pod, hash 
 	// Bound → caller falls back to L1). We only use the returned Volume's
 	// PVC reference; we mount it whole at /nvsnap-rox (RO) ourselves.
 	pm, err := m.L2Backend.Mount(ctx, hash, checkpointstore.VolumeMeta{
+		CloneID:   restorePodKey(ctx, pod),
 		Name:      "nvsnap-rox",
 		MountPath: "/nvsnap-rox",
 		Type:      "rootfs",
@@ -276,7 +277,7 @@ func (m *Mutator) tryL2RootfsOverlay(ctx context.Context, pod *corev1.Pod, hash 
 	//     staged on every node by the agent DaemonSet.
 	scratch := corev1.Volume{Name: scratchVolumeName, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}
 	toolsVol := corev1.Volume{Name: nvsnapToolsVolumeName, VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{
-		Path: root + "/nvsnap",
+		Path: m.bundleDir(m.BundleID),
 		Type: &hostPathDir,
 	}}}
 	vols := []corev1.Volume{roxVol, scratch, toolsVol}

@@ -15,15 +15,25 @@
 
 use super::keys::{RegistrationIdentity, RoutingTargetKey};
 use super::*;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use std::collections::{HashMap, hash_map::Entry};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use tokio_util::sync::CancellationToken;
 
 use crate::tunnel::RegistrationConnections;
 
-#[derive(Debug, Default)]
+pub const DEFAULT_DEREGISTERED_MODEL_GRACE: Duration = Duration::from_secs(15 * 60);
+
+#[derive(Debug)]
 pub(super) struct RegistrationRegistry {
     membership: RwLock<RegistrationMembership>,
+}
+
+impl Default for RegistrationRegistry {
+    fn default() -> Self {
+        Self::new(DEFAULT_DEREGISTERED_MODEL_GRACE)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -31,6 +41,9 @@ struct RegistrationMembership {
     registrations_by_id: HashMap<String, RegistrationRecord>,
     active_clusters: HashMap<RegistrationClusterKey, ActiveRegistrationCluster>,
     advertised_targets: HashMap<RoutingTargetKey, usize>,
+    /// Expiry per target whose last advertiser left; keeps it known while a replacement registers.
+    recently_advertised: HashMap<RoutingTargetKey, Instant>,
+    deregistered_model_grace: Duration,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -51,6 +64,18 @@ struct ActiveRegistrationCluster {
 #[derive(Debug, Default)]
 pub(super) struct RegistrationClusterGeneration {
     retired: AtomicBool,
+    pub(super) capacity: CapacityDomain,
+}
+
+/// Engine load of one capacity domain, `(routing_key, cluster_id)`, shared
+/// by every model name it serves. Pylon counts each request under exactly one
+/// name, so the sum over names is the engine's running count.
+#[derive(Debug, Default)]
+pub(super) struct CapacityDomain {
+    // The running counts that each routed target state last reported, plus
+    // reservations routed under any name and not yet settled. One atomic, so
+    // a reader never combines two counts taken at different times.
+    running_queries: AtomicU64,
 }
 
 #[derive(Debug)]
@@ -58,6 +83,25 @@ pub(crate) struct RegistrationGeneration {
     pub(super) identity: RegistrationIdentity,
     pub(super) cluster_generation: Arc<RegistrationClusterGeneration>,
     tunnel_connections: RegistrationConnections,
+    /// When the session last received an update.
+    last_update: Mutex<Instant>,
+    /// How long this registration must be quiet before a new stream with the
+    /// same inference_server_id and routing key may replace it. `None` keeps
+    /// it until its stream ends.
+    replaceable_after: Option<Duration>,
+    replaced: AtomicBool,
+    /// Ends the session when a new stream replaces this registration.
+    session_stop: Mutex<Option<CancellationToken>>,
+}
+
+/// Why a registration could not begin.
+#[derive(Debug)]
+pub(crate) enum BeginRegistrationError {
+    /// Another stream holds this inference_server_id.
+    Duplicate(Status),
+    /// The quiet registration that held this inference_server_id is ending;
+    /// begin again once it has.
+    Replacing,
 }
 
 #[derive(Debug)]
@@ -115,6 +159,39 @@ impl RegistrationGeneration {
     pub(crate) fn tunnel_connections(&self) -> &RegistrationConnections {
         &self.tunnel_connections
     }
+
+    /// Records an update the session received at `received_at`.
+    pub(crate) fn note_update(&self, received_at: Instant) {
+        let mut last_update = self.last_update.lock();
+        if received_at > *last_update {
+            *last_update = received_at;
+        }
+    }
+
+    /// Cancels `stop` when a new stream replaces this registration.
+    pub(crate) fn stop_session_on_replacement(&self, stop: CancellationToken) {
+        let mut session_stop = self.session_stop.lock();
+        if self.replaced.load(Ordering::Acquire) {
+            stop.cancel();
+        }
+        *session_stop = Some(stop);
+    }
+
+    pub(crate) fn was_replaced(&self) -> bool {
+        self.replaced.load(Ordering::Acquire)
+    }
+
+    fn quiet_for(&self, now: Instant) -> Duration {
+        now.saturating_duration_since(*self.last_update.lock())
+    }
+
+    fn replace(&self) {
+        let session_stop = self.session_stop.lock();
+        self.replaced.store(true, Ordering::Release);
+        if let Some(stop) = session_stop.as_ref() {
+            stop.cancel();
+        }
+    }
 }
 
 impl RegistrationClusterGeneration {
@@ -127,6 +204,34 @@ impl RegistrationClusterGeneration {
 
     pub(super) fn is_retired(&self) -> bool {
         self.retired.load(Ordering::Acquire)
+    }
+}
+
+impl CapacityDomain {
+    /// Running requests on the engine: reported by its backends, plus
+    /// requests routed to it that no backend has reported yet.
+    pub(super) fn running_queries(&self) -> u64 {
+        self.running_queries.load(Ordering::Acquire)
+    }
+
+    /// Replaces one routed target state's share of the reported running
+    /// count. `share` holds that state's last published value.
+    pub(super) fn replace_reported_running(&self, share: &mut u64, running: u64) {
+        // Bounding each share keeps the sum from wrapping, so every share can
+        // be subtracted exactly. Adding first means a reader can only see a
+        // brief overcount, which errs toward rejecting.
+        let running = running.min(u64::from(u32::MAX));
+        self.running_queries.fetch_add(running, Ordering::AcqRel);
+        self.running_queries.fetch_sub(*share, Ordering::AcqRel);
+        *share = running;
+    }
+
+    pub(super) fn reservation_started(&self) {
+        self.running_queries.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(super) fn reservation_ended(&self) {
+        self.running_queries.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -168,34 +273,70 @@ impl RegisteredModelState {
 }
 
 impl RegistrationRegistry {
+    pub(super) fn new(deregistered_model_grace: Duration) -> Self {
+        Self {
+            membership: RwLock::new(RegistrationMembership {
+                deregistered_model_grace,
+                ..RegistrationMembership::default()
+            }),
+        }
+    }
+
+    #[cfg(test)]
     pub(super) fn begin_registration(
         &self,
         identity: &RegistrationIdentity,
     ) -> Result<RunningRegistration, Status> {
-        self.membership.write().begin(identity)
+        let now = Instant::now();
+        self.membership
+            .write()
+            .begin(identity, None, false, now, now)
+            .map_err(|error| match error {
+                BeginRegistrationError::Duplicate(status) => status,
+                BeginRegistrationError::Replacing => duplicate_status(identity),
+            })
+    }
+
+    /// Begins a registration that a new stream for the same inference server
+    /// may replace once it has been quiet for `replaceable_after`. It replaces
+    /// a quiet registration the same way. The quiet period counts from
+    /// `received_at`, when the stream's first update arrived.
+    pub(super) fn begin_replaceable_registration(
+        &self,
+        identity: &RegistrationIdentity,
+        replaceable_after: Option<Duration>,
+        received_at: Instant,
+        now: Instant,
+    ) -> Result<RunningRegistration, BeginRegistrationError> {
+        self.membership
+            .write()
+            .begin(identity, replaceable_after, true, received_at, now)
     }
 
     pub(super) fn end_registration(
         &self,
         running: RunningRegistration,
+        now: Instant,
     ) -> Option<EndedRegistration> {
-        self.membership.write().end(running)
+        self.membership.write().end(running, now)
     }
 
+    /// Returns the model IDs that this update adds and removes, in that order.
     pub(super) fn begin_advertised_model_update(
         &self,
         running: &RunningRegistration,
         advertised_models: BTreeSet<String>,
-    ) -> BTreeSet<String> {
+        now: Instant,
+    ) -> (BTreeSet<String>, BTreeSet<String>) {
         let mut membership = self.membership.write();
         let registration = &running.0;
         let (added, removed) = {
             let record = membership.running_record_mut(registration);
             record.models.begin_update(advertised_models)
         };
-        membership.remove_advertised_targets(&registration.identity.routing_key, &removed);
+        membership.remove_advertised_targets(&registration.identity.routing_key, &removed, now);
         membership.add_advertised_targets(&registration.identity.routing_key, &added);
-        removed
+        (added, removed)
     }
 
     pub(super) fn finish_advertised_model_update(&self, running: &RunningRegistration) {
@@ -218,50 +359,103 @@ impl RegistrationRegistry {
         record.models.cleanup_model_ids()
     }
 
-    pub(super) fn has_registered_model_for_target(&self, target: &RoutingTargetKey) -> bool {
-        self.membership
-            .read()
-            .advertised_targets
-            .contains_key(target)
+    pub(super) fn has_registered_model_for_target(
+        &self,
+        target: &RoutingTargetKey,
+        now: Instant,
+    ) -> bool {
+        let membership = self.membership.read();
+        membership.advertised_targets.contains_key(target)
+            || membership
+                .recently_advertised
+                .get(target)
+                .is_some_and(|expires_at| now < *expires_at)
     }
 
-    pub(super) fn reverse_tunnel_registration(
+    #[cfg(test)]
+    pub(super) fn recently_advertised_target_count(&self) -> usize {
+        self.membership.read().recently_advertised.len()
+    }
+
+    pub(super) fn with_reverse_tunnel_registration<T>(
         &self,
         inference_server_id: &str,
-    ) -> Option<Arc<RegistrationGeneration>> {
+        apply: impl FnOnce(&Arc<RegistrationGeneration>) -> T,
+    ) -> Option<T> {
         let membership = self.membership.read();
         membership
             .registrations_by_id
             .get(inference_server_id)
             .filter(|record| record.state.identity.reverse_tunnel)
-            .map(|record| record.state.clone())
+            .map(|record| apply(&record.state))
     }
 }
 
+fn duplicate_status(identity: &RegistrationIdentity) -> Status {
+    Status::already_exists(format!(
+        "inference_server_id '{}' is already registered",
+        identity.inference_server_id
+    ))
+}
+
 impl RegistrationMembership {
-    fn begin(&mut self, identity: &RegistrationIdentity) -> Result<RunningRegistration, Status> {
+    fn begin(
+        &mut self,
+        identity: &RegistrationIdentity,
+        replaceable_after: Option<Duration>,
+        may_replace: bool,
+        received_at: Instant,
+        now: Instant,
+    ) -> Result<RunningRegistration, BeginRegistrationError> {
         let RegistrationMembership {
             registrations_by_id,
             active_clusters,
             ..
         } = self;
-        let registration_entry =
-            match registrations_by_id.entry(identity.inference_server_id.clone()) {
-                Entry::Occupied(existing) => {
-                    let existing = &existing.get().state;
-                    warn!(
-                        inference_server_id = %identity.inference_server_id,
-                        existing_url = %existing.identity.inference_server_url,
-                        existing_reverse_tunnel = existing.identity.reverse_tunnel,
-                        "duplicate inference_server_id: another stream already registered this id"
-                    );
-                    return Err(Status::already_exists(format!(
-                        "inference_server_id '{}' is already registered",
-                        identity.inference_server_id
-                    )));
+        let registration_entry = match registrations_by_id
+            .entry(identity.inference_server_id.clone())
+        {
+            Entry::Occupied(existing) => {
+                let existing = &existing.get().state;
+                let quiet_for = existing.quiet_for(now);
+                // A reset that reaches Pylon but not the router leaves the old
+                // stream open here. Its missed heartbeats tell it apart from a
+                // second live worker with the same id, which is still rejected.
+                // Once replaced, it stays replaceable until its session ends,
+                // even if a late update arrives meanwhile.
+                if may_replace
+                    && existing.identity.routing_key == identity.routing_key
+                    && (existing.was_replaced()
+                        || existing
+                            .replaceable_after
+                            .is_some_and(|replaceable_after| quiet_for >= replaceable_after))
+                {
+                    if !existing.was_replaced() {
+                        warn!(
+                            inference_server_id = %identity.inference_server_id,
+                            cluster_id = %identity.cluster_id,
+                            url = %identity.inference_server_url,
+                            existing_cluster_id = %existing.identity.cluster_id,
+                            existing_url = %existing.identity.inference_server_url,
+                            quiet_ms = quiet_for.as_millis(),
+                            "replacing a quiet registration with a new stream for the same inference_server_id"
+                        );
+                    }
+                    existing.replace();
+                    return Err(BeginRegistrationError::Replacing);
                 }
-                Entry::Vacant(vacant) => vacant,
-            };
+                warn!(
+                    inference_server_id = %identity.inference_server_id,
+                    existing_url = %existing.identity.inference_server_url,
+                    existing_reverse_tunnel = existing.identity.reverse_tunnel,
+                    "duplicate inference_server_id: another stream already registered this id"
+                );
+                return Err(BeginRegistrationError::Duplicate(duplicate_status(
+                    identity,
+                )));
+            }
+            Entry::Vacant(vacant) => vacant,
+        };
 
         let cluster_key =
             RegistrationClusterKey(identity.routing_key.clone(), identity.cluster_id.clone());
@@ -287,6 +481,10 @@ impl RegistrationMembership {
             identity: identity.clone(),
             cluster_generation,
             tunnel_connections: RegistrationConnections::new(),
+            last_update: Mutex::new(received_at),
+            replaceable_after,
+            replaced: AtomicBool::new(false),
+            session_stop: Mutex::new(None),
         });
         registration_entry.insert(RegistrationRecord {
             state: state.clone(),
@@ -295,7 +493,7 @@ impl RegistrationMembership {
         Ok(RunningRegistration(state))
     }
 
-    fn end(&mut self, running: RunningRegistration) -> Option<EndedRegistration> {
+    fn end(&mut self, running: RunningRegistration, now: Instant) -> Option<EndedRegistration> {
         let registration = running.0;
         let inference_server_id = &registration.identity.inference_server_id;
         self.registrations_by_id
@@ -315,6 +513,7 @@ impl RegistrationMembership {
                     advertised: models, ..
                 } => models,
             },
+            now,
         );
         let cleanup_model_ids = removed.models.cleanup_model_ids();
 
@@ -368,6 +567,7 @@ impl RegistrationMembership {
     ) {
         for model_id in model_ids {
             let target = RoutingTargetKey::new(routing_key.clone(), model_id);
+            self.recently_advertised.remove(&target);
             let advertiser_count = self.advertised_targets.entry(target).or_default();
             *advertiser_count = advertiser_count
                 .checked_add(1)
@@ -379,7 +579,9 @@ impl RegistrationMembership {
         &mut self,
         routing_key: &Option<String>,
         model_ids: &BTreeSet<String>,
+        now: Instant,
     ) {
+        let mut retired = Vec::new();
         for model_id in model_ids {
             let target = RoutingTargetKey::new(routing_key.clone(), model_id);
             let advertiser_count = self.advertised_targets.get_mut(&target).unwrap_or_else(|| {
@@ -390,8 +592,26 @@ impl RegistrationMembership {
                 .expect("registered target advertiser count underflow");
             if *advertiser_count == 0 {
                 self.advertised_targets.remove(&target);
+                retired.push(target);
             }
         }
+        self.remember_retired_targets(retired, now);
+    }
+
+    fn remember_retired_targets(&mut self, targets: Vec<RoutingTargetKey>, now: Instant) {
+        if targets.is_empty() {
+            return;
+        }
+        let Some(expires_at) = now
+            .checked_add(self.deregistered_model_grace)
+            .filter(|expires_at| now < *expires_at)
+        else {
+            return;
+        };
+        self.recently_advertised
+            .retain(|_, retained_until| now < *retained_until);
+        self.recently_advertised
+            .extend(targets.into_iter().map(|target| (target, expires_at)));
     }
 }
 
@@ -414,5 +634,9 @@ pub(super) fn test_registration_generation_in_cluster(
         identity,
         cluster_generation,
         tunnel_connections: RegistrationConnections::new(),
+        last_update: Mutex::new(Instant::now()),
+        replaceable_after: None,
+        replaced: AtomicBool::new(false),
+        session_stop: Mutex::new(None),
     })
 }

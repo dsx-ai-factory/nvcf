@@ -51,7 +51,7 @@ jobs:
 
       - uses: actions/setup-go@v5
         with:
-          go-version: 1.27.0
+          go-version: 1.27.3
 
       - name: Build and verify both server architectures
         working-directory: infra/openbao
@@ -60,6 +60,10 @@ jobs:
       - name: Test semantic version comparisons
         working-directory: infra/openbao
         run: scripts/test-semver.sh
+
+      - name: Test server dependency floors
+        working-directory: infra/openbao
+        run: sh tests/verify-openbao-test.sh
 
   build-test:
     name: build and test

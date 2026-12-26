@@ -26,8 +26,11 @@ import (
 	"time"
 
 	"github.com/gorilla/mux"
+	"github.com/sirupsen/logrus"
 
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvsnap/internal/db"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/db"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore"
 )
 
 // Phase 5d.1 catalog-routing handlers.
@@ -53,7 +56,6 @@ type peerRegisterRequest struct {
 type sourcesResponse struct {
 	CheckpointID string             `json:"checkpoint_id"`
 	Peers        []sourcesPeerEntry `json:"peers"`
-	BlobURI      string             `json:"blob_uri,omitempty"` // empty until stage 5d.2 wires the uploader
 }
 
 type sourcesPeerEntry struct {
@@ -64,12 +66,12 @@ type sourcesPeerEntry struct {
 }
 
 // getCheckpointSources is the load-bearing query the restore-side
-// cascade reads on every fanout. Returns the prioritized peer list +
-// blob fallback URI in one round-trip.
+// cascade reads on every fanout. Returns the prioritized peer list in
+// one round-trip.
 //
 // Status codes:
 //   - 200: response valid (peers may be empty if no agent has
-//     registered yet; receiver should fall back to blob_uri)
+//     registered yet)
 //   - 404: checkpoint id unknown to the catalog
 //   - 500: db error
 func (s *Server) getCheckpointSources(w http.ResponseWriter, r *http.Request) {
@@ -82,7 +84,7 @@ func (s *Server) getCheckpointSources(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	peers, blobURI, err := s.catalog.GetCheckpointSources(id)
+	peers, err := s.catalog.GetCheckpointSources(id)
 	if err != nil {
 		http.Error(w, fmt.Sprintf("query sources: %v", err), http.StatusInternalServerError)
 		return
@@ -91,7 +93,6 @@ func (s *Server) getCheckpointSources(w http.ResponseWriter, r *http.Request) {
 	out := sourcesResponse{
 		CheckpointID: id,
 		Peers:        make([]sourcesPeerEntry, 0, len(peers)),
-		BlobURI:      blobURI,
 	}
 	for _, p := range peers {
 		out.Peers = append(out.Peers, sourcesPeerEntry{
@@ -135,6 +136,16 @@ func (s *Server) peerAddCheckpoint(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if why := s.peerURLMismatch(r.Context(), req.NodeName, req.AgentURL); why != "" {
+		s.log.WithFields(logrus.Fields{
+			"checkpoint_id": id,
+			"node_name":     req.NodeName,
+			"reason":        why,
+		}).Warn("peer-add refused: agent_url is not the agent on node_name")
+		http.Error(w, "agent_url is not the agent on node_name: "+why, http.StatusForbidden)
+		return
+	}
+
 	if err := s.catalog.AddPeer(id, req.NodeName, req.AgentURL); err != nil {
 		http.Error(w, fmt.Sprintf("add peer: %v", err), http.StatusInternalServerError)
 		return
@@ -166,13 +177,6 @@ func (s *Server) peerRemoveCheckpoint(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
-}
-
-// blobUploadedRequest is the JSON body for /blob-uploaded. The agent
-// reports the nvsnap-blobstore base URL it uploaded to so the cascade
-// can construct manifest + per-blob URLs from the same prefix.
-type blobUploadedRequest struct {
-	BlobURI string `json:"blob_uri"`
 }
 
 // registerCheckpointRequest is the JSON body for /register. Agents
@@ -215,6 +219,7 @@ type registerCheckpointRequest struct {
 	CPUArchitecture   string   `json:"cpu_architecture,omitempty"`
 	FunctionName      string   `json:"function_name,omitempty"`
 	FunctionVersionID string   `json:"function_version_id,omitempty"`
+	WorkloadType      string   `json:"workload_type,omitempty"`
 }
 
 // registerCheckpoint upserts a catalog row keyed by checkpoint_id. The
@@ -262,6 +267,7 @@ func (s *Server) registerCheckpoint(w http.ResponseWriter, r *http.Request) {
 		CPUArchitecture:   req.CPUArchitecture,
 		FunctionName:      req.FunctionName,
 		FunctionVersionID: req.FunctionVersionID,
+		WorkloadType:      req.WorkloadType,
 		ContainerImage:    req.ContainerImage,
 		NodeName:          req.NodeName,
 		CheckpointPath:    req.CheckpointPath,
@@ -279,40 +285,7 @@ func (s *Server) registerCheckpoint(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, fmt.Sprintf("upsert checkpoint: %v", err), http.StatusInternalServerError)
 		return
 	}
-	w.WriteHeader(http.StatusNoContent)
-}
-
-// blobUploadedCheckpoint records a successful upload to the cluster's
-// nvsnap-blobstore. Triggered by the agent's background uploader after
-// every file in the dump dir is durably stored. Once this fires, the
-// checkpoint survives loss of the source node — the catalog will
-// route restores to the blob store as the tier-3 fallback.
-//
-// 204 on success, 400 on missing fields, 404 if the checkpoint id
-// was deleted between capture and upload-callback (rare but possible
-// under aggressive retention sweeps).
-func (s *Server) blobUploadedCheckpoint(w http.ResponseWriter, r *http.Request) {
-	id := mux.Vars(r)["id"]
-
-	var req blobUploadedRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, "invalid json", http.StatusBadRequest)
-		return
-	}
-	if req.BlobURI == "" {
-		http.Error(w, "blob_uri required", http.StatusBadRequest)
-		return
-	}
-
-	if _, err := s.catalog.GetCheckpoint(id); err != nil {
-		http.Error(w, fmt.Sprintf("checkpoint not found: %v", err), http.StatusNotFound)
-		return
-	}
-
-	if err := s.catalog.SetCheckpointBlobURI(id, req.BlobURI); err != nil {
-		http.Error(w, fmt.Sprintf("set blob uri: %v", err), http.StatusInternalServerError)
-		return
-	}
+	w.Header().Set(checkpointstore.CatalogCheckpointIDHeader, cp.ID)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -383,8 +356,7 @@ type updatePVCPromoteStateRequest struct {
 // updatePVCPromoteStateByHash handles POST
 // /api/v1/checkpoints/by-hash/{hash}/pvc-state. Writes the L2
 // state-machine columns on every catalog row that shares the given
-// content hash. See docs/L2-PVC-CRIU-DESIGN.md §"pvc_promote_state
-// state machine".
+// content hash. See docs/ARCHITECTURE.md §6.
 //
 // Hash-keyed (not id-keyed) because the L2 artifact rox-<short-hash>
 // is hash-keyed and multiple capture rows can share a hash
@@ -423,6 +395,9 @@ func (s *Server) updatePVCPromoteStateByHash(w http.ResponseWriter, r *http.Requ
 		http.Error(w, "no checkpoint found for hash", http.StatusNotFound)
 		return
 	}
+	// One-downloader election: ready releases the gated followers of this
+	// hash, failed evicts them for re-election (election_release.go).
+	s.electionReleaser().onPromoteState(r.Context(), hash, req.State)
 	_ = s.catalog.LogAudit(&db.AuditEntry{
 		Action: "checkpoint.pvc_promote_state", Resource: "checkpoint_hash", ResourceID: hash,
 		Actor:   "agent",

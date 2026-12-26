@@ -2,11 +2,7 @@
 
 variable "project_id" {
   description = <<-EOT
-    GCP project where the GKE clusters and VPC will be created. NOT the
-    reservation owner project. We provision INTO YOUR_GPU_PROJECT
-    (display name SIS-GCP-STAGE) — access is granted via the
-    SIS-GCP-STAGE group. The reservation we consume lives in a separate
-    project (YOUR_RESERVATION_PROJECT); see reservation_project_id.
+    Project for the clusters and VPC. Set reservation_project_id to the project that owns the shared reservation.
   EOT
   type        = string
 }
@@ -19,9 +15,7 @@ variable "region" {
 
 variable "zone" {
   description = <<-EOT
-    Zone where node VMs run. MUST match the reservation's zone. The
-    shared reservation gsc-a3-megagpu-8g-shared-res-3 lives in
-    asia-southeast1-c.
+    Node zone. It must match the reservation.
   EOT
   type        = string
   default     = "asia-southeast1-c"

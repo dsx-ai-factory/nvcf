@@ -30,6 +30,7 @@ import (
 	"syscall"
 	"time"
 
+	_ "github.com/KimMachineGun/automemlimit"
 	"github.com/grpc-ecosystem/go-grpc-middleware/v2/interceptors/logging"
 	olricConfig "github.com/olric-data/olric/config"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
@@ -38,10 +39,10 @@ import (
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
 
-	"github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/nvkit/config"
-	"github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/nvkit/logs"
-	"github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/nvkit/tracing"
-	golibversion "github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/version"
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/nvkit/config"
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/nvkit/logs"
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/nvkit/tracing"
+	golibversion "github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/version"
 
 	"ratelimiter"
 )
@@ -71,7 +72,7 @@ func stopGrpcServer(server *grpc.Server, drainTimeout time.Duration) {
 
 func main() {
 	setupLogger()
-	setupMetrics()
+	setupMetrics(metricsAddr)
 	setupPprof()
 	rootCmd := NewRootCommand()
 	err := rootCmd.Execute()
@@ -87,13 +88,24 @@ func setupLogger() *logs.ZapLogger {
 	return zapLogger
 }
 
-func setupMetrics() {
+const metricsAddr = "0.0.0.0:7776"
+
+// olricStatsAddr serves the on-demand DMap scan. It binds to loopback so the
+// scan is reachable only from inside the pod, for example via
+// kubectl port-forward.
+const olricStatsAddr = "127.0.0.1:6061"
+
+// pprofAddr serves the unauthenticated profiling endpoints. It binds to
+// loopback for the same reason as olricStatsAddr.
+const pprofAddr = "127.0.0.1:6060"
+
+func setupMetrics(addr string) {
 	mux := http.NewServeMux()
 	mux.Handle("/metrics", promhttp.Handler())
 	go func() {
-		err := http.ListenAndServe("0.0.0.0:7776", mux)
+		err := http.ListenAndServe(addr, mux)
 		if err != nil {
-
+			zap.L().Error("metrics server failed", zap.Error(err))
 		}
 	}()
 }
@@ -102,8 +114,8 @@ func setupPprof() {
 	pprofMux := http.NewServeMux()
 	pprofMux.HandleFunc("/debug/pprof/", http.DefaultServeMux.ServeHTTP)
 	go func() {
-		zap.L().Info("Starting pprof server on :6060")
-		err := http.ListenAndServe("0.0.0.0:6060", pprofMux)
+		zap.L().Info("Starting pprof server", zap.String("addr", pprofAddr))
+		err := http.ListenAndServe(pprofAddr, pprofMux)
 		if err != nil {
 			zap.L().Error("pprof server failed", zap.Error(err))
 		}
@@ -122,8 +134,8 @@ func setupOlricStats(rateLimiter *ratelimiter.RateLimiter) {
 	olricMux.HandleFunc("/debug/olric/keys", ratelimiter.OlricStatsHandler(store.GetDMap(), "limiter"))
 
 	go func() {
-		zap.L().Info("Starting Olric stats server on :6061")
-		err := http.ListenAndServe("0.0.0.0:6061", olricMux)
+		zap.L().Info("Starting Olric stats server", zap.String("addr", olricStatsAddr))
+		err := http.ListenAndServe(olricStatsAddr, olricMux)
 		if err != nil {
 			zap.L().Error("Olric stats server failed", zap.Error(err))
 		}

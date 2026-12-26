@@ -28,9 +28,9 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/nvkit/auth"
-	"github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/nvkit/clients"
-	golibversion "github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/version"
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/nvkit/auth"
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/nvkit/clients"
+	golibversion "github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/version"
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/gorilla/handlers"
 	"github.com/gorilla/mux"
@@ -40,19 +40,19 @@ import (
 	"go.opentelemetry.io/contrib/instrumentation/github.com/gorilla/mux/otelmux"
 	"go.uber.org/zap"
 
-	"github.com/NVIDIA/nvcf/src/control-plane-services/event-ledger/cmd/api/service"
-	"github.com/NVIDIA/nvcf/src/control-plane-services/event-ledger/internal/config"
-	"github.com/NVIDIA/nvcf/src/control-plane-services/event-ledger/internal/credentials"
-	"github.com/NVIDIA/nvcf/src/control-plane-services/event-ledger/internal/data_access"
-	"github.com/NVIDIA/nvcf/src/control-plane-services/event-ledger/internal/interfaces"
-	"github.com/NVIDIA/nvcf/src/control-plane-services/event-ledger/internal/middleware"
-	"github.com/NVIDIA/nvcf/src/control-plane-services/event-ledger/internal/nvca"
-	"github.com/NVIDIA/nvcf/src/control-plane-services/event-ledger/internal/observability/logging"
-	"github.com/NVIDIA/nvcf/src/control-plane-services/event-ledger/internal/observability/tracing"
-	"github.com/NVIDIA/nvcf/src/control-plane-services/event-ledger/internal/policy"
-	"github.com/NVIDIA/nvcf/src/control-plane-services/event-ledger/internal/publisher"
-	"github.com/NVIDIA/nvcf/src/control-plane-services/event-ledger/internal/publisher/cloudevents"
-	"github.com/NVIDIA/nvcf/src/control-plane-services/event-ledger/internal/registrations"
+	"github.com/dsx-ai-factory/nvcf/src/control-plane-services/event-ledger/cmd/api/service"
+	"github.com/dsx-ai-factory/nvcf/src/control-plane-services/event-ledger/internal/config"
+	"github.com/dsx-ai-factory/nvcf/src/control-plane-services/event-ledger/internal/credentials"
+	"github.com/dsx-ai-factory/nvcf/src/control-plane-services/event-ledger/internal/data_access"
+	"github.com/dsx-ai-factory/nvcf/src/control-plane-services/event-ledger/internal/interfaces"
+	"github.com/dsx-ai-factory/nvcf/src/control-plane-services/event-ledger/internal/middleware"
+	"github.com/dsx-ai-factory/nvcf/src/control-plane-services/event-ledger/internal/nvca"
+	"github.com/dsx-ai-factory/nvcf/src/control-plane-services/event-ledger/internal/observability/logging"
+	"github.com/dsx-ai-factory/nvcf/src/control-plane-services/event-ledger/internal/observability/tracing"
+	"github.com/dsx-ai-factory/nvcf/src/control-plane-services/event-ledger/internal/policy"
+	"github.com/dsx-ai-factory/nvcf/src/control-plane-services/event-ledger/internal/publisher"
+	"github.com/dsx-ai-factory/nvcf/src/control-plane-services/event-ledger/internal/publisher/cloudevents"
+	"github.com/dsx-ai-factory/nvcf/src/control-plane-services/event-ledger/internal/registrations"
 )
 
 // registerUnauthenticatedRoutes registers routes that must be reachable before
@@ -66,6 +66,9 @@ func registerUnauthenticatedRoutes(router *mux.Router, server *service.Server, i
 }
 
 func runService(cfg config.Config) error {
+	if err := cfg.V3.Validate(); err != nil {
+		return err
+	}
 	ctx := context.Background()
 
 	logger, undoLogger := logging.SetupLoggingFromConfig(&cfg.Logging, &cfg.Telemetry)
@@ -155,7 +158,7 @@ func runService(cfg config.Config) error {
 	}
 	defer publisher.Stop()
 
-	server := service.NewServer(conns, logger, publisher, cfg.Telemetry.ServiceVersion, &cfg.HTTP, cfg.Pagination, cfg.Stats)
+	server := service.NewServer(conns, logger, publisher, cfg.Telemetry.ServiceVersion, &cfg.HTTP, cfg.Pagination, cfg.Stats).WithAccountColumns(cfg.V3.AccountColumnsEnabled)
 	router := mux.NewRouter()
 	router.Use(middleware.EnableCORS)
 	router.Use(middleware.BodyLimitMiddleware(10 * 1024 * 1024)) // 10MB limit
@@ -295,6 +298,7 @@ func runService(cfg config.Config) error {
 				opts.Issuer = cfg.Auth.Issuer
 				opts.Audience = cfg.Auth.Audience
 				opts.TenantClaim = cfg.Auth.TenantClaim
+				opts.RequireExpiration = true
 				jwtOpts = &opts
 			}
 
@@ -322,7 +326,6 @@ func runService(cfg config.Config) error {
 				"nv-cloud-functions",
 				jwtOpts,
 				jwkCache,
-				cfg.SelfManaged,
 				introspector,
 				logger,
 			))
@@ -459,7 +462,7 @@ func runService(cfg config.Config) error {
 	// =======================================================
 
 	// K8s event/OTLP receiver endpoint (with gzip decompression support)
-	wrapper, err := gzhttp.NewWrapper(gzhttp.AllowCompressedRequests(true))
+	wrapper, err := newK8sEventsCompressionWrapper()
 	if err != nil {
 		logger.Error("failed to wrap k8s events receiver handler with gzip decompression", zap.Error(err))
 		os.Exit(1)
@@ -482,6 +485,14 @@ func runService(cfg config.Config) error {
 	// V3 Events endpoint - retrieve all events for a specific namespace and context (context via query params)
 	authRouter.Handle("/v3/ledger/namespace/{namespace}/events",
 		middleware.MaybeRequireScopes(logger, requireLocalScopeCheck, middleware.ReadScopes, middleware.RequireAnyScopes)(http.HandlerFunc(server.GetEventsV3)),
+	).Methods("GET", "OPTIONS")
+
+	// Account-scoped V3 reads for KAS. The account in the path is trusted.
+	authRouter.Handle("/v3/ledger/accounts/{ncaId}/functions/{functionId}/versions/{functionVersionId}/events",
+		middleware.MaybeRequireScopes(logger, requireLocalScopeCheck, middleware.AdminReadScopes, middleware.RequireAnyScopes)(http.HandlerFunc(server.GetAccountEventsV3)),
+	).Methods("GET", "OPTIONS")
+	authRouter.Handle("/v3/ledger/accounts/{ncaId}/functions/{functionId}/versions/{functionVersionId}/stats",
+		middleware.MaybeRequireScopes(logger, requireLocalScopeCheck, middleware.AdminReadScopes, middleware.RequireAnyScopes)(http.HandlerFunc(server.GetAccountStatsV3)),
 	).Methods("GET", "OPTIONS")
 
 	// Cross Account Endpoints for KAS (V2)
@@ -568,4 +579,11 @@ func runService(cfg config.Config) error {
 	}
 
 	return nil
+}
+
+// newK8sEventsCompressionWrapper decompresses gzip request bodies and
+// compresses responses with the gzhttp defaults: zstd or gzip, preferring
+// zstd when the client accepts both.
+func newK8sEventsCompressionWrapper() (func(http.Handler) http.HandlerFunc, error) {
+	return gzhttp.NewWrapper(gzhttp.AllowCompressedRequests(true))
 }

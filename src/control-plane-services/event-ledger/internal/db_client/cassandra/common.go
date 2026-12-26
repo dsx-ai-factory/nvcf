@@ -24,8 +24,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/NVIDIA/nvcf/src/control-plane-services/event-ledger/internal/observability/common"
-	"github.com/NVIDIA/nvcf/src/control-plane-services/event-ledger/internal/observability/logging"
+	"github.com/dsx-ai-factory/nvcf/src/control-plane-services/event-ledger/internal/observability/common"
+	"github.com/dsx-ai-factory/nvcf/src/control-plane-services/event-ledger/internal/observability/logging"
 	"github.com/gocql/gocql"
 	"github.com/uptrace/opentelemetry-go-extra/otelzap"
 	"go.opentelemetry.io/otel"
@@ -35,11 +35,11 @@ import (
 
 	sq "github.com/Masterminds/squirrel"
 
-	"github.com/NVIDIA/nvcf/src/control-plane-services/event-ledger/common/core/types"
-	"github.com/NVIDIA/nvcf/src/control-plane-services/event-ledger/internal/config"
-	"github.com/NVIDIA/nvcf/src/control-plane-services/event-ledger/internal/configutil"
-	"github.com/NVIDIA/nvcf/src/control-plane-services/event-ledger/internal/data_access"
-	"github.com/NVIDIA/nvcf/src/control-plane-services/event-ledger/pkg/constants"
+	"github.com/dsx-ai-factory/nvcf/src/control-plane-services/event-ledger/common/core/types"
+	"github.com/dsx-ai-factory/nvcf/src/control-plane-services/event-ledger/internal/config"
+	"github.com/dsx-ai-factory/nvcf/src/control-plane-services/event-ledger/internal/configutil"
+	"github.com/dsx-ai-factory/nvcf/src/control-plane-services/event-ledger/internal/data_access"
+	"github.com/dsx-ai-factory/nvcf/src/control-plane-services/event-ledger/pkg/constants"
 )
 
 // isConnectionError checks if the error is related to connection issues
@@ -435,10 +435,15 @@ var _ data_access.DBHandler = (*CassandraHandler)(nil)
 var _ data_access.DBHandlerV2 = (*CassandraHandler)(nil)
 
 type CassandraHandler struct {
-	session *gocql.Session
-	logger  *otelzap.Logger
-	cluster *gocql.ClusterConfig // Store cluster config for session recreation
-	mutex   sync.RWMutex         // Protect session recreation
+	session     *gocql.Session
+	logger      *otelzap.Logger
+	cluster     *gocql.ClusterConfig // Store cluster config for session recreation
+	mutex       sync.RWMutex         // Protect session recreation
+	v3Retention config.V3Config
+}
+
+func (c *CassandraHandler) ConfigureV3Retention(cfg config.V3Config) {
+	c.v3Retention = cfg.WithDefaults()
 }
 
 // OTelQueryObserver Custom Query Observer for OpenTelemetry

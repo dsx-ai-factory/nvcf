@@ -29,6 +29,14 @@ metadata:
     {{- include "nvsnap.server.labels" . | nindent 4 }}
 rules:
   - apiGroups: [""]
+    resources: ["namespaces"]
+    verbs: ["get"]
+  # Resolve the agent IP only from ready pods of the current DaemonSet.
+  - apiGroups: ["apps"]
+    resources: ["daemonsets"]
+    resourceNames: ["nvsnap-agent"]
+    verbs: ["get"]
+  - apiGroups: [""]
     resources: ["nodes"]
     verbs: ["get", "list", "watch"]
   - apiGroups: [""]
@@ -54,6 +62,14 @@ rules:
     # namespace when a hash is deleted. Without delete the catalog
     # row vanishes but the PVCs leak forever.
     verbs: ["get", "list", "watch", "delete"]
+  # persistentvolumes (cluster-scoped): the L2 storage class keeps
+  # volumes (Retain), so the hash-cascade also deletes the static view
+  # PVs nvsnap minted and sets the provisioned ones to reclaim Delete,
+  # which frees their storage. Without it a deleted checkpoint's L2
+  # volumes stay allocated (Released) for good.
+  - apiGroups: [""]
+    resources: ["persistentvolumes"]
+    verbs: ["get", "list", "patch", "delete"]
   # snapshot.storage.k8s.io VolumeSnapshot — purged alongside the
   # L2 PVCs on hash delete (nvsnap#137). nvsnap-server doesn't watch
   # snapshots, only deletes them at end-of-life.
@@ -64,9 +80,11 @@ rules:
   # Lease ('nvsnap-promote-<short>') to serialize concurrent promote
   # attempts on the same hash. Deleted on hash delete so a future
   # re-capture isn't blocked by a stale lease holder.
+  # get/list/watch: the election reconciler lists nvsnap-capture-<short>
+  # Leases to check leader liveness and deletes them on release.
   - apiGroups: ["coordination.k8s.io"]
     resources: ["leases"]
-    verbs: ["delete"]
+    verbs: ["get", "list", "watch", "delete"]
   # services.get: the observability proxy (internal/server/observability_proxy.go)
   # probes whether the grafana / jaeger / prometheus Services exist
   # before rendering the matching UI nav tile. Without this rule the
@@ -86,6 +104,11 @@ rules:
   - apiGroups: ["nvsnap.io"]
     resources: ["gpurestores", "gpurestores/status"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  # NvsnapFunction: one per function version the capture records name,
+  # kept from the records (internal/server/function_status.go).
+  - apiGroups: ["nvsnap.io"]
+    resources: ["nvsnapfunctions"]
+    verbs: ["get", "list", "watch", "create", "update", "delete"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -97,6 +120,31 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
   name: nvsnap-server
+subjects:
+  - kind: ServiceAccount
+    name: nvsnap-server
+    namespace: {{ .Release.Namespace }}
+---
+# Fence capture manifests and record deferred cleanup for offline nodes.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: nvsnap-capture-retirement
+  namespace: {{ .Release.Namespace }}
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["create", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: nvsnap-capture-retirement
+  namespace: {{ .Release.Namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: nvsnap-capture-retirement
 subjects:
   - kind: ServiceAccount
     name: nvsnap-server
@@ -135,10 +183,14 @@ spec:
           args:
             - --address=:{{ .Values.server.service.port }}
             - --agent-port=8081
+            {{- with .Values.agent.tenantLabel }}
+            - --tenant-label={{ . }}
+            {{- end }}
             - --log-level=info
             - --db-path=/data/nvsnap.db
-          {{- if or .Values.jaeger.enabled .Values.agent.auth.enabled }}
           env:
+            - name: NVSNAP_L2_NAMESPACE
+              value: {{ .Values.agent.l2.namespace | default "nvsnap-system" | quote }}
             {{- if .Values.jaeger.enabled }}
             # OTLP/gRPC to the bundled Jaeger collector. nvsnap-server reads
             # this via internal/tracing.Init — unset means no-op. otelhttp
@@ -159,8 +211,9 @@ spec:
                 secretKeyRef:
                   name: nvsnap-agent-token
                   key: token
+            - name: NVSNAP_AGENT_AUTH_MODE
+              value: {{ include "nvsnap.agent.authMode" . | quote }}
             {{- end }}
-          {{- end }}
           ports:
             - containerPort: {{ .Values.server.service.port }}
               name: http
@@ -178,17 +231,20 @@ spec:
             periodSeconds: 10
           resources:
             {{- toYaml .Values.server.resources | nindent 12 }}
-          {{- if .Values.server.persistence.enabled }}
           volumeMounts:
             - name: db-storage
               mountPath: /data
-          {{- end }}
-      {{- if .Values.server.persistence.enabled }}
       volumes:
         - name: db-storage
+          {{- if and (hasKey .Values.server.persistence "useEmptyDir") (not (kindIs "bool" .Values.server.persistence.useEmptyDir)) }}
+          {{- fail "server.persistence.useEmptyDir must be a boolean" }}
+          {{- end }}
+          {{- if and .Values.server.persistence.enabled (not .Values.server.persistence.useEmptyDir) }}
           persistentVolumeClaim:
             claimName: nvsnap-server-db
-      {{- end }}
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
 ---
 apiVersion: v1
 kind: Service
@@ -198,7 +254,9 @@ metadata:
   labels:
     {{- include "nvsnap.server.labels" . | nindent 4 }}
 spec:
-  type: {{ .Values.server.service.type }}
+  # The server's API deletes checkpoints and labels pods: it gets no
+  # address outside the cluster. server.service.type is not read.
+  type: ClusterIP
   selector:
     {{- include "nvsnap.server.selectorLabels" . | nindent 4 }}
   ports:

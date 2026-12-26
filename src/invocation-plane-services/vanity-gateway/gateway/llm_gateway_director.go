@@ -23,6 +23,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"strings"
 	"time"
 
 	config "ai-api-gateway-service/gateway_config"
@@ -44,6 +45,12 @@ type LLMGatewayRequest struct {
 	CustomHeaders  config.CustomHeaders
 	EOL            time.Time
 	OfflineMessage string
+	// HideFunctionID, when set, is taken out of the response body: the routed
+	// HideFunctionID/PublicModel, and any other HideFunctionID, becomes
+	// OverrideName.
+	HideFunctionID string
+	PublicModel    string
+	OverrideName   string
 }
 
 func NewLLMGatewayDirector(endpoint string, transport http.RoundTripper) (*LLMGatewayDirector, error) {
@@ -99,9 +106,9 @@ func stripNVCFRoutingHeaders(request *http.Request) {
 
 func (d *LLMGatewayDirector) ServeProxy(target LLMGatewayRequest, writer http.ResponseWriter, request *http.Request) error {
 	span := trace.SpanFromContext(request.Context())
-	span.SetAttributes(traceAttrEndpointType.String(traceAttrValueEndpointLLMGateway))
+	span.SetAttributes(traceAttrEndpointType.String(endpointTypeForPath(request.URL.Path, traceAttrValueEndpointLLMGateway)))
 
-	if writeFunctionStatusError(writer, target.OfflineMessage, target.EOL, "") {
+	if writeFunctionStatusError(writer, request, target.OfflineMessage, target.EOL, "") {
 		return nil
 	}
 
@@ -116,11 +123,33 @@ func (d *LLMGatewayDirector) ServeProxy(target LLMGatewayRequest, writer http.Re
 	}
 
 	var proxyErr error
-	rp := *d.rp
-	rp.ErrorHandler = func(writer http.ResponseWriter, request *http.Request, err error) {
-		proxyErr = err
-		writeProxyError(writer, request, err)
+	proxy := requestProxy(d.rp, request, &proxyErr)
+	if id := target.HideFunctionID; id != "" {
+		// After the custom headers, so none can override it: the filter needs
+		// an unencoded body, and Go's transport adds no gzip of its own.
+		request.Header.Set("Accept-Encoding", "identity")
+		modify := proxy.ModifyResponse
+		proxy.ModifyResponse = func(resp *http.Response) error {
+			for _, encoding := range resp.Header.Values("Content-Encoding") {
+				if encoding != "" && !strings.EqualFold(encoding, "identity") {
+					// Fail closed: passing it through would leak the ID.
+					// writeProxyError logs this once and answers 502.
+					return fmt.Errorf("LLM Gateway response is encoded; cannot hide the function ID: content-encoding %q, function %s", encoding, id)
+				}
+			}
+			// After modify, so a tooManyRequestsMessage it appends is filtered too.
+			if err := modify(resp); err != nil {
+				return err
+			}
+			resp.Body = newFunctionIDFilter(resp.Body, id, target.PublicModel, target.OverrideName)
+			resp.ContentLength = -1
+			// The body changes, so its length and digests no longer match.
+			resp.Header.Del("Content-Length")
+			resp.Header.Del("Content-Digest")
+			resp.Header.Del("Repr-Digest")
+			return nil
+		}
 	}
-	rp.ServeHTTP(writer, request)
+	proxy.ServeHTTP(writer, request)
 	return proxyErr
 }

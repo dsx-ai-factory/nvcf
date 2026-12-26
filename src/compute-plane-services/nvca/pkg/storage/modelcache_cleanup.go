@@ -37,7 +37,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
-	nvcav1new "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/apis/nvca/v1"
+	nvcav1new "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/apis/nvca/v1"
 )
 
 // errVolumeStillAttached signals that a cache init writer volume has not yet
@@ -48,6 +48,16 @@ var errVolumeStillAttached = errors.New("model cache init writer volume still at
 // volumeDetachRequeueInterval is how soon cleanup retries after finding the
 // writer volume still attached.
 const volumeDetachRequeueInterval = 2 * time.Second
+
+// volumeDetachStuckAfter is how long after the writer Job completed a still
+// attached writer volume is reported as stuck, and volumeDetachStuckRequeueInterval
+// is the slower poll used from then on. The wait itself is never abandoned:
+// failing the init would run cleanup and release the init lease while the
+// volume is still attached, letting a second writer start against it.
+const (
+	volumeDetachStuckAfter           = 10 * time.Minute
+	volumeDetachStuckRequeueInterval = 30 * time.Second
+)
 
 var primaryPVSel labels.Selector
 

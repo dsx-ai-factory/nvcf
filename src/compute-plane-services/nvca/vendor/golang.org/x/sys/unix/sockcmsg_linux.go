@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-// SPDX-License-Identifier: Apache-2.0
-
 // Copyright 2011 The Go Authors. All rights reserved.
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
@@ -32,6 +29,9 @@ func ParseUnixCredentials(m *SocketControlMessage) (*Ucred, error) {
 		return nil, EINVAL
 	}
 	if m.Header.Type != SCM_CREDENTIALS {
+		return nil, EINVAL
+	}
+	if len(m.Data) < SizeofUcred {
 		return nil, EINVAL
 	}
 	ucred := *(*Ucred)(unsafe.Pointer(&m.Data[0]))

@@ -29,10 +29,30 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/discovery"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 	clienttesting "k8s.io/client-go/testing"
 )
+
+type fixedPreferredDiscovery struct {
+	discovery.DiscoveryInterface
+	resources []*metav1.APIResourceList
+}
+
+func (d fixedPreferredDiscovery) ServerPreferredResources() ([]*metav1.APIResourceList, error) {
+	return d.resources, nil
+}
+
+func TestDiscoveryFallsBackWhenNoValidGroupVersionIsServed(t *testing.T) {
+	for _, resources := range [][]*metav1.APIResourceList{nil, {{GroupVersion: "invalid/group/version", APIResources: []metav1.APIResource{{Name: "pods"}}}}} {
+		kube := k8sfake.NewSimpleClientset()
+		pc := &PlaneCollector{Discovery: fixedPreferredDiscovery{DiscoveryInterface: kube.Discovery(), resources: resources}}
+		input := []schema.GroupVersionResource{{Version: "v1", Resource: "pods"}}
+		assert.Equal(t, input, pc.resolveGVRs(input))
+		assert.Empty(t, pc.served)
+	}
+}
 
 func TestResolveGVRs_NilDiscoveryUsesDefaults(t *testing.T) {
 	pc := &PlaneCollector{}

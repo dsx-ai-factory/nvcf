@@ -88,7 +88,9 @@ public class ReservationCapacityValidationHelper {
 
         // Calculate incoming GPU requirement and use unified validation
         Integer gpuCountPerInstance = calculateGpuCountForInstance(instanceRequestEntity);
-        int incomingGpuCount = incomingInstanceCount * gpuCountPerInstance;
+        // Saturate instead of wrapping so an oversized count cannot pass the capacity check.
+        int incomingGpuCount = (int) Math.min(Integer.MAX_VALUE,
+                                              (long) incomingInstanceCount * gpuCountPerInstance);
 
         validateReservedBackupCapacity(reservationEntity, instanceRequestEntity, incomingGpuCount);
     }

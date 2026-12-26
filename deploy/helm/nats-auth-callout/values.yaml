@@ -30,7 +30,7 @@ podDisruptionBudget:
 registry:
   # Use existing secret (leave empty to create one)
   existingSecret: ""
-  # Secret data (used only if existingSecret is empty)
+  # Set the server to create a secret and the username to use it for image pulls.
   server: ""
   username: ""
   password: ""
@@ -229,7 +229,7 @@ healthChecks:
   readinessProbe:
     enabled: true # Enable readiness probe
     httpGet:
-      path: "/healthz" # Health check endpoint path
+      path: "/readyz" # Readiness reflects the NATS connection state
       port: "http" # Port name or number
       scheme: "HTTP" # HTTP or HTTPS
     initialDelaySeconds: 5 # Initial delay before starting probes

@@ -1,0 +1,18 @@
+load("@rules_go//go:def.bzl", "go_library")
+
+go_library(
+    name = "regmask",
+    srcs = [
+        "regmask.go",
+        "regmask_386.go",
+    ],
+    importmap = "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/vendor/github.com/klauspost/compress/internal/regmask",
+    importpath = "github.com/klauspost/compress/internal/regmask",
+    visibility = ["//src/compute-plane-services/nvca/vendor/github.com/klauspost/compress:__subpackages__"],
+)
+
+alias(
+    name = "go_default_library",
+    actual = ":regmask",
+    visibility = ["//src/compute-plane-services/nvca/vendor/github.com/klauspost/compress:__subpackages__"],
+)

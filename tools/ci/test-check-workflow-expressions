@@ -1,0 +1,444 @@
+#!/usr/bin/env bash
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Tests for tools/ci/check-workflow-expressions, then runs it over the
+# repository's workflows.
+
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+check="${script_dir}/check-workflow-expressions"
+work_dir="$(mktemp -d)"
+trap 'rm -rf -- "${work_dir}"' EXIT
+
+fail() { echo "test-check-workflow-expressions: $*" >&2; exit 1; }
+
+# expect <pass|fail> <name> [grep pattern for the report]; workflow on stdin.
+expect() {
+  local want=$1 name=$2 pattern=${3:-}
+  local file="${work_dir}/${name}.yml" out rc=0
+  cat > "${file}"
+  out="$("${check}" "${file}" 2>&1)" || rc=$?
+  case "${want}" in
+    pass)
+      [ "${rc}" -eq 0 ] || fail "${name}: expected pass, got ${rc}: ${out}" ;;
+    fail)
+      [ "${rc}" -eq 1 ] || fail "${name}: expected exit 1, got ${rc}: ${out}"
+      if [ -n "${pattern}" ]; then
+        grep -Fq -- "${pattern}" <<<"${out}" || fail "${name}: report lacks '${pattern}': ${out}"
+      fi ;;
+  esac
+}
+
+# shellcheck disable=SC2016 # workflow text; ${{ }} and ${VAR} stay literal
+{
+expect fail release-tag-block 'release-tag-block.yml: jobs.bump.steps.0.run: ${{ github.event.inputs.tag || github.event.release.tag_name }}' <<'EOF'
+jobs:
+  bump:
+    steps:
+      - name: Select the tag
+        run: |
+          set -euo pipefail
+          tag="${{ github.event.inputs.tag || github.event.release.tag_name }}"
+          echo "${tag}"
+EOF
+
+expect fail dispatch-input-inline 'inputs.service' <<'EOF'
+jobs:
+  a:
+    steps:
+      - run: ./tools/ci/github-release --service "${{ inputs.service }}"
+EOF
+
+expect fail head-ref-folded 'github.head_ref' <<'EOF'
+jobs:
+  a:
+    steps:
+      - name: folded
+        run: >-
+          git fetch origin
+          "${{ github.head_ref }}"
+EOF
+
+expect fail pr-title 'github.event.pull_request.title' <<'EOF'
+jobs:
+  a:
+    steps:
+      - run: |
+          echo "${{ github.event.pull_request.title }}"
+EOF
+
+expect fail input-named-number 'github.event.inputs.number' <<'EOF'
+jobs:
+  a:
+    steps:
+      - run: echo "${{ github.event.inputs.number }}"
+EOF
+
+expect fail bracket-notation "github.event['release']" <<'EOF'
+jobs:
+  a:
+    steps:
+      - run: |
+          echo "${{ github.event['release']['tag_name'] }}"
+EOF
+
+expect fail bracket-input-named-number "github.event['inputs']['number']" <<'EOF'
+jobs:
+  a:
+    steps:
+      - run: echo "${{ github.event['inputs']['number'] }}"
+EOF
+
+expect fail bracket-key-with-space "github.event['pull_request']['num ber']" <<'EOF'
+jobs:
+  a:
+    steps:
+      - run: echo "${{ github.event['pull_request']['num ber'] }}"
+EOF
+
+expect fail bracket-whole-event "toJSON(github['event'])" <<'EOF'
+jobs:
+  a:
+    steps:
+      - run: echo '${{ toJSON(github['event']) }}'
+EOF
+
+expect fail bracket-head-ref "github['head_ref']" <<'EOF'
+jobs:
+  a:
+    steps:
+      - run: echo "${{ github['head_ref'] }}"
+EOF
+
+expect fail bracket-input "inputs['tag']" <<'EOF'
+jobs:
+  a:
+    steps:
+      - run: echo "${{ inputs['tag'] }}"
+EOF
+
+expect fail multiline-expression 'jobs.a.steps.0.run: ${{ github.event.release.tag_name }}' <<'EOF'
+jobs:
+  a:
+    steps:
+      - run: |
+          set -eu
+          tag="${{
+            github.event.release.tag_name
+          }}"
+EOF
+
+expect fail space-after-dot 'github. ref_name' <<'EOF'
+jobs:
+  a:
+    steps:
+      - run: echo "${{ github. ref_name }}"
+EOF
+
+expect fail space-before-dot 'github .head_ref' <<'EOF'
+jobs:
+  a:
+    steps:
+      - run: echo "${{ github .head_ref }}"
+EOF
+
+expect fail spaced-input 'inputs . tag' <<'EOF'
+jobs:
+  a:
+    steps:
+      - run: echo "${{ inputs . tag }}"
+EOF
+
+expect fail dots-across-lines 'jobs.a.steps.0.run: ${{ github .event .release.tag_name }}' <<'EOF'
+jobs:
+  a:
+    steps:
+      - run: |
+          tag="${{ github
+            .event
+            .release.tag_name }}"
+EOF
+
+expect fail ref-name 'github.ref_name' <<'EOF'
+jobs:
+  a:
+    steps:
+      - run: ./tools/ci/github-release tag "${{ github.ref_name }}"
+EOF
+
+expect fail base-ref 'github.base_ref' <<'EOF'
+jobs:
+  a:
+    steps:
+      - run: git fetch origin "${{ github.base_ref }}"
+EOF
+
+expect fail github-script 'github.event.pull_request.title' <<'EOF'
+jobs:
+  a:
+    steps:
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            const title = "${{ github.event.pull_request.title }}";
+EOF
+
+mkdir -p "${work_dir}/actions/composite"
+cat > "${work_dir}/actions/composite/action.yml" <<'EOF'
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: echo "${{ inputs.tag }}"
+EOF
+out="$("${check}" "${work_dir}/actions" 2>&1)" && fail "composite action: expected failure: ${out}"
+grep -Fq 'actions/composite/action.yml: runs.steps.0.run:' <<<"${out}" || fail "composite action: report lacks location: ${out}"
+
+expect fail format-argument "format('{0}', inputs.tag)" <<'EOF'
+jobs:
+  a:
+    steps:
+      - run: echo "${{ format('{0}', inputs.tag) }}"
+EOF
+
+expect fail braces-in-string-literal "inputs.tag" <<'EOF'
+jobs:
+  a:
+    steps:
+      - run: echo "${{ format('}}{0}', inputs.tag) }}"
+EOF
+
+expect fail tojson-inputs 'toJSON(inputs)' <<'EOF'
+jobs:
+  a:
+    steps:
+      - run: echo '${{ toJSON(inputs) }}'
+EOF
+
+expect fail tojson-event 'toJSON(github.event)' <<'EOF'
+jobs:
+  a:
+    steps:
+      - run: echo '${{ toJSON(github.event) }}'
+EOF
+
+expect fail tojson-github 'toJSON( GitHub )' <<'EOF'
+jobs:
+  a:
+    steps:
+      - run: echo '${{ toJSON( GitHub ) }}'
+EOF
+
+expect fail github-object-filter 'toJSON(github.*)' <<'EOF'
+jobs:
+  a:
+    steps:
+      - run: echo '${{ toJSON(github.*) }}'
+EOF
+
+expect fail github-projection "join(github.*.pull_request.title, '')" <<'EOF'
+jobs:
+  a:
+    steps:
+      - run: echo "${{ join(github.*.pull_request.title, '') }}"
+EOF
+
+expect fail github-projection-numeric-leaf 'GitHub.*.Event.Number' <<'EOF'
+jobs:
+  a:
+    steps:
+      - run: echo "${{ GitHub.*.Event.Number }}"
+EOF
+
+expect fail event-projection-numeric-leaf 'github.event.*.number' <<'EOF'
+jobs:
+  a:
+    steps:
+      - run: echo "${{ github.event.*.number }}"
+EOF
+
+expect fail spaced-projection 'github . * . ref_name' <<'EOF'
+jobs:
+  a:
+    steps:
+      - run: echo "${{ toJSON(github . * . ref_name) }}"
+EOF
+
+expect fail tojson-event-object 'toJSON(github.event.pull_request)' <<'EOF'
+jobs:
+  a:
+    steps:
+      - run: echo '${{ toJSON(github.event.pull_request) }}'
+EOF
+
+expect fail bare-inputs '${{ inputs }}' <<'EOF'
+jobs:
+  a:
+    steps:
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            const all = ${{ inputs }};
+EOF
+
+expect fail env-passthrough 'jobs.a.steps.0.run: ${{ env.PAYLOAD }}' <<'EOF'
+jobs:
+  a:
+    steps:
+      - env: { PAYLOAD: "${{ inputs.payload }}" }
+        run: echo "${{ env.PAYLOAD }}"
+EOF
+
+expect fail env-bracket-in-script "ENV['PAYLOAD']" <<'EOF'
+jobs:
+  a:
+    env:
+      PAYLOAD: ${{ github.event.pull_request.title }}
+    steps:
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            const payload = "${{ ENV['PAYLOAD'] }}";
+EOF
+
+expect fail input-in-index 'needs.build.outputs[inputs.tag]' <<'EOF'
+jobs:
+  a:
+    steps:
+      - run: echo "${{ needs.build.outputs[inputs.tag] }}"
+EOF
+
+expect fail env-in-index 'steps.s.outputs[ ENV . KEY ]' <<'EOF'
+jobs:
+  a:
+    steps:
+      - run: echo "${{ steps.s.outputs[ ENV . KEY ] }}"
+EOF
+
+expect fail event-in-index "matrix.map[format('{0}', github.event.release.tag_name)]" <<'EOF'
+jobs:
+  a:
+    steps:
+      - run: echo "${{ matrix.map[format('{0}', github.event.release.tag_name)] }}"
+EOF
+
+expect fail nested-index 'needs.a.outputs[matrix.m[github.head_ref]]' <<'EOF'
+jobs:
+  a:
+    steps:
+      - run: echo "${{ needs.a.outputs[matrix.m[github.head_ref]] }}"
+EOF
+
+expect fail tojson-env 'toJSON(env)' <<'EOF'
+jobs:
+  a:
+    steps:
+      - run: echo '${{ toJSON(env) }}'
+EOF
+
+expect fail uppercase-context 'INPUTS.tag' <<'EOF'
+jobs:
+  a:
+    steps:
+      - run: echo "${{ INPUTS.tag }}"
+EOF
+
+expect fail mixed-case-event 'GitHub.Event.release.tag_name' <<'EOF'
+jobs:
+  a:
+    steps:
+      - run: echo "${{ GitHub.Event.release.tag_name }}"
+EOF
+
+expect fail quoted-run-key 'jobs.a.steps.0.run' <<'EOF'
+jobs:
+  a:
+    steps:
+      - "run": echo "${{ github.event.release.tag_name }}"
+EOF
+
+expect fail flow-style-step 'jobs.a.steps.0.run' <<'EOF'
+jobs:
+  a:
+    steps: [{run: "echo ${{ github.head_ref }}"}]
+EOF
+
+expect pass literal-mentions-only <<'EOF'
+jobs:
+  a:
+    steps:
+      - run: echo "${{ 'inputs.tag is not read here' }} ${{ github.event_name }}"
+EOF
+
+expect pass through-env <<'EOF'
+jobs:
+  bump:
+    steps:
+      - name: Select the tag
+        if: github.event.release.tag_name != ''
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          tag="${INPUT_TAG:-${RELEASE_TAG}}"
+          echo "${tag}"
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          path: ${{ env.CHECKOUT_DIR }}
+      - working-directory: ${{ env.CHECKOUT_DIR }}
+        run: echo "${INPUT_TAG:-}" "${{ steps.x.outputs.environment }}"
+EOF
+
+expect pass numeric-and-trusted <<'EOF'
+jobs:
+  a:
+    runs-on: ${{ matrix.os }}
+    steps:
+      - run: |
+          gh api "repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/files"
+          echo "${{ matrix.subtree.id }} ${{ github.event_name }} ${{ vars.CA }}"
+      - run: echo "${{ github.event.workflow_run.id }}"
+      - run: echo '${{ toJSON(github.event.pull_request.number) }} ${{ toJSON(matrix) }} ${{ toJSON(steps) }}'
+EOF
+
+expect pass numeric-bracket-notation <<'EOF'
+jobs:
+  a:
+    steps:
+      - run: |
+          echo "${{ github.event['pull_request']['number'] }}"
+          echo "${{ github['event']['number'] }} ${{ GitHub.Event['Workflow_Run'].ID }}"
+          echo "${{ github.event[ 'issue' ][ 'number' ] }}"
+          echo "${{ github.event . pull_request . number }}"
+          echo "${{ github.event_name == 'push' && github.sha }}"
+EOF
+
+expect pass trusted-indexes <<'EOF'
+jobs:
+  a:
+    steps:
+      - run: |
+          echo "${{ needs.build.outputs['tag'] }} ${{ matrix.list[0] }}"
+          echo "${{ steps.s.outputs[matrix.key] }} ${{ needs.a.outputs[format('{0}-x', matrix.os)] }}"
+          echo "${{ needs.a.outputs[github.event['pull_request']['number']] }}"
+          echo "${{ matrix.map['it''s [inputs.tag]'] }}"
+EOF
+
+expect pass block-ends-at-dedent <<'EOF'
+jobs:
+  a:
+    steps:
+      - run: |
+          echo safe
+      - name: next step
+        with:
+          tag: ${{ github.event.release.tag_name }}
+EOF
+}
+
+"${check}" >/dev/null || fail "the repository's workflows expand caller-chosen values into run: scripts"
+
+echo "test-check-workflow-expressions: all checks passed"

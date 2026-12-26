@@ -17,4 +17,22 @@
 
 import { GetClusterResponseStatus } from "~/generated/model/getClusterResponseStatus";
 
-export const clusterStatuses = Object.values(GetClusterResponseStatus);
+/**
+ * Statuses SIS and ICMS emit, least to most severe. The order sets the Status
+ * filter options and the topology's severity (region color, section order),
+ * so place a new status by severity. `PAUSED`, `DELETED`, and `FAILED` are in
+ * the spec but never sent.
+ */
+export const clusterStatuses = [
+	GetClusterResponseStatus.READY,
+	GetClusterResponseStatus.CORDON,
+	GetClusterResponseStatus.CORDON_AND_DRAIN,
+	GetClusterResponseStatus.NOT_READY,
+	GetClusterResponseStatus.UNHEALTHY,
+	GetClusterResponseStatus.ABANDONED,
+];
+
+export const clusterIssueStatuses = [
+	GetClusterResponseStatus.UNHEALTHY,
+	GetClusterResponseStatus.ABANDONED,
+];

@@ -29,7 +29,8 @@ import (
 
 	echo "github.com/labstack/echo/v4"
 
-	"github.com/NVIDIA/nvcf/src/invocation-plane-services/llm-gateway/models"
+	jsonenc "github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/internal/encoding/json"
+	"github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/models"
 )
 
 func requestRoutingKey(req *http.Request) string {
@@ -50,7 +51,7 @@ func requestModelID(req *http.Request) string {
 		return ""
 	}
 
-	mediaType, params, err := mime.ParseMediaType(req.Header.Get(echo.HeaderContentType))
+	mediaType, params, err := mime.ParseMediaType(requestContentType(req))
 	if err != nil {
 		return ""
 	}
@@ -63,6 +64,16 @@ func requestModelID(req *http.Request) string {
 	default:
 		return ""
 	}
+}
+
+// requestContentType returns the request's Content-Type, reading a missing
+// header as JSON. Clients and gateways in front of this service send JSON
+// bodies without the header, and the OpenAI routes accept them.
+func requestContentType(req *http.Request) string {
+	if contentType := req.Header.Get(echo.HeaderContentType); contentType != "" {
+		return contentType
+	}
+	return echo.MIMEApplicationJSON
 }
 
 func requestModelIDFromJSON(body []byte) string {
@@ -141,13 +152,13 @@ func rewriteJSONModel(body []byte, model string) ([]byte, bool, error) {
 		return body, false, nil
 	}
 
-	encodedModel, err := json.Marshal(model)
+	encodedModel, err := jsonenc.MarshalNoEscapeHTML(model)
 	if err != nil {
 		return nil, false, fmt.Errorf("marshal model override: %w", err)
 	}
 	payload["model"] = encodedModel
 
-	rewritten, err := json.Marshal(payload)
+	rewritten, err := jsonenc.MarshalNoEscapeHTML(payload)
 	if err != nil {
 		return nil, false, fmt.Errorf("marshal rewritten payload: %w", err)
 	}

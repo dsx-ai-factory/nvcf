@@ -28,7 +28,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promauto"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
-	ictx "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/internal/context"
+	ictx "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/context"
 )
 
 const (
@@ -149,6 +149,7 @@ func (m *Metrics) InstrumentedHook(path string, hookRaw http.Handler) http.Handl
 	// Initialize the most likely HTTP status codes.
 	reqTotal.WithLabelValues("200")
 	reqTotal.WithLabelValues("500")
+	reqTotal.WithLabelValues("503") // admission deadline exceeded, see handleWebhook
 	reqInFlight := m.RequestInFlight.With(lbl)
 
 	return promhttp.InstrumentHandlerDuration(

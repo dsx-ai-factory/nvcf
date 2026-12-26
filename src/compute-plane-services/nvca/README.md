@@ -1,6 +1,6 @@
 # NVIDIA Cloud Functions Agent (NVCA)
 
-NVCA is a Kubernetes agent that manages NVCF Bring-Your-Own-Compute (BYOC) Kubernetes clusters. This repository also contains the **NVCA Operator**, which automates the deployment and lifecycle management of NVCA.
+NVCA is a Kubernetes agent that manages NVCF Bring-Your-Own-Compute (BYOC) Kubernetes clusters. This repository also contains the NVCA Operator, which automates the deployment and lifecycle management of NVCA.
 
 ## Overview
 
@@ -14,8 +14,11 @@ The NVCA Operator automates deployment, upgrades, and health monitoring of NVCA,
 
 ### NVCA Attributes and Feature Flags
 
-For information on available cluster-wide attributes and feature flags,
-and how to enable/disable them, see [Feature Flags Documentation](./docs/users/byoc/featureflags.md).
+For information on cluster-wide attributes and feature flags, and how to enable/disable them, see
+[Managing Feature Flags](../../../docs/compute-plane/cluster-management/configuration.md#managing-feature-flags)
+in the NVCA configuration guide. The flags and attributes are defined in
+[`pkg/featureflag/featureflag.go`](pkg/featureflag/featureflag.go) and
+[`pkg/featureflag/attribute.go`](pkg/featureflag/attribute.go).
 
 ### Operator Cluster Configuration Keys
 
@@ -30,6 +33,8 @@ The operator supports cluster-level configuration options set via the NGC API du
 | `ModelCacheVolumeMountOptions` | Mount options (e.g., `vers=3.0,dir_mode=0777`) for model cache volumes |
 | `ClusterNetworkCIDRAllowedRange` | Allowed CIDR ranges for cluster network access |
 | `NVCFWorkerDegradationPeriodMinutes` | Time before a worker is considered degraded |
+| `NVCAWorkerContainerRestartCountToFailInstance` | NVCA worker container (utils, or llm-worker in LLM functions) restart count at which a function instance is marked failed and replaced (default `3`; other containers always use `3`) |
+| `NVCAWorkerContainerRestartScoreDecayPeriodMinutes` | Minutes it takes the NVCA worker container (utils, or llm-worker in LLM functions) restart score to drop by 1 (default `60`). Each worker restart adds 1, and NVCA replaces the instance when the score reaches `NVCAWorkerContainerRestartCountToFailInstance`. The `CountAllWorkerRestarts` feature flag turns this off so every worker restart counts |
 | `NVCASecretMirrorSourceNamespace` | Source namespace for secret mirroring to function namespaces |
 | `NVCASecretMirrorLabelSelector` | Label selector for secrets to mirror to function namespaces |
 
@@ -89,7 +94,7 @@ make dev-shell
 make test-e2e
 ```
 
-> **Note:** Ensure there are no overriding localhost DNS docker configurations as that would cause the e2e tests to fail.
+> Note: Ensure there are no overriding localhost DNS docker configurations as that would cause the e2e tests to fail.
 
 ### Force NVCA Rollout
 
@@ -103,7 +108,7 @@ kubectl annotate nvcfbackends --all -n nvca-operator --overwrite nvca.nvcf.nvidi
 
 Add custom network policies during installation using the `--set-file` flag. These policies are added to each function namespace.
 
-Example — create `allow-all-ingress.yaml`:
+Example ; create `allow-all-ingress.yaml`:
 
 ```yaml
 apiVersion: networking.k8s.io/v1
@@ -135,15 +140,15 @@ helm upgrade nvca-operator -n nvca-operator --create-namespace -i --reset-values
 ## Building and Testing
 
 NVCA builds via Bazel. The legacy Dockerfile and `goreleaser` paths are
-retired; CI runs `bazel test //...` and publishes images via
-`bazel run //cmd/<bin>:image_push`.
+retired. Use the [release workflow](../../../docs/dev/github-release-process.md) for source versions
+and image publication.
 
 ### Bazel
 
 Requires [bazelisk](https://github.com/bazelbuild/bazelisk) (`bazel` on PATH
 delegating to the version pinned in `.bazelversion`). MODULE.bazel pulls
 the Go toolchain (1.25.0), `rules_go`, Gazelle, `rules_oci`, and the
-distroless Go base image — no host toolchains are needed beyond a recent
+distroless Go base image ; no host toolchains are needed beyond a recent
 Linux (or macOS) and the `bazel` shim.
 
 OSS contributors building from the GitHub mirror: the default `oci.pull`
@@ -181,11 +186,9 @@ bazel mod tidy
 bazel run //cmd/nvca:image_load
 ```
 
-Push targets live under `//nvidia-internal:image_push*` (see
-`nvidia-internal/BUILD.bazel`); the registry coordinates are
-NVIDIA-internal and intentionally kept out of the public mirror.
-Credentials come from the Docker config that `DOCKER_CONFIG` points
-at — CI fills these from vault-fetched tokens.
+Release images are built from the component's published source tag. Follow
+[monorepo release automation](../../../docs/dev/github-release-process.md) for versioning and maintenance releases.
+Local image builds do not publish a release.
 
 ### Envtest
 
@@ -217,12 +220,6 @@ For complete metrics documentation including metric types, labels, usage example
 ## Debugging NVCA
 
 NVCA exposes the [`pprof` endpoint set](https://pkg.go.dev/net/http/pprof) for analyzing profile data at runtime.
-To access these data, a convenience script is provided to download a particular profile
-then visualize it with the `pprof` tool., The script requires `kubectl`, `go`, and sufficient privileges
-to exec into a pod in the "nvca-system" namespace.
-
-For example, to profile NVCA's heap:
-
-```sh
-./scripts/users/nvca-pprof.sh heap
-```
+The agent serves them under `/debug/pprof/` on its debug address, which defaults to `127.0.0.1:8181`
+(see [`pkg/nvca/agent_http_debug.go`](pkg/nvca/agent_http_debug.go) and [`pkg/nvca/cli.go`](pkg/nvca/cli.go)).
+That address is local to the agent pod, so collecting a profile requires access to the pod's network namespace.

@@ -26,7 +26,7 @@ import (
 	k8serr "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	nvidiaiov1 "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/apis/nvcf/v1"
+	nvidiaiov1 "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/apis/nvcf/v1"
 )
 
 func TestSetupGPUProfilingConfigMap(t *testing.T) {
@@ -68,5 +68,28 @@ func TestSetupGPUProfilingConfigMap(t *testing.T) {
 		mirrored, err := clients.K8s.CoreV1().ConfigMaps(agentNS).Get(ctx, nvcfGPUProfilingConfigMapName, metav1.GetOptions{})
 		require.NoError(t, err)
 		assert.Equal(t, "fn-1,fn-2", mirrored.Data["functionIds"])
+	})
+
+	t.Run("source is read from the configured operator namespace", func(t *testing.T) {
+		ctx := newTestContext()
+		clients := mockKubeClientsForIntegrationTests()
+		const chartNS = "some-other-ns"
+		bc := &BackendK8sCache{clients: clients, operatorNamespace: chartNS}
+
+		src := &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      nvcfGPUProfilingConfigMapName,
+				Namespace: chartNS,
+			},
+			Data: map[string]string{"functionIds": "fn-3"},
+		}
+		_, err := clients.K8s.CoreV1().ConfigMaps(chartNS).Create(ctx, src, metav1.CreateOptions{})
+		require.NoError(t, err)
+
+		require.NoError(t, bc.setupGPUProfilingConfigMap(ctx, nb))
+
+		mirrored, err := clients.K8s.CoreV1().ConfigMaps(agentNS).Get(ctx, nvcfGPUProfilingConfigMapName, metav1.GetOptions{})
+		require.NoError(t, err)
+		assert.Equal(t, "fn-3", mirrored.Data["functionIds"])
 	})
 }

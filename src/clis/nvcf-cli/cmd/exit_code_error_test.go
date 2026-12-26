@@ -43,3 +43,26 @@ func TestExitCodeFromError_PlainError(t *testing.T) {
 func TestExitCodeFromError_Nil(t *testing.T) {
 	assert.Equal(t, 0, ExitCodeFromError(nil))
 }
+
+func TestExitCodeErrorFormattingAndUnwrap(t *testing.T) {
+	cause := errors.New("fixture connection failure")
+	for _, tc := range []struct {
+		name string
+		err  *ExitCodeError
+		want string
+	}{
+		{name: "message", err: &ExitCodeError{Code: 2, Msg: "validation failed"}, want: "validation failed"},
+		{name: "code only", err: &ExitCodeError{Code: 7}, want: "exit status 7"},
+		{name: "wrapped cause", err: &ExitCodeError{Code: 3, Msg: "request failed", Err: cause},
+			want: "request failed: fixture connection failure"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, tc.err.Error())
+			assert.Equal(t, tc.err.Err, errors.Unwrap(tc.err))
+			assert.Equal(t, tc.err.Code, ExitCodeFromError(fmt.Errorf("command: %w", tc.err)))
+			if tc.err.Err != nil {
+				assert.ErrorIs(t, fmt.Errorf("command: %w", tc.err), cause)
+			}
+		})
+	}
+}

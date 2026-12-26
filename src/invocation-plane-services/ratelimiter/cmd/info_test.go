@@ -19,11 +19,12 @@ package main
 
 import (
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 
-	golibversion "github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/version"
+	golibversion "github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/version"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -80,4 +81,20 @@ func TestNewHealthServeMux_Info_RejectsNonGET(t *testing.T) {
 			assert.Empty(t, w.Body.String())
 		})
 	}
+}
+
+func TestOlricStatsAddrIsLoopback(t *testing.T) {
+	host, _, err := net.SplitHostPort(olricStatsAddr)
+	require.NoError(t, err)
+	ip := net.ParseIP(host)
+	require.NotNil(t, ip, "olric stats address must be a literal IP")
+	assert.True(t, ip.IsLoopback(), "olric stats address %q must be loopback-only", olricStatsAddr)
+}
+
+func TestPprofAddrIsLoopback(t *testing.T) {
+	host, _, err := net.SplitHostPort(pprofAddr)
+	require.NoError(t, err)
+	ip := net.ParseIP(host)
+	require.NotNil(t, ip, "pprof address must be a literal IP")
+	assert.True(t, ip.IsLoopback(), "pprof address %q must be loopback-only", pprofAddr)
 }

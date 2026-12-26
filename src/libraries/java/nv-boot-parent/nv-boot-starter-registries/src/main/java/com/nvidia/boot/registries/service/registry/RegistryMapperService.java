@@ -30,12 +30,16 @@ import tools.jackson.databind.json.JsonMapper;
 import com.google.common.annotations.VisibleForTesting;
 import com.nvidia.boot.exceptions.BadRequestException;
 import com.nvidia.boot.registries.service.registry.dto.AccessKeyCredentials;
+import java.net.URI;
+import java.net.URISyntaxException;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.Base64;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.regex.Pattern;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
@@ -53,8 +57,9 @@ public class RegistryMapperService {
             .disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
             .build();
 
-    private static final Pattern LOCALHOST_REGISTRY_PATTERN =
-            Pattern.compile("localhost-[^:]+:");
+    // Only the alias hostname is matched case-insensitively.
+    private static final Pattern LOCALHOST_REGISTRY_PATTERN = Pattern.compile(
+            "^(?<scheme>http[\\w+.-]*://)?(?i:localhost-[\\w-]+)|localhost-[^:]+(?=:)");
     private static final String ISO8601_BASIC_FORMAT = "yyyyMMdd'T'HHmmss'Z'";
     private static final String SHORT_DATE_FORMAT = "yyyyMMdd";
 
@@ -128,12 +133,48 @@ public class RegistryMapperService {
 
         // Map dynamic azure container registry hostname to a generic hostname
         // used in the recognized registry configuration.
-        if (StringUtils.isNotBlank(hostname)
-                && hostname.contains(AZURE_REGISTRY_GLOBAL_HOSTNAME)) {
+        if (isAzureRegistryHostname(hostname)) {
             return AZURE_REGISTRY_GLOBAL_HOSTNAME;
         }
 
         return hostname;
+    }
+
+    /**
+     * Returns true only for the Azure Container Registry domain itself or a hostname that
+     * ends with it on a DNS label boundary, such as {@code myregistry.azurecr.io}. A port and
+     * a trailing root dot are ignored.
+     */
+    public static boolean isAzureRegistryHostname(String hostname) {
+        var host = toCanonicalHost(hostname);
+        return StringUtils.isNotBlank(host)
+                && (host.equals(AZURE_REGISTRY_GLOBAL_HOSTNAME)
+                        || host.endsWith("." + AZURE_REGISTRY_GLOBAL_HOSTNAME));
+    }
+
+    /**
+     * Returns the lower-case host of a registry hostname or {@code host:port} authority without
+     * the port and without a trailing root dot. Returns null for blank input or input that
+     * carries user info or a path.
+     */
+    static String toCanonicalHost(String hostname) {
+        if (StringUtils.isBlank(hostname) || hostname.endsWith(":")) {
+            return null;
+        }
+        String host;
+        try {
+            var uri = new URI("https://" + hostname);
+            host = uri.getHost();
+            if (host == null || uri.getRawUserInfo() != null || !hostname.equals(uri.getRawAuthority())) {
+                return null;
+            }
+        } catch (URISyntaxException e) {
+            return null;
+        }
+        if (host.endsWith(".")) {
+            host = host.substring(0, host.length() - 1);
+        }
+        return host.toLowerCase(Locale.ROOT);
     }
 
     public String toCanaryHostname(String hostname) {
@@ -252,12 +293,37 @@ public class RegistryMapperService {
                 authBaseUrl : normalizeUrl(registryHost);
     }
 
-    public static String toRegistryBaseUrl(String registryHost, String overrideBaseUrl) {
-        if (StringUtils.isBlank(overrideBaseUrl) || !overrideBaseUrl.contains("localhost")) {
-            return "https://" + registryHost;
-        } else {
-            return toRegistryBaseUrl(overrideBaseUrl);
+    private static final Set<String> LOCAL_OVERRIDE_HOSTS = Set.of("localhost", "127.0.0.1", "[::1]");
+
+    /**
+     * Returns true when a configured base URL override points at a loopback host and is therefore
+     * applied by {@link #toRegistryBaseUrl(String, String)} instead of the request's registry
+     * host. Integration tests use {@code localhost} or a single-label {@code localhost-<registry>}
+     * alias that {@link #toRegistryBaseUrl(String)} rewrites to {@code localhost}.
+     */
+    public static boolean isLocalOverride(String overrideBaseUrl) {
+        if (StringUtils.isBlank(overrideBaseUrl)) {
+            return false;
         }
+        try {
+            var uri = new URI(normalizeUrl(overrideBaseUrl.trim()));
+            var host = uri.getHost();
+            if (host == null || uri.getRawUserInfo() != null) {
+                return false;
+            }
+            host = host.toLowerCase(Locale.ROOT);
+            return LOCAL_OVERRIDE_HOSTS.contains(host)
+                    || (host.startsWith("localhost-") && !host.contains("."));
+        } catch (URISyntaxException e) {
+            return false;
+        }
+    }
+
+    public static String toRegistryBaseUrl(String registryHost, String overrideBaseUrl) {
+        if (isLocalOverride(overrideBaseUrl)) {
+            return toRegistryBaseUrl(overrideBaseUrl.trim());
+        }
+        return "https://" + registryHost;
     }
 
     public static String toRegistryBaseUrl(String baseUrl) {
@@ -273,8 +339,8 @@ public class RegistryMapperService {
         // as the baseUrl. For example, localhost-ngc:<port>, localhost-docker:<port>,
         // etc. When using the baseUrl, we remove the `-<registry-key>` part so that
         // the client can communicate with the registry-specific mock server.
-        return baseUrl.contains("localhost-")
-                ? LOCALHOST_REGISTRY_PATTERN.matcher(baseUrl).replaceAll("localhost:")
+        return isLocalOverride(baseUrl)
+                ? LOCALHOST_REGISTRY_PATTERN.matcher(baseUrl).replaceAll("${scheme}localhost")
                 : baseUrl;
     }
 }

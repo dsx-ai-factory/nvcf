@@ -37,8 +37,8 @@ import (
 	fakedynamic "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes/fake"
 
-	nvsnapv1alpha1 "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/apis/nvsnap/v1alpha1"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/nvca/nvsnap"
+	nvsnapv1alpha1 "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/apis/nvsnap/v1alpha1"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/nvca/nvsnap"
 )
 
 // newFakeDynamic returns a fake dynamic client wired for the
@@ -640,6 +640,26 @@ func TestReconcileMissingFunctionVersionAnnotation(t *testing.T) {
 	r := newTestReconciler(t, pod, nvsnapSrv, newFakeDynamic())
 	if err := r.Reconcile(context.Background(), pod); err != nil {
 		t.Fatalf("Reconcile should silently skip, got %v", err)
+	}
+}
+
+// Hook A marks a cold pod before the admission webhook assigns it to
+// namespace capture. Hook B must not initiate a second, single-pod capture.
+func TestReconcileSkipsNamespaceCapture(t *testing.T) {
+	pod := inferencePod("p1", "ns1", "fv-1")
+	pod.Annotations["nvsnap.io/ns-fingerprint"] = "slot"
+	dyn := newFakeDynamic()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		t.Errorf("unexpected %s %s for a namespace capture", req.Method, req.URL)
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	defer srv.Close()
+	r := newTestReconciler(t, pod, srv, dyn)
+	if err := r.Reconcile(t.Context(), pod); err != nil {
+		t.Fatal(err)
+	}
+	if len(dyn.Actions()) != 0 {
+		t.Fatal("namespace capture should not touch single-pod function state")
 	}
 }
 

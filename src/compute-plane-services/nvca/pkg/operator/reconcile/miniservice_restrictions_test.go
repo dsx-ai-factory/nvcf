@@ -21,7 +21,7 @@ import (
 	"context"
 	"testing"
 
-	nvcaconfig "github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/types/nvca/config"
+	nvcaconfig "github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/types/nvca/config"
 	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -31,8 +31,9 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
 
-	nvidiaiov1 "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/apis/nvcf/v1"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/operator/internal/kubeclients"
+	nvidiaiov1 "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/apis/nvcf/v1"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/operator/internal/kubeclients"
+	nvcaoptypes "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/operator/types"
 )
 
 func testBoolPtr(b bool) *bool {
@@ -333,4 +334,25 @@ rules:
 			}
 		})
 	}
+}
+
+func TestSetupMiniServiceValidatingWebhook_CoversConfigMaps(t *testing.T) {
+	ctx := context.WithValue(context.Background(), logrus.StandardLogger(), logrus.New())
+	k8sClient := fake.NewSimpleClientset()
+	bc := &BackendK8sCache{clients: &kubeclients.KubeClients{K8s: k8sClient}}
+	nb := &nvidiaiov1.NVCFBackend{ObjectMeta: metav1.ObjectMeta{Name: "test-backend", Namespace: "default"}}
+
+	require.NoError(t, bc.setupMiniServiceValidatingWebhook(ctx, nb, WebhookCert{CACertBytes: []byte("test-ca-cert")}))
+
+	vw, err := k8sClient.AdmissionregistrationV1().ValidatingWebhookConfigurations().
+		Get(ctx, nvcaoptypes.NVCAModuleName, metav1.GetOptions{})
+	require.NoError(t, err)
+	var coreResources []string
+	for _, rule := range vw.Webhooks[0].Rules {
+		if len(rule.APIGroups) == 1 && rule.APIGroups[0] == "" {
+			coreResources = append(coreResources, rule.Resources...)
+		}
+	}
+	assert.Contains(t, coreResources, "configmaps")
+	assert.Contains(t, coreResources, "serviceaccounts")
 }

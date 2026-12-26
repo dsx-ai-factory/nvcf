@@ -20,6 +20,7 @@ package status
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -27,6 +28,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	appsv1 "k8s.io/api/apps/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
@@ -34,6 +36,57 @@ import (
 	"nvcf-cli/internal/client"
 	"nvcf-cli/internal/selfhosted/progress"
 )
+
+type failingStatusEventSink struct {
+	failAt, calls int
+	cause         error
+}
+
+func (s *failingStatusEventSink) Emit(context.Context, progress.Event) error {
+	s.calls++
+	if s.calls == s.failAt {
+		return s.cause
+	}
+	return nil
+}
+func (*failingStatusEventSink) Close() error { return nil }
+
+func TestStatusEventsStopAtFirstSinkFailure(t *testing.T) {
+	for _, failAt := range []int{1, 2, 3} {
+		t.Run(fmt.Sprint(failAt), func(t *testing.T) {
+			cause := errors.New("fixture sink failure")
+			sink := &failingStatusEventSink{failAt: failAt, cause: cause}
+			err := emitStatusEvents(context.Background(), sink, progress.Snapshot{}, []progress.ComponentHealth{{Name: "fixture"}}, []progress.ClusterRow{{}})
+			require.ErrorIs(t, err, cause)
+			assert.Equal(t, failAt, sink.calls)
+		})
+	}
+}
+
+func TestStatusCollectorPreservesCancelledComponentCollection(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	collector := &Collector{Components: []ComponentSpec{{Name: "fixture"}}, SIS: &fakeSIS{}}
+	sink := &captureSink{}
+	require.ErrorIs(t, collector.Collect(ctx, sink), context.Canceled)
+	assert.Empty(t, sink.events)
+}
+
+func TestStatusComponentReportsMissingClientAndUnknownKind(t *testing.T) {
+	c := &Collector{}
+	before := time.Now().UTC()
+	now := c.nowFunc()()
+	assert.WithinDuration(t, before, now, time.Second)
+	assert.Equal(t, time.UTC, now.Location())
+	health := c.componentHealth(context.Background(), ComponentSpec{Name: "fixture", Role: roleComputePlane}, now)
+	assert.False(t, health.Healthy)
+	assert.Contains(t, health.Message, "no kube client configured")
+	kube := fake.NewSimpleClientset()
+	_, err := c.probeComponent(context.Background(), kube, ComponentSpec{Name: "fixture", Kind: "unsupported"}, now)
+	require.ErrorContains(t, err, "unknown component kind")
+	_, err = c.probeComponent(context.Background(), kube, ComponentSpec{Name: "fixture", Kind: "deployment", Namespace: "control", Resource: "missing"}, now)
+	require.True(t, apierrors.IsNotFound(err), "%v", err)
+}
 
 // captureSink records all emitted events for assertion.
 type captureSink struct {

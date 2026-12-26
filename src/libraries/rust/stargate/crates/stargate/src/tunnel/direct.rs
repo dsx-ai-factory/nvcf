@@ -43,11 +43,35 @@ use super::{QuicTunnelConfig, StreamingResponse};
 /// timeout, which is sized for queued inference.
 const HEALTH_CHECK_TIMEOUT: Duration = Duration::from_secs(30);
 
+// A registration can retire, replace its tunnel, or keep other connections
+// alive while this stream is in flight. Only its own connection proves loss.
+pub(crate) struct AttemptTunnel(Option<TunnelConnection>);
+
+impl AttemptTunnel {
+    pub(crate) fn is_lost(&self) -> bool {
+        self.0.as_ref().is_some_and(|tunnel| !tunnel.is_healthy())
+    }
+}
+
+pub(super) fn health_request_headers(inference_server_id: &str) -> Result<HeaderMap> {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        HEADER_REQUEST_ID,
+        HeaderValue::from_str(&format!("stargate-health-{inference_server_id}"))
+            .context("invalid health check request id")?,
+    );
+    headers.insert(HEADER_MODEL, HeaderValue::from_static("stargate-health"));
+    headers.insert(HEADER_INPUT_TOKENS, HeaderValue::from_static("0"));
+    Ok(headers)
+}
+
 pub struct QuicHttpProxy {
     pub(super) config: QuicTunnelConfig,
     pub(super) endpoint_v4: Arc<Endpoint>,
     pub(super) endpoint_v6: Arc<Endpoint>,
     pub(super) authenticator: Arc<dyn WorkerAuthenticator>,
+    #[cfg(test)]
+    pub(super) incoming_checkpoint: std::sync::OnceLock<super::reverse::IncomingCheckpoint>,
 }
 
 impl QuicHttpProxy {
@@ -74,6 +98,8 @@ impl QuicHttpProxy {
             endpoint_v4: Arc::new(endpoint_v4),
             endpoint_v6: Arc::new(endpoint_v6),
             authenticator,
+            #[cfg(test)]
+            incoming_checkpoint: std::sync::OnceLock::new(),
         })
     }
 
@@ -164,16 +190,8 @@ impl QuicHttpProxy {
     }
 
     async fn probe_health_rtt(&self, registration: &RegistrationGeneration) -> Result<Duration> {
-        let inference_server_id = registration.inference_server_id();
         let start = std::time::Instant::now();
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            HEADER_REQUEST_ID,
-            HeaderValue::from_str(&format!("stargate-health-{inference_server_id}"))
-                .context("invalid health check request id")?,
-        );
-        headers.insert(HEADER_MODEL, HeaderValue::from_static("stargate-health"));
-        headers.insert(HEADER_INPUT_TOKENS, HeaderValue::from_static("0"));
+        let headers = health_request_headers(registration.inference_server_id())?;
         let response = self
             .proxy_request_streaming(registration, Method::GET, "/health", headers, Body::empty())
             .await?;
@@ -212,8 +230,8 @@ impl QuicHttpProxy {
         headers: HeaderMap,
         body: Body,
     ) -> Result<StreamingResponse> {
-        let request = self
-            .open_streaming_request(registration, method, path_and_query, headers)
+        let (request, _) = self
+            .open_streaming_request(registration, method, path_and_query, headers, false)
             .await?;
         request.send_body_and_recv_response(body).await
     }
@@ -224,7 +242,8 @@ impl QuicHttpProxy {
         method: Method,
         path_and_query: &str,
         headers: HeaderMap,
-    ) -> Result<OpenStreamingRequest> {
+        track_tunnel_loss: bool,
+    ) -> Result<(OpenStreamingRequest, AttemptTunnel)> {
         let _span = info_span!("quic_http_proxy");
         let request =
             OpenTunnelRequest::new(method, path_and_query, headers, self.config.request_timeout);
@@ -240,12 +259,14 @@ impl QuicHttpProxy {
             .choose_healthy()
             .ok_or_else(|| anyhow!("connection to inference server '{server_id}' is closed"))?;
 
-        tokio::time::timeout(
+        let tunnel = AttemptTunnel(track_tunnel_loss.then(|| connection.clone()));
+        let stream = tokio::time::timeout(
             self.config.request_timeout,
             connection.open_streaming_request(request),
         )
         .await
-        .map_err(|_| anyhow!("quic request timed out"))?
+        .map_err(|_| anyhow!("quic request timed out"))??;
+        Ok((stream, tunnel))
     }
 }
 

@@ -284,34 +284,66 @@ Feature: Install a local multi-cluster NVCF stack with Helmfile
     # issue #1032 is consumed by the self-managed stack.
     @nvct-task-api
     Scenario: Operator launches an NVCT task and waits for it to complete
-      When I run command:
-        """
-        env NVCT_BDD_TASK_INSTANCE_TYPE=NCP.GPU.H100_1x tests/bdd/scripts/run-nvct-task-smoke.sh
-        """
-      Then the command exit code should be 0
-      And the command output should contain "COMPLETED"
+      Given I use NVCF CLI config "${REPO_ROOT}/tests/bdd/fixtures/nvcf-cli-local.yaml"
+
+      When I successfully generate a task API key with CLI options:
+        | option        | value                                |
+        | --description | bdd-nvct-task-smoke                  |
+        | --scopes      | launch_task,task_details,delete_task |
+
+      And I successfully create task "bdd-nvct-task-smoke" from image "nvcr.io/${SAMPLE_NGC_ORG}/${SAMPLE_NGC_TEAM}/task-simple-sample:local" with CLI options:
+        | option              | value                              |
+        | --gpu               | H100                               |
+        | --instance-type     | NCP.GPU.H100_1x                    |
+        | --backend           | ncp-local-compute-1                |
+        | --result-strategy   | NONE                               |
+        | --max-runtime       | PT10M                              |
+        | --max-queued        | PT10M                              |
+        | --termination-grace | PT1M                               |
+        | --container-env     | NUM_OF_RESULTS=1                   |
+        | --container-env     | DELAY_BETWEEN_RESULTS_IN_MINUTES=0 |
+        | --container-env     | FILE_SIZE_BYTES=8192               |
+        | --container-env     | INCLUDE_METADATA=false             |
+
+      Then the task selected by NVCF CLI should reach status "COMPLETED" within "900" seconds, polling every "10" seconds
+
+      And I successfully delete the task selected by NVCF CLI
 
     @nvct-task-api @helm-task
     Scenario: Operator sees a Helm task without resource limits fail
       Given environment variable "SAMPLE_HELM_TASK_CHART_WITHOUT_RESOURCES" is set
+      And I use NVCF CLI config "${REPO_ROOT}/tests/bdd/fixtures/nvcf-cli-local.yaml"
 
-      When I run command:
+      When I successfully generate a task API key with CLI options:
+        | option        | value                                |
+        | --description | bdd-nvct-helm-task-missing-resources |
+        | --scopes      | launch_task,task_details,delete_task |
+
+      And I run command:
         """
-        env NVCT_BDD_TASK_INSTANCE_TYPE=NCP.GPU.H100_1x NVCT_BDD_TASK_BACKEND=ncp-local-compute-1 NVCT_BDD_TASK_MODE=helm NVCT_BDD_TASK_HELM_CHART=${SAMPLE_HELM_TASK_CHART_WITHOUT_RESOURCES} NVCT_BDD_TASK_NAME=bdd-nvct-helm-task-missing-resources tests/bdd/scripts/run-nvct-task-smoke.sh
+        ${NVCF_CLI} --config ${REPO_ROOT}/tests/bdd/fixtures/nvcf-cli-local.yaml task create --name bdd-nvct-helm-task-missing-resources --helm-chart ${SAMPLE_HELM_TASK_CHART_WITHOUT_RESOURCES} --gpu H100 --instance-type NCP.GPU.H100_1x --backend ncp-local-compute-1 --result-strategy NONE --max-runtime PT10M --max-queued PT10M --termination-grace PT1M
         """
-      Then the command should fail
-      And the command output should contain "ERRORED"
+      Then the command exit code should be 0
+
+      And the task selected by NVCF CLI should reach status "ERRORED" within "900" seconds, polling every "10" seconds
 
     @nvct-task-api @helm-task
     Scenario: Operator launches an NVCT Helm task and waits for it to complete
       Given environment variable "SAMPLE_HELM_TASK_CHART" is set
+      And I use NVCF CLI config "${REPO_ROOT}/tests/bdd/fixtures/nvcf-cli-local.yaml"
 
-      When I run command:
+      When I successfully generate a task API key with CLI options:
+        | option        | value                                |
+        | --description | bdd-nvct-helm-task-smoke             |
+        | --scopes      | launch_task,task_details,delete_task |
+
+      And I run command:
         """
-        env NVCT_BDD_TASK_INSTANCE_TYPE=NCP.GPU.H100_1x NVCT_BDD_TASK_BACKEND=ncp-local-compute-1 NVCT_BDD_TASK_MODE=helm NVCT_BDD_TASK_HELM_CHART=${SAMPLE_HELM_TASK_CHART} NVCT_BDD_TASK_NAME=bdd-nvct-helm-task-smoke tests/bdd/scripts/run-nvct-task-smoke.sh
+        ${NVCF_CLI} --config ${REPO_ROOT}/tests/bdd/fixtures/nvcf-cli-local.yaml task create --name bdd-nvct-helm-task-smoke --helm-chart ${SAMPLE_HELM_TASK_CHART} --gpu H100 --instance-type NCP.GPU.H100_1x --backend ncp-local-compute-1 --result-strategy NONE --max-runtime PT10M --max-queued PT10M --termination-grace PT1M
         """
       Then the command exit code should be 0
-      And the command output should contain "COMPLETED"
+
+      And the task selected by NVCF CLI should reach status "COMPLETED" within "900" seconds, polling every "10" seconds
 
     @function-lifecycle
     Scenario: Operator creates, deploys, and invokes the Load Tester Supreme sample function
@@ -324,6 +356,12 @@ Feature: Install a local multi-cluster NVCF stack with Helmfile
         | --health-uri     | /health |
         | --health-port    | 8000    |
         | --health-timeout | PT30S   |
+
+      # Undeploy returns before ICMS receives released capacity in a heartbeat.
+      And I successfully run command:
+        """
+        python3 tests/bdd/scripts/wait-icms-capacity.py --url http://sis.localhost:8080/v1/accounts/nvcf-default/clusters --state-file "${HOME}/.nvcf-cli.nvcf-cli-local.state" --cluster ncp-local-compute-1 --gpu H100 --region us-west-1 --instance-type NCP.GPU.H100_1x --minimum-available 1 --timeout 600 --interval 5
+        """
 
       And I successfully deploy the function selected by NVCF CLI with options:
         | option          | value               |
@@ -363,6 +401,12 @@ Feature: Install a local multi-cluster NVCF stack with Helmfile
         | --health-port        | 8000       |
         | --health-timeout     | PT30S      |
 
+      # Undeploy returns before ICMS receives released capacity in a heartbeat.
+      And I successfully run command:
+        """
+        python3 tests/bdd/scripts/wait-icms-capacity.py --url http://sis.localhost:8080/v1/accounts/nvcf-default/clusters --state-file "${HOME}/.nvcf-cli.nvcf-cli-local.state" --cluster ncp-local-compute-1 --gpu H100 --region us-west-1 --instance-type NCP.GPU.H100_1x --minimum-available 1 --timeout 600 --interval 5
+        """
+
       When I run command:
         """
         ${NVCF_CLI} --config ${REPO_ROOT}/tests/bdd/fixtures/nvcf-cli-local.yaml function deploy create --backend ncp-local-compute-1 --gpu H100 --instance-type NCP.GPU.H100_1x --regions us-west-1 --min-instances 1 --max-instances 1 --timeout 900
@@ -388,6 +432,12 @@ Feature: Install a local multi-cluster NVCF stack with Helmfile
         | --health-uri         | /health    |
         | --health-port        | 8000       |
         | --health-timeout     | PT30S      |
+
+      # Undeploy returns before ICMS receives released capacity in a heartbeat.
+      And I successfully run command:
+        """
+        python3 tests/bdd/scripts/wait-icms-capacity.py --url http://sis.localhost:8080/v1/accounts/nvcf-default/clusters --state-file "${HOME}/.nvcf-cli.nvcf-cli-local.state" --cluster ncp-local-compute-1 --gpu H100 --region us-west-1 --instance-type NCP.GPU.H100_1x --minimum-available 1 --timeout 600 --interval 5
+        """
 
       And I successfully deploy the function selected by NVCF CLI with options:
         | option          | value               |
@@ -425,6 +475,12 @@ Feature: Install a local multi-cluster NVCF stack with Helmfile
         | --health-port     | 8001    |
         | --health-timeout  | PT30S   |
 
+      # Undeploy returns before ICMS receives released capacity in a heartbeat.
+      And I successfully run command:
+        """
+        python3 tests/bdd/scripts/wait-icms-capacity.py --url http://sis.localhost:8080/v1/accounts/nvcf-default/clusters --state-file "${HOME}/.nvcf-cli.nvcf-cli-local.state" --cluster ncp-local-compute-1 --gpu H100 --region us-west-1 --instance-type NCP.GPU.H100_1x --minimum-available 1 --timeout 600 --interval 5
+        """
+
       And I successfully deploy the function selected by NVCF CLI with options:
         | option          | value               |
         | --gpu           | H100                |
@@ -449,6 +505,97 @@ Feature: Install a local multi-cluster NVCF stack with Helmfile
       # Keep the simulated GPU capacity available for the LLM scenario.
       And I successfully undeploy the function selected by NVCF CLI
 
+    # A gRPC caller can wait longer than the proxy's default 30 seconds for a
+    # worker. One instance with request concurrency 1 is held busy for 60
+    # seconds, then a second call asks for up to 120 seconds through
+    # --poll-duration, which nvcf-cli sends as nvcf-poll-seconds metadata.
+    # Without the requested wait that call fails after 30 seconds with
+    # DEADLINE_EXCEEDED "failed to establish link to worker".
+    # The scenario is opt-in through BDD_GRPC_ACQUISITION_WAIT because it
+    # needs a gRPC proxy that reads nvcf-poll-seconds, which the stack-pinned
+    # release may not.
+    @function-lifecycle @grpc @grpc-acquisition-wait
+    Scenario: A gRPC call waits past the default for a busy worker when it requests a longer wait
+      Given I use NVCF CLI config "${REPO_ROOT}/tests/bdd/fixtures/nvcf-cli-local.yaml"
+
+      When I successfully create function "bdd-grpc-acquisition-wait" from image "nvcr.io/${SAMPLE_NGC_ORG}/${SAMPLE_NGC_TEAM}/load_tester_supreme:0.0.8" with CLI options:
+        | option            | value   |
+        | --inference-url   | /grpc   |
+        | --inference-port  | 8001    |
+        | --health-protocol | GRPC    |
+        | --health-uri      | /       |
+        | --health-port     | 8001    |
+        | --health-timeout  | PT30S   |
+
+      # Free the simulated GPU for later scenarios even if a step fails.
+      And the function selected by NVCF CLI is undeployed at scenario teardown
+
+      # Undeploy returns before ICMS receives released capacity in a heartbeat.
+      And I successfully run command:
+        """
+        python3 tests/bdd/scripts/wait-icms-capacity.py --url http://sis.localhost:8080/v1/accounts/nvcf-default/clusters --state-file "${HOME}/.nvcf-cli.nvcf-cli-local.state" --cluster ncp-local-compute-1 --gpu H100 --region us-west-1 --instance-type NCP.GPU.H100_1x --minimum-available 1 --timeout 600 --interval 5
+        """
+
+      And I successfully deploy the function selected by NVCF CLI with options:
+        | option                    | value               |
+        | --gpu                     | H100                |
+        | --instance-type           | NCP.GPU.H100_1x     |
+        | --backend                 | ncp-local-compute-1 |
+        | --regions                 | us-west-1           |
+        | --min-instances           | 1                   |
+        | --max-instances           | 1                   |
+        | --max-request-concurrency | 1                   |
+        | --timeout                 | 900                 |
+
+      And I successfully generate a function API key with CLI options:
+        | option        | value                                                               |
+        | --description | bdd-grpc-acquisition-wait                                           |
+        | --scopes      | invoke_function,list_functions,queue_details,list_functions_details |
+
+      And I export the function selected by NVCF CLI to environment variables "BDD_GRPC_WAIT_FUNCTION_ID" and "BDD_GRPC_WAIT_FUNCTION_VERSION_ID"
+
+      # Occupy the only worker slot for 60 seconds. The holder runs in the
+      # background and writes its result to a log read back below.
+      When I successfully run command:
+        """
+        /bin/bash -c 'bash tests/bdd/scripts/grpc-echo-delay-call.sh "${HOME}/.nvcf-cli.nvcf-cli-local.state" grpc.localhost:10081 "${BDD_GRPC_WAIT_FUNCTION_ID}" "${BDD_GRPC_WAIT_FUNCTION_VERSION_ID}" 60 bdd-grpc-worker-holder > tests/bdd/out/grpc-acquisition-wait-holder.log 2>&1 &'
+        """
+      And I successfully run command:
+        """
+        /bin/bash -c 'sleep 5; date +%s > tests/bdd/out/grpc-acquisition-wait-waiter-start'
+        """
+
+      When I successfully invoke the function selected by NVCF CLI over plaintext gRPC service "Echo" method "EchoMessage" with timeout "180" seconds and poll duration "120" seconds:
+        """
+        {"message":"bdd-grpc-acquisition-wait"}
+        """
+      Then the command output should contain "bdd-grpc-acquisition-wait"
+
+      # The default wait is 30 seconds, so a call that returns 40 or more
+      # seconds after it started waited past it. The holder releases the slot
+      # about 55 seconds after the call starts.
+      When I successfully run command:
+        """
+        /bin/bash -c 'waited=$(( $(date +%s) - $(cat tests/bdd/out/grpc-acquisition-wait-waiter-start) )); echo "waiter-waited=$waited"; test "$waited" -ge 40'
+        """
+      Then the command output should contain "waiter-waited="
+
+      # The holder must already have finished, or be finishing, when the call
+      # above returns: it was served only once the holder released the slot,
+      # about 55 seconds after it started waiting. A call that took the slot
+      # first would return while the holder still had about 55 seconds left,
+      # and this short window would fail.
+      When I successfully run command:
+        """
+        /bin/bash -c 'for attempt in $(seq 1 15); do if grep -q "^holder-finished " tests/bdd/out/grpc-acquisition-wait-holder.log; then cat tests/bdd/out/grpc-acquisition-wait-holder.log; exit 0; fi; sleep 1; done; cat tests/bdd/out/grpc-acquisition-wait-holder.log >&2; exit 1'
+        """
+      Then the command output should contain all:
+        | text                           |
+        | bdd-grpc-worker-holder         |
+        | holder-finished delay=60       |
+
+      And I successfully undeploy the function selected by NVCF CLI
+
     # This fixed-response sample proves the multi-cluster LLM routing and
     # request/response contract. It is not a token-generation capacity test.
     # The compute fixture consumes the exported profile bundle with secure
@@ -467,7 +614,15 @@ Feature: Install a local multi-cluster NVCF stack with Helmfile
         | --health-uri     | /health                                                                                             |
         | --health-port    | 8000                                                                                                |
         | --health-timeout | PT30S                                                                                               |
-        | --llm-model      | name=openai-compatible-sample,uris=/v1/chat/completions\|/v1/embeddings,routingMethod=round_robin |
+        | --llm-model      | name=openai-compatible-sample,uris=/v1/chat/completions\|/v1/responses\|/v1/embeddings,routingMethod=round_robin |
+
+      And the function selected by NVCF CLI is undeployed at scenario teardown
+
+      # Undeploy returns before ICMS receives released capacity in a heartbeat.
+      And I successfully run command:
+        """
+        python3 tests/bdd/scripts/wait-icms-capacity.py --url http://sis.localhost:8080/v1/accounts/nvcf-default/clusters --state-file "${HOME}/.nvcf-cli.nvcf-cli-local.state" --cluster ncp-local-compute-1 --gpu H100 --region us-west-1 --instance-type NCP.GPU.H100_1x --minimum-available 1 --timeout 600 --interval 5
+        """
 
       And I successfully deploy the function selected by NVCF CLI with options:
         | option          | value               |
@@ -490,6 +645,86 @@ Feature: Install a local multi-cluster NVCF stack with Helmfile
         """
       Then the command output should contain "chat.completion"
       And the command output should contain "fixed 128-byte response"
+
+      And I export the function selected by NVCF CLI to environment variables "BDD_LLM_FUNCTION_ID" and "BDD_LLM_VERSION_ID"
+
+      # Use the same authenticated function through each public entry point.
+      Given the HTTP request header "Authorization" is the NVCF CLI function API key with prefix "Bearer "
+      And the HTTP request header "Content-Type" is "application/json"
+      When I send a "POST" request to "http://llm.localhost:8080/v1/chat/completions" with timeout 120 seconds and body:
+        """
+        {"model":"${BDD_LLM_FUNCTION_ID}/openai-compatible-sample","messages":[{"role":"user","content":"bdd-stream"}],"stream":true}
+        """
+      Then the HTTP status should be 200
+      And the HTTP response body should contain "chat.completion.chunk"
+      And the HTTP response body should end with "data: [DONE]"
+      And the HTTP response body should not contain "error"
+
+      Given the HTTP request header "Authorization" is the NVCF CLI function API key with prefix "Bearer "
+      And the HTTP request header "Content-Type" is "application/json"
+      When I send a "POST" request to "http://llm.localhost:8080/v1/responses" with timeout 120 seconds and body:
+        """
+        {"model":"${BDD_LLM_FUNCTION_ID}/openai-compatible-sample","input":"bdd-responses","stream":false}
+        """
+      Then the HTTP status should be 200
+      And the HTTP response JSON field "object" should equal "response"
+      And the HTTP response JSON field "status" should equal "completed"
+      And the HTTP response JSON field "output.0.content.0.type" should equal "output_text"
+      And the HTTP response body should contain "fixed 128-byte response"
+
+      # The sample body controls hold non-streaming output for 90s and
+      # stream its 18 words over 76.5s, crossing the 60s regression boundary.
+      Given the HTTP request header "Authorization" is the NVCF CLI function API key with prefix "Bearer "
+      And the HTTP request header "Content-Type" is "application/json"
+      When I send a "POST" request to "http://llm.localhost:8080/v1/chat/completions" with timeout 120 seconds and body:
+        """
+        {"model":"${BDD_LLM_FUNCTION_ID}/openai-compatible-sample","messages":[{"role":"user","content":"bdd-long-nonstream"}],"stream":false,"ttft_ms":90000,"repeat_count":1}
+        """
+      Then the HTTP status should be 200
+      And the HTTP response should take at least "60s"
+      And the HTTP response JSON field "object" should equal "chat.completion"
+      And the HTTP response JSON field "choices.0.finish_reason" should equal "stop"
+      And the HTTP response body should contain "fixed 128-byte response"
+
+      Given the HTTP request header "Authorization" is the NVCF CLI function API key with prefix "Bearer "
+      And the HTTP request header "Content-Type" is "application/json"
+      When I send a "POST" request to "http://llm.localhost:8080/v1/chat/completions" with timeout 120 seconds and body:
+        """
+        {"model":"${BDD_LLM_FUNCTION_ID}/openai-compatible-sample","messages":[{"role":"user","content":"bdd-long-stream"}],"stream":true,"ttft_ms":0,"inter_token_delay_ms":4500,"repeat_count":1}
+        """
+      Then the HTTP status should be 200
+      And the HTTP response should take at least "60s"
+      And the HTTP response body should contain "chat.completion.chunk"
+      And the HTTP response body should end with "data: [DONE]"
+      And the HTTP response body should not contain "error"
+
+      # A client deadline well below 60s also rejects the old hanging behavior.
+      Given the HTTP request header "Authorization" is the NVCF CLI function API key with prefix "Bearer "
+      And the HTTP request header "Content-Type" is "application/json"
+      And the HTTP request header "Function-ID" is "${BDD_LLM_FUNCTION_ID}"
+      And the HTTP request header "Function-Version-ID" is "${BDD_LLM_VERSION_ID}"
+      When I send a "POST" request to "http://invocation.localhost:8080/v1/chat/completions" with timeout 10 seconds and body:
+        """
+        {"model":"${BDD_LLM_FUNCTION_ID}/openai-compatible-sample","messages":[{"role":"user","content":"bdd-classic"}],"stream":false}
+        """
+      Then the HTTP status should be 404
+
+      Given the HTTP request header "Authorization" is the NVCF CLI function API key with prefix "Bearer "
+      And the HTTP request header "Content-Type" is "application/json"
+      When I send a "POST" request to "http://api.localhost:8080/v2/nvcf/pexec/functions/${BDD_LLM_FUNCTION_ID}" with timeout 10 seconds and body:
+        """
+        {"model":"${BDD_LLM_FUNCTION_ID}/openai-compatible-sample","messages":[{"role":"user","content":"bdd-pexec"}],"stream":false}
+        """
+      Then the HTTP status should be 404
+
+      # The declared model succeeded above, so this cannot pass on a cold route.
+      Given the HTTP request header "Authorization" is the NVCF CLI function API key with prefix "Bearer "
+      And the HTTP request header "Content-Type" is "application/json"
+      When I send a "POST" request to "http://llm.localhost:8080/v1/chat/completions" with timeout 10 seconds and body:
+        """
+        {"model":"${BDD_LLM_FUNCTION_ID}/not-a-model","messages":[{"role":"user","content":"bdd-unlisted"}],"stream":false}
+        """
+      Then the HTTP status should be 404
 
       # Authentication remains enforced at the LLM gateway in the split
       # topology. Only the status code is captured for a stable assertion.

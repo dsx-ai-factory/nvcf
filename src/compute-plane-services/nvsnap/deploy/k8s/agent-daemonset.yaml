@@ -41,11 +41,12 @@ rules:
   # Node IP lookup for cross-node peer-fetch. When the admission
   # webhook on agent A resolves a capture that was committed on agent B,
   # EnsureCaptureLocal reads Manifest.CapturedOnNodes and dereferences
-  # each entry to its InternalIP via the Node API. Get is enough — we
-  # don't list/watch (the manifest CM provides the discovery surface).
+  # each entry to its InternalIP via the Node API. List: the admission
+  # election establishes the GPU architecture of the nodes a model pod
+  # may run on.
   - apiGroups: [""]
     resources: ["nodes"]
-    verbs: ["get"]
+    verbs: ["get", "list"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -107,7 +108,7 @@ spec:
         - name: nvsnap-pull-secret
       containers:
         - name: agent
-          image: nvcr.io/0651155215864979/ncp-dev/nvsnap-agent:v0.2.42
+          image: nvcr.io/0651155215864979/ncp-dev/nvsnap-agent:v0.2.70-rminject1
           imagePullPolicy: Always
           args:
             - --cuda-checkpoint-path=/criu-bundle/cuda-checkpoint
@@ -117,10 +118,17 @@ spec:
             # prefixes SrcPath with /host). MUST match the DaemonSet's
             # `checkpoints` hostPath mount path below.
             - --checkpoint-host-dir=/var/lib/containerd/nvsnap-checkpoints
+            # Tool logs (what a failed tool printed): on the node only, in
+            # a directory of their own outside the served checkpoints.
+            - --tool-log-dir=/var/lib/nvsnap/tool-logs
+            # Rails jobs (used with --rails-image): what rails fetches
+            # print, on the node only, apart from the served checkpoints.
+            - --rails-jobs-dir=/var/lib/nvsnap/rails-jobs
+            - --rails-jobs-host-dir=/var/lib/nvsnap/rails-jobs
             # Rootfs-only multi-GPU capture loop. Local backend post-5d:
             # captures land at --rootfs-cache-dir on this node; cross-node
             # fanout goes through nvsnap-server's peer catalog +
-            # nvsnap-blobstore (see docs/archive/PHASE5D-PEER-FANOUT-BLOB-STORE.md).
+            # nvsnap-blobstore.
             - --rootfs-capture
             - --rootfs-cache-dir=/var/lib/nvsnap/cache
             - --rootfs-cm-namespace=nvsnap-system
@@ -131,16 +139,6 @@ spec:
             - --webhook-listen=:8443
             - --webhook-cert=/etc/nvsnap/webhook/tls.crt
             - --webhook-key=/etc/nvsnap/webhook/tls.key
-            # BYOC auto-inject — when a pod carries
-            # nvsnap.io/auto-inject: "true", the webhook stamps in
-            # the sitecustomize plumbing using these images. All four
-            # must be set or the webhook fails open. Agent image MUST
-            # match this DaemonSet's container image so the
-            # libnvsnap_intercept.so build-ID lines up at restore time.
-            - nvcr.io/0651155215864979/ncp-dev/uvloop-builder:v0.0.1
-            - nvcr.io/0651155215864979/ncp-dev/libuv-builder:v0.0.1
-            - nvcr.io/0651155215864979/ncp-dev/libzmq-builder:v0.0.1
-            - nvcr.io/0651155215864979/ncp-dev/nvsnap-agent:v0.2.42
           securityContext:
             privileged: true  # Required for CRIU and containerd access
           env:
@@ -179,6 +177,10 @@ spec:
             # Checkpoint storage on host
             - name: checkpoints
               mountPath: /var/lib/nvsnap/checkpoints
+            - name: tool-logs
+              mountPath: /var/lib/nvsnap/tool-logs
+            - name: rails-jobs
+              mountPath: /var/lib/nvsnap/rails-jobs
             # Containerd socket for container discovery
             - name: containerd-sock
               mountPath: /run/containerd/containerd.sock
@@ -261,6 +263,14 @@ spec:
         - name: checkpoints
           hostPath:
             path: /var/lib/containerd/nvsnap-checkpoints
+            type: DirectoryOrCreate
+        - name: tool-logs
+          hostPath:
+            path: /var/lib/containerd/nvsnap-tool-logs
+            type: DirectoryOrCreate
+        - name: rails-jobs
+          hostPath:
+            path: /var/lib/nvsnap/rails-jobs
             type: DirectoryOrCreate
         - name: containerd-sock
           hostPath:
