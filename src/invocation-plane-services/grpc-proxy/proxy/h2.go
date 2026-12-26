@@ -29,7 +29,7 @@ import (
 	"nvcf-grpc-proxy/proxy/worker"
 )
 
-// Bound per-connection handler concurrency while leaving headroom for gRPC clients.
+// maxConcurrentStreams caps concurrent streams and, through x/net/http2, running handlers per connection. See #2280.
 const maxConcurrentStreams = 1024
 
 // newProxyMux builds the HTTP mux served by the http/2 listener: proxied
