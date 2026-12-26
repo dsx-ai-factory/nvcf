@@ -1700,7 +1700,7 @@ mod tests {
 
         let (result, _) = run_test_calibration(server.as_str(), None).await;
 
-        assert!(matches!(result, Err(error) if error.is_overloaded()));
+        assert!(matches!(result, Err(error) if error.is_busy()));
         server.shutdown().await;
     }
 
@@ -2087,9 +2087,9 @@ mod tests {
         }
     }
 
-    /// Canary replies from a busy upstream: a queued request and Dynamo's
-    /// overload rejection.
-    fn busy_canary_replies() -> [(&'static str, TestServerState); 2] {
+    /// Canary replies from a busy upstream: a queued request, Dynamo's
+    /// overload rejection, and common engine queue-full statuses.
+    fn busy_canary_replies() -> [(&'static str, TestServerState); 4] {
         [
             (
                 "timeout",
@@ -2099,9 +2099,23 @@ mod tests {
                 },
             ),
             (
-                "overload",
+                "529 overload",
                 TestServerState {
                     canary_status: Arc::new(AtomicU16::new(529)),
+                    ..TestServerState::default()
+                },
+            ),
+            (
+                "429 too many requests",
+                TestServerState {
+                    canary_status: Arc::new(AtomicU16::new(429)),
+                    ..TestServerState::default()
+                },
+            ),
+            (
+                "503 service unavailable",
+                TestServerState {
+                    canary_status: Arc::new(AtomicU16::new(503)),
                     ..TestServerState::default()
                 },
             ),
