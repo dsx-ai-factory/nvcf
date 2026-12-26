@@ -19,8 +19,8 @@ use futures::FutureExt as _;
 use nvcf_invocation_service::profiling::pprof_server;
 use nvcf_invocation_service::telemetry;
 use nvcf_invocation_service::{
-    app::app, metrics, secrets::secret_provider::SecretFileWatcher, settings,
-    worker_tls::TlsListener,
+    app::app, lingering_close::LingeringListener, metrics,
+    secrets::secret_provider::SecretFileWatcher, settings, worker_tls::TlsListener,
 };
 use std::{collections::HashMap, future::IntoFuture, net::SocketAddr, sync::Arc, time::Duration};
 
@@ -153,8 +153,10 @@ async fn main() -> anyhow::Result<()> {
             }
         }
     };
-    let nvcf_router =
-        axum::serve(listener, app.into_make_service()).with_graceful_shutdown(quit_sig);
+    // Early rejections close the connection while a client may still be
+    // sending the body; lingering lets the client read the response first.
+    let nvcf_router = axum::serve(LingeringListener::new(listener), app.into_make_service())
+        .with_graceful_shutdown(quit_sig);
 
     tokio::try_join!(nvcf_router.into_future(), worker_tls_router)?;
     Ok(())
