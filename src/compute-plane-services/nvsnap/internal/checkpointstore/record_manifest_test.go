@@ -14,6 +14,7 @@ import (
 
 	"github.com/sirupsen/logrus"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
@@ -144,6 +145,257 @@ func TestStatNeverReRegistersEvictedCapture(t *testing.T) {
 	}
 	if _, err = cm.Stat(t.Context(), hash); !errors.Is(err, ErrNotFound) {
 		t.Fatal("orphan became eligible for restore")
+	}
+}
+
+func replicaClaimFixture(t *testing.T) (*ConfigMapBackend, *Local, *fake.Clientset, *corev1.ConfigMap, Manifest) {
+	t.Helper()
+	const hash = "1111111111111111111111111111111111111111111111111111111111111111"
+	req := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: CMNameFor(hash), Namespace: "system", UID: "request", ResourceVersion: "1",
+			Labels: map[string]string{CMLabelKind: CMLabelKindReplicaRequest},
+			Annotations: map[string]string{CMAnnotationHash: hash, CMReplicaOwner: "poller",
+				CMReplicaAttempts: "3", CMReplicaFailure: "disk"},
+		},
+		Data: map[string]string{"namespace": "work", "namespaceUID": "old", "generation": "g1"},
+	}
+	k := fake.NewSimpleClientset(req)
+	local, err := NewLocal(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := Manifest{Hash: hash, CaptureMethod: "rootfs", CapturedAt: time.Now().UTC(), CapturedOnNodes: []string{"native"},
+		SourcePodMeta: map[string]string{SourceNamespaceMetaKey: "work", SourceNamespaceUIDMetaKey: "new"}}
+	return NewConfigMapBackend(local, k, req.Namespace, nil), local, k, req, m
+}
+
+func TestNativeCaptureSupersedesReplicaRequest(t *testing.T) {
+	for _, mode := range []string{"unclaimed", "claimed", "renewal", "criu", "retry"} {
+		t.Run(mode, func(t *testing.T) {
+			b, local, kc, req, m := replicaClaimFixture(t)
+			ctx := t.Context()
+			cms := kc.CoreV1().ConfigMaps(req.Namespace)
+			if mode == "unclaimed" {
+				delete(req.Annotations, CMReplicaOwner)
+				if _, err := cms.Update(ctx, req, metav1.UpdateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			updates := 0
+			kc.PrependReactor("update", "configmaps", func(action k8stesting.Action) (bool, runtime.Object, error) {
+				got := action.(k8stesting.UpdateAction).GetObject().(*corev1.ConfigMap)
+				if got.UID != req.UID || got.ResourceVersion != req.ResourceVersion {
+					t.Fatal("updated without the observed request identity")
+				}
+				updates++
+				if updates == 1 && mode == "renewal" {
+					req.ResourceVersion = "2"
+					if err := kc.Tracker().Update(action.GetResource(), req, req.Namespace); err != nil {
+						t.Fatal(err)
+					}
+					return true, nil, apierrors.NewConflict(corev1.Resource("configmaps"), req.Name, errors.New("lease renewed"))
+				}
+				if updates == 1 && mode == "retry" {
+					return true, nil, context.DeadlineExceeded
+				}
+				return false, nil, nil
+			})
+			chain := &Chain{Members: []Backend{b}}
+			if mode == "criu" {
+				m.CaptureMethod = "criu"
+				m.SourcePodMeta["checkpoint_id"] = "local"
+				if err := chain.RecordManifest(ctx, m.Hash, m); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				src := t.TempDir()
+				mustWrite(t, filepath.Join(src, "data"), "native")
+				sources := []CaptureSource{{SrcPath: src}}
+				if mode == "retry" {
+					if _, err := b.Put(ctx, m.Hash, sources, m); err == nil {
+						t.Fatal("missed unconfirmed request update")
+					}
+					mustWrite(t, filepath.Join(src, "data"), "changed")
+				}
+				if _, err := chain.Put(ctx, m.Hash, sources, m); err != nil {
+					t.Fatal(err)
+				}
+				dir := filepath.Join(local.Root(), m.Hash)
+				if got := mustRead(t, filepath.Join(dir, "tree", "data")); got != "native" {
+					t.Fatalf("published %q instead of original tree", got)
+				}
+				if _, err := os.Stat(filepath.Join(dir, PendingPublicationFile)); !os.IsNotExist(err) {
+					t.Fatalf("pending marker after publication: %v", err)
+				}
+			}
+			got, err := cms.Get(ctx, req.Name, metav1.GetOptions{})
+			if err != nil || updates == 0 || got.UID != req.UID || got.Labels[CMLabelKind] != CMLabelKindCapture ||
+				len(got.Data) != 1 || got.Annotations[CMReplicaOwner] != "" || got.Annotations[CMReplicaAttempts] != "" || got.Annotations[CMReplicaFailure] != "" {
+				t.Fatalf("request not replaced in place: %+v %v", got, err)
+			}
+			if active, err := b.Stat(ctx, m.Hash); err != nil || active.CaptureMethod != m.CaptureMethod || !maps.Equal(active.SourcePodMeta, m.SourcePodMeta) {
+				t.Fatalf("wrong capture after publication: %+v %v", active, err)
+			}
+		})
+	}
+}
+
+// A worker that started before a native capture or an authorized manual
+// import cannot publish afterwards, even on a different node.
+func TestReplicaRequestSingleWinner(t *testing.T) {
+	for _, winner := range []string{"native", "manual", "automatic"} {
+		t.Run(winner, func(t *testing.T) {
+			b, _, kc, req, m := replicaClaimFixture(t)
+			ctx := t.Context()
+			local, err := NewLocal(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			worker := NewConfigMapBackend(local, kc, req.Namespace, nil)
+			imported := m
+			imported.SourcePodMeta = map[string]string{SourceNamespaceMetaKey: "work", SourceNamespaceUIDMetaKey: "old", "replica_origin_namespace_uid": "home"}
+			imported.CapturedOnNodes = []string{"poller"}
+			stage := filepath.Join(local.Root(), ".pull", "automatic", m.Hash+"-worker")
+			mustMkdir(t, filepath.Join(stage, "tree"))
+			// The simple client does not advance resourceVersion after Update.
+			updates := 0
+			kc.PrependReactor("update", "configmaps", func(action k8stesting.Action) (bool, runtime.Object, error) {
+				obj := action.(k8stesting.UpdateAction).GetObject().(*corev1.ConfigMap)
+				if obj.UID != req.UID || obj.ResourceVersion != req.ResourceVersion {
+					t.Fatal("missing exact request identity")
+				}
+				updates++
+				if updates > 1 {
+					return true, nil, apierrors.NewConflict(corev1.Resource("configmaps"), req.Name, errors.New("already consumed"))
+				}
+				obj.ResourceVersion = "2"
+				if updateErr := kc.Tracker().Update(action.GetResource(), obj, req.Namespace); updateErr != nil {
+					t.Fatal(updateErr)
+				}
+				return true, obj, nil
+			})
+			win := m
+			switch winner {
+			case "native":
+				_, err = b.Put(ctx, m.Hash, nil, m)
+			case "manual":
+				win = imported
+				win.CapturedOnNodes = []string{"manual"}
+				_, err = b.PutHomeReplica(ctx, "g1", nil, win)
+			case "automatic":
+				win = imported
+				err = worker.InstallRequestedReplica(ctx, req, stage, win)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if winner == "automatic" {
+				if _, err = b.Put(ctx, m.Hash, nil, m); err == nil {
+					t.Fatal("native capture replaced an active registration")
+				}
+			} else {
+				if err = worker.InstallRequestedReplica(ctx, req, stage, imported); !apierrors.IsConflict(err) {
+					t.Fatalf("stale publication: %v", err)
+				}
+				if _, err = os.Stat(filepath.Join(local.Root(), m.Hash)); !os.IsNotExist(err) {
+					t.Fatal("stale worker left a serving tree")
+				}
+			}
+			cm, err := kc.CoreV1().ConfigMaps(req.Namespace).Get(ctx, req.Name, metav1.GetOptions{})
+			if err != nil || cm.Annotations[CMReplicaOwner] != "" || cm.Annotations[CMReplicaAttempts] != "" || cm.Annotations[CMReplicaFailure] != "" {
+				t.Fatalf("request state survived publication: %+v %v", cm, err)
+			}
+			active, err := b.Stat(ctx, m.Hash)
+			if err != nil || len(active.CapturedOnNodes) != 1 || active.CapturedOnNodes[0] != win.CapturedOnNodes[0] || !maps.Equal(active.SourcePodMeta, win.SourcePodMeta) {
+				t.Fatalf("lost the winning registration: %+v %v", active, err)
+			}
+		})
+	}
+}
+
+func TestNativeCaptureDoesNotRetryAReplacedRequest(t *testing.T) {
+	for _, mode := range []string{"recreated", "retargeted", "retiring"} {
+		t.Run(mode, func(t *testing.T) {
+			b, _, kc, req, m := replicaClaimFixture(t)
+			updates := 0
+			kc.PrependReactor("update", "configmaps", func(a k8stesting.Action) (bool, runtime.Object, error) {
+				updates++
+				switch mode {
+				case "recreated":
+					req.UID = "replacement"
+				case "retargeted":
+					req.Data["generation"] = "g2"
+				case "retiring":
+					req.Annotations[CMRetiring] = "true"
+				}
+				req.ResourceVersion = "2"
+				if err := kc.Tracker().Update(a.GetResource(), req, req.Namespace); err != nil {
+					t.Fatal(err)
+				}
+				return true, nil, apierrors.NewConflict(corev1.Resource("configmaps"), req.Name, errors.New("replaced"))
+			})
+			m.CaptureMethod = "criu"
+			if err := b.RecordManifest(t.Context(), m.Hash, m); !apierrors.IsConflict(err) || updates != 1 {
+				t.Fatalf("expected one failed versioned update, got %d: %v", updates, err)
+			}
+		})
+	}
+}
+
+func TestReplicaRequestNeedsGenerationProof(t *testing.T) {
+	b, local, kc, req, m := replicaClaimFixture(t)
+	ctx := t.Context()
+	m.SourcePodMeta[SourceNamespaceUIDMetaKey] = req.Data["namespaceUID"]
+	imported := m
+	imported.SourcePodMeta = maps.Clone(m.SourcePodMeta)
+	imported.SourcePodMeta["replica_origin_"+SourceNamespaceUIDMetaKey] = "home"
+	if err := b.RecordManifest(ctx, m.Hash, imported); !errors.Is(err, errReplicaRequestConflict) {
+		t.Fatalf("generic replica record consumed the request: %v", err)
+	}
+	if _, err := b.PutHomeReplica(ctx, "", nil, m); !errors.Is(err, errReplicaRequestConflict) {
+		t.Fatalf("manual import without a generation consumed the request: %v", err)
+	}
+	if _, err := b.PutHomeReplica(ctx, "g2", nil, imported); !errors.Is(err, errReplicaRequestConflict) {
+		t.Fatalf("another generation consumed the request: %v", err)
+	}
+	// An earlier manual upload lost its reply. Its on-disk origin matters
+	// even when the next Put supplies a native manifest in the same scope.
+	if _, err := local.putLocked(ctx, m.Hash, nil, imported, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.Put(ctx, m.Hash, nil, m); !errors.Is(err, errReplicaRequestConflict) {
+		t.Fatalf("pending import retried as a native capture: %v", err)
+	}
+	cm, err := kc.CoreV1().ConfigMaps(req.Namespace).Get(ctx, req.Name, metav1.GetOptions{})
+	if err != nil || !IsReplicaRequest(cm) || !maps.Equal(cm.Data, req.Data) || !maps.Equal(cm.Annotations, req.Annotations) {
+		t.Fatalf("lost request identity: %+v %v", cm, err)
+	}
+	if _, err = os.Stat(filepath.Join(local.Root(), m.Hash, PendingPublicationFile)); err != nil {
+		t.Fatal("lost unconfirmed replica")
+	}
+}
+
+func TestReplicaRequestRecoveryPreservesAttempts(t *testing.T) {
+	b, local, kc, req, m := replicaClaimFixture(t)
+	ctx := t.Context()
+	m.SourcePodMeta[SourceNamespaceUIDMetaKey] = req.Data["namespaceUID"]
+	stage := filepath.Join(local.Root(), ".pull", "automatic", m.Hash+"-worker")
+	mustMkdir(t, filepath.Join(stage, "tree"))
+	kc.PrependReactor("update", "configmaps", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		cm := a.(k8stesting.UpdateAction).GetObject().(*corev1.ConfigMap)
+		if cm.Data[CMDataKey] != "" {
+			return true, nil, context.DeadlineExceeded
+		}
+		return false, nil, nil
+	})
+	if err := b.InstallRequestedReplica(ctx, req, stage, m); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("lost reply: %v", err)
+	}
+	cm, err := kc.CoreV1().ConfigMaps(req.Namespace).Get(ctx, req.Name, metav1.GetOptions{})
+	if err != nil || !IsReplicaRequest(cm) || cm.Annotations[CMReplicaOwner] != "" ||
+		cm.Annotations[CMReplicaAttempts] != req.Annotations[CMReplicaAttempts] || cm.Annotations[CMReplicaFailure] != "recovery" {
+		t.Fatalf("incorrect request after fencing the delayed update: %+v %v", cm, err)
 	}
 }
 

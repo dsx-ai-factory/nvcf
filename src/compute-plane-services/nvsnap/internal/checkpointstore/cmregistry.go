@@ -24,6 +24,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -76,6 +77,10 @@ const (
 	CMLabelKindReplicaRequest = "replica-request"
 	// CMReplicaOwner identifies the current request lease.
 	CMReplicaOwner = "nvsnap.io/replica-owner"
+	// CMReplicaAttempts counts claims against this request's transfer budget.
+	CMReplicaAttempts = "nvsnap.io/replica-attempts"
+	// CMReplicaFailure records the last failed attempt's reason.
+	CMReplicaFailure = "nvsnap.io/replica-failure"
 
 	// CMLabelShortHash is the 32-char short hash (128 bits), suitable
 	// for label selectors. K8s label values are ≤ 63 chars; full sha256
@@ -276,7 +281,7 @@ func (c *ConfigMapBackend) InstallRequestedReplica(ctx context.Context, request 
 	if err := os.Rename(stage, dir); err != nil {
 		return err
 	}
-	if err := c.mergeManifestCM(ctx, request.DeepCopy(), m.Hash, m, request.Data["generation"]); err != nil {
+	if err := c.mergeManifestCM(ctx, request.DeepCopy(), m.Hash, m, publication{generation: request.Data["generation"]}); err != nil {
 		// The server may have applied the update despite a lost reply.
 		committed, settleErr := c.resolvePendingImport(context.WithoutCancel(ctx), local, receipt, record)
 		keepReceipt = settleErr != nil
@@ -360,8 +365,9 @@ func (c *ConfigMapBackend) resolvePendingImport(ctx context.Context, local *Loca
 	defer cancel()
 	cms := c.client.CoreV1().ConfigMaps(c.namespace)
 	cm, err := cms.Get(check, CMNameFor(r.Hash), metav1.GetOptions{})
-	if err == nil && cm.ResourceVersion == r.Version && string(cm.UID) == r.UID {
+	if err == nil && cm.ResourceVersion == r.Version && string(cm.UID) == r.UID && IsReplicaRequest(cm) {
 		delete(cm.Annotations, CMReplicaOwner)
+		cm.Annotations[CMReplicaFailure] = "recovery"
 		cm, err = cms.Update(check, cm, metav1.UpdateOptions{})
 	}
 	if err != nil && !apierrors.IsNotFound(err) {
@@ -389,16 +395,30 @@ func (c *ConfigMapBackend) resolvePendingImport(ctx context.Context, local *Loca
 	return false, os.RemoveAll(retired)
 }
 
+// A native capture can replace a pending request. An import must prove
+// its home generation. The zero value grants neither permission.
+type publication struct {
+	native     bool
+	generation string
+}
+
+// Generic Put and RecordManifest can also carry a replica. importManifest
+// stamps the original namespace before changing the destination scope.
+func capturePublication(m Manifest) publication {
+	_, imported := m.SourcePodMeta["replica_origin_"+SourceNamespaceUIDMetaKey]
+	return publication{native: !imported}
+}
+
 // Put delegates to the inner Backend, then publishes the manifest to a ConfigMap.
 func (c *ConfigMapBackend) Put(ctx context.Context, hash string, sources []CaptureSource, m Manifest) (Manifest, error) {
-	stored, _, err := c.put(ctx, hash, sources, m, "")
+	stored, _, err := c.put(ctx, hash, sources, m, capturePublication(m))
 	return stored, err
 }
 
 // PutHomeReplica can satisfy an outstanding L1 request only from the
 // exact generation just fetched and verified in the home bucket.
 func (c *ConfigMapBackend) PutHomeReplica(ctx context.Context, generation string, sources []CaptureSource, m Manifest) (Manifest, error) {
-	stored, _, err := c.put(ctx, m.Hash, sources, m, generation)
+	stored, _, err := c.put(ctx, m.Hash, sources, m, publication{generation: generation})
 	return stored, err
 }
 
@@ -424,7 +444,7 @@ func (c *ConfigMapBackend) RegisterExistingReplica(ctx context.Context, m Manife
 	}
 	checkCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	return c.resumePublication(checkCtx, m.Hash, m)
+	return c.resumePublication(checkCtx, m.Hash, m, publication{})
 }
 
 // RetireStalePendingReplica clears a failed local publication before a
@@ -555,6 +575,7 @@ func (c *ConfigMapBackend) fencePendingReplica(ctx context.Context, incoming Man
 		// Fence any delayed publication against this exact request
 		// before clearing its manual copy. Also ends this poll's lease.
 		delete(cm.Annotations, CMReplicaOwner)
+		cm.Annotations[CMReplicaFailure] = "recovery"
 		_, err = cms.Update(ctx, cm, metav1.UpdateOptions{})
 		return err
 	}
@@ -637,7 +658,7 @@ func (c *ConfigMapBackend) PutRegisteredReplica(ctx context.Context, cm *corev1.
 
 	updateCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	if err := c.mergeManifestCM(updateCtx, cm, m.Hash, m, ""); err != nil {
+	if err := c.mergeManifestCM(updateCtx, cm, m.Hash, m, publication{}); err != nil {
 		// A deleted registration cannot have accepted our update. Keep
 		// pre-existing copies and ambiguous writes pinned for a retry.
 		if fresh && apierrors.IsNotFound(err) {
@@ -720,14 +741,14 @@ func checkReplicaCopy(dir string, m, imported Manifest) error {
 
 // put also tells a fan-out chain where to find the exact bytes of a
 // resumed publication. The workload's sources can have changed on retry.
-func (c *ConfigMapBackend) put(ctx context.Context, hash string, sources []CaptureSource, m Manifest, generation string) (Manifest, string, error) {
+func (c *ConfigMapBackend) put(ctx context.Context, hash string, sources []CaptureSource, m Manifest, pub publication) (Manifest, string, error) {
 	local, ok := c.inner.(*Local)
 	if !ok {
 		stored, err := c.inner.Put(ctx, hash, sources, m)
 		if err != nil {
 			return Manifest{}, "", err
 		}
-		return stored, "", c.writeManifestCM(ctx, hash, stored, "")
+		return stored, "", c.writeManifestCM(ctx, hash, stored, publication{native: pub.native && capturePublication(stored).native})
 	}
 	mu := local.publicationLock(hash)
 	mu.Lock()
@@ -785,9 +806,12 @@ func (c *ConfigMapBackend) put(ctx context.Context, hash string, sources []Captu
 		return Manifest{}, "", err
 	}
 	if replay != "" {
-		err = c.resumePublication(ctx, hash, stored)
+		// A retry publishes the original bytes. A generation proved by
+		// the new caller does not authorize an older pending import.
+		retry := publication{native: pub.native && capturePublication(stored).native}
+		err = c.resumePublication(ctx, hash, stored, retry)
 	} else {
-		err = c.writeManifestCM(ctx, hash, stored, generation)
+		err = c.writeManifestCM(ctx, hash, stored, pub)
 		if errors.Is(err, errReplicaRequestConflict) && IsHash(hash) {
 			// This fresh copy lost Create to an existing request.
 			// The request rejected it or its conditional update lost.
@@ -823,7 +847,7 @@ func (c *ConfigMapBackend) put(ctx context.Context, hash string, sources []Captu
 // capture. If its registration still exists, confirm that write without
 // another Create. If it is gone, check for a retirement recorded before
 // the manifest was removed. The publication lock excludes local cleanup.
-func (c *ConfigMapBackend) resumePublication(ctx context.Context, hash string, stored Manifest) error {
+func (c *ConfigMapBackend) resumePublication(ctx context.Context, hash string, stored Manifest, pub publication) error {
 	existing, err := c.client.CoreV1().ConfigMaps(c.namespace).Get(ctx, CMNameFor(hash), metav1.GetOptions{})
 	if err != nil && !apierrors.IsNotFound(err) {
 		return err
@@ -832,9 +856,9 @@ func (c *ConfigMapBackend) resumePublication(ctx context.Context, hash string, s
 		return checkErr
 	}
 	if err == nil {
-		return c.mergeManifestCM(ctx, existing, hash, stored, "")
+		return c.mergeManifestCM(ctx, existing, hash, stored, pub)
 	}
-	return c.writeManifestCM(ctx, hash, stored, "")
+	return c.writeManifestCM(ctx, hash, stored, pub)
 }
 
 func (c *ConfigMapBackend) checkDeferredRetirement(ctx context.Context, hash string, stored Manifest) error {
@@ -970,7 +994,7 @@ func (c *ConfigMapBackend) Mount(ctx context.Context, hash string, vol VolumeMet
 // live elsewhere (a CRIU checkpoint dir), and only the record has to be
 // readable cluster-wide, so a restore can find it by hash.
 func (c *ConfigMapBackend) RecordManifest(ctx context.Context, hash string, m Manifest) error {
-	return c.writeManifestCM(ctx, hash, m, "")
+	return c.writeManifestCM(ctx, hash, m, capturePublication(m))
 }
 
 // ManifestRecorder stores a capture record without data.
@@ -978,7 +1002,7 @@ type ManifestRecorder interface {
 	RecordManifest(ctx context.Context, hash string, m Manifest) error
 }
 
-func (c *ConfigMapBackend) writeManifestCM(ctx context.Context, hash string, m Manifest, generation string) error {
+func (c *ConfigMapBackend) writeManifestCM(ctx context.Context, hash string, m Manifest, pub publication) error {
 	data, err := json.Marshal(m)
 	if err != nil {
 		return err
@@ -1012,8 +1036,8 @@ func (c *ConfigMapBackend) writeManifestCM(ctx context.Context, hash string, m M
 			return fmt.Errorf("get existing cm: %w", getErr)
 		}
 		requested := IsReplicaRequest(existing)
-		mergeErr := c.mergeManifestCM(ctx, existing, hash, m, generation)
-		if requested && (apierrors.IsConflict(mergeErr) || apierrors.IsNotFound(mergeErr)) {
+		mergeErr := c.mergeManifestCM(ctx, existing, hash, m, pub)
+		if requested && !pub.native && (apierrors.IsConflict(mergeErr) || apierrors.IsNotFound(mergeErr)) {
 			return errors.Join(errReplicaRequestConflict, mergeErr)
 		}
 		return mergeErr
@@ -1023,22 +1047,44 @@ func (c *ConfigMapBackend) writeManifestCM(ctx context.Context, hash string, m M
 
 var errReplicaRequestConflict = errors.New("capture conflicts with a pinned replica request")
 
-// Merge the holders on the resourceVersion we read. A retry must never
-// recreate a registration that disappeared during the merge.
-func (c *ConfigMapBackend) mergeManifestCM(ctx context.Context, existing *corev1.ConfigMap, hash string, m Manifest, generation string) error {
+// A claim renewal can race a native capture. Retry only that request,
+// never a replacement, a completed registration or an importer's write.
+func (c *ConfigMapBackend) mergeManifestCM(ctx context.Context, existing *corev1.ConfigMap, hash string, m Manifest, pub publication) error {
+	if pub.native && IsReplicaRequest(existing) {
+		for range 2 {
+			err := c.updateManifestCM(ctx, existing.DeepCopy(), hash, m, pub)
+			if !apierrors.IsConflict(err) {
+				return err
+			}
+			next, readErr := c.client.CoreV1().ConfigMaps(c.namespace).Get(ctx, existing.Name, metav1.GetOptions{})
+			if readErr != nil || !IsReplicaRequest(next) || next.UID != existing.UID || !maps.Equal(next.Data, existing.Data) {
+				return errors.Join(err, readErr)
+			}
+			existing = next
+		}
+	}
+	return c.updateManifestCM(ctx, existing, hash, m, pub)
+}
+
+// Merge the holders on the exact resourceVersion we read.
+func (c *ConfigMapBackend) updateManifestCM(ctx context.Context, existing *corev1.ConfigMap, hash string, m Manifest, pub publication) error {
 	if existing.Annotations[CMAnnotationHash] != hash || existing.Annotations[CMRetiring] != "" || existing.DeletionTimestamp != nil {
 		return errors.New("capture is retiring or belongs to another hash")
 	}
 	var old Manifest
 	switch {
 	case IsReplicaRequest(existing):
-		// A concurrent authorized manual import may finish first. Its
-		// update also consumes the request and fences the auto worker.
-		if generation != existing.Data["generation"] || m.SourcePodMeta[SourceNamespaceMetaKey] != existing.Data["namespace"] ||
-			m.SourcePodMeta[SourceNamespaceUIDMetaKey] != existing.Data["namespaceUID"] {
+		// A request is not a registration. A local capture has its own
+		// provenance, independent of a possibly stale import destination.
+		if m.Hash != hash || (!pub.native && (pub.generation != existing.Data["generation"] ||
+			m.SourcePodMeta[SourceNamespaceMetaKey] != existing.Data["namespace"] ||
+			m.SourcePodMeta[SourceNamespaceUIDMetaKey] != existing.Data["namespaceUID"])) {
 			return errReplicaRequestConflict
 		}
 		delete(existing.Annotations, CMReplicaOwner)
+		delete(existing.Annotations, CMReplicaAttempts)
+		delete(existing.Annotations, CMReplicaFailure)
+		delete(existing.Annotations, CMPeerNodes)
 		old = m
 	case existing.Annotations[cmReplicaReservation] != "":
 		if m.Hash != hash || !ReplicaReservationAllows(existing, m) {
