@@ -316,7 +316,7 @@ func TestReplicationRegistrationRecovery(t *testing.T) {
 				}
 				return nil
 			}
-			if err := a.pullReplica(ctx, hash, "", true); err != nil {
+			if err := a.ReplicateFromObjectStore(ctx, hash); err != nil {
 				t.Fatalf("recover publication: %v", err)
 			}
 			if warnings.Len() != 0 {
@@ -380,7 +380,7 @@ func TestReplicationRegistrationRecovery(t *testing.T) {
 				if err := os.Symlink(published, filepath.Dir(marker)); err != nil {
 					t.Fatal(err)
 				}
-				if err := a.pullReplica(ctx, hash, "", true); err == nil {
+				if err := a.ReplicateFromObjectStore(ctx, hash); err == nil {
 					t.Error("registered a symlink instead of a local tree")
 				}
 				return
@@ -390,7 +390,7 @@ func TestReplicationRegistrationRecovery(t *testing.T) {
 					deleteErr := client.Tracker().Delete(action.GetResource(), action.GetNamespace(), checkpointstore.CMNameFor(hash))
 					return deleteErr != nil, nil, deleteErr
 				})
-				if err := a.pullReplica(ctx, hash, "", true); err == nil {
+				if err := a.ReplicateFromObjectStore(ctx, hash); err == nil {
 					t.Fatal("expected update failure")
 				}
 				if _, err := os.Lstat(filepath.Dir(marker)); !os.IsNotExist(err) {
@@ -400,7 +400,16 @@ func TestReplicationRegistrationRecovery(t *testing.T) {
 			case "pending import":
 				// The previous poller stamped the same native capture as a
 				// foreign import. Its failed registry merge left a pinned tree.
-				if err := a.ReplicateFromObjectStore(ctx, hash); err == nil {
+				source, err := backend.Stat(ctx, hash)
+				if err != nil {
+					t.Fatal(err)
+				}
+				dest, err := a.filesystemScope(ctx, "nvcf-backend")
+				if err != nil {
+					t.Fatal(err)
+				}
+				sources := []checkpointstore.CaptureSource{{Kind: checkpointstore.SourceKindRootfs, SrcPath: filepath.Join(published, "tree")}}
+				if _, err := backend.Put(ctx, hash, sources, a.importManifest(source, dest)); err == nil {
 					t.Fatal("expected conflicting import stamp")
 				}
 				if _, err := os.Stat(marker); err != nil {
@@ -414,7 +423,7 @@ func TestReplicationRegistrationRecovery(t *testing.T) {
 					}
 					return nil
 				}
-				if err := a.pullReplica(ctx, hash, "", true); err == nil {
+				if err := a.ReplicateFromObjectStore(ctx, hash); err == nil {
 					t.Error("accepted a retired capture")
 				}
 				if _, err := backend.Stat(ctx, hash); !errors.Is(err, checkpointstore.ErrNotFound) {
@@ -500,7 +509,7 @@ func TestReplicationRegistrationRecovery(t *testing.T) {
 				}
 				return
 			}
-			if err := a.pullReplica(ctx, hash, "", true); err == nil {
+			if err := a.ReplicateFromObjectStore(ctx, hash); err == nil {
 				t.Fatal("reported success with a conflicting or deferred copy")
 			}
 			if _, err := l2.Stat(ctx, hash); !errors.Is(err, checkpointstore.ErrNotFound) {
@@ -582,7 +591,7 @@ func TestReplicationRegistrationRecovery(t *testing.T) {
 			}
 			return false, nil, nil
 		})
-		if pullErr := a.pullReplica(ctx, hash, "", true); !errors.Is(pullErr, lost) {
+		if pullErr := a.ReplicateFromObjectStore(ctx, hash); !errors.Is(pullErr, lost) {
 			t.Fatalf("missing registration check under promotion lease: %v", pullErr)
 		}
 	})
@@ -604,7 +613,7 @@ func TestReplicationRegistrationRecovery(t *testing.T) {
 					cm.Annotations[checkpointstore.CMRetiring] = "true"
 					return true, cm, kc.Tracker().Update(action.GetResource(), cm, cm.Namespace)
 				})
-				if pullErr := a.pullReplica(ctx, hash, "", true); pullErr == nil || l2.called.Load() != 0 {
+				if pullErr := a.ReplicateFromObjectStore(ctx, hash); pullErr == nil || l2.called.Load() != 0 {
 					t.Fatalf("promotion crossed retirement: pullErr %v, calls %d", pullErr, l2.called.Load())
 				}
 				return
@@ -615,7 +624,7 @@ func TestReplicationRegistrationRecovery(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := a.pullReplica(ctx, hash, "", true); err != nil || !errors.Is(probe.during, errCaptureBusy) {
+			if err := a.ReplicateFromObjectStore(ctx, hash); err != nil || !errors.Is(probe.during, errCaptureBusy) {
 				t.Fatalf("pull: %v, retirement during promotion: %v", err, probe.during)
 			}
 			if err := probe.retire(ctx, hash); err != nil {
@@ -655,7 +664,7 @@ func TestReplicationRegistrationRecovery(t *testing.T) {
 				t.Fatal(err)
 			}
 			a.captureBackend = backend
-			if pullErr := a.pullReplica(ctx, hash, "", true); !errors.Is(pullErr, l2.returnErr) {
+			if pullErr := a.ReplicateFromObjectStore(ctx, hash); !errors.Is(pullErr, l2.returnErr) {
 				t.Fatalf("expected L2 error, got %v", pullErr)
 			}
 			active, err := a.readPeerCapture(ctx, hash)
@@ -679,7 +688,7 @@ func TestReplicationRegistrationRecovery(t *testing.T) {
 		for _, stamp := range []time.Time{c.Manifest.CapturedAt.Add(-time.Second), {}} {
 			c.Manifest.CapturedAt = stamp
 			seedReplica(t, home, c.Manifest, file)
-			if err := a.pullReplica(t.Context(), hash, "", true); err == nil {
+			if err := a.ReplicateFromObjectStore(t.Context(), hash); err == nil {
 				t.Fatalf("published an old pending capture for replica with timestamp %v", stamp)
 			}
 			if _, err := a.captureBackend.Stat(t.Context(), hash); !errors.Is(err, checkpointstore.ErrNotFound) {
@@ -758,7 +767,7 @@ func TestReplicationRegistrationRecovery(t *testing.T) {
 			}
 			return nil
 		}
-		if pullErr := a.pullReplica(ctx, hash, "", true); pullErr != nil || files != 0 {
+		if pullErr := a.ReplicateFromObjectStore(ctx, hash); pullErr == nil || files != 0 {
 			t.Errorf("downloaded %d files against a conflicting reservation: %v", files, pullErr)
 		}
 		// A later authorized import can replace an abandoned reservation
@@ -861,7 +870,7 @@ func TestReplicationRegistrationRecovery(t *testing.T) {
 				if _, createErr := pods.Create(ctx, p, metav1.CreateOptions{}); createErr != nil {
 					t.Fatal(createErr)
 				}
-				if pullErr := a.pullReplica(ctx, hash, "", true); !errors.Is(pullErr, errCaptureBusy) {
+				if pullErr := a.ReplicateFromObjectStore(ctx, hash); !errors.Is(pullErr, errCaptureBusy) {
 					t.Fatalf("expected busy capture, got %v", pullErr)
 				}
 				if old, readErr := a.localCaptures.Stat(ctx, hash); readErr != nil || !old.CapturedAt.Equal(g.manifest.CapturedAt) {
@@ -907,7 +916,7 @@ func TestReplicationRegistrationRecovery(t *testing.T) {
 		})
 	}
 	t.Run("recaptured", func(t *testing.T) {
-		a, poll := setup(t, false)
+		a, _ := setup(t, false)
 		home := a.objectStoreHome.(*fakeBucket)
 		c, err := fetchReplica(t.Context(), home, hash)
 		if err != nil {
@@ -915,8 +924,7 @@ func TestReplicationRegistrationRecovery(t *testing.T) {
 		}
 		c.Manifest.CapturedAt = c.Manifest.CapturedAt.Add(time.Second)
 		seedReplica(t, home, c.Manifest, file)
-		poll(0)
-		// A manual request still attempts a transfer.
+		// A recapture cannot replace a still-registered generation.
 		gets := 0
 		home.beforeGet = func(_ context.Context, key string) error {
 			if key != hash+replicaKey {
@@ -924,7 +932,7 @@ func TestReplicationRegistrationRecovery(t *testing.T) {
 			}
 			return nil
 		}
-		if err := a.ReplicateFromObjectStore(t.Context(), hash); err != nil || gets != 1 {
+		if err := a.ReplicateFromObjectStore(t.Context(), hash); err == nil || gets != 0 {
 			t.Fatalf("manual pull got %d files, err %v", gets, err)
 		}
 	})
@@ -961,8 +969,8 @@ func TestReplicationRegistrationRecovery(t *testing.T) {
 			for _, delta := range []time.Duration{-time.Second, 2 * time.Second} {
 				c.Manifest.CapturedAt = c.Manifest.CapturedAt.Add(delta)
 				seedReplica(t, home, c.Manifest, file)
-				if pullErr := a.pullReplica(ctx, hash, "", true); pullErr != nil {
-					t.Fatalf("recover publication: %v", pullErr)
+				if pullErr := a.ReplicateFromObjectStore(ctx, hash); pullErr == nil {
+					t.Fatal("conflicting registration accepted")
 				}
 				if gets != 0 {
 					t.Fatalf("downloaded %d files despite conflicting registration", gets)
@@ -980,7 +988,7 @@ func TestReplicationRegistrationRecovery(t *testing.T) {
 		})
 	}
 	t.Run("recreated namespace", func(t *testing.T) {
-		a, poll := setup(t, false)
+		a, _ := setup(t, false)
 		namespaces := a.kubeClient.CoreV1().Namespaces()
 		ns, err := namespaces.Get(t.Context(), "nvcf-backend", metav1.GetOptions{})
 		if err != nil {
@@ -990,7 +998,9 @@ func TestReplicationRegistrationRecovery(t *testing.T) {
 		if _, err := namespaces.Update(t.Context(), ns, metav1.UpdateOptions{}); err != nil {
 			t.Fatal(err)
 		}
-		poll(0)
+		if err := a.ReplicateFromObjectStore(t.Context(), hash); err == nil {
+			t.Fatal("conflicting namespace UID accepted")
+		}
 	})
 	for _, state := range []string{"peer", "unregistered", "retiring", "replaced"} {
 		t.Run(state, func(t *testing.T) {
@@ -1023,9 +1033,9 @@ func TestReplicationRegistrationRecovery(t *testing.T) {
 			if _, err := cms.Update(ctx, g.cm, metav1.UpdateOptions{}); err != nil {
 				t.Fatal(err)
 			}
-			if state == "retiring" {
-				if err := a.pullReplica(ctx, hash, "", true); err == nil {
-					t.Fatal("retiring capture treated as active")
+			if state == "retiring" || state == "replaced" {
+				if err := a.ReplicateFromObjectStore(ctx, hash); err == nil {
+					t.Fatal("retiring or replaced capture treated as active")
 				}
 				return
 			}

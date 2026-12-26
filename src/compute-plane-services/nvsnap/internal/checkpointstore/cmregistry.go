@@ -571,13 +571,24 @@ func (c *ConfigMapBackend) fencePendingReplica(ctx context.Context, incoming Man
 	if seen != nil && (create || cm.UID != seen.UID || cm.ResourceVersion != seen.ResourceVersion || cm.Annotations[cmReplicaReservation] != "") {
 		return errors.New("replica registration changed before local retirement")
 	}
-	if seen != nil && IsReplicaRequest(cm) && cm.Annotations[CMReplicaOwner] != "" {
-		// Fence any delayed publication against this exact request
-		// before clearing its manual copy. Also ends this poll's lease.
+	if seen != nil && IsReplicaRequest(cm) {
+		// Even with the poller off a prior manual update can still arrive.
+		// Change the phase on consecutive recoveries so this cannot be a
+		// no-op write. Require an actual new version before removing bytes.
 		delete(cm.Annotations, CMReplicaOwner)
-		cm.Annotations[CMReplicaFailure] = "recovery"
-		_, err = cms.Update(ctx, cm, metav1.UpdateOptions{})
-		return err
+		phase := "recovery"
+		if cm.Annotations[CMReplicaFailure] == phase {
+			phase = "retry"
+		}
+		cm.Annotations[CMReplicaFailure] = phase
+		updated, updateErr := cms.Update(ctx, cm, metav1.UpdateOptions{})
+		if updateErr != nil {
+			return updateErr
+		}
+		if !IsReplicaRequest(updated) || updated.UID != seen.UID || updated.ResourceVersion == seen.ResourceVersion {
+			return errors.New("replica request did not advance before local retirement")
+		}
+		return nil
 	}
 	if !create && cm.Annotations[cmReplicaReservation] == "" {
 		active, readErr := decodeManifestCM(cm, hash)

@@ -494,12 +494,21 @@ func TestReplicaRequest_CompetingWriter(t *testing.T) {
 }
 
 func TestReplicaRequest_RejectsUnrelatedPublication(t *testing.T) {
-	for _, mode := range []string{"manual", "generic"} {
+	for _, mode := range []string{"manual", "preexisting request", "generic"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := t.Context()
 			a, _, kc, home := requestedReplicaAgents(t)
 			var publishErr error
 			switch mode {
+			case "preexisting request":
+				requestReplica(t, kc, "next")
+				home.beforeGet = func(_ context.Context, key string) error {
+					if key != testHashA+replicaKey {
+						t.Error("downloaded a generation that could not satisfy the request")
+					}
+					return nil
+				}
+				publishErr = a.ReplicateFromObjectStore(ctx, testHashA)
 			case "manual":
 				// A manual import of g1 is already reading files when
 				// the operator requests g2 at this same hash.
@@ -873,4 +882,66 @@ func TestStartReplicationPoller_DisabledNoop(t *testing.T) {
 		a.config.Replication.PollInterval = 0
 		a.startReplicationPoller(t.Context())
 	})
+}
+
+func TestReplicaRequest_ManualStaleTree(t *testing.T) {
+	a, _, kc, home := requestedReplicaAgents(t)
+	ctx := t.Context()
+	if err := a.ReplicateFromObjectStore(ctx, testHashA); err != nil {
+		t.Fatal(err)
+	}
+	cms := kc.CoreV1().ConfigMaps("nvsnap-system")
+	key := checkpointstore.CMNameFor(testHashA)
+	if err := cms.Delete(ctx, key, metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	seedNextRequestedReplica(t, home)
+	requestReplica(t, kc, "next")
+	err := a.ReplicateFromObjectStore(ctx, testHashA)
+	cm, getErr := cms.Get(ctx, key, metav1.GetOptions{})
+	if getErr != nil {
+		t.Fatal(getErr)
+	}
+	if err == nil || !checkpointstore.IsReplicaRequest(cm) || cm.Data["generation"] != "next" {
+		t.Fatalf("stale local tree satisfied a new request: %v, %v", cm, err)
+	}
+}
+
+// Repeated ambiguous replies can leave a local pending tree while the
+// pinned request is still unclaimed. A manual retry must fence each prior
+// version before replacing its bytes, even with the poller disabled.
+func TestReplicaRequest_ManualRetryAfterLostResponses(t *testing.T) {
+	a, _, kc, _ := requestedReplicaAgents(t)
+	a.config.Replication.PollInterval = 0
+	ctx := t.Context()
+	requestReplica(t, kc, "first")
+	var stale []*corev1.ConfigMap
+	kc.PrependReactor("update", "configmaps", func(action ktesting.Action) (bool, runtime.Object, error) {
+		cm := action.(ktesting.UpdateAction).GetObject().(*corev1.ConfigMap)
+		if len(stale) == 2 || cm.Data[checkpointstore.CMDataKey] == "" {
+			return false, nil, nil
+		}
+		stale = append(stale, cm.DeepCopy())
+		return true, nil, context.DeadlineExceeded
+	})
+	for i := range 2 {
+		if err := a.ReplicateFromObjectStore(ctx, testHashA); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("attempt %d did not reach publication: %v", i+1, err)
+		}
+	}
+	if err := a.ReplicateFromObjectStore(ctx, testHashA); err != nil {
+		t.Fatal(err)
+	}
+	if len(stale) != 2 || stale[0].ResourceVersion == stale[1].ResourceVersion {
+		t.Fatal("retried against an unfenced request")
+	}
+	cms := kc.CoreV1().ConfigMaps("nvsnap-system")
+	for _, cm := range stale {
+		if _, err := cms.Update(ctx, cm, metav1.UpdateOptions{}); !apierrors.IsConflict(err) {
+			t.Fatalf("delayed publication not fenced: %v", err)
+		}
+	}
+	if _, err := a.captureBackend.Stat(ctx, testHashA); err != nil {
+		t.Fatal(err)
+	}
 }

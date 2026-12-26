@@ -95,7 +95,7 @@ func (a *Agent) replicateHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	go func() {
-		if err := a.pullReplica(context.Background(), hash, namespace, false); err != nil {
+		if err := a.pullReplica(context.Background(), hash, namespace); err != nil {
 			a.log.WithError(err).WithField("hash", hash).Warn("background replicate from object store failed")
 		}
 	}()
@@ -115,7 +115,7 @@ func (a *Agent) replicateHandler(w http.ResponseWriter, r *http.Request) {
 // Returns checkpointstore.ErrNotFound if no configured bucket holds the hash.
 // Idempotent: if the hash is already committed locally, returns nil fast.
 func (a *Agent) ReplicateFromObjectStore(ctx context.Context, hash string) error {
-	return a.pullReplica(ctx, hash, "", false)
+	return a.pullReplica(ctx, hash, "")
 }
 
 // A remote UID belongs to a different cluster. Authority comes from the
@@ -192,8 +192,8 @@ func nativeReplica(dest checkpointstore.FilesystemScope, source, local checkpoin
 
 // Another node can publish to our home bucket. When the registry already
 // knows this generation, every new holder must use its exact provenance.
-// The bool says whether to skip this poll's file transfer.
-func (a *Agent) pollRegistration(ctx context.Context, dest checkpointstore.FilesystemScope, source, imported checkpointstore.Manifest) (peerCaptureGeneration, bool, error) {
+// The bool says whether to skip the manual file transfer.
+func (a *Agent) replicaRegistration(ctx context.Context, dest checkpointstore.FilesystemScope, source, imported checkpointstore.Manifest) (peerCaptureGeneration, bool, error) {
 	var none peerCaptureGeneration
 	if a.localCaptures == nil || a.config.NodeName == "" {
 		return none, false, nil
@@ -203,18 +203,21 @@ func (a *Agent) pollRegistration(ctx context.Context, dest checkpointstore.Files
 	defer cancel()
 	g, err := a.readPeerCapture(ctx, source.Hash)
 	if errors.Is(err, errReplicaReservation) {
-		return none, !checkpointstore.ReplicaReservationAllows(g.cm, imported), nil
+		if !checkpointstore.ReplicaReservationAllows(g.cm, imported) {
+			return none, false, errors.New("replica conflicts with an existing reservation")
+		}
+		return none, false, nil
 	}
 	if apierrors.IsNotFound(err) {
 		return none, false, nil
 	}
 	if err != nil {
-		return none, false, err
+		return g, false, err
 	}
 	if !nativeReplica(dest, source, g.manifest) && !checkpointstore.SameFilesystemCapture(g.manifest, imported) {
 		// A live registration fences every other generation regardless of
-		// its age. Check again next tick, after possible retirement.
-		return none, true, nil
+		// its age. The operator can retry after retirement.
+		return none, false, errors.New("replica conflicts with current registration")
 	}
 	if a.l2Backend != nil || a.config.L2.StorageClass != "" {
 		// The PVC is missing. A matching L1 tree cannot satisfy L2.
@@ -246,7 +249,7 @@ func (a *Agent) importManifest(manifest checkpointstore.Manifest, dest checkpoin
 	return manifest
 }
 
-func (a *Agent) pullReplica(ctx context.Context, hash, namespace string, recoverRegistration bool) error {
+func (a *Agent) pullReplica(ctx context.Context, hash, namespace string) error {
 	if a.objectStoreHome == nil {
 		return errors.New("ReplicateFromObjectStore: replication not enabled")
 	}
@@ -283,11 +286,6 @@ func (a *Agent) pullReplica(ctx context.Context, hash, namespace string, recover
 		return fmt.Errorf("fetch manifest: %w", err)
 	}
 	manifest := commit.Manifest
-	// Gate exactly the generation we will consume, even if a concurrent
-	// re-upload replaces the commit during a poll.
-	if recoverRegistration && !a.captureIsCompatible(ctx, manifest.SourcePodMeta, log) {
-		return nil
-	}
 	dest, err := a.replicaDestination(ctx, manifest, namespace)
 	if err != nil {
 		return err
@@ -315,31 +313,29 @@ func (a *Agent) pullReplica(ctx context.Context, hash, namespace string, recover
 		first = chain.Members[0]
 	}
 	registry, _ := first.(*checkpointstore.ConfigMapBackend)
-	// Keep ordinary manual transfers independent of the poller's skip
-	// policy. A pinned import needs the same recovery and publication
-	// checks regardless of who initiated the retry.
-	useRegistry := recoverRegistration && registry != nil
-	if !recoverRegistration && registry != nil && a.localCaptures != nil && checkpointstore.IsHash(hash) {
-		_, markerErr := os.Lstat(filepath.Join(a.localCaptures.Root(), hash, checkpointstore.PendingPublicationFile))
-		if markerErr != nil && !os.IsNotExist(markerErr) {
-			return fmt.Errorf("check pending replica: %w", markerErr)
-		}
-		useRegistry = markerErr == nil
-	}
+	// A manual transfer must preserve other holders and fence L2 promotion
+	// even with no local publication marker.
+	useRegistry := registry != nil && a.localCaptures != nil && checkpointstore.IsHash(hash)
+	requested := false
 	if useRegistry {
-		g, skip, checkErr := a.pollRegistration(ctx, dest, commit.Manifest, manifest)
-		if checkErr != nil {
-			return fmt.Errorf("check local replica: %w", checkErr)
-		}
-		if skip {
-			// A matching registration means another writer finished
-			// the pending publication during the lookup.
-			if !recoverRegistration && g.cm == nil {
-				return errors.New("pending replica conflicts with current registration")
+		g, skip, checkErr := a.replicaRegistration(ctx, dest, commit.Manifest, manifest)
+		switch {
+		case errors.Is(checkErr, errReplicaRequest):
+			// A home L1 import can satisfy a request. Check before the
+			// transfer and repeat under the registry's publication lock.
+			if a.captureBackend != registry || src.Name() != a.objectStoreHome.Name() || g.cm == nil ||
+				g.cm.Data["generation"] != commit.Generation || g.cm.Data["namespace"] != dest.Namespace ||
+				g.cm.Data["namespaceUID"] != dest.UID {
+				return errors.New("replica conflicts with a pinned request")
 			}
+			registration, requested = g, true
+		case checkErr != nil:
+			return fmt.Errorf("check local replica: %w", checkErr)
+		case skip:
 			return nil
+		default:
+			registration = g
 		}
-		registration = g
 	}
 	log.Info("ReplicateFromObjectStore: capture found, pulling")
 	start := time.Now()
@@ -368,9 +364,8 @@ func (a *Agent) pullReplica(ctx context.Context, hash, namespace string, recover
 
 	// Replay the commit. The downloaded tree lives at <staging>/tree;
 	// hand it to the backend as a single rootfs source rooted at the
-	// tree dir (DstSubpath "" → copy the whole tree). The backend chain
-	// writes the manifest CM (→ Reconciler → DB) and promotes to the
-	// local L2 rox PVC.
+	// tree dir (DstSubpath "" → copy the whole tree). Commit the
+	// manifest before a separate, fenced L2 promotion.
 	treeDir := filepath.Join(staging, "tree")
 	if fi, statErr := os.Stat(treeDir); statErr != nil || !fi.IsDir() {
 		return fmt.Errorf("pulled capture missing tree/ dir at %s", treeDir)
@@ -388,9 +383,16 @@ func (a *Agent) pullReplica(ctx context.Context, hash, namespace string, recover
 		SrcPath:    treeDir,
 		DstSubpath: "",
 	}}
+	// Only a fresh, verified transfer proves the requested generation.
+	// Fence a previous lost manual reply before replacing its pending tree.
+	if requested {
+		if retireErr := a.retirePendingReplica(ctx, registry, manifest, registration); retireErr != nil {
+			return fmt.Errorf("recover requested replica: %w", retireErr)
+		}
+	}
 	switch {
-	case useRegistry:
-		err = a.publishPolledReplica(ctx, registry, registration, manifest, commit.Manifest, dest, sources)
+	case useRegistry && !requested:
+		err = a.publishManualReplica(ctx, registry, registration, manifest, commit.Manifest, dest, sources)
 	case registry != nil && a.captureBackend == registry && src.Name() == a.objectStoreHome.Name():
 		_, err = registry.PutHomeReplica(ctx, commit.Generation, sources, manifest)
 	default:
@@ -398,6 +400,14 @@ func (a *Agent) pullReplica(ctx context.Context, hash, namespace string, recover
 	}
 	if err != nil {
 		if errors.Is(err, checkpointstore.ErrExists) {
+			// A prior local generation can survive registration deletion.
+			// Confirm the pinned import really won before reporting success.
+			if requested {
+				g, skip, checkErr := a.replicaRegistration(ctx, dest, commit.Manifest, manifest)
+				if checkErr != nil || g.cm == nil || !skip {
+					return fmt.Errorf("existing local tree does not confirm requested import: %w", errors.Join(err, checkErr))
+				}
+			}
 			log.Info("ReplicateFromObjectStore: hash committed concurrently")
 			return nil
 		}
@@ -420,13 +430,13 @@ func (a *Agent) pullReplica(ctx context.Context, hash, namespace string, recover
 	return nil
 }
 
-// A poll can join an existing registration, even when it first observed
+// A manual import can join an existing registration, even when it first observed
 // NotFound. Commit L1 independently so an L2 failure can never roll back
 // another node's registration. Both tiers use the verified download.
-func (a *Agent) publishPolledReplica(ctx context.Context, registry *checkpointstore.ConfigMapBackend, seen peerCaptureGeneration, imported, source checkpointstore.Manifest, dest checkpointstore.FilesystemScope, sources []checkpointstore.CaptureSource) error {
+func (a *Agent) publishManualReplica(ctx context.Context, registry *checkpointstore.ConfigMapBackend, seen peerCaptureGeneration, imported, source checkpointstore.Manifest, dest checkpointstore.FilesystemScope, sources []checkpointstore.CaptureSource) error {
 	m := imported
 	if seen.cm != nil {
-		// An observed registration must never be recreated by a slow poll.
+		// An observed registration must never be recreated by a slow import.
 		checkCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		active, err := a.recheckPeerCapture(checkCtx, seen)
 		cancel()
@@ -462,10 +472,10 @@ func (a *Agent) publishPolledReplica(ctx context.Context, registry *checkpointst
 	if err != nil || a.l2Backend == nil {
 		return err
 	}
-	return a.promotePolledReplica(ctx, m, sources, seen)
+	return a.promoteManualReplica(ctx, m, sources, seen)
 }
 
-func (a *Agent) promotePolledReplica(ctx context.Context, m checkpointstore.Manifest, sources []checkpointstore.CaptureSource, seen peerCaptureGeneration) error {
+func (a *Agent) promoteManualReplica(ctx context.Context, m checkpointstore.Manifest, sources []checkpointstore.CaptureSource, seen peerCaptureGeneration) error {
 	// Mark just this hash busy, then recheck the retirement fence. Never
 	// hold the node-wide lock for a potentially long PVC promotion.
 	if _, loaded := a.pollPromotions.LoadOrStore(m.Hash, struct{}{}); loaded {
