@@ -24,7 +24,7 @@ use super::aggregator::{
     aggregate_model_state, apply_input_throughput_sample, current_unix_millis,
     output_decode_duration, push_sample, tps_for_units,
 };
-use super::collector::StatsCollectorConfig;
+use super::collector::{FinalizeRequestUpdate, StatsCollectorConfig, StatsUpdateSource};
 
 impl StatsAggregator {
     pub(super) fn apply_fallback_observation(
@@ -306,6 +306,23 @@ impl StatsAggregator {
             .collect::<Vec<_>>();
         if event.generation.as_ref() != self.current_generation(&observation.model_id) {
             return changed_models;
+        }
+        if matches!(
+            observation.state,
+            RequestObservationState::Failed | RequestObservationState::Cancelled
+        ) && let Some(generation) =
+            self.resolve_request_generation(&observation.request_id, None)
+            && event.generation.as_ref() == Some(&generation)
+            && self
+                .finalize_request(FinalizeRequestUpdate {
+                    source: StatsUpdateSource::OpenAiFallback,
+                    request_id: observation.request_id.clone(),
+                    generation: Some(generation),
+                    observed_at: tokio::time::Instant::now(),
+                })
+                .is_some()
+        {
+            push_changed_model(&mut changed_models, observation.model_id.clone());
         }
         if let Some(model_id) = self
             .runtime_state

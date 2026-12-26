@@ -864,7 +864,7 @@ impl StatsAggregator {
         false
     }
 
-    fn resolve_request_generation(
+    pub(super) fn resolve_request_generation(
         &self,
         request_id: &str,
         explicit: Option<&ModelGeneration>,
