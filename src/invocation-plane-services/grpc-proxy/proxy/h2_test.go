@@ -72,8 +72,9 @@ func TestHTTP2ServerAdvertisesBoundedConcurrentStreams(t *testing.T) {
 		if !ok {
 			t.Fatal("server SETTINGS omitted MAX_CONCURRENT_STREAMS")
 		}
-		if streams != maxConcurrentStreams {
-			t.Fatalf("MAX_CONCURRENT_STREAMS = %d, want %d", streams, maxConcurrentStreams)
+		const wantMaxConcurrentStreams = 1024
+		if streams != wantMaxConcurrentStreams {
+			t.Fatalf("MAX_CONCURRENT_STREAMS = %d, want %d", streams, wantMaxConcurrentStreams)
 		}
 		return
 	}
