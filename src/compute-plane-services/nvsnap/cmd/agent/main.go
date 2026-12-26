@@ -126,9 +126,11 @@ func main() {
 	// A chart opting into request processing must never enable the older
 	// bucket scanner on an image-only rollback. Old agents accept only
 	// plain durations. Keep accepting those from existing DaemonSets.
-	pollInterval = strings.TrimPrefix(pollInterval, "request-v1:")
+	pollInterval, taggedPoll := strings.CutPrefix(pollInterval, "request-v1:")
+	legacyPoll := !taggedPoll
 	flag.Func("replication-poll-interval", "L1 replica import request polling interval (Go duration of at least 1s, or 0 to disable). Defaults to NVSNAP_REPLICATION_POLL_INTERVAL or 0.", func(raw string) error {
 		pollInterval = raw
+		legacyPoll = false
 		return nil
 	})
 	flag.StringVar(&config.ListenAddr, "listen", ":8081", "Listen address")
@@ -399,7 +401,15 @@ func main() {
 	}
 	interval, pollErr := time.ParseDuration(pollInterval)
 	if pollErr != nil || interval != 0 && interval < time.Second {
-		logrus.Fatal("--replication-poll-interval or NVSNAP_REPLICATION_POLL_INTERVAL must be a duration of at least 1s, or 0 to disable")
+		if !legacyPoll {
+			logrus.Fatal("--replication-poll-interval or NVSNAP_REPLICATION_POLL_INTERVAL must be a duration of at least 1s, or 0 to disable")
+		}
+		// Old manifests can carry a malformed duration. Keep the agent and
+		// webhook serving during an image-only upgrade, with imports off.
+		logrus.Warn("invalid legacy NVSNAP_REPLICATION_POLL_INTERVAL, disabling automatic replica imports")
+		interval = 0
+	} else if legacyPoll && interval > 0 {
+		logrus.Warn("legacy NVSNAP_REPLICATION_POLL_INTERVAL now processes only explicit L1 replica requests, bucket scanning has been removed")
 	}
 	config.Replication.PollInterval = interval
 	agent.KubeClientQPS = float32(*kubeQPS)

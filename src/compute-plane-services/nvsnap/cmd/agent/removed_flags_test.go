@@ -133,10 +133,10 @@ func TestPollIntervalStartup(t *testing.T) {
 		{"", "", true}, {"0", "", true}, {"0s", "", true}, {"1s", "", true},
 		{"request-v1:30s", "", true}, {"request-v1:", "", false}, {"request-v1:10ms", "", false},
 		{"request-v1:30sec", "", false}, {"request-v1:30sec", "0", true}, {"request-v1:0", "", true},
-		{"1m0.5s", "", true}, {"1000ms", "", true}, {"30sec", "", false},
-		{"1e3", "", false}, {"-5s", "", false}, {"10ms", "", false},
-		{"private-canary", "", false}, {"private-canary", "30s", true},
-		{"30s", "0", true}, {"1m", "-10s", false}, {"0", "500ms", false},
+		{"1m0.5s", "", true}, {"1000ms", "", true}, {"30sec", "", true},
+		{"1e3", "", true}, {"-5s", "", true}, {"10ms", "", true},
+		{"private-canary", "", true}, {"private-canary", "30s", true},
+		{"30s", "0", true}, {"1m", "-10s", false}, {"0", "500ms", false}, {"0", "private-canary", false},
 	} {
 		dir := t.TempDir()
 		cmd := exec.CommandContext(t.Context(), "/proc/self/exe", "-test.run=^$", "--")
@@ -146,6 +146,10 @@ func TestPollIntervalStartup(t *testing.T) {
 		}
 		cmd.Env = []string{runMainEnv + "=1", "NVSNAP_REPLICATION_POLL_INTERVAL=" + tc.env}
 		out, err := cmd.CombinedOutput()
+		warn := tc.flag == "" && tc.env != "" && tc.env != "0" && tc.env != "0s" && !strings.HasPrefix(tc.env, "request-v1:")
+		if strings.Contains(string(out), "legacy NVSNAP_REPLICATION_POLL_INTERVAL") != warn {
+			t.Errorf("env %q flag %q expected migration warning = %t", tc.env, tc.flag, warn)
+		}
 		reached := strings.Contains(string(out), "invalid tool log directory")
 		if err == nil || reached != tc.ok || (!tc.ok && !strings.Contains(string(out), "replication-poll-interval")) || strings.Contains(string(out), "private-canary") {
 			t.Errorf("env %q flag %q reached later startup checks = %t, want %t", tc.env, tc.flag, reached, tc.ok)
