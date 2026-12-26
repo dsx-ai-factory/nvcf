@@ -25,9 +25,12 @@ if [[ ${1:-} == --qa ]]; then
     [[ $# == 2 && $2 == vllm-small ]] || exit 2
     shift
     source "$SCRIPT_DIR/lib/qa.sh"
+    # The nightly step connects only fd 3 to its log.
+    if [[ ${GITHUB_ACTIONS:-} != true ]]; then exec 3>&1; fi
+    QA_RUN=$(python3 -c 'import secrets; print(secrets.token_hex(10))')
+    qa_report preflight
     : "${NVSNAP_REGISTRY:?pin the QA registry}" "${NVSNAP_APP_VERSION:?pin the QA agent version}"
     qa_check_target
-    QA_RUN=$(python3 -c 'import secrets; print(secrets.token_hex(10))')
     CAPTURE_PATH=criu-v2
     QA_CAPTURE=""
 else
@@ -586,14 +589,27 @@ log_info "Step 2: Deploying $WORKLOAD pod..."
 # mutate the checked-in file.
 SOURCE_RENDERED=$(mktemp --suffix=.yaml)
 RESTORE_MANIFEST=""
+QA_STAGE=source-create
 cleanup_run() {
     local rc=$?
+    if [[ -n $QA_RUN ]]; then trap '' INT TERM; fi
     rm -f -- "$SOURCE_RENDERED"
     if [[ -n $RESTORE_MANIFEST ]]; then rm -f -- "$RESTORE_MANIFEST"; fi
-    if [[ -n $QA_RUN ]]; then qa_cleanup || exit 1; fi
+    if [[ -n $QA_RUN ]]; then
+        if qa_cleanup "$rc" "$QA_STAGE"; then
+            qa_report 'cleanup complete'
+        else
+            qa_report 'cleanup incomplete'
+            if (( rc == 0 )); then rc=1; fi
+        fi
+    fi
     exit "$rc"
 }
 trap cleanup_run EXIT
+if [[ -n $QA_RUN ]]; then
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+fi
 yq ".spec.nodeName = \"$SELECTED_NODE\"" "$SOURCE_MANIFEST" > "$SOURCE_RENDERED"
 # Rootfs path: the pod must carry nvsnap.io/capture=true at CREATE so the
 # mutating webhook injects the cachedir volume (/opt/nvsnap) — the
@@ -612,6 +628,7 @@ fi
 # ─── Step 3: Wait for pod ready (readiness probe checks /v1/models) ──────────
 step_start
 log_info "Step 3: Waiting for pod ready (progress-based; stall after ${NVSNAP_STALL_TIMEOUT:-600}s)..."
+QA_STAGE=source-ready
 if wait_pod_ready "$POD_NAME" "$NAMESPACE"; then
     step_done "Pod ready" "OK"
 else
@@ -622,6 +639,7 @@ fi
 # ─── Step 4: Verify /v1/models ───────────────────────────────────────────────
 step_start
 log_info "Step 4: Verifying /v1/models responds..."
+QA_STAGE=source-models
 if poll_api "$POD_NAME" "$CONTAINER_NAME" GET /v1/models "" "$MODEL" \
     "$MODELS_POLL_TIMEOUT" "$MODELS_POLL_INTERVAL" "/v1/models"; then
     step_done "Models API ready" "OK"
@@ -638,6 +656,7 @@ fi
 INFER_VERIFY_PATTERN="${INFER_VERIFY_PATTERN:-\"choices\"}"
 step_start
 log_info "Step 5: Verifying inference works before checkpoint..."
+QA_STAGE=source-inference
 if poll_api "$POD_NAME" "$CONTAINER_NAME" POST "$INFER_ENDPOINT" \
     "$INFER_DATA" \
     "$INFER_VERIFY_PATTERN" "$INFERENCE_POLL_TIMEOUT" "$INFERENCE_POLL_INTERVAL" "$INFER_ENDPOINT"; then
@@ -742,8 +761,10 @@ else
     # below can print (first criu-v2 run died silently this way).
     CHECKPOINT_RC=0
     if [[ -n $QA_RUN ]]; then
+        QA_STAGE=checkpoint-preflight
         [[ $POD_NODE == "$SELECTED_NODE" ]] || fail "Isolated checkpoint node"
         AGENT_POD=$(qa_checked_agent) || fail "Isolated checkpoint agent"
+        QA_STAGE=checkpoint
         CHECKPOINT_OUTPUT=$(NVSNAP_CAPTURE_PATH=criu-v2 "$SCRIPT_DIR/checkpoint.sh" create-isolated "$POD_NAME" "$CONTAINER_NAME" "$NAMESPACE" "$AGENT_POD") || CHECKPOINT_RC=$?
     elif [ "$CAPTURE_PATH" = "criu-v2" ]; then
         CHECKPOINT_OUTPUT=$(NVSNAP_CAPTURE_PATH=criu-v2 ${SCRIPT_DIR}/checkpoint.sh create $POD_NAME $CONTAINER_NAME $NAMESPACE 2>&1) || CHECKPOINT_RC=$?
@@ -774,6 +795,7 @@ else
     if [[ -n $QA_RUN ]]; then
         QA_CAPTURE="$CHECKPOINT_ID"
         if (( CHECKPOINT_RC != 0 )); then fail "Isolated checkpoint"; fi
+        QA_STAGE=checkpoint-report
     fi
     log_info "Checkpoint: $CHECKPOINT_ID"
     step_done "Checkpoint" "OK"
@@ -810,6 +832,7 @@ fi
 
 # ─── Step 8: Delete original pod ─────────────────────────────────────────────
 log_info "Step 8: Deleting original pod..."
+QA_STAGE=source-delete
 if [[ -n $QA_RUN ]]; then
     kubectl delete pod -n "$NAMESPACE" -l "nvsnap.io/qa-run=$QA_RUN" --timeout=90s
 else
@@ -820,6 +843,7 @@ sleep 5
 # ─── Step 9: Restore from checkpoint ─────────────────────────────────────────
 step_start
 log_info "Step 9: Restoring on node $POD_NODE..."
+QA_STAGE=restore
 RESTORE_MANIFEST=$(mktemp)
 
 render_restore_manifest "$CAPTURE_PATH" "$CHECKPOINT_ID" "$POD_NODE" "$RESTORE_MANIFEST_TEMPLATE" > "$RESTORE_MANIFEST"
@@ -860,7 +884,7 @@ if [ "$CAPTURE_PATH" = "criu-v2" ]; then
     # it is on no command line here or in the pod. Empty unless auth is
     # enabled.
     if ! RESTORE_RESP=$(nvsnap_agent_exec_curl "$NAMESPACE" "$AGENT_POD" agent \
-        -fsS --max-time 1260 -X POST "http://localhost:8081/v1/restore" \
+        -sS --fail-with-body --max-time 1260 -X POST "http://localhost:8081/v1/restore" \
         -H 'Content-Type: application/json' \
         -d "{\"checkpointId\":\"$CHECKPOINT_ID\",\"placeholderPodName\":\"$RESTORE_POD_NAME\",\"placeholderNamespace\":\"$NAMESPACE\"}") ||
         ! python3 -c '
@@ -868,7 +892,7 @@ import json, sys
 value = json.load(sys.stdin).get("newContainerId")
 sys.exit(not (isinstance(value, str) and value.strip()))
 ' <<< "$RESTORE_RESP"; then
-        log_error "agent /v1/restore failed: $RESTORE_RESP"
+        printf 'agent /v1/restore failed: %q\n' "${RESTORE_RESP:0:2048}" >&2
         kubectl logs -n $NAMESPACE "$AGENT_POD" -c agent --tail=40 || true
         fail "criu-v2 agent restore"
     fi
@@ -896,6 +920,7 @@ if [ "$CAPTURE_PATH" = "rootfs" ]; then
 fi
 
 log_info "Waiting for restore pod ready (progress-based)..."
+QA_STAGE=restore-ready
 log_info "  (readiness probe polls /v1/models — succeeds only when serving)"
 if wait_pod_ready "$RESTORE_POD_NAME" "$NAMESPACE"; then
     step_done "Restore pod ready" "OK"
@@ -909,6 +934,7 @@ fi
 # ─── Step 10: Post-restore /v1/models ────────────────────────────────────────
 step_start
 log_info "Step 10: Verifying /v1/models after restore..."
+QA_STAGE=restore-models
 if poll_api "$RESTORE_POD_NAME" "$RESTORE_CONTAINER_NAME" GET /v1/models "" "$MODEL" \
     "$POST_MODELS_TIMEOUT" "$POST_MODELS_INTERVAL" "post-restore /v1/models"; then
     step_done "Post-restore models" "OK"
@@ -920,6 +946,7 @@ fi
 # ─── Step 11: Post-restore inference ─────────────────────────────────────────
 step_start
 log_info "Step 11: Verifying $INFER_ENDPOINT after restore..."
+QA_STAGE=restore-inference
 if poll_api "$RESTORE_POD_NAME" "$RESTORE_CONTAINER_NAME" POST "$INFER_ENDPOINT" \
     "$POST_INFER_DATA" \
     "$INFER_VERIFY_PATTERN" "$POST_INFER_TIMEOUT" "$POST_INFER_INTERVAL" "post-restore $INFER_ENDPOINT"; then

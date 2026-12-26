@@ -612,8 +612,12 @@ agent:
   # set (modelVolume still shares the model), no cachedir capture watcher
   # and no admission election. podCacheDir and election are then unused.
   captureMethod: cachedir
-  # Set true after upgrading the agent image. Pass captureMethod and
-  # criuCaptureOptIn as flags. False preserves the older image interface.
+  # After upgrading the agent, set true to pass captureMethod and
+  # criuCaptureOptIn as flags. False uses the environment for these two
+  # settings only. Before downgrading the image, set this to false and
+  # clear criuV2, disableCuda, replayMounts, rootfsDiffExclude and the
+  # webhook mountPrep and l2Wait timing overrides. Each emits a flag
+  # whenever set, including false or an empty list.
   useCaptureFlags: false
   # Treat automatic requests on a CRIU-default agent as explicit CRIU
   # requests. Default true. Explicit CRIU requests always use v2.

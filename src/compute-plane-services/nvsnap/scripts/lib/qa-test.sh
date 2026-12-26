@@ -24,6 +24,11 @@ case "$*" in
     "get nodes --no-headers"*) ;;
     "get nodes -o json") echo '{"items":[{"metadata":{"name":"gpu1"},"spec":{},"status":{"allocatable":{"nvidia.com/gpu":"1"}}},{"metadata":{"name":"gpu2"},"spec":{},"status":{"allocatable":{"nvidia.com/gpu":"8"}}}]}' ;;
     "get pods -A "*) echo '{"items":[]}' ;;
+    "get pods "*"nvsnap.io/qa-run="*)
+        [[ $* == *"--request-timeout=3s"* ]] || exit 1
+        echo 'private-canary' >&2
+        if [[ -f untrusted-status ]]; then echo 'Running ::error::private-canary'; exit 0; fi
+        printf 'Pending ImagePullBackOff\n' ;;
     "get pods "*"app=nvsnap-agent"*)
         if [[ -f lookup-outage ]]; then mv lookup-outage retry; exit 1; fi
         if [[ -f retry ]]; then
@@ -53,6 +58,16 @@ case "$*" in
         echo '{"checkpointId":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa__20261224-000000"}'
         if [[ -f failed-capture-exec ]]; then exit 2; fi ;;
     "exec -i "*"v1/restore "*) cat >/dev/null
+        if [[ -f interrupt ]]; then
+            # Signal the workflow's timeout during the restore exec. It
+            # must forward the cancellation to the script and its children.
+            kill -s "$(cat interrupt)" "$QA_TEST_PID"
+            exit 1
+        fi
+        if [[ -f http-error ]]; then
+            [[ $* == *"--fail-with-body"* ]] && echo '{"error":"private-canary restore detail"}'
+            exit 22
+        fi
         if [[ -f bad-response ]]; then echo '{"newContainerId":""}'; exit 0; fi
         echo '{"newContainerId":"restored"}'
         if [[ -f bad-transport ]]; then exit 2; fi ;;
@@ -87,7 +102,10 @@ SH
 chmod +x kubectl date docker sleep
 run() {
     : > calls
-    timeout 12 bash scripts/test-e2e.sh --qa vllm-small > output 2>&1
+    GITHUB_ACTIONS=true bash -c '
+        export QA_TEST_PID=$$
+        exec timeout --kill-after=3s 12s bash scripts/test-e2e.sh --qa vllm-small
+    ' 3>report >output 2>&1
 }
 if NVSNAP_QA_NAMESPACE_UID=wrong run; then exit 1; fi
 if grep -Eq '^(create|apply|delete|exec) ' calls; then exit 1; fi
@@ -104,6 +122,10 @@ grep -q ' -X DELETE ' calls
 rm rollout-restore
 run || { tail -8 output; exit 1; }
 grep -q 'TEST PASSED' output
+run_name=$(yq -r '.metadata.name' manifest-1)
+grep -Fxq "QA $run_name preflight" report
+grep -Fxq "QA $run_name cleanup complete" report
+if grep -Eq 'registry|gpu1|agent|private-canary' report; then exit 1; fi
 test "$(grep -c '^create ' calls)" = 2
 grep -q '^  nodeName: gpu1' manifest-1
 grep -q '^  name: nvsnap-qa-.*-restored' manifest-2
@@ -128,10 +150,34 @@ grep -q 'Could not verify QA checkpoint ownership' output
 rm failed-capture-exec foreign
 touch incomplete-capture
 if run || grep -Eq 'api/v1/checkpoints/|v1/restore ' calls; then echo 'trusted a truncated response'; exit 1; fi
+grep -q 'checkpoint failed' report
+grep -q 'no verified ID' report
 rm incomplete-capture
+for signal in INT TERM; do
+    echo "$signal" > interrupt
+    if run; then exit 1; fi
+    grep -q 'restore interrupted' report
+    if grep -q '^get pods .*nvsnap.io/qa-run=' calls; then exit 1; fi
+    test "$(grep -c '^delete pod .*nvsnap.io/qa-run=' calls)" = 2
+    test "$(grep -c ' -X DELETE ' calls)" = 1
+done
+rm interrupt
+touch http-error
+if run; then exit 1; fi
+grep -q 'private-canary.*restore.*detail' output
+grep -q 'restore failed' report
+grep -q 'Pending ImagePullBackOff' report
+if grep -Eq 'private-canary|registry|gpu1|agent|::error::' report; then exit 1; fi
+# A failed run must collect bounded metadata before deleting its pod.
+awk '/^get pods .*nvsnap.io\/qa-run=/ {e=NR} /^delete pod / {d=NR} END {exit !(e && d>e)}' calls
+touch untrusted-status
+if run || grep -Eq 'private-canary|::error::' report; then exit 1; fi
+grep -q ' -X DELETE ' calls
+rm http-error untrusted-status
 touch bad-inference
 if run; then exit 1; fi
 grep -q 'TEST FAILED' output
+grep -q 'restore-inference failed' report
 grep -q ' -X DELETE ' calls
 rm bad-inference
 for problem in shared foreign bad-response bad-transport; do
@@ -139,6 +185,7 @@ for problem in shared foreign bad-response bad-transport; do
     if run; then echo "missed $problem"; exit 1; fi
     if [[ $problem == shared || $problem == foreign ]]; then
         if grep -q ' -X DELETE ' calls; then exit 1; fi
+        grep -q 'cleanup incomplete' report
     else
         grep -q 'FAILED at: criu-v2 agent restore' output
     fi

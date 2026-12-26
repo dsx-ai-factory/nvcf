@@ -112,8 +112,18 @@ cluster. The ordinary demo command deletes other demo pods and clears
 checkpoints. QA pins `NVSNAP_QA_NODE` and checks `NVSNAP_QA_NAMESPACE_UID`
 against the UID of `nvsnap-system`. It creates uniquely named pods, deletes
 only that run's pods and verifies checkpoint ownership before cleanup.
-Interrupted jobs can leave a checkpoint for manual cleanup. Pods have a
-two-hour deadline.
+The workflow logs the generated `nvsnap-qa-<id>` before creating pods.
+On failure, `scripts/lib/qa.sh` reports the stage and checks the pod phase
+and container reason against an allowlist before cleanup. The workflow
+keeps raw logs, events and agent replies out of Actions.
+
+On cancellation the script skips status collection and attempts cleanup.
+A hard kill can leave pods until their two-hour deadline. If a checkpoint
+exec times out or loses its reply, the capture can exist without a verified
+ID. Use the run ID to find pods with label `nvsnap.io/qa-run=<id>` and
+catalog entries for source pod `nvsnap-qa-<id>`. Before manual deletion,
+check the namespace, pod, model ID, hash and checkpoint ID as
+`qa_cleanup` does. The next run leaves earlier runs alone.
 
 The nightly workflow is off by default. Restrict the `nvsnap-gpu-qa`
 runner group to this workflow on `main` and its matching environment to
@@ -124,8 +134,13 @@ Pin its `NVSNAP_REGISTRY` and `NVSNAP_APP_VERSION` in the environment
 along with the two target variables. The runner checks the DaemonSet
 and the agent on the reserved node. The workload keeps its normal UID
 and mounts the staged tools read-only. It runs without CAP_SYS_ADMIN
-because the agent rejects mutable tool mounts. Verify the command, then set the repository variable `NVSNAP_GPU_QA_ENABLED=true` to run at
-09:23 UTC. Pull requests run only the shell fixtures.
+because the agent rejects mutable tool mounts. The QA pods disable
+gpushare and use an emptyDir for restore work without a `/checkpoints`
+host mount. A pass covers this CRIU v2 smoke test only. Production
+gpushare capture and restore need separate GPU validation. Verify the
+command on the reserved node before using it as a gate, then set the
+repository variable `NVSNAP_GPU_QA_ENABLED=true` to run at 09:23 UTC.
+Pull requests run only the shell fixtures.
 
 ## 5. Open a pull request
 

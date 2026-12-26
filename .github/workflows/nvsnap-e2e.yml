@@ -81,8 +81,6 @@ jobs:
           NVSNAP_APP_VERSION: ${{ vars.NVSNAP_APP_VERSION }}
         shell: bash
         run: |
-          # Keep workload, agent and cluster logs out of the build log.
-          if ! timeout --kill-after=150s 120m bash scripts/test-e2e.sh --qa vllm-small >/dev/null 2>&1; then
-            echo "::error::GPU smoke test or cleanup failed. Check the QA installation and agent logs."
-            exit 1
-          fi
+          # Forward cancellation to the test's process group. Only fd 3
+          # carries the run ID, failed stage and bounded status summary.
+          exec timeout --kill-after=240s 120m bash scripts/test-e2e.sh --qa vllm-small 3>&1 >/dev/null 2>&1

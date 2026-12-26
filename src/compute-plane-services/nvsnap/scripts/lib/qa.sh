@@ -2,12 +2,33 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # shellcheck shell=bash
+# Descriptor 3 is the only output the scheduled job publishes. Pass only
+# fixed stages, the generated run ID and allowlisted status fields.
+qa_report() {
+    # A closed log pipe during cancellation must not interrupt cleanup.
+    (printf 'QA nvsnap-qa-%s %s\n' "$QA_RUN" "$1" >&3) || :
+}
+
+qa_failure_status() {
+    local status
+    # No pod names, messages, event text, logs or free-form error bodies.
+    status=$(timeout --kill-after=1s 4s kubectl get pods -n "$NAMESPACE" \
+        -l "nvsnap.io/qa-run=$QA_RUN" --request-timeout=3s \
+        -o jsonpath='{.items[0].status.phase}{" "}{.items[0].status.containerStatuses[0].state.waiting.reason}{.items[0].status.containerStatuses[0].state.terminated.reason}' \
+        2>/dev/null) || status=""
+    if [[ $status =~ ^(Pending|Running|Succeeded|Failed|Unknown)\ (ImagePullBackOff|ErrImagePull|CrashLoopBackOff|CreateContainerConfigError|ContainerCreating|Completed|Error|OOMKilled)?$ ]]; then
+        qa_report "pod ${status% }"
+    else
+        qa_report 'pod status unavailable'
+    fi
+}
+
 # Shell helpers for the isolated vllm-small run. Refuse to run on a different
 # installation even if the runner's default kubectl context changes.
 qa_check_target() {
     local uid
     : "${NVSNAP_QA_NODE:?set the reserved QA node}" "${NVSNAP_QA_NAMESPACE_UID:?pin the nvsnap-system UID}"
-    uid=$(kubectl get namespace nvsnap-system -o jsonpath='{.metadata.uid}' --request-timeout=15s) || return 1
+    uid=$(kubectl get namespace nvsnap-system -o jsonpath='{.metadata.uid}' --request-timeout="${1:-15s}") || return 1
     if [[ $uid != "$NVSNAP_QA_NAMESPACE_UID" ]]; then
         echo 'Refusing to run on an unrecognized nvsnap-system namespace' >&2
         return 1
@@ -82,9 +103,21 @@ qa_create_pod() {
 }
 
 qa_cleanup() {
-    local endpoint agent
-    qa_check_target || return 1
+    local endpoint agent rc=$1 stage=$2
+    if (( rc == 130 || rc == 143 )); then
+        # A second signal can precede a hard kill by only seconds.
+        qa_report "$stage interrupted"
+        qa_check_target 3s || return 1
+    else
+        if (( rc != 0 )); then qa_report "$stage failed"; fi
+        qa_check_target || return 1
+        if (( rc != 0 )); then qa_failure_status; fi
+    fi
     kubectl delete pod -n "$NAMESPACE" -l "nvsnap.io/qa-run=$QA_RUN" --timeout=90s || return 1
+    if [[ $stage == checkpoint && -z $QA_CAPTURE ]]; then
+        qa_report 'no verified ID, check the catalog for this run'
+        return 1
+    fi
     if [[ -n ${QA_CAPTURE:-} ]]; then
         # Reporting may have lost its lookup or the agent may have restarted.
         agent=$(qa_node_agent) || return 1
