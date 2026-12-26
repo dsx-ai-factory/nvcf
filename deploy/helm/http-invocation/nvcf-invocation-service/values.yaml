@@ -26,6 +26,13 @@ invocation:
 
   replicaCount: 1
 
+  # Seconds a stopping pod gets before it is killed. It keeps accepting for at
+  # least 10 s and until no invocation is in flight, so workers can still call
+  # back. 90 s covers the default 60 s poll. Event-stream calls default to a
+  # 20 min poll, NVCF-POLL-SECONDS can ask for up to 1 h, and response bodies
+  # still streaming are cut at this limit: raise it for those.
+  terminationGracePeriodSeconds: 90
+
   podDisruptionBudget:
     enabled: false
     # minAvailable and maxUnavailable are mutually exclusive; set exactly one.

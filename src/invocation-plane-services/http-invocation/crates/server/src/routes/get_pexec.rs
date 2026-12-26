@@ -87,6 +87,7 @@ pub async fn pexec_status(
     bearer: Bearer,
     headers: &mut HeaderMap,
 ) -> Result<Response, AppError> {
+    let _in_flight = worker_stream_service.start_invocation();
     let request_id: RequestId = request_id.into();
     let request_id_string = request_id.to_string();
     let span = Span::current();
