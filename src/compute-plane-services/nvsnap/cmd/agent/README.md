@@ -82,8 +82,9 @@ intend to import compatible captures automatically.
 
 ### Capture settings
 
-Upgrade the agent image before enabling new flags. With
-`agent.useCaptureFlags: false` (the default), the chart still passes
+Migrate during the one-release compatibility window for the deprecated
+environment fallbacks. Upgrade the agent image before enabling new flags.
+With `agent.useCaptureFlags: false` (the default), the chart still passes
 `captureMethod` and `criuCaptureOptIn` through the environment for older
 images. Set it to true to pass both as flags. The other rows emit flags
 only when set. Clear new settings and turn off `useCaptureFlags` before

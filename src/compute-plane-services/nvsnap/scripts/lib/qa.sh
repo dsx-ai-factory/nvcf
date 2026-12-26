@@ -40,13 +40,19 @@ qa_failure_status() {
 # Shell helpers for the isolated vllm-small run. Refuse to run on a different
 # installation even if the runner's default kubectl context changes.
 qa_check_target() {
-    local uid
+    local uid timeout
+    local -a timeouts=(15s)
     : "${NVSNAP_QA_NODE:?set the reserved QA node}" "${NVSNAP_QA_NAMESPACE_UID:?pin the nvsnap-system UID}"
-    uid=$(kubectl get namespace nvsnap-system -o jsonpath='{.metadata.uid}' --request-timeout="${1:-15s}") || return 1
-    if [[ $uid != "$NVSNAP_QA_NAMESPACE_UID" ]]; then
+    # Give an interrupted run a second chance after a failed GET. An
+    # unexpected UID is definitive, even if a later read would match.
+    if [[ ${1:-} == interrupted ]]; then timeouts=(3s 5s); fi
+    for timeout in "${timeouts[@]}"; do
+        uid=$(kubectl get namespace nvsnap-system -o jsonpath='{.metadata.uid}' --request-timeout="$timeout") || continue
+        if [[ $uid == "$NVSNAP_QA_NAMESPACE_UID" ]]; then return 0; fi
         echo 'Refusing to run on an unrecognized nvsnap-system namespace' >&2
         return 1
-    fi
+    done
+    return 1
 }
 
 qa_node_agent() {
@@ -116,24 +122,44 @@ qa_create_pod() {
     kubectl create -f "$2" -n "$NAMESPACE"
 }
 
+qa_delete_run_pods() {
+    # A terminating restore can still read its checkpoint. Confirm pod
+    # removal even if an earlier delete was sent but its wait was killed.
+    kubectl delete pod -n "$NAMESPACE" -l "nvsnap.io/qa-run=$QA_RUN" \
+        --ignore-not-found=true --wait=true --timeout=90s
+}
+
 qa_cleanup() {
-    local endpoint agent rc=$1 stage=$2
+    local endpoint agent rc=$1 stage=$2 status remaining
     if (( rc == 130 || rc == 143 )); then
         # A second signal can precede a hard kill by only seconds.
         qa_report "$stage interrupted"
-        qa_check_target 3s || return 1
+        qa_check_target interrupted || return 1
     else
         if (( rc != 0 )); then qa_report "$stage failed"; fi
         qa_check_target || return 1
         if (( rc != 0 )); then qa_failure_status; fi
     fi
-    kubectl delete pod -n "$NAMESPACE" -l "nvsnap.io/qa-run=$QA_RUN" --timeout=90s || return 1
+    qa_delete_run_pods || {
+        status=$?
+        # The runner can forward TERM to kubectl even while the EXIT
+        # handler ignores it. Retry only this idempotent operation once.
+        (( (rc == 130 || rc == 143) && (status == 130 || status == 143) )) || return 1
+        qa_check_target || return 1
+        qa_delete_run_pods || return 1
+    }
     if [[ $stage == checkpoint && -z $QA_CAPTURE ]]; then
         qa_report 'no verified ID, check the catalog for this run'
         return 1
     fi
     if [[ -n ${QA_CAPTURE:-} ]]; then
         # Reporting may have lost its lookup or the agent may have restarted.
+        qa_check_target || return 1
+        # kubectl can return success if its deletion wait was forbidden.
+        # Require an independent empty list before removing storage.
+        remaining=$(kubectl get pods -n "$NAMESPACE" -l "nvsnap.io/qa-run=$QA_RUN" \
+            --request-timeout=15s -o name) || return 1
+        [[ -z $remaining ]] || return 1
         agent=$(qa_node_agent) || return 1
         endpoint="http://nvsnap-server.$NAMESPACE.svc.cluster.local:8080/api/v1/checkpoints/$QA_CAPTURE"
         # The catalog may have changed since the checkpoint response. Never

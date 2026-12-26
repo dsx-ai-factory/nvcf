@@ -19,12 +19,29 @@ cat > kubectl <<'SH'
 set -eu
 echo "$*" >> calls
 case "$*" in
-    "get namespace nvsnap-system "*) echo approved ;;
+    "get namespace nvsnap-system "*)
+        if [[ -f cancelled ]]; then
+            if [[ -f slow-target && ! -f target-retried ]]; then
+                touch target-retried
+                exit 1
+            fi
+            if [[ -f slow-target && $* == *"--request-timeout=3s"* ]]; then exit 1; fi
+            if [[ -f changed-target && -f signalled ]]; then echo different; exit 0; fi
+            if [[ -f replaced-after-delete && -f pods-gone ]]; then echo different; exit 0; fi
+            if [[ -f unavailable ]]; then exit 1; fi
+        fi
+        echo approved ;;
     "get ds "*) echo registry.invalid/nvsnap-agent:test ;;
     "get nodes --no-headers"*) ;;
     "get nodes -o json") echo '{"items":[{"metadata":{"name":"gpu1"},"spec":{},"status":{"allocatable":{"nvidia.com/gpu":"1"}}},{"metadata":{"name":"gpu2"},"spec":{},"status":{"allocatable":{"nvidia.com/gpu":"8"}}}]}' ;;
     "get pods -A "*) echo '{"items":[]}' ;;
     "get pods "*"nvsnap.io/qa-run="*)
+        if [[ $* == *"-o name" ]]; then
+            [[ $* == *"--request-timeout=15s"* ]] || exit 1
+            if [[ -f list-error ]]; then exit 1; fi
+            if [[ -f terminating ]]; then echo 'pod/still-terminating'; fi
+            exit 0
+        fi
         [[ $* == *"--request-timeout=3s"* ]] || exit 1
         echo 'private-canary' >&2
         if [[ -f untrusted-status ]]; then echo 'Running ::error::private-canary'; exit 0; fi
@@ -46,7 +63,22 @@ case "$*" in
     "get pod "*" -o json "*) echo '{"status":{"conditions":[{"type":"Ready","status":"True"}]}}' ;;
     "get secret "*) ;;
     "create -f "*) cp "$3" "manifest-$(grep -c '^create ' calls)" ;;
-    "delete pod "*|"wait "*|"logs "*) ;;
+    "delete pod "*)
+        [[ $* != *"--wait=false"* ]] || exit 1
+        if [[ -f cancelled && -f second-signal && ! -f signalled ]]; then
+            touch signalled
+            # Like kubectl, handle TERM even when its parent ignores it.
+            # Signal the actual timeout process during cleanup.
+            exec python3 -c '
+import os, signal, sys, time
+signal.signal(signal.SIGTERM, signal.SIG_DFL)
+os.kill(int(os.environ["QA_TEST_PID"]), signal.SIGTERM)
+time.sleep(2)
+sys.exit(88)'
+        fi
+        if [[ -f cancelled && -f delete-failed ]]; then exit 1; fi
+        if [[ -f cancelled ]]; then touch pods-gone; fi ;;
+    "wait "*|"logs "*) ;;
     "exec -i "*"v1/checkpoint "*)
         cat >/dev/null
         if [[ -f fail-after-capture ]]; then touch lookup-outage; fi
@@ -61,6 +93,7 @@ case "$*" in
         if [[ -f interrupt ]]; then
             # Signal the workflow's timeout during the restore exec. It
             # must forward the cancellation to the script and its children.
+            touch cancelled
             kill -s "$(cat interrupt)" "$QA_TEST_PID"
             # Keep the mock in flight until the forwarded signal arrives.
             # PATH contains a no-op sleep for the other fixtures.
@@ -77,7 +110,8 @@ case "$*" in
     "exec "*"v1/completions"*)
         if [[ $* == *-restored* && -f bad-inference ]]; then echo '{"choices":[]}'
         else echo '{"choices":[{"text":"ok"}]}'; fi ;;
-    "exec "*" -X DELETE "*) ;;
+    "exec "*" -X DELETE "*)
+        if [[ -f cancelled && ! -f pods-gone ]]; then exit 1; fi ;;
     "exec "*"api/v1/checkpoints/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa__"*)
         pod=$(awk '/^  name:/{print $2;exit}' manifest-1)
         if [[ -f foreign ]]; then pod=unrelated; fi
@@ -104,6 +138,7 @@ SH
 chmod +x kubectl date docker sleep
 run() {
     : > calls
+    rm -f cancelled pods-gone signalled target-retried
     GITHUB_ACTIONS=true bash -c '
         export QA_TEST_PID=$$
         source scripts/lib/qa.sh
@@ -160,9 +195,49 @@ for signal in INT TERM; do
     echo "$signal" > interrupt
     if run; then exit 1; fi
     grep -q 'restore interrupted' report
-    if grep -q '^get pods .*nvsnap.io/qa-run=' calls; then exit 1; fi
+    if grep -q '^get pods .*nvsnap.io/qa-run=.*-o jsonpath=' calls; then exit 1; fi
     test "$(grep -c '^delete pod .*nvsnap.io/qa-run=' calls)" = 2
     test "$(grep -c ' -X DELETE ' calls)" = 1
+done
+echo INT > interrupt
+touch second-signal
+if run; then exit 1; fi
+test -f signalled
+grep -q 'restore interrupted' report
+grep -q 'cleanup complete' report
+test "$(grep -c '^delete pod .*nvsnap.io/qa-run=' calls)" = 3
+test "$(grep -c ' -X DELETE ' calls)" = 1
+for fault in changed-target delete-failed; do
+    touch "$fault"
+    if run; then exit 1; fi
+    test -f signalled
+    grep -q 'cleanup incomplete' report
+    if grep -q ' -X DELETE ' calls; then exit 1; fi
+    if [[ $fault == changed-target ]]; then
+        test "$(grep -c '^delete pod .*nvsnap.io/qa-run=' calls)" = 2
+    fi
+    rm "$fault"
+done
+rm second-signal
+touch slow-target
+if run; then exit 1; fi
+test -f target-retried
+grep -q 'cleanup complete' report
+test "$(grep -c ' -X DELETE ' calls)" = 1
+rm slow-target
+touch unavailable
+if run; then exit 1; fi
+grep -q 'cleanup incomplete' report
+test "$(grep -c '^delete pod .*nvsnap.io/qa-run=' calls)" = 1
+if grep -q ' -X DELETE ' calls; then exit 1; fi
+rm unavailable
+for fault in terminating list-error replaced-after-delete; do
+    touch "$fault"
+    if run; then exit 1; fi
+    test -f pods-gone
+    grep -q 'cleanup incomplete' report
+    if grep -q ' -X DELETE ' calls; then exit 1; fi
+    rm "$fault"
 done
 rm interrupt
 touch http-error
@@ -172,7 +247,7 @@ grep -q 'restore failed' report
 grep -q 'Pending ImagePullBackOff' report
 if grep -Eq 'private-canary|registry|gpu1|agent|::error::' report; then exit 1; fi
 # A failed run must collect bounded metadata before deleting its pod.
-awk '/^get pods .*nvsnap.io\/qa-run=/ {e=NR} /^delete pod / {d=NR} END {exit !(e && d>e)}' calls
+awk '/^get pods .*nvsnap.io\/qa-run=.*-o jsonpath=/ {e=NR} /^delete pod / {d=NR} END {exit !(e && d>e)}' calls
 touch untrusted-status
 if run || grep -Eq 'private-canary|::error::' report; then exit 1; fi
 grep -q ' -X DELETE ' calls

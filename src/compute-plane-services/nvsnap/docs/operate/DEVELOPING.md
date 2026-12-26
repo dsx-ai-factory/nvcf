@@ -119,10 +119,17 @@ On failure, `scripts/lib/qa.sh` reports the stage and checks the pod phase
 and container reason against an allowlist before cleanup. The workflow
 keeps raw logs, events and agent replies out of Actions.
 
-On cancellation the script skips status collection and attempts cleanup.
-A hard kill can leave pods until their two-hour deadline. If a checkpoint
-exec times out or loses its reply, the capture can exist without a verified
-ID. Use the run ID to find pods with label `nvsnap.io/qa-run=<id>` and
+On cancellation the script skips status collection. If the namespace
+lookup fails, it makes one more attempt with a longer timeout. A different
+UID immediately stops cleanup. If a second signal interrupts the pod
+delete, the script rechecks the UID and retries that delete once.
+It waits for the pods to disappear before deleting their checkpoint.
+A terminating restore can still be reading the files.
+
+A hard kill, an API outage or a slow pod shutdown can leave a capture
+behind and pods running until their two-hour deadline. If the checkpoint
+command loses its reply, a capture can exist without a verified ID.
+Use the run ID to find pods with label `nvsnap.io/qa-run=<id>` and
 catalog entries for source pod `nvsnap-qa-<id>`. Before manual deletion,
 check the namespace, pod, model ID, hash and checkpoint ID as
 `qa_cleanup` does. The next run leaves earlier runs alone.

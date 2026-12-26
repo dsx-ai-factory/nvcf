@@ -1324,7 +1324,8 @@ grafana:
     repository: grafana/grafana
     tag: ""
     sha: ""
-  # Preserve the upstream selection for installations that opt in.
+  # Before enabling the renderer, pin image.sha to the verified digest
+  # of a tested image (64 hexadecimal digits without the sha256 prefix).
   imageRenderer:
     enabled: false
     image:
