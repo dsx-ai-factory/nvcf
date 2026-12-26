@@ -5,10 +5,12 @@ package checkpointstore
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"maps"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -396,6 +398,97 @@ func TestReplicaRequestRecoveryPreservesAttempts(t *testing.T) {
 	if err != nil || !IsReplicaRequest(cm) || cm.Annotations[CMReplicaOwner] != "" ||
 		cm.Annotations[CMReplicaAttempts] != req.Annotations[CMReplicaAttempts] || cm.Annotations[CMReplicaFailure] != "recovery" {
 		t.Fatalf("incorrect request after fencing the delayed update: %+v %v", cm, err)
+	}
+}
+
+func TestRecoverLegacyReplicaReceipt(t *testing.T) {
+	for _, mode := range []string{"claimed", "published", "missing", "replaced", "different-hash", "foreign", "outage"} {
+		t.Run(mode, func(t *testing.T) {
+			b, local, kc, req, m := replicaClaimFixture(t)
+			ctx := t.Context()
+			m.SourcePodMeta[SourceNamespaceUIDMetaKey] = req.Data["namespaceUID"]
+			dir := filepath.Join(local.Root(), m.Hash)
+			mustMkdir(t, filepath.Join(dir, "tree"))
+			if err := writeManifest(filepath.Join(dir, "manifest.json"), m); err != nil {
+				t.Fatal(err)
+			}
+			// Older writers omitted Registry entirely.
+			record := map[string]string{"Hash": m.Hash, "Version": req.ResourceVersion, "UID": string(req.UID)}
+			cms := kc.CoreV1().ConfigMaps(req.Namespace)
+			switch mode {
+			case "published":
+				if err := b.RecordManifest(ctx, m.Hash, m); err != nil {
+					t.Fatal(err)
+				}
+			case "missing":
+				if err := cms.Delete(ctx, req.Name, metav1.DeleteOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			case "replaced":
+				record["UID"] = "private-canary"
+			case "different-hash":
+				req.Annotations[CMAnnotationHash] = m.Hash[:63] + "2"
+				if _, err := cms.Update(ctx, req, metav1.UpdateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			case "foreign":
+				record["Registry"] = "private-canary"
+			case "outage":
+				kc.PrependReactor("get", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
+					return true, nil, errors.New("private-canary")
+				})
+			}
+			data, err := json.Marshal(record)
+			if err != nil {
+				t.Fatal(err)
+			}
+			marker := filepath.Join(dir, PendingPublicationFile)
+			receipt := filepath.Join(local.Root(), ".pull", "automatic", "pending")
+			mustWrite(t, marker, string(data))
+			mustMkdir(t, filepath.Dir(receipt))
+			if err = os.Link(marker, receipt); err != nil {
+				t.Fatal(err)
+			}
+			kc.ClearActions()
+			err = b.RecoverRequestedReplica(ctx)
+			if mode != "claimed" && mode != "published" {
+				if err == nil || !strings.Contains(err.Error(), m.Hash) || strings.Contains(err.Error(), "private-canary") {
+					t.Fatalf("expected safe recovery diagnostic for this hash, got %v", err)
+				}
+				for _, action := range kc.Actions() {
+					if mode == "foreign" || action.GetVerb() != "get" {
+						t.Fatalf("unexpected registry action %s", action.GetVerb())
+					}
+				}
+				a, errA := os.Lstat(marker)
+				linked, errB := os.Lstat(receipt)
+				if errA != nil || errB != nil || !os.SameFile(a, linked) || mustRead(t, marker) != string(data) {
+					t.Fatal("unverified receipt or pending tree lost")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, path := range []string{marker, receipt} {
+				if _, err = os.Lstat(path); !os.IsNotExist(err) {
+					t.Fatalf("expected %s removed, got %v", path, err)
+				}
+			}
+			if mode == "published" {
+				if stored, statErr := local.Stat(ctx, m.Hash); statErr != nil || !SameFilesystemCapture(stored, m) {
+					t.Fatalf("lost published capture: %v", statErr)
+				}
+				return
+			}
+			cm, err := cms.Get(ctx, req.Name, metav1.GetOptions{})
+			if err != nil || !IsReplicaRequest(cm) || cm.Annotations[CMReplicaOwner] != "" || cm.Annotations[CMReplicaFailure] != "recovery" {
+				t.Fatalf("claim was not fenced: %+v %v", cm, err)
+			}
+			if _, err := os.Stat(dir); !os.IsNotExist(err) {
+				t.Fatal("fenced request retained a serving tree")
+			}
+		})
 	}
 }
 

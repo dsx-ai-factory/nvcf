@@ -363,13 +363,18 @@ func (c *ConfigMapBackend) resolvePendingImport(ctx context.Context, local *Loca
 	}
 	// A 404 from a different installation cannot tell us whether
 	// our original publication committed before the crash.
-	if r.Registry == "" || r.Registry != c.namespace {
-		return false, errors.New("pending replica belongs to a different or unknown registry namespace")
+	if r.Registry != "" && r.Registry != c.namespace {
+		return false, fmt.Errorf("pending replica %s belongs to a different registry namespace, resume recovery in the original namespace", r.Hash)
 	}
 	check, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	cms := c.client.CoreV1().ConfigMaps(c.namespace)
 	cm, err := cms.Get(check, CMNameFor(r.Hash), metav1.GetOptions{})
+	// Legacy receipts omitted the namespace. Publication updates the
+	// request in place, so only its original UID proves registry identity.
+	if r.Registry == "" && (err != nil || cm == nil || string(cm.UID) != r.UID || cm.Annotations[CMAnnotationHash] != r.Hash) {
+		return false, fmt.Errorf("cannot verify pending replica %s, check the request UID and hash in the original registry namespace", r.Hash)
+	}
 	if err == nil && cm.ResourceVersion == r.Version && string(cm.UID) == r.UID && IsReplicaRequest(cm) {
 		delete(cm.Annotations, CMReplicaOwner)
 		cm.Annotations[CMReplicaFailure] = "recovery"

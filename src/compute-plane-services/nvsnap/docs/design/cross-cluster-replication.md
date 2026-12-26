@@ -129,8 +129,10 @@ On restart the agent reclaims abandoned downloads under the host lock,
 even with polling disabled. If the API is unavailable after publication,
 the agent keeps one pending copy and blocks new automatic transfers on
 the node until it can confirm or fence the update. Keep polling enabled
-in the original registry namespace during recovery. A different registry
-or an older receipt without a registry name requires operator inspection.
+in the original registry namespace during recovery. An older receipt
+without a registry name requires an exact match on the original request
+UID and full hash. If identity cannot be verified, or the named registry
+has changed, inspect the original registry before resuming imports.
 
 If an interrupted manual import left a pending copy, a newer import in the same
 scope can retire it after checking for users. When the registration is
