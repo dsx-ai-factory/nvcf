@@ -127,6 +127,14 @@ func TestPersistentPreRunUnmarshalError(t *testing.T) {
 // gRPC server started by TestMain on localhost:9092. Env vars mirror the working
 // workerConfig from TestMain.
 func TestPersistentPreRunSuccess(t *testing.T) {
+	for _, fromFiles := range []bool{false, true} {
+		t.Run(map[bool]string{false: "credentials from env", true: "credentials from files"}[fromFiles], func(t *testing.T) {
+			testPersistentPreRunSuccess(t, fromFiles)
+		})
+	}
+}
+
+func testPersistentPreRunSuccess(t *testing.T, credentialsFromFiles bool) {
 	// worker.Setup(withHttpServer) registers /metrics on the global
 	// http.DefaultServeMux (see go-lib nvkit/servers/grpc.go). Calling it more
 	// than once per process panics with a duplicate-pattern error, and TestE2E
@@ -149,7 +157,16 @@ func TestPersistentPreRunSuccess(t *testing.T) {
 	// BYOO task pods expose task identity through the NVCT_-prefixed aliases.
 	t.Setenv("NVCT_NCA_ID", "test-nca-id")
 	t.Setenv("ACCOUNT_NAME", "test-account")
-	t.Setenv("NVCT_WORKER_TOKEN", workerToken)
+	setCredential := func(name, value string) {
+		if !credentialsFromFiles {
+			t.Setenv(name, value)
+			return
+		}
+		path := filepath.Join(t.TempDir(), name)
+		require.NoError(t, os.WriteFile(path, []byte(value+"\n"), 0o400))
+		t.Setenv(name+"_FILE", path)
+	}
+	setCredential("NVCT_WORKER_TOKEN", workerToken)
 	t.Setenv("NVCT_FQDN_GRPC", "http://localhost:9092")
 	t.Setenv("NVCT_TASK_ID", "10b076eb-b6d2-4cd9-878b-a3614a931570")
 	t.Setenv("NVCT_TASK_NAME", "test-task")
@@ -158,7 +175,7 @@ func TestPersistentPreRunSuccess(t *testing.T) {
 	t.Setenv("HEALTH_PORT", "18080")
 	t.Setenv("NVCT_MAX_RUN_TIME_DURATION", "PT1H")
 	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:8360")
-	t.Setenv("TRACING_ACCESS_TOKEN", "fake-tracing-token")
+	setCredential("TRACING_ACCESS_TOKEN", "fake-tracing-token")
 	t.Setenv("TERMINATION_GRACE_PERIOD", "PT1H")
 	t.Setenv("NVCT_RESULT_HANDLING_STRATEGY", "NONE")
 	t.Setenv("SHARED_CONFIG_DIR", "/tmp/config/shared")
@@ -167,4 +184,27 @@ func TestPersistentPreRunSuccess(t *testing.T) {
 
 	err = cmd.PersistentPreRunE(cmd, nil)
 	require.NoError(t, err, "expected PersistentPreRunE to succeed against mock nvct")
+}
+
+// TestPersistentPreRunReadsCredentialFiles checks that the worker reads settings named by
+// NAME_FILE: a credential set both directly and through a file, or through a
+// file that cannot be read, stops startup with an error that names the
+// variable and never the value.
+func TestPersistentPreRunReadsCredentialFiles(t *testing.T) {
+	const secret = "secret-value-0123456789"
+	path := filepath.Join(t.TempDir(), "NVCT_WORKER_TOKEN")
+	require.NoError(t, os.WriteFile(path, []byte(secret), 0o400))
+
+	t.Setenv("NVCT_WORKER_TOKEN", secret)
+	t.Setenv("NVCT_WORKER_TOKEN_FILE", path)
+	cmd := NewRootCommand(ctx, zapLogger, time.Now())
+	err := cmd.PersistentPreRunE(cmd, nil)
+	require.ErrorContains(t, err, "NVCT_WORKER_TOKEN and NVCT_WORKER_TOKEN_FILE are both set")
+	require.NotContains(t, err.Error(), secret)
+
+	os.Unsetenv("NVCT_WORKER_TOKEN")
+	t.Setenv("NVCT_WORKER_TOKEN_FILE", filepath.Join(t.TempDir(), "missing"))
+	cmd = NewRootCommand(ctx, zapLogger, time.Now())
+	err = cmd.PersistentPreRunE(cmd, nil)
+	require.ErrorContains(t, err, "NVCT_WORKER_TOKEN_FILE")
 }

@@ -97,6 +97,11 @@ func NewRootCommand(ctx context.Context, logger *logs.ZapLogger, startupTime tim
 			if err := bindWorkerConfigEnvs(v, cmd.Flags()); err != nil {
 				return sharedTypes.NewInternalError(err)
 			}
+			// Settings such as worker credentials can come from files named by
+			// NAME_FILE, which keeps them out of the process environment.
+			if err := config.ApplyFileEnvs(v, cmd.Flags()); err != nil {
+				return sharedTypes.NewInternalError(err)
+			}
 
 			v.SetDefault("NVCT_RESULT_HANDLING_STRATEGY", "NONE")
 

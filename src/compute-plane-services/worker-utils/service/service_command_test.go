@@ -155,3 +155,26 @@ func loadWorkerConfig(t *testing.T) worker.Config {
 	require.NoError(t, v.Unmarshal(&workerConfig, viperDecoderConfig()))
 	return workerConfig
 }
+
+// TestPersistentPreRunEReadsCredentialFiles checks that the worker reads settings named by
+// NAME_FILE: a credential set both directly and through a file, or through a
+// file that cannot be read, stops startup with an error that names the
+// variable and never the value.
+func TestPersistentPreRunEReadsCredentialFiles(t *testing.T) {
+	const secret = "secret-value-0123456789"
+	path := filepath.Join(t.TempDir(), "NVCF_WORKER_TOKEN")
+	require.NoError(t, os.WriteFile(path, []byte(secret), 0o400))
+
+	t.Setenv("NVCF_WORKER_TOKEN", secret)
+	t.Setenv("NVCF_WORKER_TOKEN_FILE", path)
+	cmd := NewRootCommand(context.Background(), nil)
+	err := cmd.PersistentPreRunE(cmd, nil)
+	require.ErrorContains(t, err, "NVCF_WORKER_TOKEN and NVCF_WORKER_TOKEN_FILE are both set")
+	require.NotContains(t, err.Error(), secret)
+
+	os.Unsetenv("NVCF_WORKER_TOKEN")
+	t.Setenv("NVCF_WORKER_TOKEN_FILE", filepath.Join(t.TempDir(), "missing"))
+	cmd = NewRootCommand(context.Background(), nil)
+	err = cmd.PersistentPreRunE(cmd, nil)
+	require.ErrorContains(t, err, "NVCF_WORKER_TOKEN_FILE")
+}

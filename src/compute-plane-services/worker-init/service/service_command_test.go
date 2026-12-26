@@ -19,10 +19,14 @@ package service
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"reflect"
 	"testing"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/worker-init/configs"
+
+	"github.com/stretchr/testify/require"
 )
 
 func TestNewRootCommandShape(t *testing.T) {
@@ -72,4 +76,27 @@ func TestNewRootCommandInitConfigFields(t *testing.T) {
 			t.Errorf("expected flag %q for field %s to be registered", envName, field.Name)
 		}
 	}
+}
+
+// TestPersistentPreRunEReadsCredentialFiles checks that the worker reads settings named by
+// NAME_FILE: a credential set both directly and through a file, or through a
+// file that cannot be read, stops startup with an error that names the
+// variable and never the value.
+func TestPersistentPreRunEReadsCredentialFiles(t *testing.T) {
+	const secret = "secret-value-0123456789"
+	path := filepath.Join(t.TempDir(), "NVCF_WORKER_TOKEN")
+	require.NoError(t, os.WriteFile(path, []byte(secret), 0o400))
+
+	t.Setenv("NVCF_WORKER_TOKEN", secret)
+	t.Setenv("NVCF_WORKER_TOKEN_FILE", path)
+	cmd := NewRootCommand(context.Background())
+	err := cmd.PersistentPreRunE(cmd, nil)
+	require.ErrorContains(t, err, "NVCF_WORKER_TOKEN and NVCF_WORKER_TOKEN_FILE are both set")
+	require.NotContains(t, err.Error(), secret)
+
+	os.Unsetenv("NVCF_WORKER_TOKEN")
+	t.Setenv("NVCF_WORKER_TOKEN_FILE", filepath.Join(t.TempDir(), "missing"))
+	cmd = NewRootCommand(context.Background())
+	err = cmd.PersistentPreRunE(cmd, nil)
+	require.ErrorContains(t, err, "NVCF_WORKER_TOKEN_FILE")
 }
