@@ -177,7 +177,7 @@ type Uploader struct {
 	batcher   *batch.Batcher
 	guard     *diskguard.Guard
 	// guardRound is the cleanup round every give-up of one guard pass
-	// shares. Only enforceDiskBounds sets it, under the submit lock.
+	// shares. Only enforceDiskBounds sets it, under the batch lock.
 	guardRound *cleanup.Cleaner
 
 	// Each stage has its own lock, so polling does not wait
@@ -186,6 +186,11 @@ type Uploader struct {
 	submitMu  sync.Mutex
 	pollMu    sync.Mutex
 	cleanupMu sync.Mutex
+	// batchMu lets the disk guard run beside a submit round. The guard holds
+	// it while it deletes, and a round while it records or fails a batch or
+	// quarantines a segment, but not while a create waits for its turn or
+	// uploads.
+	batchMu sync.Mutex
 	// faultMu makes the segment fault read, decision and increment atomic
 	// across destination submits and polling.
 	faultMu sync.Mutex
@@ -194,6 +199,8 @@ type Uploader struct {
 	openFiles   map[string]openFileObservation
 	// fingerprints is used by intake only.
 	fingerprints map[fileIdentity]string
+	// pausedFor is why preparing was last paused, used by intake only.
+	pausedFor diskguard.PauseReason
 	// backlog runs full-batch submits beside intake. Intake sets it before
 	// it starts them and clears it after they end; nil outside a scan.
 	// Submits read it under the submit lock, which intake does not hold, so
@@ -225,8 +232,9 @@ type Uploader struct {
 	autoReleases        []autoReleaseAdmission
 	lastStatus          map[string]autoReleaseStatus
 	autoReleaseDeferred map[string]bool
-	// evictDue is set by the spool check when segments must be evicted.
-	// Intake evicts at its next segment boundary, never mid-prepare.
+	// evictDue is set by the spool check when segments must be evicted while
+	// intake runs. Intake evicts at its next segment boundary, never
+	// mid-prepare.
 	evictDue atomic.Bool
 }
 
@@ -788,7 +796,10 @@ func (u *Uploader) openSpool(ctx context.Context) error {
 	return err
 }
 
-// Close releases the spool lock. The uploader does no more work after it.
+// Close releases the spool lock. The uploader does no more work after it. To
+// stop a running uploader, end Run's context instead: a Close beside Run
+// waits for the uploads in flight and keeps segments from being evicted
+// meanwhile.
 func (u *Uploader) Close() error {
 	for _, mu := range []*sync.Mutex{&u.intakeMu, &u.submitMu, &u.pollMu, &u.cleanupMu} {
 		mu.Lock()

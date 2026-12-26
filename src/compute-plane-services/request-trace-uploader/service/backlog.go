@@ -112,9 +112,10 @@ func (s *backlogSubmits) settled() (<-chan struct{}, bool, uint64) {
 // intakeSubmitting runs intake and, beside it, submits each batch that
 // fills up from what intake prepares, so a backlog is sent while it is
 // prepared instead of after. A batch that is not full waits for the end of
-// the pass, as before. The caller holds the intake lock; submits take the
-// submit lock for each round, which joins all destination uploads before
-// another round or maintenance can begin.
+// the pass, as before. Submits take the submit lock for each round, which
+// joins all destination uploads before another round or a reprepare can
+// begin. The intake lock is let go once intake ends, so the disk guard can
+// run while the last round uploads.
 func (u *Uploader) intakeSubmitting(ctx context.Context) error {
 	s := newBacklogSubmits()
 	u.backlog.Store(s)
@@ -129,7 +130,7 @@ func (u *Uploader) intakeSubmitting(ctx context.Context) error {
 		}
 		submitted <- errors.Join(errs...)
 	}()
-	err := u.intake(ctx, false)
+	err := u.locked(&u.intakeMu, func() error { return u.intake(ctx, false) })
 	close(s.wake)
 	err = errors.Join(err, <-submitted)
 	u.backlog.Store(nil)
@@ -140,8 +141,10 @@ func (u *Uploader) intakeSubmitting(ctx context.Context) error {
 // prepared. At the prepare-ahead bound, while full batches are submitted
 // beside intake, it waits for the next batch to be recorded instead of
 // ending the pass. It gives up when the submitter has seen every prepared
-// segment and recorded no batch since the last check, and when the
-// uploader drains. It logs a pause.
+// segment and recorded no batch since the last check, when an eviction is
+// due, which runs once intake ends, and when the uploader drains. It logs a
+// pause when it starts or its reason changes, not again on every pass it
+// lasts.
 func (u *Uploader) roomToPrepare(ctx context.Context, size int64, pool *preparePool) (bool, error) {
 	backlog := u.backlog.Load()
 	for {
@@ -155,9 +158,10 @@ func (u *Uploader) roomToPrepare(ctx context.Context, size int64, pool *prepareP
 		_, inFlightBytes := pool.inFlight()
 		decision, err := u.allowPrepare(size + inFlightBytes)
 		if err != nil || decision.Allowed {
+			u.pausedFor = diskguard.PauseNone
 			return decision.Allowed, err
 		}
-		waitable := decision.Reason == diskguard.PausePrepareAhead && backlog != nil && !u.draining.Load()
+		waitable := decision.Reason == diskguard.PausePrepareAhead && backlog != nil && !u.draining.Load() && !u.evictDue.Load()
 		var changed <-chan struct{}
 		if waitable {
 			u.point(PointPrepareAheadWait)
@@ -172,7 +176,10 @@ func (u *Uploader) roomToPrepare(ctx context.Context, size int64, pool *prepareP
 			waitable = !settled
 		}
 		if !waitable {
-			slog.Warn("preparing paused to protect the spool; prepared work is still sent", "reason", decision.Reason)
+			if decision.Reason != u.pausedFor {
+				slog.Warn("preparing paused to protect the spool; prepared work is still sent", "reason", decision.Reason)
+			}
+			u.pausedFor = decision.Reason
 			return false, nil
 		}
 		backlog.askForRound()
@@ -181,7 +188,7 @@ func (u *Uploader) roomToPrepare(ctx context.Context, size int64, pool *prepareP
 		case <-ctx.Done():
 			return false, ctx.Err()
 		case <-time.After(time.Second):
-			// Look at draining again.
+			// Look at draining and the eviction again.
 		}
 	}
 }

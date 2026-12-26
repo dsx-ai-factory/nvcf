@@ -66,8 +66,9 @@ volume, so every step survives a restart.
    backend is called, and a returned job id is saved before the error is
    looked at. `REQUEST_TRACE_UPLOADER_LANE_CONCURRENCY` allows different
    destinations to upload concurrently, including retries and drain rounds.
-   Each destination still sends one batch at a time. Eviction, give-up,
-   reprepare and Close wait for all uploads in the round to finish.
+   Each destination still sends one batch at a time. Reprepare and Close
+   wait for all uploads in the round to finish. Eviction and give-up do not:
+   they run beside uploads and leave what is being sent alone.
 5. Polling: one loop polls every open job on the status interval. A job is
    pending, succeeded, failed or not found. A job with a saved id is polled,
    never submitted again under that id. A job whose status cannot be read or
@@ -129,10 +130,12 @@ volume, so every step survives a restart.
    spool gauges, and deletes quarantine entries older than 7 days, then the
    oldest entries until quarantine is under 20% of the spool. A reject
    artifact still being written is left alone, but counts toward that share.
-   If the spool is still above the high watermark (85% by default), segments
-   are not deleted then: intake deletes them at its next segment boundary or
-   when it ends, once every running prepare is recorded, or at the start of
-   the next pass, so no segment is deleted while one is being prepared. The
+   If the spool is still above the high watermark (85% by default), it deletes
+   segments too, whatever a pass is waiting for: a hold, the create budget or
+   an upload that never ends. While intake runs, intake deletes them instead,
+   at its next segment boundary or when it ends, once every running prepare
+   is recorded, so no segment is deleted while one is being prepared. The
+   start of every pass checks as well. The
    eviction policy deletes data until the spool is down to the low watermark
    (75% by default): by default quarantine first, then the oldest closed
    segments that are in no batch. A segment that every other destination
@@ -176,10 +179,11 @@ volume, so every step survives a restart.
 
 Faults follow `internal/retry`: auth failures and outages hold every submit
 without moving a segment; a segment fault quarantines that segment after a
-batch is split to find it. A call the uploader stopped itself, such as a
-create the shutdown drain cut off, follows the configured retry or
-retention policy but never counts toward a segment's quarantine. With several destinations, each one correlates
-its own faults: when only one destination fails alike on several segments,
+batch is split to find it. Held work is skipped and kept for a later pass, so
+a hold never delays intake, cleanup or the spool bounds. A call the uploader
+stopped itself, such as a create the shutdown drain cut off, follows the
+configured retry or retention policy but never counts toward a segment's
+quarantine. With several destinations, each one correlates its own faults: when only one destination fails alike on several segments,
 only that destination is held, the others keep sending, and its backlog is
 sent once it recovers; a source is deleted when every destination has
 confirmed it. If the spool fills before then, the held destination gives
