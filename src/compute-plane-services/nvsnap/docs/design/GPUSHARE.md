@@ -871,8 +871,10 @@ library (`docker/agent/gpushare/nvsnap_ibv.c`), and:
     acknowledged, clears the slot before retiring its shadow. A refused
     destroy changes neither. The receive buffer is freed under the
     same lock as completion processing. The library reclaims published
-    shadows under `omu` only when the current call is the sole counted
-    caller. Untracked QPs have no slot and no poll can observe them.
+    shadows under `omu` only when the current call is alone in `inflight`.
+    An idle async waiter counts separately because it cannot observe a
+    slot. Reading the event and translating its object count in `inflight`.
+    Untracked QPs have no slot and no poll can observe them.
     A later poll cannot find the retired pointer. It may still read an
     old queue pair number mapping, so each slot carries a generation.
     The lookup verifies both slot and generation. A slot at its last
@@ -918,14 +920,31 @@ library (`docker/agent/gpushare/nvsnap_ibv.c`), and:
 
 `ibv_get_async_event` waits on the provider's descriptor in polls of up to
 100 ms. A ready event ends the poll immediately. The library counts each
-poll as a verbs call so a suspend waits for it before closing the device.
+idle poll in `async_polling`. Both `stop_calls` and `nvsnap_ibv_connect` check
+this count and `inflight` before proceeding with the calls held.
 This avoids a separate wake descriptor that an application could close
 and reuse. A quiet waiter wakes about ten times per second and can add
 one poll interval to suspend or cancellation. The caller checks for
 cancellation after leaving the gate. As before, if suspension has already
-blocked the caller in `enter`, cancellation waits for the gate to reopen.
+blocked the caller in `gate_enter`, cancellation waits for the gate to reopen.
 If a restore replaces the context between readiness and the provider
 read, the generation check makes the caller poll the new descriptor first.
+
+An application can also call `ibv_close_device` while the waiter sleeps.
+In `docker/agent/gpushare/nvsnap_ibv.c`, the library records each open
+context in a list under `omu`, using space in the context itself so this
+works even when the checkpoint registry cannot grow. Each poll and
+provider read borrows the open context under that lock, then drops the
+lock for the call. Close blocks new borrowers and waits up to two seconds
+for existing ones before releasing any files. A timeout returns `EBUSY`
+and leaves the context open. An existing waiter checks again at 10 ms
+intervals outside the gate while close is pending. A provider refusal
+restores the file references and lets the waiter poll again. A new wait
+during close fails immediately so a provider callback cannot wait on
+itself. The waiter tracks the identifier assigned at open. A successful
+close ends the wait with `EBADF` even if another device takes the same
+address and descriptor. Restore changes the provider generation and
+keeps the open identifier.
 
 Every rank NCCL connects must be suspended and restored together, which the
 group checkpoint does. What the library cannot save is refused at one of
@@ -1742,8 +1761,10 @@ and passes the call on to the caller's UCX copy. No engine code is involved.
   and restores the caller's state on return; a cancel requested meanwhile
   acts at the caller's next cancellation point. Cancelled inside, a thread
   would leave a lock held, a gate entered or a record half made, and every
-  later call would wait for good. `ibv_get_async_event` stays cancellable
-  in its wait, as the real call is in its read: it holds nothing there.
+  later call would wait for good. `ibv_get_async_event` tests for cancellation
+  after each poll of up to 100 ms, outside the gate and after releasing
+  the context. A waiter blocked at the closed gate defers cancellation
+  until the gate reopens.
   `dlsym` cannot start with `NOCANCEL` (its last lookup must be a tail
   call, which the cleanup on return would prevent): it takes no lock
   itself, and the lookups it wraps are in `dlsym_cu` and `dlsym_nccl`,

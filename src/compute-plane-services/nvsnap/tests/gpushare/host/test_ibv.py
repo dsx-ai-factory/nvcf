@@ -1037,9 +1037,32 @@ static void *probe_copy(void *to, const void *from, size_t len)
 static int fail_alloc;
 static void *probe_malloc(size_t n) { return __atomic_load_n(&fail_alloc, __ATOMIC_SEQ_CST) ? NULL : malloc(n); }
 static void *probe_realloc(void *p, size_t n) { return __atomic_load_n(&fail_alloc, __ATOMIC_SEQ_CST) ? NULL : realloc(p, n); }
+/* asyncclose: quarantine the freed context, then force the next open to
+ * get its exact address. A stale poll or provider read is deterministic
+ * even on a libc that never recycles this allocation. */
+static void *recycle_ctx;
+static size_t recycle_size;
+static int recycled;
+static void probe_free(void *p)
+{
+    if (p && p == recycle_ctx) recycled = 1;
+    else free(p);
+}
+static void *probe_calloc(size_t n, size_t sz)
+{
+    if (recycled && n == 1 && sz == recycle_size) {
+        recycled = 0;
+        return memset(recycle_ctx, 0, sz);
+    }
+    return calloc(n, sz);
+}
+#define free(p) probe_free(p)
+#define calloc(n, sz) probe_calloc(n, sz)
 #define malloc(n) probe_malloc(n)
 #define realloc(p, n) probe_realloc(p, n)
 #include "nvsnap_ibv.c"
+#undef free
+#undef calloc
 #undef memcpy
 #include <linux/filter.h>
 #include <linux/seccomp.h>
@@ -1382,17 +1405,62 @@ static int cycle(void)
 }
 
 static int poll_calls, repolled, poll_ready, poll_timeout, counted_poll, nested_query;
+static int wait_continue, event_error, retry_seen, event_done;
+static void wait_for_main(void)
+{
+    __atomic_store_n(&poll_ready, 1, __ATOMIC_SEQ_CST);
+    while (!__atomic_load_n(&wait_continue, __ATOMIC_SEQ_CST)) usleep(1000);
+}
+static int held_read(struct ibv_context *r, struct ibv_async_event *e)
+{
+    (void)r; (void)e;
+    wait_for_main();
+    errno = EAGAIN;
+    return -1;
+}
+static int refuse_close(struct ibv_context *r)
+{
+    /* While the provider closes, neither a registry reader nor another
+     * async call may see its files. This callback also tests re-entry. */
+    int fd;
+    struct ibv_async_event e;
+    (void)r;
+    if (n_ctxs || nvsnap_ibv_fds(&fd, 1) || !ibv_get_async_event(ctx, &e) || errno != EBADF) abort();
+    if (getenv("ASYNCGAP")) {
+        /* Let the waiter that predates the close try to borrow again
+         * while this call is still pending. */
+        __atomic_store_n(&wait_continue, 1, __ATOMIC_SEQ_CST);
+        while (!__atomic_load_n(&retry_seen, __ATOMIC_SEQ_CST) &&
+               !__atomic_load_n(&event_done, __ATOMIC_SEQ_CST)) usleep(1000);
+    }
+    return EBUSY;
+}
 static inline void probe_testcancel(void)
 {
     pthread_testcancel();
+    if (getenv("ASYNCGAP") && poll_calls == 1) {
+        if (__atomic_load_n(&wait_continue, __ATOMIC_SEQ_CST))
+            __atomic_store_n(&retry_seen, 1, __ATOMIC_SEQ_CST);
+        else wait_for_main();
+    }
     if (getenv("ASYNCGEN") && poll_calls == 1 && cycle()) abort();
 }
 static int probe_poll(struct pollfd *p, nfds_t n, int t)
 {
+    if (getenv("ASYNCGAP")) {
+        if (!poll_calls++ && !strcmp(getenv("ASYNCGAP"), "timeout")) return 0;
+        p->revents = POLLIN;
+        return 1;
+    }
+    if (getenv("HOLDPOLL")) {
+        wait_for_main();
+        errno = EIO;
+        return -1;
+    }
     if (getenv("ASYNCIDLE") && !poll_calls++) {
         struct ibv_device_attr da;
         poll_timeout = t;
-        counted_poll = __atomic_load_n(&inflight, __ATOMIC_SEQ_CST);
+        counted_poll = __atomic_load_n(&async_polling, __ATOMIC_SEQ_CST);
         nested_query = !ibv_query_device(ctx, &da);
         __atomic_store_n(&poll_ready, 1, __ATOMIC_SEQ_CST);
     }
@@ -1435,7 +1503,11 @@ static struct ibv_async_event ev;
 static int got_event;
 static void *event_t(void *a)
 {
-    if (ibv_get_async_event(ctx, &ev)) return NULL;
+    if (ibv_get_async_event(ctx, &ev)) {
+        event_error = errno;
+        __atomic_store_n(&event_done, 1, __ATOMIC_SEQ_CST);
+        return NULL;
+    }
     __atomic_store_n(&got_event, 1, __ATOMIC_SEQ_CST);
     if (!a) return NULL;
     usleep(300000);
@@ -1703,10 +1775,22 @@ int main(int argc, char **argv)
         up(0);
         int cmd = ((struct vctx *)ctx)->real->cmd_fd, as = ((struct vctx *)ctx)->real->async_fd;
         int opened = kept_fd[cmd] && kept_fd[as];
-        ((void (*)(int))dlsym(real_lib, "fake_close_fail"))(1);
+        if (getenv("ASYNCGAP")) {
+            if (pthread_create(&t, NULL, event_t, NULL)) return 1;
+            while (!__atomic_load_n(&poll_ready, __ATOMIC_SEQ_CST)) usleep(1000);
+        }
+        int (*saved_close)(struct ibv_context *) = R.close_device;
+        R.close_device = refuse_close;
         int r = ibv_close_device(ctx);
+        R.close_device = saved_close;
         printf("opened=%d close=%d kept_after=%d still_open=%d\n", opened, r, kept_fd[cmd] && kept_fd[as],
                fcntl(cmd, F_GETFD) >= 0 && fcntl(as, F_GETFD) >= 0);
+        int live = n_ctxs == 1 && &ctxs[0]->v == ctx;
+        if (getenv("ASYNCGAP")) {
+            if (pthread_join(t, NULL)) return 1;
+            printf("err=%d repolls=%d retried=%d\n", event_error, poll_calls - 1, retry_seen);
+        } else if (live) ibv_get_async_event(ctx, &ev);
+        printf("live=%d reads=%d retry=%d\n", live, fake_async_calls(), live ? ibv_close_device(ctx) : -1);
         return 0;
     }
     if (!strcmp(c, "maprace")) {
@@ -2979,6 +3063,61 @@ int main(int argc, char **argv)
         pthread_join(t, NULL);
         return 0;
     }
+    if (!strcmp(c, "asyncclose")) {
+        /* Freeze at the actual cancellation boundary. Close the device
+         * and put either an application pipe or a fresh device at its fd. */
+        up(0);
+        recycle_ctx = ctx;
+        recycle_size = sizeof(struct vctx);
+        int fd = ((struct vctx *)ctx)->real->async_fd, f[2];
+        int device = argc > 2 && !strcmp(argv[2], "device");
+        if (pipe(f) || write(f[1], "x", 1) != 1 || pthread_create(&t, NULL, event_t, NULL)) return 1;
+        while (!__atomic_load_n(&poll_ready, __ATOMIC_SEQ_CST)) usleep(1000);
+        if (ibv_close_device(ctx) || !recycled) return 1;
+        if (device) {
+            up(0);
+            if (ctx != recycle_ctx || ((struct vctx *)ctx)->real->async_fd != fd) return 1;
+        } else if (dup2(f[0], fd) != fd) return 1;
+        __atomic_store_n(&wait_continue, 1, __ATOMIC_SEQ_CST);
+        if (pthread_join(t, NULL)) return 1;
+        char ch;
+        int intact = device ? !ibv_close_device(ctx) : read(fd, &ch, 1) == 1 && ch == 'x';
+        printf("err=%d polls=%d reads=%d intact=%d\n", event_error, poll_calls, fake_async_calls(), intact);
+        return 0;
+    }
+    if (!strcmp(c, "asyncbusy")) {
+        /* Hold one poll or provider read past the close deadline. The
+         * provider and its files must stay live until that call returns. */
+        up(0);
+        int fd = ((struct vctx *)ctx)->real->async_fd;
+        if (!getenv("HOLDPOLL")) R.get_async_event = held_read;
+        if (pthread_create(&t, NULL, event_t, NULL)) return 1;
+        while (!__atomic_load_n(&poll_ready, __ATOMIC_SEQ_CST)) usleep(1000);
+        double start = now();
+        int r = ibv_close_device(ctx);
+        double elapsed = now() - start;
+        int live = n_ctxs == 1 && fcntl(fd, F_GETFD) >= 0 && kept_fd[fd];
+        __atomic_store_n(&wait_continue, 1, __ATOMIC_SEQ_CST);
+        if (pthread_join(t, NULL)) return 1;
+        printf("close=%d elapsed=%.3f live=%d err=%d retry=%d\n", r, elapsed, live, event_error,
+               live ? ibv_close_device(ctx) : -1);
+        return 0;
+    }
+    if (!strcmp(c, "asyncoom")) {
+        int retry = argc > 2 && !strcmp(argv[2], "retry");
+        fail_alloc = !retry;
+        up(0);
+        if (retry) {
+            fail_alloc = 1;
+            fake_fail_close(1);
+            if (ibv_close_device(ctx) != EIO) return 1;
+        }
+        fail_alloc = 0;
+        int rc = ibv_get_async_event(ctx, &ev), err = errno, tracked = n_ctxs;
+        printf("oom=%d tracked=%d rc=%d err=%d reads=%d close=%d\n", oom, tracked, rc, err, fake_async_calls(),
+               ibv_close_device(ctx));
+        return 0;
+    }
     if (!strcmp(c, "asyncidle")) {
         /* An unarmed provider timerfd will never return an event. Wait
          * until the caller is in poll before cancelling or suspending. */
@@ -3005,7 +3144,7 @@ int main(int argc, char **argv)
         int delivered = got_event && ev.element.qp == qa;
         if (got_event) ibv_ack_async_event(&ev);
         printf("timeout=%d counted=%d nested=%d wait_ms=%.2f cancelled=%d delivered=%d inflight=%d polls=%d reads=%d\n",
-               poll_timeout, counted_poll, nested_query, drain * 1000, ret == PTHREAD_CANCELED, delivered, inflight,
+               poll_timeout, counted_poll, nested_query, drain * 1000, ret == PTHREAD_CANCELED, delivered, calls_active(),
                poll_calls, fake_async_calls());
         if (cancel && ibv_close_device(ctx)) return 1;
         return 0;
@@ -3014,7 +3153,7 @@ int main(int argc, char **argv)
         up(0);
         struct ibv_async_event e;
         int r = ibv_get_async_event(ctx, &e);
-        printf("get=%d err=%d polls=%d reads=%d inflight=%d\n", r, errno, poll_calls, fake_async_calls(), inflight);
+        printf("get=%d err=%d polls=%d reads=%d inflight=%d\n", r, errno, poll_calls, fake_async_calls(), calls_active());
         return 0;
     }
     if (!strcmp(c, "asyncgen")) {
@@ -3948,6 +4087,10 @@ int main(int argc, char **argv)
     }
     if (!strcmp(c, "slotcycles")) {
         up(2);
+        if (getenv("HOLDPOLL")) {
+            if (pthread_create(&t, NULL, event_t, NULL)) return 1;
+            while (!__atomic_load_n(&poll_ready, __ATOMIC_SEQ_CST)) usleep(1000);
+        }
         struct ibv_qp_init_attr ia = { .send_cq = cq, .recv_cq = cq, .qp_type = IBV_QPT_RC };
         size_t before = mallinfo2().uordblks + mallinfo2().hblkhd;
         int first = -1, reused = 0, last = -1, done = 0, stale = 0;
@@ -3964,6 +4107,10 @@ int main(int argc, char **argv)
             done++;
         }
         size_t after = mallinfo2().uordblks + mallinfo2().hblkhd;
+        if (getenv("HOLDPOLL")) {
+            __atomic_store_n(&wait_continue, 1, __ATOMIC_SEQ_CST);
+            if (pthread_join(t, NULL) || event_error != EIO) return 1;
+        }
         printf("done=%d reused=%d stale=%d wrapped=%d slots=%d growth=%ld\n", done, reused, stale,
                first == last, n_qslots, (long)after - (long)before);
         return 0;
@@ -4384,6 +4531,7 @@ class Ibv(unittest.TestCase):
         self.assertEqual((out["opened"], out["close"]), ("1", str(errno.EBUSY)), self.probe_stdout)
         self.assertEqual(out["still_open"], "1", self.probe_stdout)
         self.assertEqual(out["kept_after"], "1", self.probe_stdout)
+        self.assertEqual((out["live"], out["reads"], out["retry"]), ("1", "1", "0"), out)
 
     def test_restore_on_another_nic(self):
         # The fake verbs, whatever NVSNAP_IBV_REAL_LIB the caller has.
@@ -5478,6 +5626,38 @@ class Ibv(unittest.TestCase):
         self.assertEqual(out["provider_reads"], "0", "read the replaced context's events without polling it")
         self.assertEqual(out["repolled"], "1", out)
 
+    def test_async_wait_does_not_follow_a_closed_device(self):
+        for gap in ("timeout", "ready"):
+            for replacement in ("pipe", "device"):
+                with self.subTest(gap=gap, replacement=replacement):
+                    out = self.probe("asyncclose", replacement, ASYNCGAP=gap, FAKE_UVERBS="/dev/null")
+                    self.assertEqual((out["err"], out["polls"], out["reads"], out["intact"]),
+                                     (str(errno.EBADF), "1", "0", "1"), out)
+
+    def test_close_waits_for_async_poll_and_provider_read(self):
+        for opts, err in (({"HOLDPOLL": "1"}, errno.EIO), ({}, errno.EAGAIN)):
+            with self.subTest(opts=opts):
+                out = self.probe("asyncbusy", **opts)
+                self.assertEqual((out["close"], out["live"], out["err"], out["retry"]),
+                                 (str(errno.EBUSY), "1", str(err), "0"), out)
+                self.assertGreaterEqual(float(out["elapsed"]), 1.9, out)
+                self.assertLess(float(out["elapsed"]), 3, out)
+
+    def test_async_wait_survives_registry_allocation_failure(self):
+        for how in ("open", "retry"):
+            with self.subTest(how=how):
+                out = self.probe("asyncoom", how)
+                self.assertEqual((out["oom"], out["tracked"], out["rc"], out["err"], out["reads"], out["close"]),
+                                 ("1", "0", "-1", str(errno.EAGAIN), "1", "0"), out)
+
+    def test_async_wait_survives_a_refused_close(self):
+        for gap in ("timeout", "ready"):
+            with self.subTest(gap=gap):
+                out = self.probe("devclosefail", ASYNCGAP=gap)
+                self.assertEqual((out["close"], out["live"], out["retried"], out["repolls"], out["err"],
+                                  out["reads"], out["retry"]),
+                                 (str(errno.EBUSY), "1", "1", "1", str(errno.EAGAIN), "1", "0"), out)
+
     def test_idle_async_wait_drains_for_suspend_and_cancellation(self):
         for how in ("suspend", "cancel"):
             with self.subTest(how=how):
@@ -6161,10 +6341,12 @@ class Ibv(unittest.TestCase):
         self.assertEqual(out["restore_error"], "unknown", out)
 
     def test_slot_reuse_never_wraps_or_retains_every_shadow(self):
-        out = self.probe("slotcycles", FAKE_QP_CHURN="1")
-        self.assertEqual(tuple(out[k] for k in ("done", "reused", "stale", "wrapped", "slots")),
-                         ("65537", "1", "0", "0", "2"), out)
-        self.assertLess(int(out["growth"]), 1024 * 1024, out)
+        for opts in ({}, {"HOLDPOLL": "1", "FAKE_UVERBS": "/dev/null"}):
+            with self.subTest(opts=opts):
+                out = self.probe("slotcycles", FAKE_QP_CHURN="1", **opts)
+                self.assertEqual(tuple(out[k] for k in ("done", "reused", "stale", "wrapped", "slots")),
+                                 ("65537", "1", "0", "0", "2"), out)
+                self.assertLess(int(out["growth"]), 1024 * 1024, out)
 
     def test_real_qpn_reuse_waits_for_polled_completion(self):
         for opts in ({}, {"LAST_GEN": "1"}):

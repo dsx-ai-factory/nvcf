@@ -213,6 +213,9 @@ struct vctx {
     int guid_err;                   /* 0, or the error of that read: the GUID is not known */
     struct ibv_context *real;
     unsigned gen;                   /* changes whenever real does */
+    uint64_t open_id;               /* unchanged across restore, never reused */
+    struct vctx *next_open;         /* open_contexts, under omu */
+    int closing, async_users;       /* block new borrows, drain existing ones */
     /* Copies (dup) of real's command and event files, held while real is
      * open: a number is NCCL's file only while kcmp says it is still the
      * open file these hold (nvsnap_ibv_fds). -1: none (see pin_files).
@@ -310,6 +313,10 @@ static void omu_unlock_log(void)
 }
 
 static struct vctx **ctxs; static int n_ctxs;
+/* The capture registry above may fail to grow. Even then NCCL must
+ * still be able to wait for events and close a device. */
+static struct vctx *open_contexts;
+static uint64_t last_open_id;
 static struct vpd **pds; static int n_pds;
 static struct vmr **mrs; static int n_mrs;
 static struct vcq **cqs; static int n_cqs;
@@ -518,29 +525,35 @@ static void unpin_files(struct vctx *c)
  * 0. It is one word of two bits, changed only atomically: G_HELD, and
  * G_DOOM (held for good, see doom()), which reopen() never clears: a doom
  * and an open racing each other always end held. Each such call
- * stays in (inflight) until its shadow is up to date, so a suspend that
- * has waited for inflight to reach 0 sees every object there is.
+ * stays in (inflight) until its shadow is up to date. A poll of the
+ * async fd cannot touch a queue pair, so it counts separately from
+ * completion readers (qslot_reap). Suspend drains both counts.
  * translated: the real keys and queue pair numbers differ from NCCL's.
  * released: the real objects are gone until a restore brings them back.
  * poisoned: a failed restore attempt could not destroy or close all it
  * created (undo_attempt); for good (see nvsnap_ibv_restore). */
-static int suspended, translated, inflight, released, poisoned;
+static int suspended, translated, inflight, async_polling, released, poisoned;
 enum { G_HELD = 1, G_DOOM = 2 };
 static pthread_mutex_t gmu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t gcv = PTHREAD_COND_INITIALIZER;
 
-static void enter(void)
+static void gate_enter(int *count)
 {
     for (;;) {
-        __atomic_add_fetch(&inflight, 1, __ATOMIC_SEQ_CST);
+        __atomic_add_fetch(count, 1, __ATOMIC_SEQ_CST);
         if (!__atomic_load_n(&suspended, __ATOMIC_SEQ_CST)) return;
-        __atomic_sub_fetch(&inflight, 1, __ATOMIC_SEQ_CST);
+        __atomic_sub_fetch(count, 1, __ATOMIC_SEQ_CST);
         pthread_mutex_lock(&gmu);
         while (__atomic_load_n(&suspended, __ATOMIC_SEQ_CST)) pthread_cond_wait(&gcv, &gmu);
         pthread_mutex_unlock(&gmu);
     }
 }
+static void enter(void) { gate_enter(&inflight); }
 static void leave(void) { __atomic_sub_fetch(&inflight, 1, __ATOMIC_SEQ_CST); }
+static int calls_active(void)
+{
+    return __atomic_load_n(&inflight, __ATOMIC_SEQ_CST) || __atomic_load_n(&async_polling, __ATOMIC_SEQ_CST);
+}
 
 /* ── key and queue pair number translation ────────────────────────────── */
 
@@ -987,6 +1000,10 @@ EXPORT struct ibv_context *ibv_open_device(struct ibv_device *dev)
     NOCANCEL;
     if (!real_ok()) { errno = ENOSYS; return NULL; }
     enter();
+    omu_lock();
+    uint64_t id = last_open_id == UINT64_MAX ? 0 : ++last_open_id;
+    omu_unlock_log();
+    if (!id) { leave(); errno = EOVERFLOW; return NULL; }
     struct ibv_context *r = R.open_device(dev);
     struct vctx *c = r ? calloc(1, sizeof(*c)) : NULL;
     if (!c) {
@@ -1015,19 +1032,72 @@ EXPORT struct ibv_context *ibv_open_device(struct ibv_device *dev)
     c->v.ops.post_recv = w_post_recv;
     c->v.ops.post_srq_recv = w_post_srq_recv;
     omu_lock();
+    c->open_id = id;
+    c->next_open = open_contexts;
+    open_contexts = c;
     if (PUSHP(ctxs, n_ctxs, c)) lost("device contexts");
     omu_unlock_log();
     leave();
     return &c->v;
 }
 
+/* Resolve the handle once, before even a wait for the gate. Never
+ * follow its address again: another open can reuse it and the fd. */
+static uint64_t context_id(struct ibv_context *ctx)
+{
+    NOCANCEL;
+    uint64_t id = 0;
+    omu_lock();
+    for (struct vctx *c = open_contexts; c; c = c->next_open)
+        if (&c->v == ctx && !c->closing) { id = c->open_id; break; }
+    omu_unlock_log();
+    return id;
+}
+
+/* Under omu. A link is valid only until the lock is dropped. */
+static struct vctx **open_link(uint64_t id)
+{
+    struct vctx **p = &open_contexts;
+    while (*p && (*p)->open_id != id) p = &(*p)->next_open;
+    return p;
+}
+
+static double now_s(void);
+
 /* Objects are created and destroyed inside the gate, the registry update
  * included (see suspended). */
 EXPORT int ibv_close_device(struct ibv_context *ctx)
 {
     NOCANCEL;
-    struct vctx *c = (struct vctx *)ctx;
+    uint64_t id = context_id(ctx);
+    if (!id) return EBADF;
     enter();
+    omu_lock();
+    struct vctx *c = *open_link(id);
+    if (!c || c->closing) {
+        int err = c ? EBUSY : EBADF;
+        omu_unlock_log();
+        leave();
+        return err;
+    }
+    c->closing = 1;
+    omu_unlock_log();
+    /* A polling thread may be handing off to the provider read. Block
+     * new users before draining either, without holding the object lock.
+     * A stalled read must not force a close under the provider. */
+    double start = now_s();
+    while (__atomic_load_n(&c->async_users, __ATOMIC_SEQ_CST)) {
+        if (now_s() - start >= 2) {
+            omu_lock();
+            c->closing = 0;
+            omu_unlock_log();
+            leave();
+            return EBUSY;
+        }
+        usleep(1000);
+    }
+    /* Registry readers (including the fd list and fabric map) must
+     * never see a context during the provider close or pin changes. */
     omu_lock();
     drop((void **)ctxs, &n_ctxs, c);
     omu_unlock_log();
@@ -1039,7 +1109,23 @@ EXPORT int ibv_close_device(struct ibv_context *ctx)
      * again, so the keeper's references and the open files stay in step. */
     keep_files(c->real, 0);
     int r = c->real ? R.close_device(c->real) : 0;
-    if (r && c->real) keep_files(c->real, 1);
+    if (r) {
+        int err = errno;
+        keep_files(c->real, 1);
+        pin_files(c);
+        pc = pins_of(c);
+        keep_files(&pc, 1);
+        omu_lock();
+        if (PUSHP(ctxs, n_ctxs, c)) lost("device contexts");
+        c->closing = 0;
+        omu_unlock_log();
+        leave();
+        errno = err;
+        return r;
+    }
+    omu_lock();
+    *open_link(id) = c->next_open;
+    omu_unlock_log();
     leave();
     free(c->gids); free(c->ports); free(c->devg); free(c);
     return r;
@@ -1915,27 +2001,53 @@ static int unacked_count(void)
     return n;
 }
 
+/* Inside either gate count. A borrow covers exactly one poll or one
+ * provider read and its translation, never a cancellation point or a
+ * wait for the gate. After the decrement close can free c immediately. */
+static struct vctx *async_borrow(uint64_t id, int *closing)
+{
+    omu_lock();
+    struct vctx *c = *open_link(id);
+    *closing = c && c->closing;
+    if (*closing) c = NULL;
+    if (c) __atomic_add_fetch(&c->async_users, 1, __ATOMIC_SEQ_CST);
+    omu_unlock_log();
+    if (!c && !*closing) errno = EBADF;
+    return c;
+}
+
+static void async_drop(struct vctx *c)
+{
+    __atomic_sub_fetch(&c->async_users, 1, __ATOMIC_SEQ_CST);
+}
+
 /* Keep a quiet async wait counted for at most 100 ms at a time. The
  * suspend drains it before closing the provider, without a wake fd the
  * application could close and reuse. No lock is held while polling.
  * Cancellation runs outside the gate. As in other verbs calls, a thread
- * blocked in enter during suspension defers cancellation until reopen.
+ * blocked in gate_enter during suspension defers cancellation until reopen.
  * A suspend and restore between readiness and async_take invalidates the
  * generation: reading the new context without polling it could block
  * the gate. */
-static int async_arm(struct vctx *c, unsigned *gen)
+static int async_arm(uint64_t id, unsigned *gen)
 {
     NOCANCEL;
-    enter();
-    *gen = __atomic_load_n(&c->gen, __ATOMIC_SEQ_CST);
-    struct pollfd p = { c->real->async_fd, POLLIN, 0 };
-    if (p.fd < 0) {
-        leave();
-        errno = EBADF;
-        return -1;
+    gate_enter(&async_polling);
+    int closing;
+    struct vctx *c = async_borrow(id, &closing);
+    struct pollfd p = { -1, POLLIN, 0 };
+    int r = -1;
+    if (c) {
+        *gen = __atomic_load_n(&c->gen, __ATOMIC_SEQ_CST);
+        p.fd = c->real->async_fd;
+        if (p.fd < 0) errno = EBADF;
+        else r = poll(&p, 1, 100);
+        async_drop(c);
     }
-    int r = poll(&p, 1, 100);
-    leave();
+    __atomic_sub_fetch(&async_polling, 1, __ATOMIC_SEQ_CST);
+    /* A waiter that predates a close keeps its ID until the provider
+     * accepts or refuses the close. No gate, context or fd held here. */
+    if (closing) { usleep(10000); return 0; }
     if (r <= 0) return r;
     if (p.revents & POLLNVAL) errno = EBADF;
     else if (p.revents & POLLIN) return 1;
@@ -1943,13 +2055,17 @@ static int async_arm(struct vctx *c, unsigned *gen)
     return -1;
 }
 
-#define ASYNC_AGAIN INT_MIN  /* the wait outlived a suspend: wait again */
+#define ASYNC_AGAIN INT_MIN  /* suspended or closing: poll again */
 
-static int async_take(struct vctx *c, unsigned gen, struct ibv_async_event *ev)
+static int async_take(uint64_t id, unsigned gen, struct ibv_async_event *ev)
 {
     NOCANCEL;
     enter();
+    int closing;
+    struct vctx *c = async_borrow(id, &closing);
+    if (!c) { leave(); return closing ? ASYNC_AGAIN : -1; }
     if (__atomic_load_n(&suspended, __ATOMIC_SEQ_CST) || __atomic_load_n(&c->gen, __ATOMIC_SEQ_CST) != gen) {
+        async_drop(c);
         leave();
         return ASYNC_AGAIN;
     }
@@ -1981,20 +2097,22 @@ static int async_take(struct vctx *c, unsigned gen, struct ibv_async_event *ev)
             pthread_mutex_unlock(&amu);
         }
     }
+    async_drop(c);
     leave();
     return r;
 }
 
 EXPORT int ibv_get_async_event(struct ibv_context *ctx, struct ibv_async_event *ev)
 {
-    struct vctx *c = (struct vctx *)ctx;
+    uint64_t id = context_id(ctx);
+    if (!id) { errno = EBADF; return -1; }
     for (;;) {
-        unsigned gen;
-        int r = async_arm(c, &gen);
+        unsigned gen = 0;
+        int r = async_arm(id, &gen);
         pthread_testcancel();
         if (r < 0 && errno != EINTR) return -1;
         if (r <= 0) continue;
-        r = async_take(c, gen, ev);
+        r = async_take(id, gen, ev);
         if (r != ASYNC_AGAIN) return r;
     }
 }
@@ -2541,7 +2659,7 @@ static int stop_calls(char *reply, size_t n)
     }
     __atomic_fetch_or(&suspended, G_HELD, __ATOMIC_SEQ_CST);
     double t0 = now_s();
-    while (__atomic_load_n(&inflight, __ATOMIC_SEQ_CST)) {
+    while (calls_active()) {
         NVSNAP_IBV_WAITING_HOOK();
         if (now_s() - t0 > 2) {
             /* After a fence the calls stay held: the caller decides
@@ -3782,17 +3900,17 @@ EXPORT int nvsnap_ibv_connect(const char *path, char *reply, size_t n)
 {
     NOCANCEL;
     char w1[160], w2[160];
-    /* A call that reaches the gate while NCCL's calls are held counts in
-     * inflight for a moment before it waits: let it pass (as stop_calls). */
+    /* A call that reaches the gate while NCCL's calls are held counts
+     * for a moment before it waits: let it pass (as stop_calls). */
     for (double t0 = now_s(); __atomic_load_n(&suspended, __ATOMIC_SEQ_CST) &&
-                              __atomic_load_n(&inflight, __ATOMIC_SEQ_CST) && now_s() - t0 < 2;)
+                              calls_active() && now_s() - t0 < 2;)
         usleep(1000);
     omu_lock();
     struct avoid_set *n_av = NULL;
     int nn_av = 0;
     int av = avoid_read(path, &n_av, &nn_av);
     int want = 0;
-    int held = __atomic_load_n(&suspended, __ATOMIC_SEQ_CST) && !__atomic_load_n(&inflight, __ATOMIC_SEQ_CST);
+    int held = __atomic_load_n(&suspended, __ATOMIC_SEQ_CST) && !calls_active();
     for (int i = 0; i < n_qps; i++) want += wants_peer(qps[i]);
     /* A rollback before the fence can find NCCL already running. Leave
      * its tables alone then. With the calls held, even a retained QP must

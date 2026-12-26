@@ -150,15 +150,17 @@ static void exhaust(void)
     assert(errno == EAGAIN && !fcntl(p[1], F_SETFL, 0) && dup2(p[1], 2) == 2);
     R.get_async_event = get;
     R.ack_async_event = ack;
-    struct vctx c = {0};
+    struct vctx c = {.open_id = 1};
+    open_contexts = &c;
     struct ibv_async_event ev[SPARE_UNACKED + 1];
     for (int i = 0; i <= SPARE_UNACKED; i++) {
         fail = 1;
-        assert(!async_take(&c, 0, &ev[i]));
+        assert(!async_take(c.open_id, 0, &ev[i]));
         assert(ev[i].element.qp == (i == SPARE_UNACKED ? &real : &shadow));
     }
     for (int i = SPARE_UNACKED; i >= 0; i--) ibv_ack_async_event(&ev[i]);
-    assert(acked == SPARE_UNACKED + 1 && !unacked_count() && !inflight && unsupported);
+    assert(acked == SPARE_UNACKED + 1 && !unacked_count() && !calls_active() && !c.async_users && unsupported);
+    open_contexts = NULL;
     refuse_unsupported(buf, sizeof(buf));
     assert(strstr(buf, "shim_oom"));
 }
