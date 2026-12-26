@@ -67,6 +67,7 @@ func TestRegisterAgentSeedsHealthSeriesAtZero(t *testing.T) {
 		"nvsnap_harm_events_total":    {"kind", HarmKinds},
 		"nvsnap_not_capturable_total": {"reason", NotCapturableReasons},
 		"nvsnap_capture_hold_seconds": {"outcome", HoldOutcomes},
+		"nvsnap_replica_claims_total": {"outcome", []string{"published", "placement", "failed", "exhausted"}},
 	} {
 		series := got[name]
 		if len(series) == 0 {
@@ -130,6 +131,22 @@ func TestHealthEventsAreHeldOnFirstSight(t *testing.T) {
 	if value(t, HarmEvents, HarmSourceReplaced) != h0+1 || value(t, NotCapturable, NotCapturableMPTCP) != r0+1 ||
 		samples(t, CaptureHoldSeconds, HoldExpired) != o0+1 {
 		t.Error("a held event was not applied after the hold")
+	}
+}
+
+func TestCountReplicaClaimKeepsOutcomesBounded(t *testing.T) {
+	RegisterAgent()
+	for _, outcome := range replicaClaimOutcomes {
+		before := value(t, replicaClaims, string(outcome))
+		CountReplicaClaim(outcome)
+		if got := value(t, replicaClaims, string(outcome)); got != before+1 {
+			t.Errorf("claim %q = %v, want %v", outcome, got, before+1)
+		}
+	}
+	CountReplicaClaim("request-name: bucket error")
+	CountReplicaClaim("")
+	if n := len(series(t, replicaClaims)); n != 4 {
+		t.Errorf("got %d replica claim series, want exactly four", n)
 	}
 }
 

@@ -134,6 +134,7 @@ where the files column says.
 | `nvsnap.io/rails-wanted-until` | `railsAnnoWantedUntil` (internal/agent/rails_serve.go) | Keeps a serve pod until a fetcher that is waiting for it has created its fetch pod. |
 | `nvsnap.io/reclaim-pending` | `labelReclaimPending` (internal/checkpointstore/promoter_shared.go) | On a primary PV is the short hash of a delete that found it through a view and is waiting for the views to go: a later Delete finds the primary through it when no view is left. |
 | `nvsnap.io/replica-attempts` | `CMReplicaAttempts` (internal/checkpointstore/cmregistry.go) | Counts claims against this request's transfer budget. |
+| `nvsnap.io/replica-exhausted` | `CMLabelReplicaExhausted` (internal/checkpointstore/cmregistry.go) | Excludes spent requests from the bounded poll queue. |
 | `nvsnap.io/replica-failure` | `CMReplicaFailure` (internal/checkpointstore/cmregistry.go) | Records the last failed attempt's reason. |
 | `nvsnap.io/replica-owner` | `CMReplicaOwner` (internal/checkpointstore/cmregistry.go) | Identifies the current request lease. |
 | `nvsnap.io/replica-reservation` | `cmReplicaReservation` (internal/checkpointstore/cmregistry.go) | Reserves a capture name during recovery of an interrupted replica import. |

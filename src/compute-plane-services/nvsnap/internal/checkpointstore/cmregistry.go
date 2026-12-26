@@ -75,6 +75,8 @@ const (
 	// CMLabelKindReplicaRequest marks a one-shot request at the final registration's name.
 	// Claim, renewal and publication all update this exact object.
 	CMLabelKindReplicaRequest = "replica-request"
+	// CMLabelReplicaExhausted excludes spent requests from the bounded poll queue.
+	CMLabelReplicaExhausted = "nvsnap.io/replica-exhausted"
 	// CMReplicaOwner identifies the current request lease.
 	CMReplicaOwner = "nvsnap.io/replica-owner"
 	// CMReplicaAttempts counts claims against this request's transfer budget.
@@ -1102,6 +1104,7 @@ func (c *ConfigMapBackend) updateManifestCM(ctx context.Context, existing *corev
 			m.SourcePodMeta[SourceNamespaceUIDMetaKey] != existing.Data["namespaceUID"])) {
 			return errReplicaRequestConflict
 		}
+		delete(existing.Labels, CMLabelReplicaExhausted)
 		delete(existing.Annotations, CMReplicaOwner)
 		delete(existing.Annotations, CMReplicaAttempts)
 		delete(existing.Annotations, CMReplicaFailure)

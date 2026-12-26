@@ -39,6 +39,7 @@ import (
 	typedcorev1 "k8s.io/client-go/kubernetes/typed/core/v1"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/metrics"
 )
 
 const (
@@ -52,7 +53,7 @@ const (
 var errReplicaPlacement = errors.New("replica does not fit this node")
 
 type observedRequest struct {
-	placementFailed     bool
+	retryPlacementAt    time.Time
 	deferTicks          int
 	uid, version, owner string
 	since               time.Time
@@ -190,13 +191,33 @@ func (a *Agent) replicationPollTick(ctx context.Context) {
 	}
 	cms := a.kubeClient.CoreV1().ConfigMaps(a.config.RootfsCapture.CMNamespace)
 	read, cancel := context.WithTimeout(ctx, replicaAPITimeout)
-	list, err := cms.List(read, metav1.ListOptions{LabelSelector: checkpointstore.CMLabelKind + "=" + checkpointstore.CMLabelKindReplicaRequest, Limit: maxReplicaRequests + 1})
+	const selector = checkpointstore.CMLabelKind + "=" + checkpointstore.CMLabelKindReplicaRequest +
+		"," + checkpointstore.CMLabelReplicaExhausted + "!=true"
+	list, err := cms.List(read, metav1.ListOptions{LabelSelector: selector, Limit: maxReplicaRequests + 1})
 	cancel()
 	if err != nil {
 		a.log.WithError(err).Warn("could not list replica requests")
 		return
 	}
 	if list.Continue != "" || len(list.Items) > maxReplicaRequests {
+		// Older workers and recovery may have cleared the last owner
+		// without setting the label. Repair one per tick, keeping both
+		// the LIST and the number of writes bounded even on upgrades.
+		for i := range list.Items {
+			cm := &list.Items[i]
+			count, valid := replicaAttempts(cm)
+			if !valid || count != maxReplicaAttempts || cm.Annotations[checkpointstore.CMReplicaOwner] != "" || !checkpointstore.IsReplicaRequest(cm) {
+				continue
+			}
+			cm.Labels[checkpointstore.CMLabelReplicaExhausted] = "true"
+			write, end := context.WithTimeout(ctx, replicaAPITimeout)
+			_, err = cms.Update(write, cm, metav1.UpdateOptions{})
+			end()
+			if err != nil && !apierrors.IsConflict(err) {
+				a.log.WithError(err).WithField("request", cm.Name).Warn("cannot mark exhausted replica request")
+			}
+			return
+		}
 		a.log.Warn("too many replica requests, limit the queue to eight")
 		return
 	}
@@ -214,32 +235,33 @@ func (a *Agent) replicationPollTick(ctx context.Context) {
 		}
 		count, valid := replicaAttempts(cm)
 		if !valid {
+			a.log.WithField("request", cm.Name).Warn("invalid replica attempt count, skipping request")
 			continue
 		}
 		owner := cm.Annotations[checkpointstore.CMReplicaOwner]
 		if count == maxReplicaAttempts && owner == "" {
 			continue
 		}
-		if owner != "" || count > 0 {
-			// Every observer (including one that just restarted) must see
-			// the same version for the full delay on its monotonic clock.
+		placement := cm.Annotations[checkpointstore.CMReplicaFailure] == "placement"
+		if owner != "" || count > 0 || placement {
+			// A placement refund already waited out the previous transfer's
+			// backoff. Only the incompatible node needs to wait again.
 			old := previous[cm.Name]
-			if old.uid != string(cm.UID) || old.version != cm.ResourceVersion || old.owner != owner {
-				yield := old.placementFailed && old.uid == string(cm.UID)
-				old = observedRequest{uid: string(cm.UID), version: cm.ResourceVersion, owner: owner, since: now, placementFailed: yield}
-				if yield {
-					old.deferTicks = 2
-				}
+			if old.uid != string(cm.UID) {
+				old = observedRequest{uid: string(cm.UID)}
+			}
+			if old.version != cm.ResourceVersion || old.owner != owner {
+				old.version, old.owner, old.since = cm.ResourceVersion, owner, now
 			}
 			state.observed[cm.Name] = old
 			var wait time.Duration
-			if count > 0 && count < maxReplicaAttempts {
+			if count > 0 && count < maxReplicaAttempts && !placement {
 				wait = (30 * time.Second) << (count - 1)
 			}
 			if owner != "" {
 				wait = max(wait, replicaLeaseTime)
 			}
-			if now.Sub(old.since) < wait {
+			if now.Sub(old.since) < wait || now.Before(old.retryPlacementAt) {
 				continue
 			}
 			// An incompatible node can otherwise win every retry by
@@ -285,10 +307,18 @@ func replicaAttempts(cm *corev1.ConfigMap) (int, bool) {
 // every outstanding renewal or final publication by the old worker.
 func updateReplicaOwner(ctx context.Context, cms typedcorev1.ConfigMapInterface, cm *corev1.ConfigMap, attempt int, failure string) (*corev1.ConfigMap, error) {
 	next := cm.DeepCopy()
-	next.Annotations[checkpointstore.CMReplicaAttempts] = strconv.Itoa(attempt)
+	if attempt == 0 {
+		// Absence is the only valid encoding of the unused budget.
+		delete(next.Annotations, checkpointstore.CMReplicaAttempts)
+	} else {
+		next.Annotations[checkpointstore.CMReplicaAttempts] = strconv.Itoa(attempt)
+	}
 	if failure != "" {
 		delete(next.Annotations, checkpointstore.CMReplicaOwner)
 		next.Annotations[checkpointstore.CMReplicaFailure] = failure
+		if attempt == maxReplicaAttempts {
+			next.Labels[checkpointstore.CMLabelReplicaExhausted] = "true"
+		}
 	} else {
 		delete(next.Annotations, checkpointstore.CMReplicaFailure)
 		next.Annotations[checkpointstore.CMReplicaOwner] = rand.Text()
@@ -299,8 +329,9 @@ func updateReplicaOwner(ctx context.Context, cms typedcorev1.ConfigMapInterface,
 	if err != nil {
 		return nil, err
 	}
+	count, valid := replicaAttempts(updated)
 	if !checkpointstore.IsReplicaRequest(updated) || updated.UID != cm.UID || updated.ResourceVersion == cm.ResourceVersion ||
-		updated.Annotations[checkpointstore.CMReplicaAttempts] != strconv.Itoa(attempt) ||
+		!valid || count != attempt || updated.Labels[checkpointstore.CMLabelReplicaExhausted] != next.Labels[checkpointstore.CMLabelReplicaExhausted] ||
 		updated.Annotations[checkpointstore.CMReplicaFailure] != failure ||
 		updated.Annotations[checkpointstore.CMReplicaOwner] != next.Annotations[checkpointstore.CMReplicaOwner] || !maps.Equal(updated.Data, cm.Data) {
 		return nil, errors.New("replica request changed during claim")
@@ -369,24 +400,41 @@ func (a *Agent) processReplicaRequest(ctx context.Context, cms typedcorev1.Confi
 		publish, end := context.WithTimeout(work, replicaAPITimeout)
 		pullErr = registry.InstallRequestedReplica(publish, held, stage, manifest)
 		end()
+		if pullErr == nil {
+			metrics.CountReplicaClaim(metrics.ReplicaClaimPublished)
+			return nil
+		}
 	case errors.Is(pullErr, errReplicaPlacement):
 		failure = "placement"
-	case errors.Is(pullErr, checkpointstore.ErrExists) && manifest.Hash != "":
-		failure = "placement"
-		// A timed-out manual update can leave a pending copy. Fence it
-		// under the publication lock using the last renewed version,
-		// then let the next poll retry with a fresh claim.
-		if cleanupErr := a.retirePendingReplica(work, registry, manifest, peerCaptureGeneration{cm: held}); cleanupErr != nil {
-			pullErr = cleanupErr
-		}
 	}
-	if pullErr != nil {
-		released, releaseErr := updateReplicaOwner(ctx, cms, held, attempt, failure)
-		if releaseErr == nil && failure == "placement" {
-			a.replicaPoll.observed[released.Name] = observedRequest{
-				uid: string(released.UID), version: released.ResourceVersion, since: time.Now(), deferTicks: 2, placementFailed: true,
+	// Only a definite local refusal before any data GET is refundable.
+	// The versioned release cannot refund another worker's attempt.
+	if failure == "placement" {
+		attempt--
+	}
+	released, releaseErr := updateReplicaOwner(ctx, cms, held, attempt, failure)
+	switch {
+	case releaseErr != nil:
+		metrics.CountReplicaClaim(metrics.ReplicaClaimFailed)
+		return errors.Join(pullErr, releaseErr)
+	case failure == "placement":
+		metrics.CountReplicaClaim(metrics.ReplicaClaimPlacement)
+		a.replicaPoll.observed[released.Name] = observedRequest{
+			uid: string(released.UID), version: released.ResourceVersion, since: time.Now(),
+			retryPlacementAt: time.Now().Add(time.Minute), deferTicks: 2,
+		}
+		if manifest.Hash != "" {
+			// A timed-out manual update can leave a pending copy. Its
+			// cleanup advances the version, so refund before fencing it.
+			// A new claimant or publisher will conflict with this version.
+			if cleanupErr := a.retirePendingReplica(work, registry, manifest, peerCaptureGeneration{cm: released}); cleanupErr != nil {
+				return cleanupErr
 			}
 		}
+	case attempt == maxReplicaAttempts:
+		metrics.CountReplicaClaim(metrics.ReplicaClaimExhausted)
+	default:
+		metrics.CountReplicaClaim(metrics.ReplicaClaimFailed)
 	}
 	return pullErr
 }
@@ -419,14 +467,14 @@ func (a *Agent) stageRequestedReplica(ctx context.Context, request *corev1.Confi
 		if statErr != nil {
 			return "", none, statErr
 		}
-		return "", manifest, checkpointstore.ErrExists
+		return "", manifest, errors.Join(errReplicaPlacement, checkpointstore.ErrExists)
 	}
 	if mkErr := os.Mkdir(parent, 0o700); mkErr != nil {
-		return "", none, mkErr
+		return "", none, replicaStagingError(mkErr)
 	}
 	stage, err := os.MkdirTemp(parent, hash+"-")
 	if err != nil {
-		return "", none, err
+		return "", none, replicaStagingError(err)
 	}
 	root, err := os.OpenRoot(stage)
 	if err != nil {
@@ -434,7 +482,7 @@ func (a *Agent) stageRequestedReplica(ctx context.Context, request *corev1.Confi
 	}
 	defer func() { _ = root.Close() }()
 	if reserveErr := reserveReplicaFiles(ctx, root, stage, commit); reserveErr != nil {
-		return stage, none, errors.Join(errReplicaPlacement, reserveErr)
+		return stage, none, replicaStagingError(reserveErr)
 	}
 	err = commit.transfer(ctx, func(ctx context.Context, key string, f *replicaFile) error {
 		return writeReplicaObject(ctx, a.objectStoreHome, key, root, *f, true)
@@ -447,6 +495,15 @@ func (a *Agent) stageRequestedReplica(ctx context.Context, request *corev1.Confi
 		return stage, none, errors.New("replica destination changed during download")
 	}
 	return stage, manifest, nil
+}
+
+// Only classify errors before transfer. Invalid inventories (overflow,
+// path collisions) must still consume the shared budget.
+func replicaStagingError(err error) error {
+	if errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EDQUOT) || errors.Is(err, syscall.EOPNOTSUPP) {
+		return errors.Join(errReplicaPlacement, err)
+	}
+	return err
 }
 
 // Reserve physical blocks before issuing a single data GET. Account for
@@ -468,10 +525,10 @@ func reserveReplicaFiles(ctx context.Context, root *os.Root, dir string, c repli
 		return errors.New("replica size exceeds disk accounting range")
 	}
 	if st.Files != 0 && (st.Ffree < st.Files/5 || st.Ffree-st.Files/5 < uint64(entries)) {
-		return errors.New("insufficient free inodes for replica")
+		return fmt.Errorf("%w: insufficient free inodes for replica", errReplicaPlacement)
 	}
 	if err := checkFreeSpace(dir, n+entries*st.Bsize, keepPercent); err != nil {
-		return err
+		return errors.Join(errReplicaPlacement, err)
 	}
 	for _, f := range c.Files {
 		if err := ctx.Err(); err != nil {
@@ -492,7 +549,10 @@ func reserveReplicaFiles(ctx context.Context, root *os.Root, dir string, c repli
 			return fmt.Errorf("reserve replica file: %w", errors.Join(err, closeErr))
 		}
 	}
-	return checkFreeSpace(dir, 0, keepPercent)
+	if err := checkFreeSpace(dir, 0, keepPercent); err != nil {
+		return errors.Join(errReplicaPlacement, err)
+	}
+	return nil
 }
 
 // captureIsCompatible is the safety gate: never auto-pull a capture this

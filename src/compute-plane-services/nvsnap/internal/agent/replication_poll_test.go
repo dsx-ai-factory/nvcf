@@ -225,7 +225,7 @@ func TestReplicaRequest_DiskReserve(t *testing.T) {
 			t.Fatalf("fetched %d data files despite exhausted disk reserve", files.Load())
 		}
 		time.Sleep(30 * time.Second)
-		b.replicationPollTick(t.Context()) // another failure, now wait a minute
+		b.replicationPollTick(t.Context()) // still in the node-local delay
 		a.replicationPollTick(t.Context())
 		b.replicationPollTick(t.Context())
 		diskSpace = old
@@ -337,21 +337,28 @@ func TestReplicaRequest_StalledTransfer(t *testing.T) {
 }
 
 func TestReplicaRequest_GatesBeforeTransfer(t *testing.T) {
-	for _, mode := range []string{"overflow", "tenant", "recreated namespace", "untrusted registry", "queue full", "L2", "existing local tree", "immutable"} {
+	for _, mode := range []string{"overflow", "file as parent", "tenant", "recreated namespace", "untrusted registry", "queue full", "L2", "existing local tree", "immutable"} {
 		t.Run(mode, func(t *testing.T) {
 			a, _, kc, home := requestedReplicaAgents(t)
 			ctx := t.Context()
 			requestReplica(t, kc, "first")
 			cms := kc.CoreV1().ConfigMaps("nvsnap-system")
 			switch mode {
-			case "overflow", "tenant":
+			case "overflow", "file as parent", "tenant":
 				c, err := fetchReplica(ctx, home, testHashA)
 				if err != nil {
 					t.Fatal(err)
 				}
-				if mode == "overflow" {
+				switch mode {
+				case "overflow":
 					c.Files[0].Size, c.Manifest.TotalSizeBytes = math.MaxInt64, math.MaxInt64
-				} else {
+				case "file as parent":
+					child := c.Files[0]
+					child.Path += "/child"
+					child.Size = 0
+					c.Files = append(c.Files, child)
+					c.Manifest.FileCount++
+				default:
 					c.Manifest.SourcePodMeta["source_function"] = "someone-else"
 				}
 				home.objs[testHashA+replicaKey], err = json.Marshal(c)
@@ -408,6 +415,12 @@ func TestReplicaRequest_GatesBeforeTransfer(t *testing.T) {
 			a.replicationPollTick(ctx)
 			if _, err := a.captureBackend.Stat(ctx, testHashA); !errors.Is(err, checkpointstore.ErrNotFound) {
 				t.Fatalf("published an ineligible capture: %v", err)
+			}
+			if mode == "overflow" || mode == "file as parent" {
+				cm, err := cms.Get(ctx, checkpointstore.CMNameFor(testHashA), metav1.GetOptions{})
+				if err != nil || cm.Annotations[checkpointstore.CMReplicaAttempts] != "1" {
+					t.Fatalf("invalid inventory refunded a transfer attempt: %v, %v", cm, err)
+				}
 			}
 		})
 	}
@@ -597,6 +610,10 @@ func TestReplicaRequest_LateManualConflict(t *testing.T) {
 				if claims.Load() < 2 {
 					t.Fatal("test missed the renewal before recovery")
 				}
+				cm, err := kc.CoreV1().ConfigMaps("nvsnap-system").Get(ctx, checkpointstore.CMNameFor(testHashA), metav1.GetOptions{})
+				if err != nil || cm.Annotations[checkpointstore.CMReplicaAttempts] != "" || cm.Annotations[checkpointstore.CMReplicaOwner] != "" {
+					t.Fatalf("recovering a pending manual copy spent an automatic attempt: %v, %v", cm, err)
+				}
 				a.replicationPollTick(ctx)
 				time.Sleep(30 * time.Second)
 				a.replicationPollTick(ctx)
@@ -605,6 +622,49 @@ func TestReplicaRequest_LateManualConflict(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+func TestReplicaRequest_TakeoverAfterRefund(t *testing.T) {
+	a, _, kc, _ := requestedReplicaAgents(t)
+	ctx := t.Context()
+	requestReplica(t, kc, "first")
+	kc.PrependReactor("update", "configmaps", func(action ktesting.Action) (bool, runtime.Object, error) {
+		cm := action.(ktesting.UpdateAction).GetObject().(*corev1.ConfigMap)
+		if cm.Data[checkpointstore.CMDataKey] != "" {
+			return true, nil, context.DeadlineExceeded
+		}
+		if cm.Annotations[checkpointstore.CMReplicaFailure] == "recovery" {
+			// A peer takes the refunded attempt after the cleanup read,
+			// before its conditional write. Let the tracker enforce the RV.
+			obj, err := kc.Tracker().Get(action.GetResource(), cm.Namespace, cm.Name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			peer := obj.(*corev1.ConfigMap)
+			if peer.Annotations[checkpointstore.CMReplicaFailure] != "placement" || peer.Annotations[checkpointstore.CMReplicaAttempts] != "" {
+				t.Fatal("cleanup ran before the refund")
+			}
+			peer.ResourceVersion = "taken"
+			peer.Annotations[checkpointstore.CMReplicaOwner] = "peer"
+			peer.Annotations[checkpointstore.CMReplicaAttempts] = "1"
+			delete(peer.Annotations, checkpointstore.CMReplicaFailure)
+			if err = kc.Tracker().Update(action.GetResource(), peer, cm.Namespace); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return false, nil, nil
+	})
+	if err := a.ReplicateFromObjectStore(ctx, testHashA); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("wanted an uncertain manual publication, got %v", err)
+	}
+	a.replicationPollTick(ctx)
+	cm, err := kc.CoreV1().ConfigMaps("nvsnap-system").Get(ctx, checkpointstore.CMNameFor(testHashA), metav1.GetOptions{})
+	if err != nil || cm.ResourceVersion != "taken" || cm.Annotations[checkpointstore.CMReplicaOwner] != "peer" || cm.Annotations[checkpointstore.CMReplicaAttempts] != "1" {
+		t.Fatalf("peer's claim lost: %v, %v", cm, err)
+	}
+	if _, err = os.Stat(filepath.Join(a.localCaptures.Root(), testHashA, checkpointstore.PendingPublicationFile)); err != nil {
+		t.Fatalf("removed a pending copy despite a failed fence: %v", err)
 	}
 }
 
@@ -985,7 +1045,7 @@ func TestReplicaRequest_RetryBudget(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if cm.Annotations["nvsnap.io/replica-attempts"] != "5" || cm.Annotations["nvsnap.io/replica-failure"] == "" || cm.Annotations[checkpointstore.CMReplicaOwner] != "" {
+		if cm.Labels["nvsnap.io/replica-exhausted"] != "true" || cm.Annotations["nvsnap.io/replica-attempts"] != "5" || cm.Annotations["nvsnap.io/replica-failure"] == "" || cm.Annotations[checkpointstore.CMReplicaOwner] != "" {
 			t.Fatalf("missing terminal failure: %v", cm.Annotations)
 		}
 		for range 3 {
@@ -1100,10 +1160,49 @@ func TestReplicaRequest_FinalClaimLost(t *testing.T) {
 		time.Sleep(24 * time.Hour)
 		a.replicationPollTick(ctx)
 		cm, err = cms.Get(ctx, name, metav1.GetOptions{})
-		if err != nil || cm.Annotations[checkpointstore.CMReplicaAttempts] != "5" || cm.Annotations[checkpointstore.CMReplicaOwner] != "" || cm.Annotations[checkpointstore.CMReplicaFailure] != "expired" {
+		if err != nil || cm.Labels["nvsnap.io/replica-exhausted"] != "true" || cm.Annotations[checkpointstore.CMReplicaAttempts] != "5" || cm.Annotations[checkpointstore.CMReplicaOwner] != "" || cm.Annotations[checkpointstore.CMReplicaFailure] != "expired" {
 			t.Fatalf("abandoned final claim not marked exhausted: %v, %v", cm, err)
 		}
 	})
+}
+
+func TestReplicaRequest_ExhaustedQueue(t *testing.T) {
+	for _, mode := range []string{"exhausted", "legacy", "leased"} {
+		t.Run(mode, func(t *testing.T) {
+			a, _, kc, _ := requestedReplicaAgents(t)
+			ctx := t.Context()
+			requestReplica(t, kc, "first")
+			cms := kc.CoreV1().ConfigMaps("nvsnap-system")
+			req, err := cms.Get(ctx, checkpointstore.CMNameFor(testHashA), metav1.GetOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i := range maxReplicaRequests {
+				cm := req.DeepCopy()
+				hash := strings.Repeat(strconv.Itoa(i), 64)
+				cm.Name, cm.UID = checkpointstore.CMNameFor(hash), types.UID(hash)
+				cm.Annotations[checkpointstore.CMAnnotationHash] = hash
+				cm.Annotations[checkpointstore.CMReplicaAttempts] = "5"
+				switch mode {
+				case "exhausted":
+					cm.Labels["nvsnap.io/replica-exhausted"] = "true"
+				case "leased":
+					cm.Annotations[checkpointstore.CMReplicaOwner] = "worker"
+				}
+				if _, err = cms.Create(ctx, cm, metav1.CreateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			a.replicationPollTick(ctx)
+			if mode == "legacy" {
+				a.replicationPollTick(ctx)
+			}
+			got, err := cms.Get(ctx, req.Name, metav1.GetOptions{})
+			if err != nil || (got.Labels[checkpointstore.CMLabelKind] == checkpointstore.CMLabelKindCapture) != (mode != "leased") {
+				t.Fatalf("queue accounting for final attempts: %v, %v", got, err)
+			}
+		})
+	}
 }
 
 func TestReplicaRequest_InvalidBudget(t *testing.T) {
@@ -1121,7 +1220,14 @@ func TestReplicaRequest_InvalidBudget(t *testing.T) {
 				t.Fatal(err)
 			}
 			home.beforeGet = func(context.Context, string) error { t.Error("invalid attempt count allowed download"); return nil }
+			var log strings.Builder
+			logger := logrus.New()
+			logger.SetOutput(&log)
+			a.log = logger
 			a.replicationPollTick(t.Context())
+			if !strings.Contains(log.String(), "invalid replica attempt count") || !strings.Contains(log.String(), cm.Name) {
+				t.Errorf("missing diagnostic for invalid attempt count: %q", log.String())
+			}
 		})
 	}
 }
@@ -1295,4 +1401,135 @@ func TestReplicaRequest_ManualRetryAfterLostResponses(t *testing.T) {
 	if _, err := a.captureBackend.Stat(ctx, testHashA); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// Six different unsuitable nodes can beat the eligible node to a request.
+// A local placement refusal must leave the shared transfer budget intact.
+func TestReplicaRequest_PlacementPreservesBudget(t *testing.T) {
+	for _, mode := range []string{"driver", "disk"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				first, eligible, kc, home := requestedReplicaAgents(t)
+				ctx := t.Context()
+				requestReplica(t, kc, "first")
+				workers := []*Agent{first}
+				for i := 1; i < 6; i++ {
+					a := testAgent(t, t.TempDir())
+					a.config.NodeName = "unsuitable-" + strconv.Itoa(i)
+					a.config.RootfsCapture.CMNamespace = "nvsnap-system"
+					a.config.Replication.PollInterval = 30 * time.Second
+					a.kubeClient, a.objectStoreHome = kc, home
+					backend, err := buildAgentBackend(a.config.RootfsCapture, kc, a)
+					if err != nil {
+						t.Fatal(err)
+					}
+					a.captureBackend = backend
+					workers = append(workers, a)
+				}
+				if mode == "driver" {
+					commit, err := fetchReplica(ctx, home, testHashA)
+					if err != nil {
+						t.Fatal(err)
+					}
+					commit.Manifest.SourcePodMeta["driver_major"] = "610"
+					data, err := json.Marshal(commit)
+					if err != nil {
+						t.Fatal(err)
+					}
+					home.objs[testHashA+replicaKey] = data
+					for _, a := range workers {
+						a.config.RootfsCapture.CUDADriverMajor = 590
+					}
+					eligible.config.RootfsCapture.CUDADriverMajor = 610
+				} else {
+					space := diskSpace
+					diskSpace = func(path string) (uint64, uint64, error) {
+						if strings.HasPrefix(path, eligible.localCaptures.Root()+"/") {
+							return space(path)
+						}
+						return 1, 100, nil
+					}
+				}
+				var downloads atomic.Int32
+				home.beforeGet = func(_ context.Context, key string) error {
+					if key == testHashA+"/first/"+requestedReplicaFile {
+						downloads.Add(1)
+					}
+					return nil
+				}
+				// Observe the current version and then allow even the longest
+				// backoff to elapse before giving the next node a turn.
+				for _, a := range workers {
+					a.replicationPollTick(ctx)
+					time.Sleep(5 * time.Minute)
+					a.replicationPollTick(ctx)
+				}
+				cm, err := kc.CoreV1().ConfigMaps("nvsnap-system").Get(ctx, checkpointstore.CMNameFor(testHashA), metav1.GetOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !checkpointstore.IsReplicaRequest(cm) || cm.Annotations[checkpointstore.CMReplicaAttempts] != "" || downloads.Load() != 0 {
+					t.Errorf("unsuitable nodes spent the transfer budget: attempts=%q failure=%q downloads=%d",
+						cm.Annotations[checkpointstore.CMReplicaAttempts], cm.Annotations[checkpointstore.CMReplicaFailure], downloads.Load())
+				}
+				eligible.replicationPollTick(ctx)
+				time.Sleep(5 * time.Minute)
+				eligible.replicationPollTick(ctx)
+				m, err := eligible.captureBackend.Stat(ctx, testHashA)
+				if err != nil || len(m.CapturedOnNodes) != 1 || m.CapturedOnNodes[0] != eligible.config.NodeName || downloads.Load() != 1 {
+					t.Fatalf("eligible node did not import exactly once: holders=%v downloads=%d err=%v", m.CapturedOnNodes, downloads.Load(), err)
+				}
+			})
+		})
+	}
+}
+
+// A node rejecting placement after a backoff must not reset the budget
+// or make the next eligible node wait out that same backoff again.
+func TestReplicaRequest_PlacementBetweenTransfers(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a, b, kc, home := requestedReplicaAgents(t)
+		ctx := t.Context()
+		requestReplica(t, kc, "first")
+		key := testHashA + "/first/" + requestedReplicaFile
+		home.objs[key] = []byte("wrong") // expected size, bad digest
+		var downloads atomic.Int32
+		home.beforeGet = func(_ context.Context, k string) error {
+			if k == key {
+				downloads.Add(1)
+			}
+			return nil
+		}
+		space := diskSpace
+		diskSpace = func(path string) (uint64, uint64, error) {
+			if strings.HasPrefix(path, b.localCaptures.Root()+"/") {
+				return 1, 100, nil
+			}
+			return space(path)
+		}
+		check := func(want int, phase string) {
+			t.Helper()
+			cm, err := kc.CoreV1().ConfigMaps("nvsnap-system").Get(ctx, checkpointstore.CMNameFor(testHashA), metav1.GetOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if int(downloads.Load()) != want || cm.Annotations[checkpointstore.CMReplicaAttempts] != strconv.Itoa(want) ||
+				cm.Annotations[checkpointstore.CMReplicaFailure] != phase || cm.Annotations[checkpointstore.CMReplicaOwner] != "" {
+				t.Fatalf("want %d charged transfers and phase %s, got %d downloads and %v", want, phase, downloads.Load(), cm.Annotations)
+			}
+		}
+		a.replicationPollTick(ctx)
+		check(1, "stage")
+		for i, wait := range []time.Duration{30 * time.Second, time.Minute, 2 * time.Minute, 4 * time.Minute} {
+			// A restarted node can win the next claim, including the last one.
+			b.replicaPoll = replicaPollState{}
+			b.replicationPollTick(ctx)
+			check(i+1, "stage")
+			time.Sleep(wait)
+			b.replicationPollTick(ctx)
+			check(i+1, "placement")
+			a.replicationPollTick(ctx)
+			check(i+2, "stage")
+		}
+	})
 }

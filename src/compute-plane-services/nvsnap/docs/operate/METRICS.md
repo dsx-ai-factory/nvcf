@@ -67,6 +67,7 @@ percentiles there.
 | `nvsnap_teardown_outcomes_total`, `nvsnap_teardown_seconds` | `outcome`, `gpu`, `ranks` | A deleted restored rank: `released` (every rank exited first) or `deadline` (killed at its grace period) |
 | `nvsnap_capture_records` | `state`, `bundle` | Records by state and capturing release (inventory leader only; read with `max`) |
 | `nvsnap_capture_record_oldest_seconds` | `state` | The oldest record's age per state |
+| `nvsnap_replica_claims_total` | `outcome` | Automatic replica claims the agent confirmed and finished in `internal/agent/replication_poll.go` (`processReplicaRequest`). `published` means the agent installed the replica. `placement` means the node could not take it and refunded the attempt. `exhausted` means the agent recorded the fifth charged failure. `failed` covers other failures, including an unconfirmed release. Recovering an expired claim adds no count. All four series start at zero. |
 | `nvsnap_capture_records_unrestored` | | Complete records no restore has used since verification |
 | `nvsnap_inventory_leader`, `nvsnap_inventory_scan_timestamp_seconds` | | Which agent scans the records (every minute), and its last scan |
 | `nvsnap_admissions_total` | `decision`, `reason` | The webhook's decision for a rank of a captured configuration: `restore`, `fallback`, `cold`, and `missed` (a rank never mutated: `not-admitted`, `opted-out`) |

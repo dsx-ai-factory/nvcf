@@ -79,9 +79,12 @@ data:
   namespaceUID: "<destination namespace UID>"
 ```
 
-Keep at most eight outstanding requests, including exhausted ones. Each
-enabled agent lists that queue on each tick and considers at most one
-transfer. Size the interval for the node count and API capacity. It checks the destination's live UID and the same
+Keep at most eight active requests. The agent labels exhausted requests
+with `nvsnap.io/replica-exhausted: "true"` to exclude them from the queue.
+An active fifth attempt still occupies a slot. If old exhausted requests
+fill the queue, the agent labels one per tick until polling can resume.
+Each enabled agent considers at most one transfer per tick. Size the
+interval for the node count and API capacity. It checks the destination's live UID and the same
 tenant or function rules as a manual import. It reserves the files before
 downloading their contents and verifies every digest. It requires 20%
 disk headroom and a filesystem that supports preallocation. Staging and
@@ -95,19 +98,28 @@ version cannot overwrite it. Retiring the registration leaves no request,
 even if the bucket still holds the data.
 
 **Retries.** The request has a shared budget of five automatic attempts.
-Each claim records `nvsnap.io/replica-attempts` before bucket access, so
-even preflight failures, lost replies and crashes count. The agent renews
+Each claim records `nvsnap.io/replica-attempts` before bucket access.
+Malformed inventories, failed downloads, lost claims and crashes count.
+The agent renews
 `nvsnap.io/replica-owner` every 20 seconds. Renewal and publication check
-the exact resource version. Failed renewal cancels the transfer. An attempt
+the exact resource version. Failed renewal cancels the transfer and costs
+an attempt because the worker may already have downloaded data. An attempt
 times out after two hours, even if renewals succeed.
 
 After failure, `nvsnap.io/replica-failure` records the failed phase. Before
 retrying, each agent must observe the same request version for at least
 30 seconds, one minute, two minutes or four minutes, in that order. Taking
 over a claim also requires at least a minute without renewal. Restarting
-an agent restarts its observation period. A node with a local placement
-failure such as low disk space skips two eligible ticks to give peers a
-turn. Eligibility and timing can still vary across nodes.
+an agent restarts its observation period.
+
+A node that cannot place the capture locally, for example because of a
+driver mismatch or insufficient space, can return its attempt before it
+reads any data files. It must still own the exact claim. The release
+records `placement` and restores the prior count. An unused budget has
+no count annotation. Peers can try immediately. The refusing node waits
+at least a minute and skips two eligible ticks before trying again.
+If no node fits, the agents keep checking the manifest until the request
+is cancelled or a native capture takes its place.
 
 Five attempts with no active owner means automatic retries have stopped.
 Inspect the failure and correct the cause. To cancel or replace a request,

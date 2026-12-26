@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -34,8 +35,30 @@ import (
 
 const namespace = "nvsnap"
 
+// ReplicaClaimOutcome is the result of one confirmed automatic replica claim.
+type ReplicaClaimOutcome string
+
+// Only a recorded refund or final failure counts as placement or exhausted.
+// A release with an unknown result counts as failed.
+const (
+	ReplicaClaimPublished ReplicaClaimOutcome = "published"
+	ReplicaClaimPlacement ReplicaClaimOutcome = "placement"
+	ReplicaClaimFailed    ReplicaClaimOutcome = "failed"
+	ReplicaClaimExhausted ReplicaClaimOutcome = "exhausted"
+)
+
+var replicaClaimOutcomes = []ReplicaClaimOutcome{
+	ReplicaClaimPublished, ReplicaClaimPlacement, ReplicaClaimFailed, ReplicaClaimExhausted,
+}
+
 // Agent metrics — per-node checkpoint/restore operations.
 var (
+	replicaClaims = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: namespace,
+		Name:      "replica_claims_total",
+		Help:      "Confirmed automatic replica claims by outcome.",
+	}, []string{"outcome"})
+
 	CheckpointTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Namespace: namespace,
 		Name:      "checkpoint_total",
@@ -186,6 +209,7 @@ func registerAPIMetrics() {
 func RegisterAgent() {
 	agentOnce.Do(func() {
 		prometheus.MustRegister(
+			replicaClaims,
 			CheckpointTotal,
 			CheckpointDuration,
 			CheckpointSize,
@@ -212,10 +236,20 @@ func RegisterAgent() {
 		registerAPIMetrics()
 		// Counters must exist before the first scrape or rate() gaps and
 		// absent() alerts misfire.
+		for _, outcome := range replicaClaimOutcomes {
+			replicaClaims.WithLabelValues(string(outcome))
+		}
 		for _, r := range []string{"ok", "missing", "invalid"} {
 			AgentAuthTotal.WithLabelValues(r)
 		}
 	})
+}
+
+// CountReplicaClaim records one confirmed claim and drops unknown outcomes.
+func CountReplicaClaim(outcome ReplicaClaimOutcome) {
+	if slices.Contains(replicaClaimOutcomes, outcome) {
+		count("replica_claims", replicaClaims, string(outcome))
+	}
 }
 
 // RegisterServer registers server-side metrics with the default Prometheus registry.

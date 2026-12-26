@@ -173,12 +173,16 @@ func replicaClaimFixture(t *testing.T) (*ConfigMapBackend, *Local, *fake.Clients
 }
 
 func TestNativeCaptureSupersedesReplicaRequest(t *testing.T) {
-	for _, mode := range []string{"unclaimed", "claimed", "renewal", "criu", "retry"} {
+	for _, mode := range []string{"unclaimed", "claimed", "renewal", "criu", "retry", "exhausted"} {
 		t.Run(mode, func(t *testing.T) {
 			b, local, kc, req, m := replicaClaimFixture(t)
 			ctx := t.Context()
 			cms := kc.CoreV1().ConfigMaps(req.Namespace)
-			if mode == "unclaimed" {
+			if mode == "exhausted" {
+				req.Labels[CMLabelReplicaExhausted] = "true"
+				req.Annotations[CMReplicaAttempts] = "5"
+			}
+			if mode == "unclaimed" || mode == "exhausted" {
 				delete(req.Annotations, CMReplicaOwner)
 				if _, err := cms.Update(ctx, req, metav1.UpdateOptions{}); err != nil {
 					t.Fatal(err)
@@ -232,7 +236,7 @@ func TestNativeCaptureSupersedesReplicaRequest(t *testing.T) {
 				}
 			}
 			got, err := cms.Get(ctx, req.Name, metav1.GetOptions{})
-			if err != nil || updates == 0 || got.UID != req.UID || got.Labels[CMLabelKind] != CMLabelKindCapture ||
+			if err != nil || updates == 0 || got.UID != req.UID || got.Labels[CMLabelKind] != CMLabelKindCapture || got.Labels[CMLabelReplicaExhausted] != "" ||
 				len(got.Data) != 1 || got.Annotations[CMReplicaOwner] != "" || got.Annotations[CMReplicaAttempts] != "" || got.Annotations[CMReplicaFailure] != "" {
 				t.Fatalf("request not replaced in place: %+v %v", got, err)
 			}
