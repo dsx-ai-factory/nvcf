@@ -1664,10 +1664,18 @@ and passes the call on to the caller's UCX copy. No engine code is involved.
   Forking inside a UCX callback and continuing the parent call in the
   child is unsupported. The child must exec or exit.
 
+  Fork before opening NCCL verbs devices. If a child inherits an open
+  device, it must exec or exit before using verbs. Using, closing or
+  checkpointing the inherited context through `libnvsnap_ibv` is
+  unsupported. A vanished async waiter can leave its poll count and
+  context reference set. Close can return `EBUSY` and the capture fence
+  can time out. Inherited provider locks can also block. Clearing just
+  the counters would leave the parent's handles and file numbers in use.
+
   A child that uses the parent's CUDA context is unsupported (by CUDA).
-  The shim guarantees only that a child never blocks on a lock the parent
-  held and never closes a file of its own. `libnvsnap_ibv`'s locks are
-  outside this (a follow-up). Tests (`test_import_keeper.py`):
+  The guarantees against blocking on an inherited lock or closing a
+  child's own file apply to gpushare's fork reset. They exclude
+  `libnvsnap_ibv`. Tests (`test_import_keeper.py`):
   `atforkorder`, `afoalias`, `afoopen`, `forkchild`, `forkgrow`, `forklock` (each lock,
   fork and `_Fork`), `forkq`, `rawfork4`, `evfork`, `evcancel`.
 - Exported fds the app keeps: each export's fd is first handed to a keeper
