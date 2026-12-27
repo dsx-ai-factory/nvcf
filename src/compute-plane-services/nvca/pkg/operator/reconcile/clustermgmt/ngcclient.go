@@ -548,25 +548,29 @@ func withAgentConfigMapper() clusterMapper {
 			cacheMountOptions = nvcaoptypes.DefaultCacheCSIMountOptions
 		}
 
-		// Parse WorkerDegradationPeriod from minutes to time.Duration
 		var workerDegradationPeriod time.Duration
 		if minutesStr := src.ClusterConfigurations[NVCFWorkerDegradationPeriodMinutesConfig]; minutesStr != "" {
-			minutes, err := strconv.Atoi(minutesStr)
-			if err != nil {
-				return fmt.Errorf("failed to parse worker degradation period minutes: %w", err)
+			// An invalid value is ignored rather than returned as an error, so it does not block the other cluster
+			// settings from being reconciled.
+			log := clusterConfigOverrideLogger(ctx, src.ID, NVCFWorkerDegradationPeriodMinutesConfig, minutesStr)
+			minutes, err := strconv.ParseInt(minutesStr, 10, 64)
+			switch {
+			case err != nil:
+				log.WithError(err).Warn("ignoring invalid cluster configuration override for the worker degradation period")
+			case minutes < 0:
+				log.Warn("ignoring negative cluster configuration override for the worker degradation period")
+			case minutes > int64(math.MaxInt64/time.Minute):
+				log.Warn("ignoring out of range cluster configuration override for the worker degradation period")
+			default:
+				workerDegradationPeriod = time.Duration(minutes) * time.Minute
 			}
-			workerDegradationPeriod = time.Duration(minutes) * time.Minute
 		}
 
 		var workerContainerRestartCountToFailInstance int32
 		if countStr := src.ClusterConfigurations[NVCAWorkerContainerRestartCountToFailInstanceConfig]; countStr != "" {
 			// An invalid value is ignored rather than returned as an error, so it does not block the other cluster
 			// settings from being reconciled.
-			log := core.GetLogger(ctx).WithFields(logrus.Fields{
-				"cluster_id": src.ID,
-				"config_key": NVCAWorkerContainerRestartCountToFailInstanceConfig,
-				"value":      countStr,
-			})
+			log := clusterConfigOverrideLogger(ctx, src.ID, NVCAWorkerContainerRestartCountToFailInstanceConfig, countStr)
 			count, err := strconv.ParseInt(countStr, 10, 32)
 			switch {
 			case err != nil:
@@ -582,11 +586,7 @@ func withAgentConfigMapper() clusterMapper {
 		if minutesStr := src.ClusterConfigurations[NVCAWorkerContainerRestartScoreDecayPeriodMinutesConfig]; minutesStr != "" {
 			// An invalid value is ignored rather than returned as an error, so it does not block the other cluster
 			// settings from being reconciled.
-			log := core.GetLogger(ctx).WithFields(logrus.Fields{
-				"cluster_id": src.ID,
-				"config_key": NVCAWorkerContainerRestartScoreDecayPeriodMinutesConfig,
-				"value":      minutesStr,
-			})
+			log := clusterConfigOverrideLogger(ctx, src.ID, NVCAWorkerContainerRestartScoreDecayPeriodMinutesConfig, minutesStr)
 			minutes, err := strconv.ParseInt(minutesStr, 10, 64)
 			switch {
 			case err != nil:
@@ -611,6 +611,15 @@ func withAgentConfigMapper() clusterMapper {
 
 		return nil
 	}
+}
+
+// clusterConfigOverrideLogger returns a logger for a cluster configuration override that the mapper ignores.
+func clusterConfigOverrideLogger(ctx context.Context, clusterID string, configKey ClusterConfigurationKeyType, value string) *logrus.Entry {
+	return core.GetLogger(ctx).WithFields(logrus.Fields{
+		"cluster_id": clusterID,
+		"config_key": configKey,
+		"value":      value,
+	})
 }
 
 func withClusterSourceMapper(clusterSource nvcaoptypes.ClusterSource) clusterMapper {
