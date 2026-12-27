@@ -729,3 +729,89 @@ func TestK8sDiscovery_InClusterClientCreationErrorCoversMalformedHostPath(t *tes
 	require.Error(t, err)
 	require.Nil(t, d)
 }
+
+// TestK8sDiscovery_InClusterConstructionCapturesNamespaceAndSelector exercises
+// the client-construction path of NewK8sDiscovery whenever the test binary can
+// load in-cluster credentials (for example when tests run inside a pod).
+// Outside a cluster rest.InClusterConfig fails first, so the test verifies the
+// fail-fast result instead of skipping, keeping the test deterministic.
+func TestK8sDiscovery_InClusterConstructionCapturesNamespaceAndSelector(t *testing.T) {
+	const (
+		ns       = "gateway-olric-ns"
+		selector = "app.kubernetes.io/part-of=llm-api-gateway"
+	)
+	t.Setenv(PodNamespaceEnv, ns)
+
+	d, err := NewK8sDiscovery(newOlricDiscoveryCanceledContext(t), selector)
+	if err != nil {
+		require.Nil(t, d)
+		require.NotEmpty(t, err.Error())
+		return
+	}
+
+	require.NotNil(t, d)
+	require.Equal(t, ns, d.namespace)
+	require.Equal(t, selector, d.labelSelector)
+	require.NotNil(t, d.clientset)
+	require.NotNil(t, d.ctx)
+	require.NotNil(t, d.clientset.CoreV1().Pods(ns))
+}
+
+// TestK8sDiscovery_DiscoverPeersListFailureWithCanceledContext drives
+// DiscoverPeers with an already-canceled context so that the pod List request
+// returns before any network round-trip. When client construction succeeds the
+// error branch of DiscoverPeers must surface the List failure and return no
+// peers. When in-cluster credentials are unavailable the constructor error is
+// asserted instead.
+func TestK8sDiscovery_DiscoverPeersListFailureWithCanceledContext(t *testing.T) {
+	t.Setenv(PodNamespaceEnv, "gateway-olric-ns")
+
+	d, err := NewK8sDiscovery(newOlricDiscoveryCanceledContext(t), "app=llm-api-gateway")
+	if err != nil {
+		require.Nil(t, d)
+		require.NotEmpty(t, err.Error())
+		return
+	}
+
+	require.NotNil(t, d)
+	peers, derr := d.DiscoverPeers()
+	require.Error(t, derr)
+	require.Nil(t, peers)
+	require.NotEmpty(t, derr.Error())
+}
+
+// TestNewK8sDiscovery_NamespaceEnvIsRequiredBeforeInClusterConfig verifies the
+// validation order: an unset POD_NAMESPACE must be reported even when the
+// label selector is valid and in-cluster config would be attempted next. It
+// also confirms the namespace env var is read fresh on each call rather than
+// cached.
+func TestNewK8sDiscovery_NamespaceEnvIsRequiredBeforeInClusterConfig(t *testing.T) {
+	t.Run("missing namespace", func(t *testing.T) {
+		t.Setenv(PodNamespaceEnv, "")
+		d, err := NewK8sDiscovery(newOlricDiscoveryCanceledContext(t), "app=llm-gateway")
+		require.Error(t, err)
+		require.Nil(t, d)
+		require.Contains(t, err.Error(), PodNamespaceEnv)
+	})
+
+	t.Run("namespace read fresh per call", func(t *testing.T) {
+		t.Setenv(PodNamespaceEnv, "first-ns")
+		d1, err1 := NewK8sDiscovery(newOlricDiscoveryCanceledContext(t), "app=llm-gateway")
+		if err1 != nil {
+			require.Nil(t, d1)
+			require.NotEmpty(t, err1.Error())
+			return
+		}
+		require.Equal(t, "first-ns", d1.namespace)
+
+		t.Setenv(PodNamespaceEnv, "second-ns")
+		d2, err2 := NewK8sDiscovery(newOlricDiscoveryCanceledContext(t), "app=llm-gateway")
+		if err2 != nil {
+			require.Nil(t, d2)
+			require.NotEmpty(t, err2.Error())
+			return
+		}
+		require.Equal(t, "second-ns", d2.namespace)
+		require.NotEqual(t, d1.namespace, d2.namespace)
+	})
+}

@@ -1790,3 +1790,66 @@ func TestStreamErrorBodyMarshalsCappedFieldsForOversizedErrors(t *testing.T) {
 	wrapped := decodeJSONObject(t, body)
 	require.Contains(t, wrapped, "error")
 }
+
+func TestOutboundChatRequestBodyRejectsOrMarshalsInvalidUTF8StreamOptions(t *testing.T) {
+	t.Parallel()
+
+	rawBody := "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":true,\"stream_options\":{\"include_usage\":false,\"vendor\":\"\xff\"}}"
+	request := normalizedChatRequestFromBody(t, rawBody)
+
+	body, err := outboundChatRequestBody(request, true)
+	if err != nil {
+		require.True(t,
+			strings.Contains(err.Error(), "stream_options") || strings.Contains(err.Error(), "marshal stargate request"),
+			"unexpected error: %v", err,
+		)
+		return
+	}
+	require.Contains(t, string(body), `"stream_options"`)
+	require.Contains(t, string(body), `"include_usage"`)
+}
+
+func TestOutboundChatRequestBodyRejectsOrSanitizesInvalidUTF8Model(t *testing.T) {
+	t.Parallel()
+
+	request := normalizedChatRequestFromBody(t, `{"model":"m","messages":[{"role":"user","content":"hi"}]}`)
+	request.ChatRequest.Model = string([]byte{0xff})
+
+	body, err := outboundChatRequestBody(request, false)
+	if err != nil {
+		require.Contains(t, err.Error(), "model")
+		return
+	}
+	require.True(t, json.Valid(body), "outbound body must be valid JSON: %q", string(body))
+	require.Contains(t, string(body), `"model"`)
+}
+
+func TestOutboundChatRequestBodyRejectsOrPreservesInvalidUTF8Member(t *testing.T) {
+	t.Parallel()
+
+	rawBody := "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"vendor\":\"\xff\"}"
+	request := normalizedChatRequestFromBody(t, rawBody)
+
+	body, err := outboundChatRequestBody(request, false)
+	if err != nil {
+		require.Contains(t, err.Error(), "marshal stargate request")
+		return
+	}
+	require.Contains(t, string(body), `"vendor"`)
+}
+
+func TestOutboundStreamOptionsRejectsOrPreservesInvalidUTF8Member(t *testing.T) {
+	t.Parallel()
+
+	var outbound models.ChatCompletionStreamOptions
+	require.NoError(t, json.Unmarshal([]byte(`{"include_usage":true}`), &outbound))
+	client := json.RawMessage("{\"include_usage\":false,\"vendor\":\"\xff\"}")
+
+	encoded, err := outboundStreamOptions(client, &outbound, true)
+	if err != nil {
+		require.Contains(t, err.Error(), "marshal stream_options")
+		return
+	}
+	require.Contains(t, string(encoded), `"include_usage":true`)
+	require.Contains(t, string(encoded), `"vendor"`)
+}

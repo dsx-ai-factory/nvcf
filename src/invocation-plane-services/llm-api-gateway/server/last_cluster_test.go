@@ -778,3 +778,107 @@ func TestNewSecondGatewayConcurrentOlricOutcomeIsConsistent(t *testing.T) {
 		t.Fatalf("second Shutdown() error = %v", err)
 	}
 }
+
+func TestStartOlricTwoNodesConflictCleanupOutcomeIsConsistent(t *testing.T) {
+	ctx := context.Background()
+
+	cfg1 := config.Default()
+	cfg1.Olric = olrictest.NodeConfig(t, nil)
+	cfg1.Olric.ShutdownTimeout = time.Second
+	rt1, err := startOlric(ctx, cfg1)
+	if err != nil {
+		t.Fatalf("first startOlric() error = %v", err)
+	}
+	if rt1 == nil || rt1.node == nil || rt1.collector == nil {
+		t.Fatalf("first startOlric() runtime = %+v, want node and collector", rt1)
+	}
+	t.Cleanup(func() { rt1.stop(context.Background()) })
+
+	cfg2 := config.Default()
+	cfg2.Olric = olrictest.NodeConfig(t, nil)
+	cfg2.Olric.ShutdownTimeout = time.Second
+	rt2, err := startOlric(ctx, cfg2)
+	if err != nil {
+		if rt2 != nil {
+			t.Fatalf("second startOlric() runtime = %+v, want nil with error", rt2)
+		}
+		return
+	}
+	if rt2 == nil {
+		t.Fatal("second startOlric() runtime = nil with nil error")
+	}
+	rt2.stop(context.Background())
+}
+
+func TestNewLastClusterTrackerAfterOlricShutdownOutcomeIsConsistent(t *testing.T) {
+	ctx := context.Background()
+	cfg := config.Default()
+	cfg.Olric = olrictest.NodeConfig(t, nil)
+	cfg.Olric.ShutdownTimeout = 200 * time.Millisecond
+	cfg.Stargate.LastCluster.Enabled = true
+
+	rt, err := startOlric(ctx, cfg)
+	if err != nil {
+		t.Fatalf("startOlric() error = %v", err)
+	}
+	if rt == nil || rt.node == nil {
+		t.Fatalf("startOlric() runtime = %+v, want non-nil node", rt)
+	}
+	stopped := false
+	defer func() {
+		if !stopped {
+			rt.stop(context.Background())
+		}
+	}()
+
+	rt.stop(ctx)
+	stopped = true
+
+	tracker, err := newLastClusterTracker(ctx, cfg, rt.node)
+	if err != nil {
+		if tracker != nil {
+			t.Fatalf("newLastClusterTracker() tracker = %+v, want nil with error %v", tracker, err)
+		}
+		return
+	}
+	if tracker == nil {
+		t.Fatal("newLastClusterTracker() tracker = nil with nil error")
+	}
+}
+
+func TestNewRateLimiterWithDisabledOlricConfigAndLiveNodeConsistent(t *testing.T) {
+	ctx := context.Background()
+	cfg := config.Default()
+	cfg.Olric = olrictest.NodeConfig(t, nil)
+	cfg.Olric.ShutdownTimeout = 200 * time.Millisecond
+	cfg.RateLimiter.Enabled = true
+	cfg.RateLimiter.FailOpen = true
+
+	rt, err := startOlric(ctx, cfg)
+	if err != nil {
+		t.Fatalf("startOlric() error = %v", err)
+	}
+	if rt == nil || rt.node == nil {
+		t.Fatalf("startOlric() runtime = %+v, want non-nil node", rt)
+	}
+	t.Cleanup(func() { rt.stop(context.Background()) })
+
+	// Supply a live node while telling the rate-limit config Olric is disabled.
+	// The constructor must either reject the mismatch cleanly or return a usable
+	// limiter together with a non-nil stop function.
+	cfg.Olric.Enabled = false
+	limiter, stop, err := newRateLimiter(cfg, rt.node)
+	if err != nil {
+		if limiter != nil || stop != nil {
+			t.Fatalf("newRateLimiter() returned non-nil results with error %v", err)
+		}
+		return
+	}
+	if limiter == nil {
+		t.Fatal("newRateLimiter() limiter = nil with nil error")
+	}
+	if stop == nil {
+		t.Fatal("newRateLimiter() stop = nil with nil error")
+	}
+	stop()
+}

@@ -2658,3 +2658,345 @@ func TestGLMParseConfigParseTools_ParallelCountsAndNonParallelTruncates(t *testi
 	require.Empty(t, remaining)
 	require.Len(t, calls, 1)
 }
+
+func TestGLMParseConfigParseTools_PatternTextUnmarshalRestoresGlobal(t *testing.T) {
+	original := _glmToolCallPattern
+	replacement := *original
+	require.NoError(t, json.Unmarshal([]byte(`"<tool_call>.*?</tool_call>"`), &replacement))
+
+	_glmToolCallPattern = &replacement
+	defer func() {
+		_glmToolCallPattern = original
+	}()
+
+	parser := &GLMParseConfig{}
+	remaining, calls, err := parser.ParseTools(
+		Params{ParallelToolCalls: true},
+		"prefix<tool_call>ignored</tool_call>",
+	)
+	require.ErrorIs(t, err, ErrToolParseFailed)
+	require.ErrorContains(t, err, "malformed tool call block")
+	require.Empty(t, remaining)
+	require.Nil(t, calls)
+
+	_glmToolCallPattern = original
+	require.Same(t, original, _glmToolCallPattern)
+}
+
+func TestGLMParseConfigParseTools_ParallelLaterEmptyContentStopsAfterFirst(t *testing.T) {
+	parser := &GLMParseConfig{}
+	remaining, calls, err := parser.ParseTools(
+		Params{ParallelToolCalls: true},
+		"prefix<tool_call>first_fn\n<arg_key>value</arg_key>\n<arg_value>42</arg_value>\n</tool_call><tool_call></tool_call>",
+	)
+	require.NoError(t, err)
+	require.Equal(t, "prefix", remaining)
+	require.Len(t, calls, 1)
+}
+
+func TestGLMParseConfigParseTools_ArgPatternSubstitutionParsesMultipleCalls(t *testing.T) {
+	original := _glmToolCallPattern
+	_glmToolCallPattern = _glmArgPattern
+	defer func() {
+		_glmToolCallPattern = original
+	}()
+
+	parser := &GLMParseConfig{}
+	remaining, calls, err := parser.ParseTools(
+		Params{ParallelToolCalls: true},
+		`<arg_key>first_fn</arg_key><arg_value>1</arg_value><arg_key>second_fn</arg_key><arg_value>2</arg_value>`,
+	)
+	require.NoError(t, err)
+	require.Empty(t, remaining)
+	require.Len(t, calls, 2)
+}
+
+func TestMinimaxM2ParseTools_BatchParsesMultipleBlocksWithMultipleInvokesAndParameters(t *testing.T) {
+	cfg := NewMinimaxM2ParseConfig()
+
+	message := "before " +
+		"<minimax:tool_call>\n" +
+		`<invoke name="alpha_tool">` + "\n" +
+		"<parameter name=\"first\">\nValue One\n</parameter>\n" +
+		"<parameter name=\"second\">plain</parameter>\n" +
+		"</invoke>\n" +
+		"</minimax:tool_call>" +
+		" between " +
+		"<minimax:tool_call>\n" +
+		`<invoke name="beta_tool"><parameter name="third">three</parameter></invoke>` + "\n" +
+		`<invoke name="gamma_tool"></invoke>` + "\n" +
+		"</minimax:tool_call>"
+
+	t.Run("parallel parses every block and invoke", func(t *testing.T) {
+		_, calls, err := cfg.ParseTools(Params{ParallelToolCalls: true}, message)
+		require.NoError(t, err)
+		require.Len(t, calls, 3)
+
+		rendered := fmt.Sprintf("%+v", calls)
+		require.Contains(t, rendered, "alpha_tool")
+		require.Contains(t, rendered, "beta_tool")
+		require.Contains(t, rendered, "gamma_tool")
+		require.Contains(t, rendered, "Value One")
+		require.NotContains(t, rendered, "\nValue One")
+		require.NotContains(t, rendered, "Value One\n")
+		require.Contains(t, rendered, "plain")
+		require.Contains(t, rendered, "three")
+	})
+
+	t.Run("non parallel keeps only first block", func(t *testing.T) {
+		_, calls, err := cfg.ParseTools(Params{ParallelToolCalls: false}, message)
+		require.NoError(t, err)
+		require.Len(t, calls, 1)
+
+		rendered := fmt.Sprintf("%+v", calls)
+		require.Contains(t, rendered, "alpha_tool")
+		require.NotContains(t, rendered, "beta_tool")
+		require.NotContains(t, rendered, "gamma_tool")
+	})
+}
+
+func TestMinimaxM2ParseTools_BatchFirstBlockErrorVariants(t *testing.T) {
+	cfg := NewMinimaxM2ParseConfig()
+
+	for _, tc := range []struct {
+		name    string
+		message string
+		want    string
+	}{
+		{
+			name:    "missing invoke in first block",
+			message: "<minimax:tool_call>   </minimax:tool_call>",
+			want:    "no invoke found in tool call",
+		},
+		{
+			name:    "whitespace function name in first block",
+			message: "<minimax:tool_call><invoke name=\"   \"></invoke></minimax:tool_call>",
+			want:    "empty function name",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			remaining, calls, err := cfg.ParseTools(Params{ParallelToolCalls: true}, tc.message)
+			require.Empty(t, remaining)
+			require.Nil(t, calls)
+			require.ErrorIs(t, err, ErrToolParseFailed)
+			require.ErrorContains(t, err, tc.want)
+		})
+	}
+}
+
+func TestMinimaxM2ParseTools_BatchLaterMalformedBlocksStopWithoutError(t *testing.T) {
+	cfg := NewMinimaxM2ParseConfig()
+
+	message := `<minimax:tool_call><invoke name="ok_tool"></invoke></minimax:tool_call>` +
+		`<minimax:tool_call>   </minimax:tool_call>` +
+		`<minimax:tool_call><invoke name="   "></invoke></minimax:tool_call>`
+
+	t.Run("parallel stops at later block without invoke", func(t *testing.T) {
+		_, calls, err := cfg.ParseTools(Params{ParallelToolCalls: true}, message)
+		require.NoError(t, err)
+		require.Len(t, calls, 1)
+		require.Contains(t, fmt.Sprintf("%+v", calls), "ok_tool")
+	})
+
+	t.Run("non parallel ignores later blocks entirely", func(t *testing.T) {
+		_, calls, err := cfg.ParseTools(Params{ParallelToolCalls: false}, message)
+		require.NoError(t, err)
+		require.Len(t, calls, 1)
+		require.Contains(t, fmt.Sprintf("%+v", calls), "ok_tool")
+	})
+}
+
+func TestMinimaxM2ParseTools_BatchGroupLessPatternsRestoreGlobals(t *testing.T) {
+	cfg := NewMinimaxM2ParseConfig()
+
+	originalToolCallExpr := _minimaxToolCallPattern.String()
+	originalInvokeExpr := _minimaxInvokePattern.String()
+
+	t.Cleanup(func() {
+		if err := _minimaxToolCallPattern.UnmarshalText([]byte(originalToolCallExpr)); err != nil {
+			t.Errorf("restore tool call pattern: %v", err)
+		}
+		if err := _minimaxInvokePattern.UnmarshalText([]byte(originalInvokeExpr)); err != nil {
+			t.Errorf("restore invoke pattern: %v", err)
+		}
+	})
+
+	require.NoError(t, _minimaxToolCallPattern.UnmarshalText([]byte(`<minimax:tool_call>.*?</minimax:tool_call>`)))
+	remaining, calls, err := cfg.ParseTools(Params{ParallelToolCalls: true}, "<minimax:tool_call>body</minimax:tool_call>")
+	require.Empty(t, remaining)
+	require.Nil(t, calls)
+	require.ErrorIs(t, err, ErrToolParseFailed)
+	require.ErrorContains(t, err, "malformed tool call block")
+
+	require.NoError(t, _minimaxToolCallPattern.UnmarshalText([]byte(originalToolCallExpr)))
+
+	require.NoError(t, _minimaxInvokePattern.UnmarshalText([]byte(`<invoke name="[^"]*">.*?</invoke>`)))
+	remaining, calls, err = cfg.ParseTools(
+		Params{ParallelToolCalls: true},
+		`<minimax:tool_call><invoke name="x"></invoke></minimax:tool_call>`,
+	)
+	require.Empty(t, remaining)
+	require.Nil(t, calls)
+	require.ErrorIs(t, err, ErrToolParseFailed)
+	require.ErrorContains(t, err, "malformed invoke block")
+
+	require.NoError(t, _minimaxInvokePattern.UnmarshalText([]byte(originalInvokeExpr)))
+	require.Equal(t, originalToolCallExpr, _minimaxToolCallPattern.String())
+	require.Equal(t, originalInvokeExpr, _minimaxInvokePattern.String())
+}
+
+type toolCallJSONEncodeCandidateForTest struct {
+	name        string
+	arguments   string
+	mustBeEmpty bool
+}
+
+func toolCallJSONEncodeCandidatesForTest() []toolCallJSONEncodeCandidateForTest {
+	backslash := string([]byte{92})
+
+	return []toolCallJSONEncodeCandidateForTest{
+		{name: "empty", arguments: "", mustBeEmpty: true},
+		{name: "incomplete_object", arguments: "{", mustBeEmpty: true},
+		{name: "missing_object_value", arguments: `{"a": }`, mustBeEmpty: true},
+		{name: "bare_invalid_token", arguments: `{invalid}`, mustBeEmpty: true},
+		{name: "bare_word", arguments: "not-json", mustBeEmpty: true},
+		{name: "whitespace_only", arguments: "   "},
+		{name: "trailing_comma", arguments: `{"a":1,}`},
+		{name: "trailing_comma_array", arguments: `[1,]`},
+		{name: "unquoted_key", arguments: `{a:1}`},
+		{name: "single_quoted_key", arguments: `{'a':1}`},
+		{name: "nan_value", arguments: `{"a":NaN}`},
+		{name: "infinity_value", arguments: `{"a":Infinity}`},
+		{name: "leading_zero_number", arguments: `{"a":01}`},
+		{name: "plus_number", arguments: `{"a":+1}`},
+		{name: "hex_number", arguments: `{"a":0x10}`},
+		{name: "truncated_true", arguments: `{"a":tru}`},
+		{name: "invalid_escape_x", arguments: `{"a":"` + backslash + `x41"}`},
+		{name: "invalid_escape_u", arguments: `{"a":"` + backslash + `u12G4"}`},
+		{name: "raw_newline_in_string", arguments: `{"a":"line` + string([]byte{10}) + `break"}`},
+		{name: "raw_nul_in_string", arguments: `{"a":"` + string([]byte{0}) + `"}`},
+		{name: "invalid_utf8_in_string", arguments: `{"a":"` + string([]byte{255, 254}) + `"}`},
+		{name: "inline_comment", arguments: `{"a":1 /*comment*/}`},
+		{name: "lone_surrogate_escape", arguments: `{"a":"` + backslash + `ud800"}`},
+	}
+}
+
+func TestGetToolCallJSONString_AppendedEncodeErrorCandidates(t *testing.T) {
+	for i, tc := range toolCallJSONEncodeCandidatesForTest() {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			calls := []models.ChatToolCall{
+				{
+					ID:   fmt.Sprintf("call-encode-candidate-%d", i),
+					Type: models.ToolTypeFunction,
+					Function: models.ChatToolCallFunction{
+						Name:      "candidate_fn",
+						Arguments: tc.arguments,
+					},
+				},
+			}
+
+			got, err := GetToolCallJSONString(&calls)
+			require.NoError(t, err)
+			if tc.mustBeEmpty {
+				require.Empty(t, got)
+				return
+			}
+			if got != "" {
+				require.Contains(t, got, "candidate_fn")
+			}
+		})
+	}
+}
+
+func TestGetToolCallJSONStringFromFunctionCall_AppendedEncodeErrorCandidates(t *testing.T) {
+	for _, tc := range toolCallJSONEncodeCandidatesForTest() {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			call := &models.ChatCompletionFunctionCall{
+				Name:      "candidate_fn",
+				Arguments: tc.arguments,
+			}
+
+			got, err := GetToolCallJSONStringFromFunctionCall(call)
+			if tc.mustBeEmpty {
+				require.Error(t, err)
+				require.Empty(t, got)
+				return
+			}
+			if err != nil {
+				require.Empty(t, got)
+				return
+			}
+			require.NotEmpty(t, got)
+			require.Contains(t, got, "candidate_fn")
+		})
+	}
+}
+
+func TestGetToolCallJSONString_AppendedLargeArgumentsPreservesValidCalls(t *testing.T) {
+	payload := make([]byte, 0, 4096)
+	payload = append(payload, `{"data":"`...)
+	for i := 0; i < 4096; i++ {
+		payload = append(payload, byte('a'+i%26))
+	}
+	payload = append(payload, `"}`...)
+
+	calls := []models.ChatToolCall{
+		{
+			ID:   "call-large-valid-before",
+			Type: models.ToolTypeFunction,
+			Function: models.ChatToolCallFunction{
+				Name:      "valid_before_large",
+				Arguments: `{"ok":true}`,
+			},
+		},
+		{
+			ID:   "call-large-payload",
+			Type: models.ToolTypeFunction,
+			Function: models.ChatToolCallFunction{
+				Name:      "large_fn",
+				Arguments: string(payload),
+			},
+		},
+		{
+			ID:   "call-large-valid-after",
+			Type: models.ToolTypeFunction,
+			Function: models.ChatToolCallFunction{
+				Name:      "valid_after_large",
+				Arguments: `{"ok":true}`,
+			},
+		},
+	}
+
+	got, err := GetToolCallJSONString(&calls)
+	require.NoError(t, err)
+	require.NotEmpty(t, got)
+	require.Contains(t, got, "valid_before_large")
+	require.Contains(t, got, "valid_after_large")
+	if len(got) > len(payload) {
+		require.Contains(t, got, "large_fn")
+	}
+}
+
+func TestGetToolCallJSONStringFromFunctionCall_AppendedLargeArguments(t *testing.T) {
+	payload := make([]byte, 0, 4096)
+	payload = append(payload, `{"data":"`...)
+	for i := 0; i < 4096; i++ {
+		payload = append(payload, byte('a'+i%26))
+	}
+	payload = append(payload, `"}`...)
+
+	call := &models.ChatCompletionFunctionCall{
+		Name:      "large_fn",
+		Arguments: string(payload),
+	}
+
+	got, err := GetToolCallJSONStringFromFunctionCall(call)
+	if err != nil {
+		require.Empty(t, got)
+		return
+	}
+	require.NotEmpty(t, got)
+	require.Contains(t, got, "large_fn")
+}

@@ -596,3 +596,21 @@ func TestRuntimeStartMetricsServerLifecycleAndInvalidPort(t *testing.T) {
 		t.Fatalf("Shutdown() error = %v, want nil", err)
 	}
 }
+
+func TestOlricCollectorStopNilReceiver(t *testing.T) {
+	var collector *OlricCollector
+	collector.Stop()
+}
+
+func TestOlricCollectorStopIdempotent(t *testing.T) {
+	collector, err := NewOlricCollector(nil, "127.0.0.1:3320")
+	if err != nil {
+		t.Fatalf("NewOlricCollector() error = %v, want nil", err)
+	}
+	if collector == nil {
+		t.Fatal("NewOlricCollector() = nil, want non-nil collector")
+	}
+
+	collector.Stop()
+	collector.Stop()
+}

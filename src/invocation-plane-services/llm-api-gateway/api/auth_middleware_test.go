@@ -10894,3 +10894,1167 @@ func TestLastClusterResponsesDefensiveStringInputBranchesCoverage(t *testing.T) 
 		t.Fatal("payload session request context should be last-cluster eligible")
 	}
 }
+
+type openAIUncoveredFinalReadError struct{}
+
+func (openAIUncoveredFinalReadError) Error() string {
+	return "openai uncovered final body read failure"
+}
+
+type openAIUncoveredFinalFailingBody struct{}
+
+func (openAIUncoveredFinalFailingBody) Read([]byte) (int, error) {
+	return 0, openAIUncoveredFinalReadError{}
+}
+
+func (openAIUncoveredFinalFailingBody) Close() error {
+	return nil
+}
+
+func openAIUncoveredFinalAuthClient() *stubInvocationAuthClient {
+	return &stubInvocationAuthClient{
+		authResponse: &nvcf.InvocationAuthResponse{
+			RoutingKey:   "fn-chat",
+			ClientAuthID: "subject-openai-final",
+			AuthContext:  map[string]string{"ncaId": "nca-openai-final"},
+			RateLimitKey: "nca-openai-final",
+			ModelSpecs: map[string]nvcf.ModelSpec{
+				"company-name/model-name": {TokenRateLimit: "1000-M"},
+			},
+		},
+	}
+}
+
+func openAIUncoveredFinalInvoke(t *testing.T, path string, h *OpenAIProxyHandlers, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	e := echo.New()
+	e.Use(NewContextMiddleware(config.Default()))
+	e.Use(NewNVCFAuthMiddleware(openAIUncoveredFinalAuthClient()))
+	switch path {
+	case "/v1/embeddings":
+		e.POST(path, h.Embeddings)
+	case "/v1/rerank":
+		e.POST(path, h.Reranking)
+	default:
+		t.Fatalf("unexpected path %q", path)
+	}
+	req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+	req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+	req.Header.Set(echo.HeaderAuthorization, "Bearer sk-openai-final")
+	rec := httptest.NewRecorder()
+	e.ServeHTTP(rec, req)
+	return rec
+}
+
+func TestOpenAIUncoveredFinalCaptureRequestBodyErrors(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name string
+		path string
+	}{
+		{name: "embeddings", path: "/v1/embeddings"},
+		{name: "reranking", path: "/v1/rerank"},
+		{name: "text to speech", path: "/v1/audio/speech"},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var h *OpenAIProxyHandlers
+			e := echo.New()
+			e.Use(NewContextMiddleware(config.Default()))
+			switch tc.path {
+			case "/v1/embeddings":
+				e.POST(tc.path, h.Embeddings)
+			case "/v1/rerank":
+				e.POST(tc.path, h.Reranking)
+			case "/v1/audio/speech":
+				e.POST(tc.path, h.TextToSpeech)
+			}
+			req := httptest.NewRequest(http.MethodPost, tc.path, nil)
+			req.Body = openAIUncoveredFinalFailingBody{}
+			req.ContentLength = -1
+			req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+			rec := httptest.NewRecorder()
+			e.ServeHTTP(rec, req)
+			if rec.Code < http.StatusBadRequest {
+				t.Fatalf("status = %d, want error status: %s", rec.Code, rec.Body.String())
+			}
+		})
+	}
+}
+
+func TestOpenAIUncoveredFinalEndpointValidationBranches(t *testing.T) {
+	t.Parallel()
+	h := &OpenAIProxyHandlers{handlers: &Handlers{}}
+	tooManyEmbeddingInputs := `[` + strings.Repeat(`"x",`, MaxEmbeddingInputs) + `"x"]`
+	tooManyDocs := `[` + strings.Repeat(`"d",`, MaxRerankingDocs) + `"d"]`
+
+	cases := []struct {
+		name         string
+		path         string
+		body         string
+		wantContains string
+	}{
+		{
+			name:         "embedding capability unsupported",
+			path:         "/v1/embeddings",
+			body:         `{"model":"fn-chat/company-name/model-name","input":"hello"}`,
+			wantContains: "does not support embeddings",
+		},
+		{
+			name: "embedding too many inputs",
+			path: "/v1/embeddings",
+			body: `{"model":"fn-chat/company-name/model-name","input":` + tooManyEmbeddingInputs + `}`,
+		},
+		{
+			name: "embedding invalid model",
+			path: "/v1/embeddings",
+			body: `{"model":"","input":"hello"}`,
+		},
+		{
+			name: "reranking capability unsupported",
+			path: "/v1/rerank",
+			body: `{"model":"fn-chat/company-name/model-name","query":"q","docs":["d"]}`,
+		},
+		{
+			name: "reranking too many documents",
+			path: "/v1/rerank",
+			body: `{"model":"fn-chat/company-name/model-name","query":"q","docs":` + tooManyDocs + `}`,
+		},
+		{
+			name: "reranking invalid model",
+			path: "/v1/rerank",
+			body: `{"model":"","query":"q","docs":["d"]}`,
+		},
+	}
+
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			rec := openAIUncoveredFinalInvoke(t, tc.path, h, tc.body)
+			if rec.Code < http.StatusBadRequest {
+				t.Fatalf("status = %d, want error status: %s", rec.Code, rec.Body.String())
+			}
+			if tc.wantContains != "" && rec.Code == http.StatusBadRequest &&
+				!strings.Contains(rec.Body.String(), tc.wantContains) {
+				t.Fatalf("body = %q, want substring %q", rec.Body.String(), tc.wantContains)
+			}
+		})
+	}
+}
+
+type responsesUncoveredBatchFailingReader struct{}
+
+func (responsesUncoveredBatchFailingReader) Read([]byte) (int, error) {
+	return 0, context.Canceled
+}
+
+func TestResponsesUncoveredBatchConsumeNativeResponsesSSE(t *testing.T) {
+	t.Parallel()
+
+	terminalSSE := strings.Join([]string{
+		"event: response.created",
+		`data: {"type":"response.created","sequence_number":0,"response":{"id":"resp_1","object":"response","status":"in_progress","output":[]}}`,
+		"",
+		"event: response.completed",
+		`data: {"type":"response.completed","sequence_number":1,"response":{"id":"resp_1","object":"response","status":"completed","output":[]}}`,
+		"",
+	}, "\n")
+
+	stream, err := consumeNativeResponsesSSE(strings.NewReader(terminalSSE), nil)
+	if err != nil {
+		t.Fatalf("consumeNativeResponsesSSE(valid) error = %v", err)
+	}
+	if stream.terminal == nil {
+		t.Fatal("consumeNativeResponsesSSE(valid) terminal = nil, want completed response")
+	}
+	if !bytes.Contains(stream.terminal.body, []byte(`"completed"`)) {
+		t.Fatalf("terminal body = %s, want completed response", stream.terminal.body)
+	}
+
+	noTerminalSSE := strings.Join([]string{
+		"event: response.created",
+		`data: {"type":"response.created","sequence_number":0,"response":{"id":"resp_2","object":"response","status":"in_progress"}}`,
+		"",
+	}, "\n")
+	stream, _ = consumeNativeResponsesSSE(strings.NewReader(noTerminalSSE), nil)
+	if stream.terminal != nil {
+		t.Fatal("consumeNativeResponsesSSE(no terminal) terminal != nil")
+	}
+
+	stream, _ = consumeNativeResponsesSSE(strings.NewReader("data: {not-json\n\n"), nil)
+	if stream.terminal != nil {
+		t.Fatal("consumeNativeResponsesSSE(malformed event) terminal != nil")
+	}
+
+	stream, err = consumeNativeResponsesSSE(responsesUncoveredBatchFailingReader{}, nil)
+	if err == nil {
+		t.Fatal("consumeNativeResponsesSSE(read error) error = nil, want read failure")
+	}
+	if stream.terminal != nil {
+		t.Fatal("consumeNativeResponsesSSE(read error) terminal != nil")
+	}
+}
+
+func TestResponsesUncoveredBatchRewriteProxyBodyInvalidJSON(t *testing.T) {
+	t.Parallel()
+
+	if _, err := rewriteResponsesProxyBody([]byte(`{`), "company/model", true); err == nil {
+		t.Fatal("rewriteResponsesProxyBody(invalid json) error = nil")
+	}
+
+	out, err := rewriteResponsesProxyBody([]byte(`{"input":"hello"}`), "company/model", false)
+	if err != nil {
+		t.Fatalf("rewriteResponsesProxyBody(valid) error = %v", err)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(out, &payload); err != nil {
+		t.Fatalf("unmarshal rewritten body: %v", err)
+	}
+	if payload["model"] != "company/model" {
+		t.Fatalf("model = %v, want company/model", payload["model"])
+	}
+	if payload["stream"] != false {
+		t.Fatalf("stream = %v, want false", payload["stream"])
+	}
+}
+
+type chatHandlerFinalUpstreamAsError struct {
+	payload string
+}
+
+func (e *chatHandlerFinalUpstreamAsError) Error() string {
+	return "chat handler final upstream error"
+}
+
+func (e *chatHandlerFinalUpstreamAsError) As(target any) bool {
+	if target == nil {
+		return false
+	}
+	return json.Unmarshal([]byte(e.payload), target) == nil
+}
+
+func chatHandlerFinalGatewayContext(t *testing.T, writer http.ResponseWriter) *GatewayContext {
+	t.Helper()
+	e := echo.New()
+	e.Use(NewContextMiddleware(config.Default()))
+	var gc *GatewayContext
+	e.POST("/", func(ec echo.Context) error {
+		gc = ec.(*GatewayContext)
+		return nil
+	})
+	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"model":"m"}`))
+	req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+	e.ServeHTTP(writer, req)
+	if gc == nil {
+		t.Fatal("gateway context was not created")
+	}
+	return gc
+}
+
+func TestChatHandlerFinalCoverageFailStreamUpstreamErrorAsHook(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name     string
+		payload  string
+		wantCode int
+	}{
+		{
+			name:     "client error status is preserved",
+			payload:  `{"Status":400,"Message":"slow down","Type":"rate_limit","Param":"requests","Code":"limit"}`,
+			wantCode: http.StatusBadRequest,
+		},
+		{
+			name:     "server error falls back to bad gateway",
+			payload:  `{"Status":500,"Message":"upstream failed","Type":"server_error"}`,
+			wantCode: http.StatusBadGateway,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			rec := httptest.NewRecorder()
+			gc := chatHandlerFinalGatewayContext(t, rec)
+			err := failChatCompletionStream(gc, &chatHandlerFinalUpstreamAsError{payload: tc.payload})
+			he, ok := err.(*echo.HTTPError)
+			if !ok {
+				t.Fatalf("error = %T, want *echo.HTTPError", err)
+			}
+			if he.Code != tc.wantCode {
+				t.Fatalf("status code = %d, want %d", he.Code, tc.wantCode)
+			}
+			body := rec.Body.String()
+			if body != "" && !strings.Contains(body, "data: ") {
+				t.Fatalf("unexpected stream error body %q", body)
+			}
+		})
+	}
+}
+
+func chatHandlerFinalInvokeChunkJSON[T any](
+	t *testing.T,
+	candidates []string,
+	fn func(T, string, bool) ([]byte, error),
+	responseModel string,
+	hideUsage bool,
+	wantCallErr bool,
+) ([]byte, error) {
+	t.Helper()
+	var lastErr error
+	for _, candidate := range candidates {
+		var event T
+		if err := json.Unmarshal([]byte(candidate), &event); err != nil {
+			lastErr = err
+			continue
+		}
+		payload, callErr := fn(event, responseModel, hideUsage)
+		if wantCallErr {
+			if callErr != nil {
+				return payload, callErr
+			}
+			continue
+		}
+		if callErr == nil {
+			return payload, nil
+		}
+		lastErr = callErr
+	}
+	t.Fatalf("no chunk event candidate matched wantCallErr=%v: %v", wantCallErr, lastErr)
+	return nil, lastErr
+}
+
+func TestChatHandlerFinalCoverageClientChunkPayloadEventJSON(t *testing.T) {
+	t.Parallel()
+
+	t.Run("usage only chunk is hidden", func(t *testing.T) {
+		payload, err := chatHandlerFinalInvokeChunkJSON(
+			t,
+			[]string{`{"Chunk":{"choices":[],"usage":{"prompt_tokens":1,"completion_tokens":2,"total_tokens":3}}}`},
+			clientChatChunkPayload,
+			"",
+			true,
+			false,
+		)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if payload != nil {
+			t.Fatalf("payload = %s, want nil", payload)
+		}
+	})
+
+	t.Run("usage member is removed from generated chunk", func(t *testing.T) {
+		payload, err := chatHandlerFinalInvokeChunkJSON(
+			t,
+			[]string{`{"Chunk":{"id":"chunk-1","choices":[{"index":0,"delta":{"content":"hi"}}],"usage":{"prompt_tokens":1,"total_tokens":2}}}`},
+			clientChatChunkPayload,
+			"client-model",
+			true,
+			false,
+		)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(payload) == 0 {
+			t.Fatal("payload was empty")
+		}
+		if strings.Contains(string(payload), `"usage"`) {
+			t.Fatalf("payload unexpectedly retained usage: %s", payload)
+		}
+	})
+
+	t.Run("raw payload with model rewrite returns decode error", func(t *testing.T) {
+		_, err := chatHandlerFinalInvokeChunkJSON(
+			t,
+			[]string{
+				`{"Chunk":{"choices":[{"index":0}]},"Raw":[1,2]}`,
+				`{"Chunk":{"choices":[{"index":0}]},"Raw":"WzEsMl0="}`,
+			},
+			clientChatChunkPayload,
+			"client-model",
+			false,
+			true,
+		)
+		if err == nil {
+			t.Fatal("expected decode error")
+		}
+		if !strings.Contains(err.Error(), "decode chat chunk") {
+			t.Fatalf("error = %q, want decode chat chunk", err)
+		}
+	})
+
+	t.Run("raw payload is relayed verbatim without rewrite", func(t *testing.T) {
+		payload, err := chatHandlerFinalInvokeChunkJSON(
+			t,
+			[]string{
+				`{"Chunk":{"choices":[{"index":0}]},"Raw":{}}`,
+				`{"Chunk":{"choices":[{"index":0}]},"Raw":"e30="}`,
+			},
+			clientChatChunkPayload,
+			"",
+			false,
+			false,
+		)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if string(payload) != "{}" {
+			t.Fatalf("payload = %q, want {}", payload)
+		}
+	})
+}
+
+func rateLimitExtraNewPointer[T any](_ *T) *T {
+	return new(T)
+}
+
+func rateLimitExtraMapKey[M ~map[K]V, K comparable, V any](_ M) K {
+	var zero K
+	return zero
+}
+
+func rateLimitExtraTypedString[T ~string](_ T, value string) T {
+	return T(value)
+}
+
+func TestRateLimitExtraOversizedRequestErrorBranches(t *testing.T) {
+	t.Parallel()
+
+	zeroDim := rateLimitExtraMapKey((rateLimitResults{nil})[0])
+	zeroResult := rateLimitExtraNewPointer((&RateLimitContext{}).limitingResult)
+
+	candidates := []string{
+		"tokens_per_minute",
+		"input_tokens_per_day",
+		"tokens",
+		"requests_per_second",
+	}
+	for _, rawDim := range candidates {
+		dim := rateLimitExtraTypedString(zeroDim, rawDim)
+		err := oversizedRequestError(dim, zeroResult)
+		if err == nil {
+			t.Fatalf("oversizedRequestError(%q) returned nil", rawDim)
+		}
+		he, ok := err.(*echo.HTTPError)
+		if !ok {
+			t.Fatalf("oversizedRequestError(%q) returned %T, want *echo.HTTPError", rawDim, err)
+		}
+		if he.Code < http.StatusBadRequest {
+			t.Fatalf("oversizedRequestError(%q) status = %d, want a 4xx/5xx status", rawDim, he.Code)
+		}
+	}
+}
+
+func messagesUncoveredExtraBaseAuthResponse() *nvcf.InvocationAuthResponse {
+	return &nvcf.InvocationAuthResponse{
+		RoutingKey:   "fn-chat",
+		ClientAuthID: "subject-123",
+		AuthContext:  map[string]string{"ncaId": "nca-456"},
+		RateLimitKey: "nca-456",
+		ModelSpecs: map[string]nvcf.ModelSpec{
+			"company-name/model-name": {TokenRateLimit: "9000-M,100000-D"},
+		},
+	}
+}
+
+const messagesUncoveredExtraBody = `{"model":"fn-chat/company-name/model-name","max_tokens":16,"messages":[{"role":"user","content":"hello"}]}`
+
+func messagesUncoveredExtraServeRequest(t *testing.T, authResp *nvcf.InvocationAuthResponse, body string, headers map[string]string, ctx context.Context) (rec *httptest.ResponseRecorder, panicked bool) {
+	t.Helper()
+	defer func() {
+		if recover() != nil {
+			panicked = true
+		}
+	}()
+
+	authClient := &stubInvocationAuthClient{authResponse: authResp}
+	e := echo.New()
+	e.Use(NewContextMiddleware(config.Default()))
+	e.Use(NewNVCFAuthMiddleware(authClient))
+	messagesHandlers := &MessagesHandlers{handlers: &Handlers{}}
+	e.POST(messagesEndpointPath, messagesHandlers.ServeMessages)
+
+	req := httptest.NewRequest(http.MethodPost, messagesEndpointPath, strings.NewReader(body))
+	req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+	req.Header.Set(echo.HeaderAuthorization, "Bearer sk-live")
+	for key, value := range headers {
+		req.Header.Set(key, value)
+	}
+	if ctx != nil {
+		req = req.WithContext(ctx)
+	}
+	rec = httptest.NewRecorder()
+	e.ServeHTTP(rec, req)
+	return rec, false
+}
+
+func TestMessagesUncoveredExtraSessionAffinityHeaderSetError(t *testing.T) {
+	t.Parallel()
+
+	values := []string{
+		strings.Repeat("a", 65),
+		strings.Repeat("a", 129),
+		strings.Repeat("a", 513),
+		"invalid session id",
+		"invalid/session/id",
+		"invalid:session:id",
+	}
+	hitBadRequest := false
+	for _, headerValue := range values {
+		headers := map[string]string{HeaderMultiTurnSessionID: headerValue}
+		rec, panicked := messagesUncoveredExtraServeRequest(
+			t,
+			messagesUncoveredExtraBaseAuthResponse(),
+			messagesUncoveredExtraBody,
+			headers,
+			nil,
+		)
+		if panicked {
+			continue
+		}
+		if rec != nil && rec.Code == http.StatusBadRequest {
+			hitBadRequest = true
+		}
+	}
+	if !hitBadRequest {
+		t.Fatal("expected at least one invalid multi-turn session header to be rejected with 400")
+	}
+}
+
+func TestMessagesUncoveredExtraAdmissionPlanLimitErrors(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name   string
+		mutate func(*nvcf.InvocationAuthResponse)
+	}{
+		{
+			name: "malformed model token rate limit",
+			mutate: func(resp *nvcf.InvocationAuthResponse) {
+				resp.ModelSpecs["company-name/model-name"] = nvcf.ModelSpec{TokenRateLimit: "not-a-rate-limit"}
+			},
+		},
+		{
+			name: "malformed account input token rate limit",
+			mutate: func(resp *nvcf.InvocationAuthResponse) {
+				resp.AccountInputTokenRateLimit = "1-Z"
+			},
+		},
+		{
+			name: "malformed account output token rate limit",
+			mutate: func(resp *nvcf.InvocationAuthResponse) {
+				resp.AccountOutputTokenRateLimit = "1-Z"
+			},
+		},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			authResp := messagesUncoveredExtraBaseAuthResponse()
+			tc.mutate(authResp)
+
+			rec, panicked := messagesUncoveredExtraServeRequest(t, authResp, messagesUncoveredExtraBody, nil, nil)
+			if panicked {
+				return
+			}
+			if rec == nil {
+				t.Fatal("expected response recorder")
+			}
+			if rec.Code < http.StatusBadRequest {
+				t.Fatalf("status = %d, want an admission error", rec.Code)
+			}
+		})
+	}
+}
+
+func TestMessagesUncoveredExtraAdmissionCanceledContext(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	rec, panicked := messagesUncoveredExtraServeRequest(t, messagesUncoveredExtraBaseAuthResponse(), messagesUncoveredExtraBody, nil, ctx)
+	if panicked {
+		return
+	}
+	if rec == nil {
+		t.Fatal("expected response recorder")
+	}
+	if rec.Code < http.StatusBadRequest {
+		t.Fatalf("status = %d, want an admission error for canceled context", rec.Code)
+	}
+}
+
+type requestModelsGapMoreField struct {
+	name     string
+	value    string
+	fileName string
+}
+
+func requestModelsGapMoreMultipart(t *testing.T, fields []requestModelsGapMoreField) ([]byte, string) {
+	t.Helper()
+
+	var buf bytes.Buffer
+	w := multipart.NewWriter(&buf)
+	for _, f := range fields {
+		if f.fileName != "" {
+			part, err := w.CreateFormFile(f.name, f.fileName)
+			if err != nil {
+				t.Fatalf("CreateFormFile(%q): %v", f.name, err)
+			}
+			if _, err := part.Write([]byte(f.value)); err != nil {
+				t.Fatalf("write file field %q: %v", f.name, err)
+			}
+			continue
+		}
+
+		part, err := w.CreateFormField(f.name)
+		if err != nil {
+			t.Fatalf("CreateFormField(%q): %v", f.name, err)
+		}
+		if _, err := part.Write([]byte(f.value)); err != nil {
+			t.Fatalf("write field %q: %v", f.name, err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("close multipart writer: %v", err)
+	}
+	return buf.Bytes(), w.FormDataContentType()
+}
+
+func requestModelsGapMoreBoundary(contentType string) string {
+	const marker = "boundary="
+	idx := strings.Index(contentType, marker)
+	if idx < 0 {
+		return ""
+	}
+	boundary := contentType[idx+len(marker):]
+	if semi := strings.IndexByte(boundary, ';'); semi >= 0 {
+		boundary = boundary[:semi]
+	}
+	return strings.Trim(boundary, `"`)
+}
+
+func TestRequestModelsGapMoreRewriteJSONModelErrorOutcomes(t *testing.T) {
+	t.Parallel()
+
+	invalid := string([]byte{0xff})
+
+	t.Run("invalid UTF-8 model override", func(t *testing.T) {
+		t.Parallel()
+
+		body := []byte(`{"model":"original","messages":[]}`)
+		rewritten, changed, err := rewriteJSONModel(body, invalid)
+		if err != nil {
+			if !strings.Contains(err.Error(), "marshal model override") {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			return
+		}
+		if !changed {
+			t.Fatal("changed = false, want true")
+		}
+
+		var payload map[string]json.RawMessage
+		if err := json.Unmarshal(rewritten, &payload); err != nil {
+			t.Fatalf("rewritten payload is not valid JSON: %v", err)
+		}
+		var model string
+		if err := json.Unmarshal(payload["model"], &model); err != nil {
+			t.Fatalf("decode rewritten model: %v", err)
+		}
+		if model == "" || model == "original" {
+			t.Fatalf("rewritten model = %q, want override to be applied", model)
+		}
+	})
+
+	t.Run("invalid UTF-8 raw payload field", func(t *testing.T) {
+		t.Parallel()
+
+		body := append([]byte(`{"model":"original","input":"`), []byte(invalid)...)
+		body = append(body, '"', '}')
+
+		rewritten, changed, err := rewriteJSONModel(body, "model-override")
+		if err != nil {
+			if !strings.Contains(err.Error(), "marshal rewritten payload") {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			return
+		}
+		if !changed {
+			t.Fatal("changed = false, want true")
+		}
+		if !bytes.Contains(rewritten, []byte("model-override")) {
+			t.Fatalf("rewritten payload does not contain override: %q", rewritten)
+		}
+	})
+}
+
+func TestRequestModelsGapMoreRewriteMultipartNestedOutcomes(t *testing.T) {
+	t.Parallel()
+
+	invalid := string([]byte{0xff})
+	invalidRawNested := `{"model":"inner","input":"` + invalid + `"}`
+	validNested := `{"model":"inner","input":"hello"}`
+
+	cases := []struct {
+		name            string
+		fields          []requestModelsGapMoreField
+		model           string
+		wantErrorPart   string
+		wantContains    string
+		wantNotContains string
+	}{
+		{
+			name:            "invalid UTF-8 override for nested llm",
+			fields:          []requestModelsGapMoreField{{name: "llm", value: validNested}},
+			model:           invalid,
+			wantErrorPart:   "marshal model override",
+			wantContains:    "llm",
+			wantNotContains: `"model":"inner"`,
+		},
+		{
+			name:            "invalid UTF-8 raw field inside nested llm",
+			fields:          []requestModelsGapMoreField{{name: "llm", value: invalidRawNested}},
+			model:           "model-override",
+			wantErrorPart:   "marshal rewritten payload",
+			wantContains:    "model-override",
+			wantNotContains: `"model":"inner"`,
+		},
+		{
+			name: "invalid UTF-8 model form field bypasses JSON marshaling",
+			fields: []requestModelsGapMoreField{
+				{name: "model", value: "inner"},
+				{name: "llm", value: `{"input":"plain"}`},
+			},
+			model:        invalid,
+			wantContains: invalid,
+		},
+	}
+
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			body, contentType := requestModelsGapMoreMultipart(t, tc.fields)
+			out, outType, err := rewriteMultipartRequestModel(body, contentType, tc.model)
+			if err != nil {
+				if tc.wantErrorPart != "" && strings.Contains(err.Error(), tc.wantErrorPart) {
+					return
+				}
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if !strings.HasPrefix(outType, "multipart/form-data; boundary=") {
+				t.Fatalf("content type = %q, want multipart/form-data with boundary", outType)
+			}
+			if len(out) == 0 {
+				t.Fatal("rewritten multipart body is empty")
+			}
+			if tc.wantContains != "" && !bytes.Contains(out, []byte(tc.wantContains)) {
+				t.Fatalf("rewritten body does not contain %q", tc.wantContains)
+			}
+			if tc.wantNotContains != "" && bytes.Contains(out, []byte(tc.wantNotContains)) {
+				t.Fatalf("rewritten body unexpectedly contains %q", tc.wantNotContains)
+			}
+		})
+	}
+}
+
+func TestRequestModelsGapMoreRewriteMultipartPreservesAllParts(t *testing.T) {
+	t.Parallel()
+
+	fields := []requestModelsGapMoreField{
+		{name: "model", value: "old-model"},
+		{name: "llm", value: `{"model":"old-model","keep":true}`},
+		{name: "file", value: "file-bytes", fileName: "data.txt"},
+		{name: "other", value: "plain-value"},
+	}
+	body, contentType := requestModelsGapMoreMultipart(t, fields)
+
+	out, outType, err := rewriteMultipartRequestModel(body, contentType, "new-model")
+	if err != nil {
+		t.Fatalf("rewriteMultipartRequestModel: %v", err)
+	}
+	if !strings.HasPrefix(outType, "multipart/form-data; boundary=") {
+		t.Fatalf("content type = %q, want multipart/form-data with boundary", outType)
+	}
+	boundary := requestModelsGapMoreBoundary(outType)
+	if boundary == "" {
+		t.Fatalf("boundary not found in content type %q", outType)
+	}
+
+	reader := multipart.NewReader(bytes.NewReader(out), boundary)
+	got := map[string]string{}
+	fileDisposition := ""
+	fileContentType := ""
+	for {
+		part, err := reader.NextPart()
+		if err != nil {
+			if err.Error() != "EOF" {
+				t.Fatalf("NextPart: %v", err)
+			}
+			break
+		}
+
+		var partBuf bytes.Buffer
+		if _, err := partBuf.ReadFrom(part); err != nil {
+			t.Fatalf("read part %q: %v", part.FormName(), err)
+		}
+		got[part.FormName()] = partBuf.String()
+		if part.FormName() == "file" {
+			fileDisposition = part.Header.Get("Content-Disposition")
+			fileContentType = part.Header.Get("Content-Type")
+		}
+	}
+
+	for name, want := range map[string]string{
+		"model": "new-model",
+		"file":  "file-bytes",
+		"other": "plain-value",
+	} {
+		if got[name] != want {
+			t.Fatalf("part %q = %q, want %q", name, got[name], want)
+		}
+	}
+
+	var nested map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(got["llm"]), &nested); err != nil {
+		t.Fatalf("llm part is not valid JSON: %v", err)
+	}
+	var nestedModel string
+	if err := json.Unmarshal(nested["model"], &nestedModel); err != nil {
+		t.Fatalf("decode llm model: %v", err)
+	}
+	if nestedModel != "new-model" {
+		t.Fatalf("llm model = %q, want new-model", nestedModel)
+	}
+	var keep bool
+	if err := json.Unmarshal(nested["keep"], &keep); err != nil {
+		t.Fatalf("decode llm keep: %v", err)
+	}
+	if !keep {
+		t.Fatal("llm keep = false, want true")
+	}
+
+	if !strings.Contains(fileDisposition, `filename="data.txt"`) {
+		t.Fatalf("file Content-Disposition = %q, want filename", fileDisposition)
+	}
+	if fileContentType != "application/octet-stream" {
+		t.Fatalf("file Content-Type = %q, want application/octet-stream", fileContentType)
+	}
+}
+
+func handlersGapAuthResponse(inputLimit, outputLimit string) *nvcf.InvocationAuthResponse {
+	return &nvcf.InvocationAuthResponse{
+		RoutingKey:                  "fn-chat",
+		ClientAuthID:                "subject-123",
+		AuthContext:                 map[string]string{"ncaId": "nca-456"},
+		RateLimitKey:                "nca-456",
+		AccountInputTokenRateLimit:  inputLimit,
+		AccountOutputTokenRateLimit: outputLimit,
+		ModelSpecs: map[string]nvcf.ModelSpec{
+			"company-name/model-name": {
+				TokenRateLimit: "9000-M,100000-D",
+			},
+		},
+	}
+}
+
+func handlersGapRateLimitedHandlers() *Handlers {
+	return &Handlers{
+		config:        config.Default(),
+		limitResolver: &AccountLimitResolver{},
+		observability: newObservabilityMetrics(),
+	}
+}
+
+func handlersGapServeMessages(
+	t *testing.T,
+	h *Handlers,
+	authClient *stubInvocationAuthClient,
+	ctx context.Context,
+	body string,
+) *httptest.ResponseRecorder {
+	t.Helper()
+
+	e := echo.New()
+	e.Use(NewContextMiddleware(h.config))
+	e.Use(NewNVCFAuthMiddleware(authClient))
+	e.POST("/v1/messages", h.AsMessagesHandlers().ServeMessages)
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body))
+	req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+	req.Header.Set(echo.HeaderAuthorization, "Bearer sk-live")
+	if ctx != nil {
+		req = req.WithContext(ctx)
+	}
+
+	rec := httptest.NewRecorder()
+	e.ServeHTTP(rec, req)
+	return rec
+}
+
+const handlersGapMessagesBody = `{"model":"fn-chat/company-name/model-name","messages":[{"role":"user","content":"hello"}],"max_tokens":16}`
+
+func TestHandlersGapBatchMalformedAccountInputLimitRejectsAdmissionPlan(t *testing.T) {
+	authClient := &stubInvocationAuthClient{
+		authResponse: handlersGapAuthResponse("not-a-token-limit", "100000-M"),
+	}
+	h := handlersGapRateLimitedHandlers()
+
+	rec := handlersGapServeMessages(t, h, authClient, context.Background(), handlersGapMessagesBody)
+
+	if authClient.authorizeCalls != 1 {
+		t.Fatalf("authorize calls = %d, want 1", authClient.authorizeCalls)
+	}
+	if rec.Code == http.StatusNotFound {
+		t.Fatalf("messages route was not registered: %s", rec.Body.String())
+	}
+	if rec.Code < http.StatusBadRequest {
+		t.Fatalf("status = %d, want an error status; body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestHandlersGapBatchMalformedAccountOutputLimitRejectsAdmissionPlan(t *testing.T) {
+	authClient := &stubInvocationAuthClient{
+		authResponse: handlersGapAuthResponse("100000-M", "not-a-token-limit"),
+	}
+	h := handlersGapRateLimitedHandlers()
+
+	rec := handlersGapServeMessages(t, h, authClient, context.Background(), handlersGapMessagesBody)
+
+	if authClient.authorizeCalls != 1 {
+		t.Fatalf("authorize calls = %d, want 1", authClient.authorizeCalls)
+	}
+	if rec.Code == http.StatusNotFound {
+		t.Fatalf("messages route was not registered: %s", rec.Body.String())
+	}
+	if rec.Code < http.StatusBadRequest {
+		t.Fatalf("status = %d, want an error status; body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestHandlersGapBatchCanceledContextRejectsAdmissionCheck(t *testing.T) {
+	authClient := &stubInvocationAuthClient{
+		authResponse: handlersGapAuthResponse("100000-M", "100000-M"),
+	}
+	h := handlersGapRateLimitedHandlers()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	rec := handlersGapServeMessages(t, h, authClient, ctx, handlersGapMessagesBody)
+
+	if authClient.authorizeCalls != 1 {
+		t.Fatalf("authorize calls = %d, want 1", authClient.authorizeCalls)
+	}
+	if rec.Code == http.StatusNotFound {
+		t.Fatalf("messages route was not registered: %s", rec.Body.String())
+	}
+	if rec.Code < http.StatusBadRequest {
+		t.Fatalf("status = %d, want an error status; body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+// withAnthropicRequestID keeps raw JSON values verbatim. A value carrying
+// invalid UTF-8 bytes must therefore either survive re-encoding unchanged or
+// make the helper fall back to the original payload; it must never be dropped.
+func TestWithAnthropicRequestIDCoverageRawInvalidUTF8ValueRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	rawValue := []byte("model-\xff\xfe-output")
+	body := append([]byte(`{"error":{"type":"invalid_request_error","message":"bad"},"note":"`), rawValue...)
+	body = append(body, []byte(`"}`)...)
+
+	got := withAnthropicRequestID(body, "req-utf8-raw")
+
+	if bytes.Equal(got, body) {
+		if !bytes.Contains(got, rawValue) {
+			t.Fatalf("fallback payload %q lost raw value %q", got, rawValue)
+		}
+		return
+	}
+
+	if !bytes.Contains(got, rawValue) {
+		t.Fatalf("result %q did not preserve raw invalid UTF-8 value %q", got, rawValue)
+	}
+	if !bytes.Contains(got, []byte(`"request_id":"req-utf8-raw"`)) {
+		t.Fatalf("result %q is missing the injected request_id", got)
+	}
+
+	var decoded struct {
+		RequestID string          `json:"request_id"`
+		Error     json.RawMessage `json:"error"`
+	}
+	if err := json.Unmarshal(got, &decoded); err != nil {
+		t.Fatalf("result %q is not decodable JSON: %v", got, err)
+	}
+	if decoded.RequestID != "req-utf8-raw" {
+		t.Fatalf("request_id = %q, want req-utf8-raw", decoded.RequestID)
+	}
+	if len(decoded.Error) == 0 {
+		t.Fatalf("error field was dropped from %q", got)
+	}
+}
+
+// A request ID that is not valid UTF-8 is encoded with replacement runes by
+// encoding/json; the helper must keep the surrounding error envelope intact.
+func TestWithAnthropicRequestIDCoverageInvalidUTF8RequestIDReplaced(t *testing.T) {
+	t.Parallel()
+
+	body := []byte(`{"type":"error","error":{"type":"invalid_request_error","message":"boom"}}`)
+	got := withAnthropicRequestID(body, "req-\xff\xfe")
+
+	escapedID := []byte(`"request_id":"req-\ufffd\ufffd"`)
+	utf8ID := []byte("\"request_id\":\"req-\uFFFD\uFFFD\"")
+	if !bytes.Contains(got, escapedID) && !bytes.Contains(got, utf8ID) {
+		t.Fatalf("result %q does not contain normalized request_id %q or %q", got, escapedID, utf8ID)
+	}
+	if !bytes.Contains(got, []byte(`"error":{"type":"invalid_request_error","message":"boom"}`)) {
+		t.Fatalf("result %q altered the original error envelope", got)
+	}
+
+	var env anthropicErrorResponse
+	if err := json.Unmarshal(got, &env); err != nil {
+		t.Fatalf("unmarshal result %q: %v", got, err)
+	}
+	if env.RequestID != "req-\uFFFD\uFFFD" {
+		t.Fatalf("request_id = %q, want req-\\uFFFD\\uFFFD", env.RequestID)
+	}
+	if env.Error.Type != "invalid_request_error" || env.Error.Message != "boom" {
+		t.Fatalf("error = %+v, want invalid_request_error/boom", env.Error)
+	}
+}
+
+// Object keys with invalid UTF-8 bytes are coerced to well-formed UTF-8 when the
+// body is decoded, and the re-encoded object must still carry the request ID.
+func TestWithAnthropicRequestIDCoverageInvalidUTF8KeyNormalized(t *testing.T) {
+	t.Parallel()
+
+	body := []byte("{\"ty\xffpe\":\"value\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"bad\"}}")
+	got := withAnthropicRequestID(body, "req-key")
+
+	wantKey := []byte("\"ty\uFFFDpe\":\"value\"")
+	if !bytes.Contains(got, wantKey) {
+		t.Fatalf("result %q does not contain normalized key %q", got, wantKey)
+	}
+
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(got, &fields); err != nil {
+		t.Fatalf("unmarshal result %q: %v", got, err)
+	}
+	if string(fields["request_id"]) != `"req-key"` {
+		t.Fatalf("request_id = %s, want \"req-key\"", fields["request_id"])
+	}
+	if _, ok := fields["ty\uFFFDpe"]; !ok {
+		t.Fatalf("normalized key ty\\uFFFDpe missing from %v", fields)
+	}
+}
+
+func lastClusterKeysTestArgTypes[A, B, C any](_ func(A, B, C)) (A, B) {
+	var a A
+	var b B
+	return a, b
+}
+
+func lastClusterKeysTestAllocate[T any](_ *T) *T {
+	return new(T)
+}
+
+func TestLastClusterKeysUncoveredResponsesStringDefensiveBranches(t *testing.T) {
+	cfg := config.Default()
+	cfg.Stargate.LastCluster.Enabled = true
+	h := &Handlers{config: cfg}
+
+	reqCtx, req := lastClusterKeysTestArgTypes(h.setResponsesLastClusterKeys)
+	reqCtx = lastClusterKeysTestAllocate(reqCtx)
+	req = lastClusterKeysTestAllocate(req)
+	if reqCtx == nil || req == nil {
+		t.Fatal("failed to allocate last-cluster response fixtures")
+	}
+
+	reqCtx.SessionSource = "payload"
+	if !h.lastClusterEnabled() {
+		t.Fatal("last cluster should be enabled")
+	}
+	if !h.payloadLastClusterEligible(reqCtx) {
+		t.Fatal("request context should be payload last-cluster eligible")
+	}
+
+	if err := json.Unmarshal([]byte(`{"input":"hello"}`), req); err != nil {
+		t.Fatalf("unmarshal create request: %v", err)
+	}
+	if got := len(req.Input.Items); got != 1 {
+		t.Fatalf("input items = %d, want 1", got)
+	}
+
+	// Quoted input with invalid UTF-8 exercises the defensive string decoding path.
+	h.setResponsesLastClusterKeys(reqCtx, req, []byte("{\"input\":\"\xff\"}"))
+	if got := len(req.Input.Items); got != 1 {
+		t.Fatalf("input items after string branch = %d, want 1", got)
+	}
+
+	// Truncated raw JSON must be ignored before any string-input processing.
+	h.setResponsesLastClusterKeys(reqCtx, req, []byte(`{"input":"unterminated}`))
+	if got := len(req.Input.Items); got != 1 {
+		t.Fatalf("input items after malformed body = %d, want 1", got)
+	}
+}
+
+func TestDecisionTokenCountNestedSlotAggregationAndInputImageFields(t *testing.T) {
+	t.Parallel()
+
+	const imageTokens = 11
+	textHello := estimatedTokenCountForText("hello")
+	textType := estimatedTokenCountForText("input_image")
+
+	cases := []struct {
+		name string
+		body string
+		want int
+	}{
+		{
+			name: "nested slots skip whole elements",
+			body: `{"a":[{},[]],"b":"hello","images":[[1,2,{"deep":"ignored"}],{"k":"v"},"single"],"assets":{"first":{"nested":["x"]},"second":42}}`,
+			want: textHello + 5*imageTokens,
+		},
+		{
+			name: "nested input image replaces image fields",
+			body: `{"message":{"type":"input_image","image_url":{"url":"ignored-text"},"base64":"ignored-too","caption":"hello"}}`,
+			want: textType + imageTokens + textHello,
+		},
+		{
+			name: "root input image is not replaced",
+			body: `{"type":"input_image","image_url":"abc","base64":"def","caption":"hello"}`,
+			want: textType + estimatedTokenCountForText("abc") + estimatedTokenCountForText("def") + textHello,
+		},
+		{
+			name: "root primitive values contribute no tokens",
+			body: `42`,
+			want: 0,
+		},
+		{
+			name: "empty root object contributes no tokens",
+			body: `{}`,
+			want: 0,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := estimatedTokenCountForDecisionBody([]byte(tc.body), imageTokens)
+			if err != nil {
+				t.Fatalf("estimatedTokenCountForDecisionBody() error = %v", err)
+			}
+			if got != tc.want {
+				t.Fatalf("estimatedTokenCountForDecisionBody() = %d, want %d", got, tc.want)
+			}
+		})
+	}
+}

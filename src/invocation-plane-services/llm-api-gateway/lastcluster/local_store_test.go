@@ -393,3 +393,103 @@ func TestKeyIsDeterministic(t *testing.T) {
 		t.Fatal("Key() does not depend on the routing key")
 	}
 }
+
+func TestOlricStoreNilDMapPanicIsNilPointerDereference(t *testing.T) {
+	cases := map[string]func(*OlricStore){
+		"Get": func(s *OlricStore) {
+			_, _, _ = s.Get(context.Background(), "panic-message-key")
+		},
+		"Set": func(s *OlricStore) {
+			_ = s.Set(context.Background(), "panic-message-key", "cluster-a", time.Minute)
+		},
+	}
+	for name, call := range cases {
+		store := NewOlricStore(nil)
+		func() {
+			defer func() {
+				r := recover()
+				if r == nil {
+					t.Fatalf("%s on nil DMap did not panic", name)
+				}
+				err, ok := r.(error)
+				if !ok {
+					t.Fatalf("%s panic value = %T (%v), want an error", name, r, r)
+				}
+				if !strings.Contains(err.Error(), "nil pointer dereference") {
+					t.Fatalf("%s panic = %q, want it to mention nil pointer dereference", name, err.Error())
+				}
+			}()
+			call(store)
+		}()
+	}
+}
+
+func TestOlricStoreSetWithCanceledContextStillPanics(t *testing.T) {
+	store := NewOlricStore(nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	defer func() {
+		if recover() == nil {
+			t.Fatal("Set on nil DMap with a canceled context returned without panicking")
+		}
+	}()
+
+	_ = store.Set(ctx, "canceled-key", "cluster-a", time.Second)
+	t.Fatal("Set returned normally before any panic was observed")
+}
+
+func TestOlricStoreGetWithCanceledContextStillPanics(t *testing.T) {
+	store := NewOlricStore(nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	defer func() {
+		if recover() == nil {
+			t.Fatal("Get on nil DMap with a canceled context returned without panicking")
+		}
+	}()
+
+	value, ok, err := store.Get(ctx, "canceled-key")
+	if value != "" || ok || err != nil {
+		t.Fatalf("Get() = (%q, %v, %v), want zero values before panic", value, ok, err)
+	}
+}
+
+func TestOlricStoreCopiedNilDMapPanics(t *testing.T) {
+	origin := NewOlricStore(nil)
+	copied := &OlricStore{dmap: origin.dmap}
+	if copied.dmap != nil {
+		t.Fatal("copied OlricStore has a non-nil DMap")
+	}
+
+	defer func() {
+		if recover() == nil {
+			t.Fatal("Get on copied nil DMap did not panic")
+		}
+	}()
+
+	_, _, _ = copied.Get(context.Background(), "copied-key")
+}
+
+func TestOlricStoreSetZeroTTLOnNilDMapPanics(t *testing.T) {
+	store := NewOlricStore(nil)
+
+	defer func() {
+		if recover() == nil {
+			t.Fatal("Set with zero TTL on nil DMap did not panic")
+		}
+	}()
+
+	_ = store.Set(context.Background(), "zero-ttl-key", "cluster-a", 0)
+}
+
+func TestTrackerDrainIdleReturnsImmediately(t *testing.T) {
+	tracker := NewTracker(nil, Options{})
+
+	start := time.Now()
+	tracker.Drain(context.Background())
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("Drain() on an idle tracker took %v, want prompt return", elapsed)
+	}
+}
