@@ -41,7 +41,7 @@ RUN cd otelcol && \
 ### enough: it has no libc6 or zlib1g, and keeps the nvs user, CA
 ### certificates, and tzdata.
 ####
-FROM nvcr.io/nvidia/distroless/static:v4.1.5 AS nvcf-otel-collector
+FROM nvcr.io/nvidia/distroless/static:v4.2.3 AS nvcf-otel-collector
 
 LABEL description="NVCF OpenTelemetry Collector - Custom build with curated components for NVCF services"
 LABEL version="0.160.0"
