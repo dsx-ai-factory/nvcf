@@ -817,6 +817,10 @@ podDisruptionBudget:
 podAnnotations:
   {{- toYaml . | nindent 2 }}
 {{- end }}
+{{- with dig "natsAuthCalloutService" "metrics" dict .Values }}
+metrics:
+  {{- toYaml . | nindent 2 }}
+{{- end }}
 {{- end }}
 
 natsAuthCalloutService:

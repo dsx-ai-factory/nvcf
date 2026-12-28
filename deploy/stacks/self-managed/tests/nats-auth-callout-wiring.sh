@@ -29,6 +29,7 @@ YAML
 
 values_file="$work_dir/nats-auth-callout-values.yaml"
 custom_values_file="$work_dir/nats-auth-callout-custom-values.yaml"
+metrics_values_file="$work_dir/nats-auth-callout-metrics-values.yaml"
 
 write_values() {
   local output_file="$1"
@@ -56,6 +57,12 @@ write_values "$custom_values_file" \
   --state-values-set nats.authCallout.secretName=custom-auth-callout-nkeys \
   --state-values-set natsAuthCalloutService.serviceConfig.logging.sampling.initial=0 \
   --state-values-set natsAuthCalloutService.serviceConfig.service.nats_url=nats://elsewhere.example.com:4222
+
+write_values "$metrics_values_file" \
+  --state-values-set natsAuthCalloutService.metrics.enabled=true \
+  --state-values-set natsAuthCalloutService.metrics.port=9191 \
+  --state-values-set natsAuthCalloutService.metrics.serviceMonitor.enabled=true \
+  --state-values-set natsAuthCalloutService.metrics.serviceMonitor.interval=30s
 
 expected_repository="registry.example.com/example/nvcf/nvcf-nats-auth-callout-service"
 actual_repository="$(yq -r '.image.repository // ""' "$values_file")"
@@ -170,5 +177,42 @@ test "$(yq -r '.data."config.yaml" | from_yaml | .logging.sampling.initial' "$cu
   fail "serviceConfig.logging.sampling.initial did not reach the rendered config"
 test "$(yq -r '.data."config.yaml" | from_yaml | .service.nats_url' "$custom_config_manifest_file")" = "$expected_nats_url" ||
   fail "serviceConfig.service.nats_url must stay the stack's"
+
+# natsAuthCalloutService.metrics is forwarded whole to the release, and
+# nothing is emitted when it is unset.
+test "$(yq -r '.metrics' "$values_file")" = null ||
+  fail "metrics must stay chart-owned when unset"
+test "$(yq -r '.metrics.enabled' "$metrics_values_file")" = true ||
+  fail "natsAuthCalloutService.metrics.enabled did not reach the release"
+test "$(yq -r '.metrics.port' "$metrics_values_file")" = 9191 ||
+  fail "natsAuthCalloutService.metrics.port did not reach the release"
+test "$(yq -r '.metrics.serviceMonitor.enabled' "$metrics_values_file")" = true ||
+  fail "natsAuthCalloutService.metrics.serviceMonitor.enabled did not reach the release"
+test "$(yq -r '.metrics.serviceMonitor.interval' "$metrics_values_file")" = 30s ||
+  fail "natsAuthCalloutService.metrics.serviceMonitor.interval did not reach the release"
+
+# The chart honors what the release receives: nothing by default, the metrics
+# port, Service and ServiceMonitor when forwarded.
+default_metrics_manifest="$work_dir/nats-auth-callout-default-metrics-manifest.yaml"
+helm template nats-auth-callout-service "$stack_dir/../../helm/nats-auth-callout" \
+  --namespace nats-system --values "$values_file" >"$default_metrics_manifest" ||
+  fail "NATS auth-callout chart did not render with default metrics"
+test "$(yq -r 'select(.kind == "Deployment") | .spec.template.spec.containers[0].ports[] | select(.name == "metrics") | .containerPort' "$default_metrics_manifest")" = "" ||
+  fail "metrics port rendered although metrics are unset"
+test -z "$(yq -r 'select(.kind == "ServiceMonitor") | .kind' "$default_metrics_manifest")" ||
+  fail "ServiceMonitor rendered although metrics are unset"
+
+forwarded_metrics_manifest="$work_dir/nats-auth-callout-forwarded-metrics-manifest.yaml"
+helm template nats-auth-callout-service "$stack_dir/../../helm/nats-auth-callout" \
+  --namespace nats-system --values "$metrics_values_file" >"$forwarded_metrics_manifest" ||
+  fail "NATS auth-callout chart did not render with forwarded metrics"
+test "$(yq -r 'select(.kind == "Deployment") | .spec.template.spec.containers[0].ports[] | select(.name == "metrics") | .containerPort' "$forwarded_metrics_manifest")" = 9191 ||
+  fail "forwarded metrics port did not reach the container"
+test "$(yq -r 'select(.kind == "Deployment") | .spec.template.spec.containers[0].env[] | select(.name == "NVCF_NATS_AUTH_CALLOUT_SERVICE_METRICS_ENABLED") | .value' "$forwarded_metrics_manifest")" = true ||
+  fail "forwarded metrics.enabled did not reach the container environment"
+test "$(yq -r 'select(.kind == "Service" and (.metadata.name | test("-metrics$"))) | .spec.ports[0].port' "$forwarded_metrics_manifest")" = 9191 ||
+  fail "metrics Service did not render on the forwarded port"
+test "$(yq -r 'select(.kind == "ServiceMonitor") | .spec.endpoints[0].interval' "$forwarded_metrics_manifest")" = 30s ||
+  fail "ServiceMonitor did not render with the forwarded interval"
 
 echo "nats-auth-callout-wiring: ok"
