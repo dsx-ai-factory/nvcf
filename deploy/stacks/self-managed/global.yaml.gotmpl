@@ -641,6 +641,10 @@ nats:
     image:
       registry: {{ .Values.global.image.registry }}
       repository: {{ .Values.global.image.repository }}/alpine-k8s
+  {{- with dig "nats" "promExporter" dict .Values }}
+  promExporter:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
   {{- if eq $natsWorkerAuth "token" }}
   authCallout:
     workerTokenAuth:
