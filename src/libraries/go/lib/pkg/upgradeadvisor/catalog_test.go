@@ -45,6 +45,8 @@ func TestRejectCatalog(t *testing.T) {
 		"missing qualification": func(s *source) { s.Transitions[0].Qualification = "" },
 		"missing reason":        func(s *source) { s.Transitions[0].Reason = " " },
 		"missing evidence":      func(s *source) { s.Transitions[0].Evidence = "" },
+		"pipe in evidence":      func(s *source) { s.Transitions[0].Evidence = "https://example.org/results?case=one|two" },
+		"pipe in procedure":     func(s *source) { s.Transitions[0].Procedure = "https://example.org/guide/one|two" },
 		"bad procedure":         func(s *source) { s.Transitions[0].Procedure = "javascript:alert(1)" },
 		"missing checks":        func(s *source) { s.Transitions[0].Checks = nil },
 		"blank check":           func(s *source) { s.Transitions[0].Checks = []Check{{Text: " "}} },
@@ -82,6 +84,13 @@ func TestRejectCatalog(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestEncodedPipeInLinks(t *testing.T) {
+	s := fixture()
+	s.Transitions[0].Evidence = "https://example.org/results?case=one%7Ctwo"
+	s.Transitions[0].Procedure = "https://example.org/guide/one%7Ctwo"
+	loadFixture(t, s)
 }
 
 func TestRejectMalformedInputs(t *testing.T) {

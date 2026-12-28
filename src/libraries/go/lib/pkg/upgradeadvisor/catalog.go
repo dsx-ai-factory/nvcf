@@ -290,7 +290,7 @@ var localGuide = regexp.MustCompile(`^\./[a-zA-Z0-9._-]+\.mdx?(#[a-zA-Z0-9_-]+)?
 
 func validLink(link string) bool {
 	u, err := url.Parse(link)
-	if err != nil || strings.ContainsAny(link, " \t\r\n<>(){}\\") {
+	if err != nil || strings.ContainsAny(link, " \t\r\n<>(){}\\|") {
 		return false
 	}
 	return localGuide.MatchString(link) || (u.Scheme == "https" && u.Hostname() != "" && u.User == nil)
