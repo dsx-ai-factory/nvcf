@@ -37,6 +37,11 @@ prometheusOperatorCrds:
     url: https://prometheus-community.github.io/helm-charts
     oci: false
   version: "31.0.1"
+  # Optional path to a local chart archive or directory, relative to
+  # helmfile.d. When set, the release installs it instead of the repository
+  # chart, no repository is added and version is not used. Empty uses
+  # chartRepository.
+  chartPath: ""
   values:
     crds:
       alertmanagerconfigs:
@@ -65,6 +70,11 @@ opentelemetryOperator:
     url: https://open-telemetry.github.io/opentelemetry-helm-charts
     oci: false
   version: "0.122.0"
+  # Optional path to a local chart archive or directory, relative to
+  # helmfile.d. When set, the release installs it instead of the repository
+  # chart, no repository is added and version is not used. Empty uses
+  # chartRepository.
+  chartPath: ""
   admissionWebhooks:
     certManager:
       enabled: false
@@ -130,6 +140,11 @@ victoriaMetrics:
     url: https://victoriametrics.github.io/helm-charts
     oci: false
   version: "0.45.0"
+  # Optional path to a local chart archive or directory, relative to
+  # helmfile.d. When set, the release installs it instead of the repository
+  # chart, no repository is added and version is not used. Empty uses
+  # chartRepository.
+  chartPath: ""
   server:
     # The image tag follows the chart appVersion.
     image:
