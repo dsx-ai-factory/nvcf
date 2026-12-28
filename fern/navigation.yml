@@ -477,6 +477,9 @@ navigation:
   - section: Upgrade Notes
     skip-slug: true
     contents:
+    - page: Upgrade Paths
+      path: ../docs/overview/release-notes/upgrade-paths.md
+      slug: upgrade-paths
     - page: 1.0.4 to 1.1.1 Upgrade
       path: ../docs/overview/release-notes/1.0.4-to-1.1.1-upgrade.md
       slug: 1-0-4-to-1-1-1-upgrade

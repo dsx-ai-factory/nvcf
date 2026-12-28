@@ -179,6 +179,61 @@ anonymous downloads of every asset and record the `nvcf/X.Y.Z` tag commit and
 manifest digest. Product publication does not change the docs default or
 publish the site.
 
+## Update the upgrade paths
+
+The upgrade guide maintainer updates the catalog
+when preparing a release. QA reviews the evidence and its scope. The release
+owner approves the rules and the status of each transition.
+
+```mermaid
+flowchart LR
+    C["Upgrade catalog"] --> P["Go planner"]
+    M["Release manifests"] --> P
+    P --> G["Documentation generator"]
+    G --> D["Upgrade Paths chapter"]
+    G --> J["All release pairs in JSON"]
+```
+
+1. Add the repository-relative path of the final schema 2 manifest to
+   `docs/upgrade-paths.yaml`. Increment the catalog label for each revision.
+   The first catalog covers 1.0.4, 1.1.0 and 1.1.1. Earlier editions lack
+   umbrella manifests. Keep their procedures accessible from the chapter.
+2. Add one transition for each published procedure between listed releases.
+   Link the guide and its evidence. Record prerequisites, configuration,
+   stack order and checks. List the complete version combination after each
+   step in `allowed_states`, including the target. The planner takes each
+   update version from the target manifest. It checks peer versions within
+   each release. The guide maintainer reviews temporary combinations.
+3. Set a unique positive priority per source. Among the shortest paths the
+   planner compares priorities from the first transition onward. Lower
+   numbers take precedence. A manifest's `previous_version` selects the
+   example for the chapter. It never authorizes an upgrade.
+4. Record required stops with their reasons and checks. Both SemVer ranges
+   match the original request. A stop must lie strictly between the endpoints.
+   Record all applicable rules even when the catalog lacks a complete path.
+5. Record `documented` support for a published procedure. Use `not-assessed`
+   until QA records results. Use `validated` for successful tests within the
+   scope of the linked evidence. Only release qualification can authorize
+   `qualified` for a transition. A qualified product manifest alone cannot.
+6. Regenerate both files and run the checks from the repository root.
+
+```bash
+go run -C tools/upgrade-paths . --repo ../..
+go test -C src/libraries/go/lib -mod=vendor ./pkg/upgradeadvisor/...
+go test -C tools/upgrade-paths ./...
+./tools/ci/check-docs
+tools/ci/preview-docs --check
+```
+
+Commit the catalog with `upgrade-paths.md` and `upgrade-plans.json` under
+`docs/overview/release-notes/`. CI compares both files byte for byte.
+The SHA-256 digest covers the YAML bytes followed by each manifest path,
+a zero byte and the manifest bytes in catalog order. It identifies the
+inputs. Every completion check remains pending.
+
+For an existing maintained edition, use the reviewed generated files for
+that edition and its navigation. Follow [Correct docs without a release](#correct-docs-without-a-release).
+
 ## Prepare and activate maintained docs
 
 Maintained docs support qualified schema 1 and schema 2 products. Schema 1

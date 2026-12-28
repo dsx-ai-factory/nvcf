@@ -14,6 +14,7 @@ if [ -n "$bad" ]; then
 fi
 
 ./tools/ci/check-doc-version-sync
+go run -C tools/upgrade-paths . --repo "$repo_root" --check
 docs_mode="$(go run -C tools/docs-version-sync . umbrella docs-mode --repo "$repo_root")"
 case "$docs_mode" in
   umbrella|legacy) ;;
