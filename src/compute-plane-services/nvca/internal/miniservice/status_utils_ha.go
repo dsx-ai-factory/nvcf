@@ -280,17 +280,7 @@ func haUtilsViewErrorResult(ctx context.Context, err error) (reconcile.Result, e
 // still serves.
 func replicaServes(p *corev1.Pod, byWorkerReadiness bool) bool {
 	ready, _ := workerReady(p)
-	return ready && (podReadyConditionTrue(p) || (byWorkerReadiness && podNotReadyByKubeletContainers(p)))
-}
-
-// podReadyConditionTrue reports whether the pod Ready condition is present and true.
-func podReadyConditionTrue(pod *corev1.Pod) bool {
-	for _, c := range pod.Status.Conditions {
-		if c.Type == corev1.PodReady {
-			return c.Status == corev1.ConditionTrue
-		}
-	}
-	return false
+	return ready && (nvcak8sutil.IsPodReady(p.Status) || (byWorkerReadiness && podNotReadyByKubeletContainers(p)))
 }
 
 // podNotReadyByKubeletContainers reports whether the pod Ready condition is False because the kubelet found a container

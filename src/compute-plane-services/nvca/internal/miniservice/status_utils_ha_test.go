@@ -722,8 +722,8 @@ func TestReplicaOnAnUnreachableNodeDoesNotServe(t *testing.T) {
 		missing.Status.Conditions = kept
 		s := summarizeUtilsReplicas(2, []*corev1.Pod{unknown, missing}, statusesOf(unknown, missing))
 		assert.EqualValues(t, 0, s.Serving)
-		assert.False(t, podReadyConditionTrue(unknown))
-		assert.False(t, podReadyConditionTrue(missing))
+		assert.False(t, nvcak8sutil.IsPodReady(unknown.Status))
+		assert.False(t, nvcak8sutil.IsPodReady(missing.Status))
 	})
 	t.Run("a pod with the Ready condition true and a ready container serves", func(t *testing.T) {
 		p := servingReplica("utils-h1-a", now)
