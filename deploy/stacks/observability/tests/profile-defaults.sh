@@ -575,7 +575,10 @@ assert_yaml_value "$autoscaler_monitor_manifest" \
 # stack passes.
 collector_values="$work_dir/control-collector-values.yaml"
 write_release_values control otel-collector "$collector_values"
+# A non-default namespace catches a hardcoded one in the Target Allocator Role.
+collector_namespace=telemetry
 helm template otel-collector "$stack_dir/charts/nvcf-otel-collector" \
+  --namespace "$collector_namespace" \
   --values "$collector_values" \
   >"$work_dir/collector-manifests.yaml"
 
@@ -592,11 +595,6 @@ yq -e '(.manager.targetAllocatorImage.repository // "") != "" and (.manager.targ
   "$operator_values" >/dev/null ||
   fail "operator values must set the Target Allocator image repository and tag"
 collector_name="$(yq -r '.collectorName' "$stack_dir/charts/nvcf-otel-collector/values.yaml")"
-NVCF_TARGET_ALLOCATOR_ROLE="$collector_name-otel" yq -e '
-  select(.kind == "ClusterRole" and .metadata.name == strenv(NVCF_TARGET_ALLOCATOR_ROLE)) |
-  .rules[] | select(.apiGroups[] == "") | .resources[] | select(. == "secrets")
-' "$work_dir/collector-manifests.yaml" >/dev/null ||
-  fail "Target Allocator RBAC must allow referenced Secret discovery"
 assert_yaml_value "$work_dir/collector-manifests.yaml" \
   'select(.kind == "OpenTelemetryCollector") | .spec.replicas' 1 \
   'collector CR replicas default'
@@ -620,6 +618,52 @@ assert_equal "$(profile_releases_csv control \
   --state-values-set=collector.replicas=0)" \
   'default-monitors,opentelemetry-operator,prometheus-operator-crds,victoria-metrics' \
   'collector.replicas ignored without a stack-owned collector'
+
+collector_manifests="$work_dir/collector-manifests.yaml"
+target_allocator_role="$collector_name-otel"
+target_allocator_account="$collector_name-targetallocator"
+target_allocator_secrets_role="$collector_name-otel-secrets"
+target_allocator_secrets_binding="$target_allocator_secrets_role-targetallocator"
+
+# The Target Allocator watches Secrets in its own namespace by default and the
+# bundled monitors reference none, so Secret access comes from a Role in the
+# release namespace, never from the ClusterRole.
+assert_equal "$(NVCF_ROLE="$target_allocator_role" yq -N -r '
+  select(.kind == "ClusterRole" and .metadata.name == strenv(NVCF_ROLE)) |
+  .metadata.name
+' "$collector_manifests")" "$target_allocator_role" \
+  "Target Allocator ClusterRole"
+assert_equal "$(yq -N -r '
+  select(.kind == "ClusterRole") | .rules[] |
+  select((.resources // []) | any_c(. == "secrets")) |
+  (.apiGroups | join(",")) + ":" + (.resources | join(","))
+' "$collector_manifests")" "" \
+  "Target Allocator ClusterRole Secret rules"
+assert_equal "$(NVCF_ROLE="$target_allocator_secrets_role" yq -N -r '
+  select(.kind == "Role" and .metadata.name == strenv(NVCF_ROLE)) |
+  .metadata.namespace + "|" +
+  ([.rules[] | (.apiGroups | join(",")) + ":" + (.resources | join(",")) +
+    ":" + (.verbs | join(","))] | join(";"))
+' "$collector_manifests")" "$collector_namespace|:secrets:get,list,watch" \
+  "Target Allocator Secret Role"
+assert_equal "$(NVCF_BINDING="$target_allocator_secrets_binding" yq -N -r '
+  select(.kind == "RoleBinding" and .metadata.name == strenv(NVCF_BINDING)) |
+  .metadata.namespace + "|" + .roleRef.kind + "/" + .roleRef.name + "|" +
+  ([.subjects[] | .kind + "/" + .namespace + "/" + .name] | join(","))
+' "$collector_manifests")" \
+  "$collector_namespace|Role/$target_allocator_secrets_role|ServiceAccount/$collector_namespace/$target_allocator_account" \
+  "Target Allocator Secret RoleBinding"
+
+helm template otel-collector "$stack_dir/charts/nvcf-otel-collector" \
+  --namespace "$collector_namespace" \
+  --values "$collector_values" \
+  --set targetAllocatorRbac.create=false \
+  >"$work_dir/collector-manifests-without-rbac.yaml"
+assert_equal "$(yq -N -r '
+  select(.kind == "ClusterRole" or .kind == "ClusterRoleBinding" or
+    .kind == "Role" or .kind == "RoleBinding") | .kind
+' "$work_dir/collector-manifests-without-rbac.yaml")" "" \
+  "Target Allocator RBAC with targetAllocatorRbac.create=false"
 
 # Every supported external authentication mode must pass validation and retain
 # the external collector endpoint. Autoscaler-specific auth values are covered
