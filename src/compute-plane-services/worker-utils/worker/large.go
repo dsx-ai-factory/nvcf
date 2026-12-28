@@ -65,7 +65,7 @@ func (w *NVCFWorker) largeResponse(ctx context.Context, work *pb.WorkerInvokeFun
 			FunctionVersionId: w.config.FunctionVersionId,
 			RequestId:         work.RequestId,
 			NcaId:             work.NcaId,
-		}, auth.GrpcTokenFromSource(w.nvcfClient.NvcfTokenProvider))
+		}, auth.GrpcTokenFromSource(w.nvcfClient.NvcfTokenProvider, w.nvcfClient.DelegatedToken()))
 		if err != nil {
 			return "", fmt.Errorf("failed to fetch large response download url: %w", err)
 		}
@@ -241,7 +241,7 @@ func (w *NVCFWorker) multipartUpload(ctx context.Context, work *pb.WorkerInvokeF
 		RequestId:         work.RequestId,
 		FunctionId:        w.config.FunctionId,
 		FunctionVersionId: w.config.FunctionVersionId,
-	}, auth.GrpcTokenFromSource(w.nvcfClient.NvcfTokenProvider))
+	}, auth.GrpcTokenFromSource(w.nvcfClient.NvcfTokenProvider, w.nvcfClient.DelegatedToken()))
 	if err != nil {
 		return fmt.Errorf("failed to fetch multipart credentials %w", err)
 	}
