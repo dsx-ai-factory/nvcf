@@ -142,6 +142,12 @@ nvcf:
       token: ${kv.tokens.icms}
   event-ledger:
     enabled: false
+  # Self-hosted ICMS runs with oidcClusterIdentityEnabled, so it verifies delegated worker
+  # tokens; accept them here too. ICMS stays the verifier: with its flag off, introspection
+  # reports every token inactive.
+  worker:
+    delegated-token:
+      enabled: true
   api-keys:
     base-url: http://api-keys.api-keys.svc.cluster.local:8080
     # base-url: http://api-keys.nvcf.svc.cluster.local:8080 -- Use when self-hosted stack is ready
