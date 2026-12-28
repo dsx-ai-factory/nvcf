@@ -382,7 +382,7 @@ func (r *Reconciler) withoutUnreachableSidecarException(ctx context.Context, pod
 	out, copied := pods, false
 	reachable := map[string]bool{}
 	for i, p := range pods {
-		if p.DeletionTimestamp != nil || podReadyConditionTrue(p) || !replicaServes(p, true) {
+		if p.DeletionTimestamp != nil || nvcak8sutil.IsPodReady(p.Status) || !replicaServes(p, true) {
 			continue
 		}
 		ok, seen := reachable[p.Spec.NodeName]
