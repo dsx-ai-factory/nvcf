@@ -216,6 +216,9 @@ func startControllerManagerForAgent(
 			Kartas:                     kartas,
 			NsightProfilingAllowlist:   a.backendk8scache.nsightProfilingAllowlist,
 			UtilsHAMode:                utilsHAMode,
+			WorkerIdentityEnabled: workerIdentityEnabled(a.FeatureFlagFetcher,
+				a.AgentOptions.Config.Authz.ClusterIssuedTokenSource),
+			ClusterID: a.ClusterID,
 		},
 	); err != nil {
 		log.WithError(err).Error("Failed to create miniservice controller")
@@ -295,6 +298,16 @@ func deleteFinalizedSystemJobs(ctx context.Context, crclient client.Client, name
 			log.Error(err, "Failed to delete system job")
 		}
 	}
+}
+
+// workerIdentityEnabled reports whether NVCA provisions a delegated worker identity (worker ServiceAccount, projected
+// token, workerAuth registration) for MiniService utils pods. It needs a self-hosted cluster and the PSAT identity
+// source. An empty source means PSAT, as in the config defaults and the NATS queue setup.
+func workerIdentityEnabled(ff featureflag.FeatureFlagFetcher, tokenSource nvcaconfig.ClusterIssuedTokenSource) bool {
+	if tokenSource == "" {
+		tokenSource = nvcaconfig.ClusterIssuedTokenSourcePSAT
+	}
+	return ff.IsFeatureFlagEnabled(featureflag.SelfHosted) && tokenSource == nvcaconfig.ClusterIssuedTokenSourcePSAT
 }
 
 // utilsHAModeFrom returns the utils HA mode from the NVCA config, which the operator writes from its Helm value or the
