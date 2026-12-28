@@ -530,6 +530,10 @@ openbao:
       {{- if $haEnabled }}
       enabled: true
       replicas: {{ max 3 (dig "openbao" "server" "ha" "replicas" 3 .Values | int) }}
+      {{- else }}
+      {{- with dig "openbao" "server" "ha" "replicas" nil .Values }}
+      replicas: {{ . }}
+      {{- end }}
       {{- end }}
       {{- $openbaoDisruptionBudget := dig "openbao" "server" "ha" "disruptionBudget" dict .Values }}
       {{- if $haEnabled }}
