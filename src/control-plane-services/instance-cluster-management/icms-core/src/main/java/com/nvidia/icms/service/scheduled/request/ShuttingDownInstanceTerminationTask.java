@@ -88,6 +88,7 @@ public class ShuttingDownInstanceTerminationTask {
                 byocTerminateService.updateInstanceEntityState(instance, STUCK_IN_SHUTTING_DOWN_ERROR_LOG);
                 
                 instanceV2Repository.update(instance);
+                byocTerminateService.revokeWorkerIdentifiers(instance);
                 
                 // Send individual telemetry event for the terminated instance
                 sendInstanceTerminationTelemetry(instance);
