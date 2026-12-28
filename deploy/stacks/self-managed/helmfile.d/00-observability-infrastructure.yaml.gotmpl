@@ -12,6 +12,9 @@ environments:
 {{- fail (printf "observability.profile must be disabled, control, compute, or all, got %q" $profile) }}
 {{- end }}
 {{- if ne $profile "disabled" }}
+{{- /* The observability stack takes its pull secrets from observability.imagePullSecrets, not from the control plane's global.imagePullSecrets. */}}
+{{- $global := omit (dig "global" (dict) .Values) "imagePullSecrets" }}
+{{- $_ := set $global "imagePullSecrets" (dig "imagePullSecrets" (list) $observability) }}
 helmfiles:
   - path: ../../observability/helmfile.d/01-observability.yaml.gotmpl
     selectorsInherited: true
@@ -21,7 +24,7 @@ helmfiles:
           # resolved observability values below.
           observabilityEnvironmentLoaded: true
       - global:
-          {{- toYaml (dig "global" (dict) .Values) | nindent 10 }}
+          {{- toYaml $global | nindent 10 }}
       - observability:
           {{- toYaml $observability | nindent 10 }}
       {{- range $key := list "metricsBackend" "prometheusOperatorCrds" "opentelemetryOperator" "collector" "victoriaMetrics" "defaultMonitors" }}
