@@ -91,6 +91,7 @@ test: $(HELM_DIR)/helm $(HELMFILE_DIR)/helmfile
 	@tests/nats-container-resources.sh
 	@tests/nats-tls-wiring.sh
 	@tests/nats-auth-callout-wiring.sh
+	@tests/nats-auth-callout-metrics-service-name.sh
 	@tests/nats-worker-auth-wiring.sh
 	@tests/notary-image-repository.sh
 	@tests/nvcf-ui-migrations-image-tag.sh

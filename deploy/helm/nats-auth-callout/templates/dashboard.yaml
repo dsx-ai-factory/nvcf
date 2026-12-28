@@ -140,7 +140,7 @@ data:
                                 "type": "prometheus",
                                 "uid": "prometheus"
                             },
-                            "expr": "up{job=\"{{ include "app.fullname" . }}-metrics\"}",
+                            "expr": "up{job=\"{{ include "app.metricsServiceName" . }}\"}",
                             "refId": "A"
                         }
                     ],
@@ -203,7 +203,7 @@ data:
                                 "type": "prometheus",
                                 "uid": "prometheus"
                             },
-                            "expr": "up{job=\"{{ include "app.fullname" . }}-metrics\"}",
+                            "expr": "up{job=\"{{ include "app.metricsServiceName" . }}\"}",
                             "refId": "A"
                         }
                     ],
@@ -303,7 +303,7 @@ data:
                                 "type": "prometheus",
                                 "uid": "prometheus"
                             },
-                            "expr": "rate(gin_requests_total{job=\"{{ include "app.fullname" . }}-metrics\"}[5m])",
+                            "expr": "rate(gin_requests_total{job=\"{{ include "app.metricsServiceName" . }}\"}[5m])",
                             "refId": "A"
                         }
                     ],
@@ -390,7 +390,7 @@ data:
                                 "type": "prometheus",
                                 "uid": "prometheus"
                             },
-                            "expr": "rate(gin_request_duration_seconds_sum{job=\"{{ include "app.fullname" . }}-metrics\"}[5m]) / rate(gin_request_duration_seconds_count{job=\"{{ include "app.fullname" . }}-metrics\"}[5m])",
+                            "expr": "rate(gin_request_duration_seconds_sum{job=\"{{ include "app.metricsServiceName" . }}\"}[5m]) / rate(gin_request_duration_seconds_count{job=\"{{ include "app.metricsServiceName" . }}\"}[5m])",
                             "refId": "A"
                         }
                     ],
@@ -477,7 +477,7 @@ data:
                                 "type": "prometheus",
                                 "uid": "prometheus"
                             },
-                            "expr": "histogram_quantile(0.50, rate(gin_request_duration_seconds_bucket{job=\"{{ include "app.fullname" . }}-metrics\"}[5m]))",
+                            "expr": "histogram_quantile(0.50, rate(gin_request_duration_seconds_bucket{job=\"{{ include "app.metricsServiceName" . }}\"}[5m]))",
                             "legendFormat": "50th percentile",
                             "refId": "A"
                         },
@@ -486,7 +486,7 @@ data:
                                 "type": "prometheus",
                                 "uid": "prometheus"
                             },
-                            "expr": "histogram_quantile(0.90, rate(gin_request_duration_seconds_bucket{job=\"{{ include "app.fullname" . }}-metrics\"}[5m]))",
+                            "expr": "histogram_quantile(0.90, rate(gin_request_duration_seconds_bucket{job=\"{{ include "app.metricsServiceName" . }}\"}[5m]))",
                             "legendFormat": "90th percentile",
                             "refId": "B"
                         },
@@ -495,7 +495,7 @@ data:
                                 "type": "prometheus",
                                 "uid": "prometheus"
                             },
-                            "expr": "histogram_quantile(0.99, rate(gin_request_duration_seconds_bucket{job=\"{{ include "app.fullname" . }}-metrics\"}[5m]))",
+                            "expr": "histogram_quantile(0.99, rate(gin_request_duration_seconds_bucket{job=\"{{ include "app.metricsServiceName" . }}\"}[5m]))",
                             "legendFormat": "99th percentile",
                             "refId": "C"
                         }
@@ -583,7 +583,7 @@ data:
                                 "type": "prometheus",
                                 "uid": "prometheus"
                             },
-                            "expr": "rate(promhttp_metric_handler_requests_total{job=\"{{ include "app.fullname" . }}-metrics\"}[5m])",
+                            "expr": "rate(promhttp_metric_handler_requests_total{job=\"{{ include "app.metricsServiceName" . }}\"}[5m])",
                             "refId": "A"
                         }
                     ],
@@ -683,7 +683,7 @@ data:
                                 "type": "prometheus",
                                 "uid": "prometheus"
                             },
-                            "expr": "go_goroutines{job=\"{{ include "app.fullname" . }}-metrics\"}",
+                            "expr": "go_goroutines{job=\"{{ include "app.metricsServiceName" . }}\"}",
                             "refId": "A"
                         }
                     ],
@@ -770,7 +770,7 @@ data:
                                 "type": "prometheus",
                                 "uid": "prometheus"
                             },
-                            "expr": "go_memstats_alloc_bytes{job=\"{{ include "app.fullname" . }}-metrics\"}",
+                            "expr": "go_memstats_alloc_bytes{job=\"{{ include "app.metricsServiceName" . }}\"}",
                             "legendFormat": "Allocated",
                             "refId": "A"
                         },
@@ -779,7 +779,7 @@ data:
                                 "type": "prometheus",
                                 "uid": "prometheus"
                             },
-                            "expr": "go_memstats_sys_bytes{job=\"{{ include "app.fullname" . }}-metrics\"}",
+                            "expr": "go_memstats_sys_bytes{job=\"{{ include "app.metricsServiceName" . }}\"}",
                             "legendFormat": "System",
                             "refId": "B"
                         }
@@ -867,7 +867,7 @@ data:
                                 "type": "prometheus",
                                 "uid": "prometheus"
                             },
-                            "expr": "rate(go_gc_duration_seconds_count{job=\"{{ include "app.fullname" . }}-metrics\"}[5m])",
+                            "expr": "rate(go_gc_duration_seconds_count{job=\"{{ include "app.metricsServiceName" . }}\"}[5m])",
                             "refId": "A"
                         }
                     ],
@@ -954,7 +954,7 @@ data:
                                 "type": "prometheus",
                                 "uid": "prometheus"
                             },
-                            "expr": "rate(go_gc_duration_seconds_sum{job=\"{{ include "app.fullname" . }}-metrics\"}[5m]) / rate(go_gc_duration_seconds_count{job=\"{{ include "app.fullname" . }}-metrics\"}[5m])",
+                            "expr": "rate(go_gc_duration_seconds_sum{job=\"{{ include "app.metricsServiceName" . }}\"}[5m]) / rate(go_gc_duration_seconds_count{job=\"{{ include "app.metricsServiceName" . }}\"}[5m])",
                             "refId": "A"
                         }
                     ],
@@ -1054,7 +1054,7 @@ data:
                                 "type": "prometheus",
                                 "uid": "prometheus"
                             },
-                            "expr": "rate(process_cpu_seconds_total{job=\"{{ include "app.fullname" . }}-metrics\"}[5m]) * 100",
+                            "expr": "rate(process_cpu_seconds_total{job=\"{{ include "app.metricsServiceName" . }}\"}[5m]) * 100",
                             "refId": "A"
                         }
                     ],
@@ -1141,7 +1141,7 @@ data:
                                 "type": "prometheus",
                                 "uid": "prometheus"
                             },
-                            "expr": "process_resident_memory_bytes{job=\"{{ include "app.fullname" . }}-metrics\"}",
+                            "expr": "process_resident_memory_bytes{job=\"{{ include "app.metricsServiceName" . }}\"}",
                             "legendFormat": "Resident",
                             "refId": "A"
                         },
@@ -1150,7 +1150,7 @@ data:
                                 "type": "prometheus",
                                 "uid": "prometheus"
                             },
-                            "expr": "process_virtual_memory_bytes{job=\"{{ include "app.fullname" . }}-metrics\"}",
+                            "expr": "process_virtual_memory_bytes{job=\"{{ include "app.metricsServiceName" . }}\"}",
                             "legendFormat": "Virtual",
                             "refId": "B"
                         }
@@ -1238,7 +1238,7 @@ data:
                                 "type": "prometheus",
                                 "uid": "prometheus"
                             },
-                            "expr": "process_open_fds{job=\"{{ include "app.fullname" . }}-metrics\"}",
+                            "expr": "process_open_fds{job=\"{{ include "app.metricsServiceName" . }}\"}",
                             "refId": "A"
                         }
                     ],
@@ -1305,7 +1305,7 @@ data:
                                 "type": "prometheus",
                                 "uid": "prometheus"
                             },
-                            "expr": "time() - process_start_time_seconds{job=\"{{ include "app.fullname" . }}-metrics\"}",
+                            "expr": "time() - process_start_time_seconds{job=\"{{ include "app.metricsServiceName" . }}\"}",
                             "refId": "A"
                         }
                     ],

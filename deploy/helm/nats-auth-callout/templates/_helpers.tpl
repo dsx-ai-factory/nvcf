@@ -43,6 +43,15 @@ If release name contains chart name it will be used as a full name.
 {{- end }}
 
 {{/*
+Name of the metrics Service. The full name is cut so the suffix keeps the
+result within the 63-character limit for Service names.
+*/}}
+
+{{- define "app.metricsServiceName" -}}
+{{- printf "%s-metrics" (include "app.fullname" . | trunc 55 | trimSuffix "-") }}
+{{- end }}
+
+{{/*
 Create chart name and version as used by the chart label.
 */}}
 
