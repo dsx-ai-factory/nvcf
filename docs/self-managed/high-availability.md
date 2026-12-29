@@ -296,10 +296,19 @@ runs a one-member Raft cluster.
 Do not lower this value on an installed cluster by editing it alone. The
 StatefulSet removes the pods with the highest ordinals, but their members stay
 in the Raft peer set, and the pods that remain can lose quorum. Before you
-lower it, run these commands in an authenticated session on the active node,
-for example with `kubectl exec` into a pod in `vault-system`:
+lower it, run these commands with a token that can manage `sys/storage/raft/*`,
+such as the root token described in [Troubleshooting](./troubleshooting.md).
+Run them in the active node's `openbao` container in `vault-system`, for
+example:
 
-1. List the peers with `bao operator raft list-peers`.
+```bash
+kubectl exec -it openbao-server-0 -c openbao -n vault-system -- \
+  env BAO_TOKEN=$BAO_ROOT_TOKEN \
+  bao operator raft list-peers
+```
+
+1. List the peers with `bao operator raft list-peers`. The Node column of the
+   output is the `<server_id>` to use below.
 2. Remove the peers that belong to the pods with the highest ordinals, for
    example `openbao-server-2` when going from 3 to 2, with
    `bao operator raft remove-peer <server_id>`. If the active node is one of
@@ -307,8 +316,9 @@ for example with `kubectl exec` into a pod in `vault-system`:
 3. Confirm that a quorum of voters remains after each removal, then apply the
    new value.
 
-A removed member keeps stale Raft data on its volume. Delete that data before
-you raise the count again, or the member cannot rejoin.
+A removed member keeps stale Raft data on its volume. Delete the persistent
+volume claim of each removed pod before you raise the count again, or the
+member cannot rejoin.
 
 #### Zone spread for the quorum services
 
