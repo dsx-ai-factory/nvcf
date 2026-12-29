@@ -19,7 +19,6 @@ render() {
   shift
   helm template "$release" "$chart" \
     --set metrics.enabled=true \
-    --set metrics.serviceMonitor.enabled=true \
     --set dashboard.enabled=true \
     "$@" ||
     fail "helm template failed for release $release"
@@ -101,11 +100,13 @@ test "$(printf '%s\n' "$off" | yq -r 'select(.kind == "Service") | .metadata.nam
 test "$(printf '%s\n' "$off" | yq -r '.kind' | grep -c '^ServiceMonitor$')" = 0 || fail "metrics off: ServiceMonitor rendered"
 echo "nats-auth-callout-metrics-service-name: metrics off ok"
 
-# ServiceMonitor rendering follows metrics.enabled AND metrics.serviceMonitor.enabled.
+# ServiceMonitor rendering: with metrics on it renders, as in earlier chart versions.
+# metrics.serviceMonitor.enabled is kept for compatibility and does not control rendering.
+# The boolean metrics.serviceMonitor.create=false is the opt-out.
 # A failed render must fail the test, so each count renders first and checks the exit status.
 count_kind() {
   local manifests
-  manifests="$(helm template r "$chart" "${@:2}")" || fail "helm template failed for: ${*:2}"
+  manifests="$(helm template "${rel:-r}" "$chart" "${@:2}")" || fail "helm template failed for: ${*:2}"
   printf '%s\n' "$manifests" | yq -r "$1" | awk 'END { print n + 0 } $0 == "true" { n++ }'
 }
 monitor_count() {
@@ -117,13 +118,31 @@ metrics_service_count() {
 expect_count() {
   test "$3" = "$2" || fail "$1: expected $2, got $3"
 }
-expect_count "metrics off, monitor off: monitors" 0 "$(monitor_count --set metrics.enabled=false --set metrics.serviceMonitor.enabled=false)"
-expect_count "metrics on, monitor off: monitors" 0 "$(monitor_count --set metrics.enabled=true --set metrics.serviceMonitor.enabled=false)"
-expect_count "metrics on, monitor omitted: monitors" 0 "$(monitor_count --set metrics.enabled=true)"
-expect_count "metrics on, monitor null: monitors" 0 "$(monitor_count --set metrics.enabled=true --set metrics.serviceMonitor.enabled=null)"
-expect_count "metrics on, monitor on: monitors" 1 "$(monitor_count --set metrics.enabled=true --set metrics.serviceMonitor.enabled=true)"
-expect_count "metrics on, monitor off: metrics Services" 1 "$(metrics_service_count --set metrics.enabled=true --set metrics.serviceMonitor.enabled=false)"
-expect_count "metrics off: metrics Services" 0 "$(metrics_service_count --set metrics.enabled=false)"
+monitor_matrix() {
+  local tag="${rel:+$rel: }"
+  expect_count "${tag}defaults: monitors" 0 "$(monitor_count "$@")"
+  expect_count "${tag}defaults: metrics Services" 0 "$(metrics_service_count "$@")"
+  expect_count "${tag}metrics off: monitors" 0 "$(monitor_count "$@" --set metrics.enabled=false)"
+  expect_count "${tag}metrics off: metrics Services" 0 "$(metrics_service_count "$@" --set metrics.enabled=false)"
+  expect_count "${tag}metrics on: monitors" 1 "$(monitor_count "$@" --set metrics.enabled=true)"
+  expect_count "${tag}metrics on, enabled false: monitors" 1 "$(monitor_count "$@" --set metrics.enabled=true --set metrics.serviceMonitor.enabled=false)"
+  expect_count "${tag}metrics on, enabled true: monitors" 1 "$(monitor_count "$@" --set metrics.enabled=true --set metrics.serviceMonitor.enabled=true)"
+  expect_count "${tag}metrics on, create true: monitors" 1 "$(monitor_count "$@" --set metrics.enabled=true --set metrics.serviceMonitor.create=true)"
+  expect_count "${tag}metrics on, create null: monitors" 1 "$(monitor_count "$@" --set metrics.enabled=true --set metrics.serviceMonitor.create=null)"
+  expect_count "${tag}metrics on, create false: monitors" 0 "$(monitor_count "$@" --set metrics.enabled=true --set metrics.serviceMonitor.create=false)"
+  expect_count "${tag}metrics on, create false: metrics Services" 1 "$(metrics_service_count "$@" --set metrics.enabled=true --set metrics.serviceMonitor.create=false)"
+  expect_count "${tag}metrics on, create false, enabled true: monitors" 0 "$(monitor_count "$@" --set metrics.enabled=true --set metrics.serviceMonitor.enabled=true --set metrics.serviceMonitor.create=false)"
+  expect_count "${tag}metrics on: metrics Services" 1 "$(metrics_service_count "$@" --set metrics.enabled=true)"
+}
+rel=r monitor_matrix
+rel=nats-auth-callout-service monitor_matrix
+rel=short-release monitor_matrix
+
+# The ServiceMonitor name is the chart full name, unchanged by the metrics Service rename.
+for r in nats-auth-callout-service short-release; do
+  sm_name="$(helm template "$r" "$chart" --set metrics.enabled=true | yq -r 'select(.kind == "ServiceMonitor") | .metadata.name')"
+  test "$sm_name" = "$r-helm-nvcf-nats-auth-callout-service" || fail "$r: ServiceMonitor name is $sm_name"
+done
 if rejected="$(helm template r "$chart" --set metrics.enabled=false --set metrics.serviceMonitor.enabled=true 2>&1)"; then
   fail "metrics off, monitor on: expected the chart to be rejected"
 fi
@@ -133,9 +152,37 @@ case "$rejected" in
 esac
 echo "nats-auth-callout-metrics-service-name: ServiceMonitor matrix ok"
 
+# Compatibility: with values that do not set create, the ServiceMonitor equals the one the
+# chart rendered before create existed. The old chart is read from git when that commit is
+# available (a shallow clone may not have it). The current Chart.yaml is used for both
+# renders, so a later appVersion bump does not change the comparison.
+base_ref=ba3ab8a783d2bda044a17030824e520ec6f14950
+if git -C "$repo_root" cat-file -e "$base_ref^{commit}" 2>/dev/null; then
+  old_chart="$(mktemp -d)"
+  trap 'rm -rf "$old_chart"' EXIT
+  git -C "$repo_root" archive "$base_ref" deploy/helm/nats-auth-callout | tar -x -C "$old_chart"
+  cp "$chart/Chart.yaml" "$old_chart/deploy/helm/nats-auth-callout/Chart.yaml"
+  for r in nats-auth-callout-service short-release; do
+    for extra in "" "--set metrics.serviceMonitor.enabled=false" "--set metrics.serviceMonitor.enabled=true" \
+      "--set metrics.serviceMonitor.interval=30s --set metrics.serviceMonitor.path=/m"; do
+      # shellcheck disable=SC2086
+      old="$(helm template "$r" "$old_chart/deploy/helm/nats-auth-callout" --set metrics.enabled=true $extra | yq 'select(.kind == "ServiceMonitor")')"
+      # shellcheck disable=SC2086
+      new="$(helm template "$r" "$chart" --set metrics.enabled=true $extra | yq 'select(.kind == "ServiceMonitor")')"
+      test -n "$old" || fail "compatibility: the base chart rendered no ServiceMonitor for [$extra]"
+      test "$old" = "$new" || fail "compatibility: ServiceMonitor differs from ${base_ref:0:9} for $r [$extra]"
+    done
+  done
+  echo "nats-auth-callout-metrics-service-name: ServiceMonitor equals ${base_ref:0:9} for values without create ok"
+elif [ -n "${CI:-}" ]; then
+  fail "compatibility: commit $base_ref is not available in this checkout, so the base comparison cannot run"
+else
+  echo "nats-auth-callout-metrics-service-name: ${base_ref:0:9} not available, base ServiceMonitor comparison skipped"
+fi
+
 # The monitor carries custom labels and endpoint settings, and selects the metrics Service.
 mon="$(helm template r "$chart" \
-  --set metrics.enabled=true --set metrics.serviceMonitor.enabled=true \
+  --set metrics.enabled=true \
   --set metrics.serviceMonitor.interval=30s --set metrics.serviceMonitor.path=/m \
   --set-string 'metrics.serviceMonitor.labels.nvcf\.nvidia\.com/observability-target=true')"
 monitor="$(printf '%s\n' "$mon" | yq 'select(.kind == "ServiceMonitor")')"

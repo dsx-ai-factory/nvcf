@@ -40,7 +40,14 @@ metrics:
   enabled: false # Enable metrics collection and exposure
   port: "9090" # Port for metrics endpoint
   serviceMonitor:
-    enabled: false # Enable ServiceMonitor for Prometheus (requires metrics.enabled=true)
+    # Kept for compatibility. It does not control whether the ServiceMonitor
+    # renders, and it must not be true while metrics.enabled is false.
+    enabled: false
+    # With metrics.enabled=true the ServiceMonitor renders, as in earlier chart
+    # versions, and needs the Prometheus Operator CRDs. Set this to the boolean
+    # false to keep the metrics port and Service without a ServiceMonitor. Any
+    # other value, or leaving it unset or null, keeps the ServiceMonitor.
+    create: true
     interval: "15s" # Scrape interval
     path: "/metrics" # Metrics path
     labels: {} # Additional labels for the ServiceMonitor

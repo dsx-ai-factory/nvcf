@@ -1,4 +1,5 @@
-{{- if and .Values.metrics.enabled .Values.metrics.serviceMonitor.enabled }}
+{{- $create := .Values.metrics.serviceMonitor.create }}
+{{- if and .Values.metrics.enabled (not (and (kindIs "bool" $create) (not $create))) }}
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
