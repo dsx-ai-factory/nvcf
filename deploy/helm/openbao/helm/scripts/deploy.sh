@@ -175,6 +175,42 @@ check_sidecar_version() {
     return 0
 }
 
+# Read the StatefulSet's replica count once into the global REPLICAS, so the
+# readiness, join and unseal loops cover exactly the pods that exist. The value
+# comes from the live StatefulSet, not from a fixed 3, because
+# server.ha.replicas is operator-settable. Fails closed on an unreadable or
+# non-positive count.
+REPLICAS=""
+resolve_replica_count() {
+    local namespace=$1
+    local statefulset=$2
+    local count rc err
+    # Only stdout is parsed: a kubectl warning on stderr must not become part of
+    # the count. On failure, run the read once more to capture the reason.
+    count=$(kubectl get statefulset "${statefulset}" -n "${namespace}" -o jsonpath='{.spec.replicas}' 2>/dev/null)
+    rc=$?
+    if [ "${rc}" -ne 0 ]; then
+        err=$(kubectl get statefulset "${statefulset}" -n "${namespace}" -o jsonpath='{.spec.replicas}' 2>&1 >/dev/null)
+        log_error "could not read the replica count from StatefulSet '${statefulset}': ${err}"
+        return 1
+    fi
+    if ! [[ "${count}" =~ ^[1-9][0-9]*$ ]]; then
+        log_error "could not read a positive replica count from StatefulSet '${statefulset}' (got '${count}')"
+        return 1
+    fi
+    REPLICAS="${count}"
+    log_info "StatefulSet '${statefulset}' has ${REPLICAS} replica(s)"
+}
+
+# Fail closed if resolve_replica_count has not run: an empty REPLICAS would make
+# every replica loop run zero times and report success.
+require_replica_count() {
+    if ! [[ "${REPLICAS}" =~ ^[1-9][0-9]*$ ]]; then
+        log_error "replica count is not resolved; resolve_replica_count must run first"
+        return 1
+    fi
+}
+
 # Step 0: Pre-checks
 pre_checks() {
     local namespace=$1
@@ -234,11 +270,15 @@ initialize_cluster() {
 
     log_section "Initializing OpenBao nodes"
 
+    if ! require_replica_count; then
+        return 1
+    fi
+
     # Wait for pods to be ready with 2-minute timeout
     log_info "Waiting for OpenBao pods to be ready (timeout: 2 minutes)..."
     local end=$((SECONDS + 120)) # 120 seconds = 2 minutes
 
-    for i in {0..2}; do
+    for ((i = 0; i < REPLICAS; i++)); do
         while [[ $(kubectl get pod $statefulset-${i} -n ${namespace} -o jsonpath='{.status.containerStatuses[0].ready}') != "true" ]]; do
             if [ $SECONDS -gt $end ]; then
                 log_error "Timeout waiting for pod ${statefulset}-${i} to be ready"
@@ -350,6 +390,10 @@ unseal_cluster() {
 
     log_section "Unsealing OpenBao cluster"
 
+    if ! require_replica_count; then
+        return 1
+    fi
+
     if ! resolve_seal_mode "${namespace}" "${statefulset}"; then
         return 1
     fi
@@ -359,7 +403,7 @@ unseal_cluster() {
         # wait for every pod to report unsealed.
         log_info "Auto-unseal seal detected; waiting for all pods to unseal"
         local end=$((SECONDS + 120))
-        for i in {0..2}; do
+        for ((i = 0; i < REPLICAS; i++)); do
             while [ "$(kubectl exec ${statefulset}-${i} -c openbao -n ${namespace} -- bao status -format=json 2>/dev/null | jq -r '.sealed' 2>/dev/null)" != "false" ]; do
                 if [ $SECONDS -gt $end ]; then
                     log_error "Timeout waiting for pod ${statefulset}-${i} to auto-unseal"
@@ -387,7 +431,7 @@ unseal_cluster() {
     sleep 5
 
     # Join and unseal remaining pods
-    for i in {1..2}; do
+    for ((i = 1; i < REPLICAS; i++)); do
         log_info "Joining pod ${statefulset}-${i} to Raft cluster"
         if ! kubectl exec ${statefulset}-${i} -c openbao -n ${namespace} -- \
             bao operator raft join http://${statefulset}-0.${statefulset}-internal:8200; then
@@ -498,6 +542,10 @@ fi
 
 if ! check_sidecar_version ${namespace} ${statefulset}; then
     log_error "Aborting before any bao operations due to sidecar/server version skew"
+    exit 1
+fi
+
+if ! resolve_replica_count ${namespace} ${statefulset}; then
     exit 1
 fi
 
