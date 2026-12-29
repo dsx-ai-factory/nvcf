@@ -41,6 +41,10 @@ imagePullSecrets:
 {{- end }}
 ---
 {{- if .Values.targetAllocatorRbac.create }}
+{{- $secretAccess := .Values.targetAllocatorRbac.secretAccess | default "cluster" }}
+{{- if not (has $secretAccess (list "cluster" "namespace")) }}
+{{- fail (printf "targetAllocatorRbac.secretAccess must be \"cluster\" or \"namespace\", got %q" (toString $secretAccess)) }}
+{{- end }}
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -78,6 +82,16 @@ rules:
       - configmaps
     verbs:
       - get
+{{- if eq $secretAccess "cluster" }}
+  - apiGroups:
+      - ""
+    resources:
+      - secrets
+    verbs:
+      - get
+      - list
+      - watch
+{{- end }}
   - apiGroups:
       - discovery.k8s.io
     resources:
@@ -96,7 +110,6 @@ rules:
       - watch
   - nonResourceURLs:
       - /metrics
-      - /metrics/cadvisor
     verbs:
       - get
 ---
@@ -114,6 +127,7 @@ subjects:
   - kind: ServiceAccount
     name: {{ .Values.collectorName }}-targetallocator
     namespace: {{ .Release.Namespace }}
+{{- if eq $secretAccess "namespace" }}
 {{- /*
 The Target Allocator watches Secrets in its own namespace by default. The
 bundled monitors reference none, so a Role in the release namespace is enough.
@@ -151,5 +165,6 @@ subjects:
   - kind: ServiceAccount
     name: {{ .Values.collectorName }}-targetallocator
     namespace: {{ .Release.Namespace }}
+{{- end }}
 {{- end }}
 {{- end }}

@@ -195,30 +195,50 @@ The worker and DCGM PodMonitors set the `job` label to `nvcf-worker` and
 selects series by these names, so keep them aligned with the collector
 templates.
 
-The default monitors reference no Secrets, so discovery RBAC grants the
-Target Allocator Secret access through a Role in the collector namespace only.
-The ClusterRole grants no Secret access. It grants ConfigMap `get` only,
-because the Target Allocator reads a ConfigMap solely when a monitor
-references one.
+Target Allocator Secret access is controlled by
+`collector.targetAllocatorRbac.secretAccess`:
 
-The Target Allocator reads a Secret that a monitor references with a direct
-`get` in the namespace of that monitor, and it watches Secrets in the
-namespaces of `collector.targetAllocator.prometheusCR.secretNamespaces`. The
-default for that list is the collector namespace. This chart does not grant
-access in any other namespace, including one listed in `secretNamespaces`. An
-install that monitors Secret-backed targets outside the collector namespace
-must create a Role and RoleBinding for the Target Allocator ServiceAccount
-(`<collectorName>-targetallocator`) in each such namespace before it upgrades.
-Roles need `get` for the monitors and `list` and `watch` for the watched
+| Value | Secret access |
+| --- | --- |
+| `cluster` (default) | `get`, `list` and `watch` on Secrets through the ClusterRole, as in earlier releases. |
+| `namespace` | `get`, `list` and `watch` on Secrets only in the collector namespace, through a Role and RoleBinding. The ClusterRole has no Secret rule. |
+
+Any other value fails the render. The ClusterRole grants ConfigMap `get` only
+in both modes, because the Target Allocator reads a ConfigMap solely when a
+monitor references one. The default keeps Secret access unchanged on upgrade.
+`namespace` is the least-privilege setting. The default may change in a later
+major release.
+
+The default monitors reference no Secrets, so `namespace` is safe for a stack
+that uses only them. The Target Allocator reads a Secret that a monitor
+references with a direct `get` in the namespace of that monitor, and it watches
+Secrets in the namespaces of
+`collector.targetAllocator.prometheusCR.secretNamespaces`. The default for that
+list is the collector namespace. In `namespace` mode this chart grants nothing
+in any other namespace, including one listed in `secretNamespaces`. An install
+that monitors Secret-backed targets outside the collector namespace must create
+a Role and RoleBinding for the Target Allocator ServiceAccount
+(`<collectorName>-targetallocator`) in each such namespace before it switches.
+Roles need `get` for the monitors and `get`, `list` and `watch` for the watched
 namespaces. Without `get`, the Target Allocator rejects only the monitors that
-reference the Secret and keeps discovering the others. Without `list` or
+reference the Secret and keeps discovering the others. Without `list` and
 `watch` in one listed namespace, monitors still load, but the Secret informer
 does not sync within 15 seconds and is skipped for all listed namespaces, so
 the Target Allocator no longer reacts to Secret changes.
+
+Set it in the environment values:
+
+```yaml
+collector:
+  targetAllocatorRbac:
+    secretAccess: namespace
+```
+
 With the default values, this chart does not configure Target Allocator mTLS.
-Without it, the Target Allocator does not pass Secret values to the collector.
-So with the default values, monitors that authenticate with a Secret, for
-example `basicAuth` or a `tlsConfig` client certificate, do not work.
+The Target Allocator serves Secret values to the collector only over TLS, or
+when `allowInsecureAuthSecrets` is set. So with the default values, monitors
+that authenticate with a Secret, for example `basicAuth` or a `tlsConfig`
+client certificate, need one of those settings to work.
 
 The default observability namespace is `monitoring`. A different namespace
 also requires NetworkPolicy reachability to the collector.

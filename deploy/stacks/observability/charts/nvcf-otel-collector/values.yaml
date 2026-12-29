@@ -30,6 +30,10 @@ imagePullSecrets: []
 
 targetAllocatorRbac:
   create: true
+  # cluster (default) grants Secret get, list and watch through the ClusterRole,
+  # as earlier releases did. namespace grants them only through a Role in the
+  # release namespace.
+  secretAccess: cluster
 
 targetAllocator:
   enabled: true
