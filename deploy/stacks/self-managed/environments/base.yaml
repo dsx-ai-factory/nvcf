@@ -342,6 +342,15 @@ nats:
   #     image:
   #       registry: <your-registry>
   #       repository: <your-repository>/nats-box
+  # NATS Prometheus exporter sidecar. Off by default. The whole map is passed
+  # to the NATS chart, so enabling it also lets you pin or mirror its image
+  # (default docker.io/natsio/prometheus-nats-exporter:0.17.3) and set container
+  # settings. Enabling or changing it restarts the NATS pods.
+  # promExporter:
+  #   enabled: true
+  #   image:
+  #     registry: <your-registry>
+  #     repository: <your-repository>/prometheus-nats-exporter
   # PDB: the upstream NATS chart enables a disruption budget by default.
   # Override here to disable it or adjust the minAvailable threshold.
   podDisruptionBudget:

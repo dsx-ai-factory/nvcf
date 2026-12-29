@@ -9,6 +9,7 @@ states:
     path: deploy/stacks/self-managed/helmfile.d/01-dependencies.yaml.gotmpl
     fullOverrides:
       - addons.llm.enabled=true
+      - nats.promExporter.enabled=true
   - plane: control-plane
     path: deploy/stacks/self-managed/helmfile.d/02-core.yaml.gotmpl
     fullOverrides:
