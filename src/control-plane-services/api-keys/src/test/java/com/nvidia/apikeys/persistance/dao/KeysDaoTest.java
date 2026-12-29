@@ -813,7 +813,6 @@ class KeysDaoTest {
         when(cassandraBatchOperationsMock.insert(List.of(KEY_BY_OWNER_AND_SERVICE_MODEL_1)))
                 .thenReturn(cassandraBatchOperationsMock);
         mockAccountRow();
-        when(clockMock.instant()).thenReturn(TEST_TIME);
         when(cassandraBatchOperationsMock.insert(List.of(KEY_BY_ACCOUNT_MODEL_1)))
                 .thenReturn(cassandraBatchOperationsMock);
         when(cassandraBatchOperationsMock.insert(List.of(OWNER_STATUS_MODEL_1.toBuilder().ncaId(configuredNcaId).build())))
