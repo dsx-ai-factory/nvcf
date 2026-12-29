@@ -698,7 +698,7 @@ if helm template otel-collector "$stack_dir/charts/nvcf-otel-collector" \
   2>"$work_dir/collector-invalid-secret-access.err"; then
   fail "secretAccess=bogus was accepted"
 fi
-grep -q 'targetAllocatorRbac.secretAccess must be "cluster" or "namespace"' \
+grep -q 'targetAllocatorRbac.secretAccess must be the string "cluster" or "namespace"' \
   "$work_dir/collector-invalid-secret-access.err" ||
   fail "secretAccess=bogus did not fail with the field message"
 helm template otel-collector "$stack_dir/charts/nvcf-otel-collector" \
@@ -707,6 +707,76 @@ helm template otel-collector "$stack_dir/charts/nvcf-otel-collector" \
   --set targetAllocatorRbac.secretAccess=bogus \
   --set targetAllocatorRbac.create=false \
   >/dev/null || fail "secretAccess=bogus must be ignored with create=false"
+
+# The value is checked before any fallback: a supplied value that is empty, mis-cased or of
+# the wrong type fails the render and can never fall through to the cluster-wide Secret rule.
+# Typed values go through --set-json, literal strings through --set-string.
+secret_rules='
+  select(.kind == "ClusterRole") | .rules[] |
+  select((.resources // []) | any_c(. == "secrets")) |
+  (.apiGroups | join(",")) + ":" + (.resources | join(",")) + ":" + (.verbs | join(","))
+'
+secret_role_kinds='select(.kind == "Role" or .kind == "RoleBinding") | .kind'
+render_secret_access() {
+  local output_file="$1"
+  shift
+  helm template otel-collector "$stack_dir/charts/nvcf-otel-collector" \
+    --namespace "$collector_namespace" \
+    --values "$collector_values" \
+    "$@" >"$output_file" 2>"$output_file.err"
+}
+expect_secret_access_rejected() {
+  local label="$1"
+  shift
+  if render_secret_access "$work_dir/secret-access-rejected.yaml" "$@"; then
+    fail "secretAccess $label was accepted: $(yq -N -r "$secret_rules" "$work_dir/secret-access-rejected.yaml")"
+  fi
+  grep -q 'targetAllocatorRbac.secretAccess must be the string "cluster" or "namespace"' \
+    "$work_dir/secret-access-rejected.yaml.err" ||
+    fail "secretAccess $label did not fail with the field message: $(tail -n 2 "$work_dir/secret-access-rejected.yaml.err")"
+}
+for json_value in '""' '" "' '"Namespace"' '"CLUSTER"' '"bogus"' '"cluster "' \
+  'false' 'true' '0' '1' '1.5' '[]' '["namespace"]' '{}' '{"a":"namespace"}'; do
+  expect_secret_access_rejected "json $json_value" \
+    --set-json "targetAllocatorRbac.secretAccess=$json_value"
+done
+for string_value in '' 'false' 'true' '0' 'Namespace' 'bogus'; do
+  expect_secret_access_rejected "string '$string_value'" \
+    --set-string "targetAllocatorRbac.secretAccess=$string_value"
+done
+# Absent, null and an explicit cluster keep the cluster-wide Secret rule and no Secret Role.
+# values-without-key.yaml is a values file from before the setting existed.
+yq 'del(.targetAllocatorRbac.secretAccess)' "$collector_values" >"$work_dir/values-without-key.yaml"
+for kept in 'null-json' 'null-set' 'cluster' 'old-values'; do
+  case "$kept" in
+    null-json) set -- --values "$collector_values" --set-json 'targetAllocatorRbac.secretAccess=null' ;;
+    null-set) set -- --values "$collector_values" --set 'targetAllocatorRbac.secretAccess=null' ;;
+    cluster) set -- --values "$collector_values" --set-string 'targetAllocatorRbac.secretAccess=cluster' ;;
+    old-values) set -- --values "$work_dir/values-without-key.yaml" ;;
+  esac
+  helm template otel-collector "$stack_dir/charts/nvcf-otel-collector" \
+    --namespace "$collector_namespace" "$@" \
+    >"$work_dir/secret-access-kept.yaml" 2>"$work_dir/secret-access-kept.yaml.err" ||
+    fail "secretAccess $kept failed to render: $(tail -n 2 "$work_dir/secret-access-kept.yaml.err")"
+  assert_equal "$(yq -N -r "$secret_rules" "$work_dir/secret-access-kept.yaml")" \
+    ":secrets:get,list,watch" "secretAccess $kept keeps the ClusterRole Secret rule"
+  assert_equal "$(yq -N -r "$secret_role_kinds" "$work_dir/secret-access-kept.yaml")" "" \
+    "secretAccess $kept renders no Secret Role or RoleBinding"
+done
+# Dormant invalid input stays ignored, with no allocator RBAC at all, when the chart does not
+# create the RBAC or the Target Allocator is off.
+for dormant in 'targetAllocatorRbac.create=false' 'targetAllocator.enabled=false'; do
+  for json_value in '""' 'false' '[]' '"bogus"'; do
+    render_secret_access "$work_dir/secret-access-dormant.yaml" \
+      --set "$dormant" --set-json "targetAllocatorRbac.secretAccess=$json_value" ||
+      fail "secretAccess json $json_value must be ignored with $dormant"
+    assert_equal "$(yq -N -r '
+      select(.kind == "ClusterRole" or .kind == "ClusterRoleBinding" or
+        .kind == "Role" or .kind == "RoleBinding") | .kind
+    ' "$work_dir/secret-access-dormant.yaml")" "" \
+      "secretAccess json $json_value with $dormant renders no allocator RBAC"
+  done
+done
 
 helm template otel-collector "$stack_dir/charts/nvcf-otel-collector" \
   --namespace "$collector_namespace" \
@@ -843,6 +913,63 @@ helm template otel-collector "$stack_dir/charts/nvcf-otel-collector" \
 assert_equal "$(yq -N -r "$rbac_objects" "$work_dir/collector-manifests-stack-secret-access.yaml")" \
   "$(yq -N -r "$rbac_objects" "$namespace_manifests")" \
   "stack secretAccess=namespace renders the namespace Role"
+# A malformed stack value reaches the chart and is rejected there: the values render
+# first, then the chart render fails with the field message. Non-finite numbers are
+# included because a forwarding that drops them would fall back to the default.
+stack_secret_access_case=0
+for yaml_value in '""' '" "' 'Namespace' 'bogus' 'false' 'true' '0' '1.5' '.nan' '.inf' '[]' '[namespace]' '{}' '{a: namespace}'; do
+  stack_secret_access_case=$((stack_secret_access_case + 1))
+  state_file="$work_dir/stack-secret-access-$stack_secret_access_case.yaml"
+  printf 'collector:\n  targetAllocatorRbac:\n    secretAccess: %s\n' "$yaml_value" >"$state_file"
+  write_release_values control otel-collector "$state_file.values" --state-values-file "$state_file" ||
+    fail "stack secretAccess $yaml_value: the collector values did not render"
+  if helm template otel-collector "$stack_dir/charts/nvcf-otel-collector" \
+    --namespace "$collector_namespace" --values "$state_file.values" \
+    >"$state_file.manifests" 2>"$state_file.err"; then
+    fail "stack secretAccess $yaml_value was accepted: $(yq -N -r "$secret_rules" "$state_file.manifests")"
+  fi
+  grep -q 'targetAllocatorRbac.secretAccess must be the string "cluster" or "namespace"' "$state_file.err" ||
+    fail "stack secretAccess $yaml_value did not fail with the field message: $(tail -n 2 "$state_file.err")"
+done
+# A targetAllocatorRbac that is not a map fails the stack render. It must never be read as
+# an absent setting, which would grant cluster-wide access to someone who wrote namespace.
+for yaml_value in 'namespace' '[]' 'false' '0'; do
+  stack_secret_access_case=$((stack_secret_access_case + 1))
+  state_file="$work_dir/stack-secret-access-$stack_secret_access_case.yaml"
+  printf 'collector:\n  targetAllocatorRbac: %s\n' "$yaml_value" >"$state_file"
+  if write_release_values control otel-collector "$state_file.values" --state-values-file "$state_file" 2>"$state_file.err"; then
+    fail "stack collector.targetAllocatorRbac $yaml_value was accepted"
+  fi
+done
+# Absent and null stack values keep the default.
+for yaml_block in 'collector: {}' 'collector:\n  targetAllocatorRbac: {}' \
+  'collector:\n  targetAllocatorRbac:\n    secretAccess: null' \
+  'collector:\n  targetAllocatorRbac:\n    secretAccess:' \
+  'collector:\n  targetAllocatorRbac:\n    secretAccess: cluster'; do
+  stack_secret_access_case=$((stack_secret_access_case + 1))
+  state_file="$work_dir/stack-secret-access-$stack_secret_access_case.yaml"
+  printf "$yaml_block\n" >"$state_file"
+  write_release_values control otel-collector "$state_file.values" --state-values-file "$state_file" ||
+    fail "stack values '$yaml_block' did not render"
+  helm template otel-collector "$stack_dir/charts/nvcf-otel-collector" \
+    --namespace "$collector_namespace" --values "$state_file.values" >"$state_file.manifests"
+  assert_equal "$(yq -N -r "$secret_rules" "$state_file.manifests")" ":secrets:get,list,watch" \
+    "stack values '$yaml_block' keep the ClusterRole Secret rule"
+done
+# With the discovery RBAC owned elsewhere, a malformed value stays dormant and the chart
+# renders no allocator RBAC.
+printf 'collector:\n  targetAllocatorRbac:\n    secretAccess: false\n' >"$work_dir/stack-secret-access-existing.yaml"
+write_release_values control otel-collector "$work_dir/stack-secret-access-existing.values" \
+  --state-values-file "$work_dir/stack-secret-access-existing.yaml" \
+  --state-values-set observability.components.discoveryRbac.mode=existing
+helm template otel-collector "$stack_dir/charts/nvcf-otel-collector" \
+  --namespace "$collector_namespace" --values "$work_dir/stack-secret-access-existing.values" \
+  >"$work_dir/stack-secret-access-existing.manifests"
+assert_equal "$(yq -N -r '
+  select(.kind == "ClusterRole" or .kind == "ClusterRoleBinding" or
+    .kind == "Role" or .kind == "RoleBinding") | .kind
+' "$work_dir/stack-secret-access-existing.manifests")" "" \
+  "existing discovery RBAC with a malformed secretAccess renders no allocator RBAC"
 helm template otel-collector "$stack_dir/charts/nvcf-otel-collector" \
   --namespace "$collector_namespace" \
   --values "$collector_values" \

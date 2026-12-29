@@ -41,9 +41,17 @@ imagePullSecrets:
 {{- end }}
 ---
 {{- if .Values.targetAllocatorRbac.create }}
-{{- $secretAccess := .Values.targetAllocatorRbac.secretAccess | default "cluster" }}
-{{- if not (has $secretAccess (list "cluster" "namespace")) }}
-{{- fail (printf "targetAllocatorRbac.secretAccess must be \"cluster\" or \"namespace\", got %q" (toString $secretAccess)) }}
+{{- /* An absent or null key keeps the default. A supplied value is checked before any
+       fallback, so an empty or wrong-typed one cannot fall through to cluster access. */}}
+{{- $secretAccess := "cluster" }}
+{{- if hasKey .Values.targetAllocatorRbac "secretAccess" }}
+{{- $rawSecretAccess := index .Values.targetAllocatorRbac "secretAccess" }}
+{{- if not (kindIs "invalid" $rawSecretAccess) }}
+{{- if not (and (kindIs "string" $rawSecretAccess) (has $rawSecretAccess (list "cluster" "namespace"))) }}
+{{- fail (printf "targetAllocatorRbac.secretAccess must be the string \"cluster\" or \"namespace\", got %q" (toString $rawSecretAccess)) }}
+{{- end }}
+{{- $secretAccess = $rawSecretAccess }}
+{{- end }}
 {{- end }}
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole

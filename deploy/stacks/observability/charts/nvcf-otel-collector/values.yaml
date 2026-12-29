@@ -32,7 +32,9 @@ targetAllocatorRbac:
   create: true
   # cluster (default) grants Secret get, list and watch through the ClusterRole,
   # as earlier releases did. namespace grants them only through a Role in the
-  # release namespace.
+  # release namespace. An absent or null value means cluster. Any other value,
+  # including an empty string, fails the render while create is true and the
+  # Target Allocator is enabled.
   secretAccess: cluster
 
 targetAllocator:

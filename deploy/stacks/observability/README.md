@@ -203,9 +203,13 @@ Target Allocator Secret access is controlled by
 | `cluster` (default) | `get`, `list` and `watch` on Secrets through the ClusterRole, as in earlier releases. |
 | `namespace` | `get`, `list` and `watch` on Secrets only in the collector namespace, through a Role and RoleBinding. The ClusterRole has no Secret rule. |
 
-Any other value fails the render. The ClusterRole grants ConfigMap `get` only
-in both modes, because the Target Allocator reads a ConfigMap solely when a
-monitor references one. The default keeps Secret access unchanged on upgrade.
+An absent or null setting means `cluster`. Any other supplied value fails the
+render with an error that names the setting: an empty string, a different
+spelling such as `Namespace`, a boolean, a number, a list or a map. The check
+runs only while the stack manages the Target Allocator RBAC and the Target
+Allocator is enabled. The ClusterRole grants ConfigMap `get` only in both
+modes, because the Target Allocator reads a ConfigMap solely when a monitor
+references one. The default keeps Secret access unchanged on upgrade.
 `namespace` is the least-privilege setting. The default may change in a later
 major release.
 
