@@ -898,8 +898,9 @@ prompt. The NGC key is used only for `nvcr.io`. The script
 from `REGISTRY_PASSWORD`.
 
 1. Reference the secret in your Helmfile environment. The Helmfile propagates
-   `imagePullSecrets` to the NVCF charts automatically, except the OpenTelemetry
-   operator, collector and VictoriaMetrics releases (see the note after this step). Add the secret name to
+   `imagePullSecrets` to all NVCF charts automatically. The OpenTelemetry
+   operator, collector and VictoriaMetrics releases can take their own list
+   (see the note after this step). Add the secret name to
    your environment YAML (e.g. `environments/<your-env>.yaml`):
 
 ```yaml
@@ -911,12 +912,24 @@ global:
 This replaces any need for a separate admission controller or policy engine to inject pull secrets.
 
 The OpenTelemetry operator, collector (with its Target Allocator) and
-VictoriaMetrics releases do not inherit `global.imagePullSecrets`. Their
-default images are public, so anonymous pulls need no secret. If any
-observability image comes from a registry that needs credentials, list the
-secrets in `observability.imagePullSecrets`. This includes authenticated pulls
-from Docker Hub, the default registry of the VictoriaMetrics image, and private
-mirrors:
+VictoriaMetrics releases inherit `global.imagePullSecrets` unless you set
+`observability.imagePullSecrets`. They run in their own namespaces, so an
+inherited secret that exists only in the NVCF namespaces is referenced there
+without being present, and Kubernetes reports a warning event for it. Their
+default images are public, so those pulls still succeed.
+
+Set `observability.imagePullSecrets` to give these releases their own list. It
+replaces the inherited list, even when it is empty. Use an empty list for
+anonymous pulls of the public default images:
+
+```yaml
+observability:
+  imagePullSecrets: []
+```
+
+If any observability image comes from a registry that needs credentials, list
+those secrets instead. This includes authenticated pulls from Docker Hub, the
+default registry of the VictoriaMetrics image, and private mirrors:
 
 ```yaml
 observability:
@@ -936,13 +949,13 @@ create each secret in every namespace where these workloads run:
 Each setting defaults to `observability.namespace`, which defaults to
 `monitoring`. Check your environment for overrides.
 
-Set `observability.imagePullSecrets` before you upgrade a deployment that
-previously relied on `global.imagePullSecrets` for the observability images,
-including a Docker Hub secret.
+An upgrade changes nothing until you set `observability.imagePullSecrets`: a
+deployment that relies on `global.imagePullSecrets` for the observability
+images, including a Docker Hub secret, keeps working. Once you set it, include
+every secret those images need, because the inherited list no longer applies.
 
-This applies to stack versions that include this change. Self-managed stack
-1.1.9 and earlier pass `global.imagePullSecrets` to these releases and do not
-read `observability.imagePullSecrets`.
+Self-managed stack releases 0.7.0 through 1.1.9 pass `global.imagePullSecrets`
+to these releases and do not read `observability.imagePullSecrets`.
 
 ### Step 5. Deploy the NVCF control plane components
 

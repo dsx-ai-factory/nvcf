@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Verify that the observability releases do not inherit the control plane's
-# global.imagePullSecrets, take observability.imagePullSecrets instead, and
+# Verify that the observability releases inherit the control plane's
+# global.imagePullSecrets only while observability.imagePullSecrets is unset,
+# take observability.imagePullSecrets once it is set, even when empty, and
 # that each release lands in its own namespace.
 set -euo pipefail
 
@@ -93,8 +94,9 @@ observability:
   profile: control
 YAML
 
-# Only the control plane's secret: not inherited.
-run_case control-only "" <<'YAML'
+# Only the control plane's secret and no observability setting: inherited, as
+# in releases that predate observability.imagePullSecrets.
+run_case control-only "control-plane-secret" <<'YAML'
 global:
   imagePullSecrets:
     - name: control-plane-secret
@@ -124,6 +126,15 @@ global:
     - name: control-plane-secret
 observability:
   imagePullSecrets: []
+YAML
+
+# An explicit null also replaces the inherited list.
+run_case null-observability "" <<'YAML'
+global:
+  imagePullSecrets:
+    - name: control-plane-secret
+observability:
+  imagePullSecrets: null
 YAML
 
 # Several observability secrets keep their order.
@@ -221,7 +232,7 @@ render_service_accounts() {
 sa_with="$(render_service_accounts "$work_dir/both")"
 [[ "$(grep -c '=monitoring-secret$' <<<"$sa_with")" == 2 ]] ||
   fail "collector and Target Allocator ServiceAccounts do not both carry monitoring-secret: $sa_with"
-sa_without="$(render_service_accounts "$work_dir/control-only")"
+sa_without="$(render_service_accounts "$work_dir/empty-observability")"
 [[ "$(grep -c '=$' <<<"$sa_without")" == 2 ]] ||
   fail "ServiceAccounts carry a pull secret without observability.imagePullSecrets: $sa_without"
 

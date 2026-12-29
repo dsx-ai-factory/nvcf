@@ -12,9 +12,12 @@ environments:
 {{- fail (printf "observability.profile must be disabled, control, compute, or all, got %q" $profile) }}
 {{- end }}
 {{- if ne $profile "disabled" }}
-{{- /* The observability stack takes its pull secrets from observability.imagePullSecrets, not from the control plane's global.imagePullSecrets. */}}
-{{- $global := omit (dig "global" (dict) .Values) "imagePullSecrets" }}
-{{- $_ := set $global "imagePullSecrets" (dig "imagePullSecrets" (list) $observability) }}
+{{- /* An explicit observability.imagePullSecrets, including an empty list, replaces the control plane's global.imagePullSecrets for the observability stack. Unset keeps the inherited list. */}}
+{{- $global := dig "global" (dict) .Values }}
+{{- if hasKey $observability "imagePullSecrets" }}
+{{- $global = omit $global "imagePullSecrets" }}
+{{- $_ := set $global "imagePullSecrets" (default (list) (index $observability "imagePullSecrets")) }}
+{{- end }}
 helmfiles:
   - path: ../../observability/helmfile.d/01-observability.yaml.gotmpl
     selectorsInherited: true
