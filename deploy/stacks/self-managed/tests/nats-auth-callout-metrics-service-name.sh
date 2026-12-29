@@ -62,6 +62,16 @@ check() {
 # The self-managed stack's release name: the full name is 61 characters.
 check "stack release name" nats-auth-callout-service
 
+http_queries="$(render nats-auth-callout-service |
+  yq -r 'select(.kind == "ConfigMap" and .data."dashboard.json") | .data."dashboard.json"' |
+  jq -r '.panels[].targets[]?.expr')"
+for metric in requests_total request_duration_seconds_sum request_duration_seconds_count request_duration_seconds_bucket; do
+  grep -Fq "rate(${metric}{" <<<"$http_queries" || fail "dashboard missing HTTP metric $metric"
+done
+if grep -Fq 'gin_' <<<"$http_queries"; then
+  fail "dashboard queries use a gin_ prefix the HTTP router does not export"
+fi
+
 # A full name already at the 63-character limit.
 check "full name at the limit" nats-auth-callout-service \
   --set fullnameOverride=nats-auth-callout-service-with-a-long-name-padding-padding-12345
