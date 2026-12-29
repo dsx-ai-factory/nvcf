@@ -174,7 +174,7 @@ global:
   # Include chart/image settings from the customer artifact access guide.
 
   imagePullSecrets:
-    - name: nvcr-pull-secret       # CHANGE: from []. Pull secret applied to all workloads (created below).
+    - name: nvcr-pull-secret       # CHANGE: from []. Pull secret applied to the NVCF workloads, not the OpenTelemetry operator, collector and VictoriaMetrics releases (created below).
 
   workerEndpoints:
     nvcfServiceURL: ""             # CHANGE (multi-cluster): "http://api.${GATEWAY_ADDR}". Worker env NVCF_FQDN.

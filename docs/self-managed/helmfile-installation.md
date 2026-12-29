@@ -898,8 +898,8 @@ prompt. The NGC key is used only for `nvcr.io`. The script
 from `REGISTRY_PASSWORD`.
 
 1. Reference the secret in your Helmfile environment. The Helmfile propagates
-   `imagePullSecrets` to the NVCF charts automatically, except the observability
-   releases (see the note after this step). Add the secret name to
+   `imagePullSecrets` to the NVCF charts automatically, except the OpenTelemetry
+   operator, collector and VictoriaMetrics releases (see the note after this step). Add the secret name to
    your environment YAML (e.g. `environments/<your-env>.yaml`):
 
 ```yaml
@@ -910,11 +910,13 @@ global:
 
 This replaces any need for a separate admission controller or policy engine to inject pull secrets.
 
-The observability releases do not inherit `global.imagePullSecrets`. The images
-they use are public, so the default needs no secret. If you mirror the
-observability images to a private registry that requires credentials, create the
-secret in the observability namespace (`monitoring` by default) and list it in
-`observability.imagePullSecrets`:
+The OpenTelemetry operator, collector (with its Target Allocator) and
+VictoriaMetrics releases do not inherit `global.imagePullSecrets`. Their
+default images are public, so anonymous pulls need no secret. If any
+observability image comes from a registry that needs credentials, list the
+secrets in `observability.imagePullSecrets`. This includes authenticated pulls
+from Docker Hub, the default registry of the VictoriaMetrics image, and private
+mirrors:
 
 ```yaml
 observability:
@@ -922,8 +924,25 @@ observability:
     - name: <observability-registry-secret>
 ```
 
-Set this before you upgrade a deployment that already relied on
-`global.imagePullSecrets` for the observability images.
+Kubernetes resolves a pull secret in the namespace of the Pod that uses it, so
+create each secret in every namespace where these workloads run:
+
+| Workload | Namespace setting |
+| --- | --- |
+| OpenTelemetry operator | `opentelemetryOperator.namespace` |
+| Collector and Target Allocator | `collector.namespace` |
+| VictoriaMetrics | `victoriaMetrics.namespace` |
+
+Each setting defaults to `observability.namespace`, which defaults to
+`monitoring`. Check your environment for overrides.
+
+Set `observability.imagePullSecrets` before you upgrade a deployment that
+previously relied on `global.imagePullSecrets` for the observability images,
+including a Docker Hub secret.
+
+This applies to stack versions that include this change. Self-managed stack
+1.1.9 and earlier pass `global.imagePullSecrets` to these releases and do not
+read `observability.imagePullSecrets`.
 
 ### Step 5. Deploy the NVCF control plane components
 
