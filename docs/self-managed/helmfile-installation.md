@@ -909,6 +909,21 @@ global:
 
 This replaces any need for a separate admission controller or policy engine to inject pull secrets.
 
+The observability releases do not inherit `global.imagePullSecrets`. The images
+they use are public, so the default needs no secret. If you mirror the
+observability images to a private registry that requires credentials, create the
+secret in the observability namespace (`monitoring` by default) and list it in
+`observability.imagePullSecrets`:
+
+```yaml
+observability:
+  imagePullSecrets:
+    - name: <observability-registry-secret>
+```
+
+Set this before you upgrade a deployment that already relied on
+`global.imagePullSecrets` for the observability images.
+
 ### Step 5. Deploy the NVCF control plane components
 
 Confirm your kubectl context is still set to the control-plane cluster (see
