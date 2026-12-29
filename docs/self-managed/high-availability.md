@@ -282,6 +282,34 @@ below.
   (`maxUnavailable: 1`), so a drain takes down at most one member even when
   you run more than three replicas.
 
+#### OpenBao replica count
+
+Under `preferred` and `enforced`, OpenBao runs at least 3 replicas, and
+`openbao.server.ha.replicas` can raise that. Under `highAvailability.mode: none`,
+the chart default of 3 applies unless you set `openbao.server.ha.replicas` in
+your environment file. A fresh dev or single-node install can set it to `1`.
+
+Use 1 or an odd number. A count of 2 gives no fault tolerance, because quorum
+is 2 of 2. Under `none` the stack does not set `ha.enabled`, so a count of 1
+runs a one-member Raft cluster.
+
+Do not lower this value on an installed cluster by editing it alone. The
+StatefulSet removes the pods with the highest ordinals, but their members stay
+in the Raft peer set, and the pods that remain can lose quorum. Before you
+lower it, run these commands in an authenticated session on the active node,
+for example with `kubectl exec` into a pod in `vault-system`:
+
+1. List the peers with `bao operator raft list-peers`.
+2. Remove the peers that belong to the pods with the highest ordinals, for
+   example `openbao-server-2` when going from 3 to 2, with
+   `bao operator raft remove-peer <server_id>`. If the active node is one of
+   them, make it step down first with `bao operator step-down`.
+3. Confirm that a quorum of voters remains after each removal, then apply the
+   new value.
+
+A removed member keeps stale Raft data on its volume. Delete that data before
+you raise the count again, or the member cannot rejoin.
+
 #### Zone spread for the quorum services
 
 Zone topology spread for the quorum peers is part of the same mode
