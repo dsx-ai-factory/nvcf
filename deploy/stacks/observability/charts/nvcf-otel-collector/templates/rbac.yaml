@@ -67,12 +67,17 @@ rules:
       - services
       - endpoints
       - pods
-      - configmaps
       - namespaces
     verbs:
       - get
       - list
       - watch
+  - apiGroups:
+      - ""
+    resources:
+      - configmaps
+    verbs:
+      - get
   - apiGroups:
       - discovery.k8s.io
     resources:

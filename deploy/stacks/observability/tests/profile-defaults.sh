@@ -665,6 +665,107 @@ assert_equal "$(yq -N -r '
 ' "$work_dir/collector-manifests-without-rbac.yaml")" "" \
   "Target Allocator RBAC with targetAllocatorRbac.create=false"
 
+# The allocator reads a ConfigMap only through a direct get when a monitor
+# references one. It starts no ConfigMap informer, so list and watch are not
+# granted. The discovery verbs the other informers need stay.
+assert_equal "$(yq -N -r '
+  select(.kind == "ClusterRole") | .rules[] |
+  select((.resources // []) | any_c(. == "configmaps")) |
+  (.resources | join(",")) + ":" + (.verbs | join(","))
+' "$collector_manifests")" "configmaps:get" "Target Allocator ClusterRole ConfigMap rules"
+assert_equal "$(yq -N -r '
+  select(.kind == "ClusterRole") | .rules[] |
+  (.apiGroups // [] | join(",")) + "|" + (.resources // [] | join(",")) + "|" +
+  (.nonResourceURLs // [] | join(",")) + "|" + (.verbs | join(","))
+' "$collector_manifests")" "$(printf '%s\n' \
+  'monitoring.coreos.com|servicemonitors,podmonitors,probes,scrapeconfigs||get,list,watch' \
+  '|nodes,nodes/metrics,services,endpoints,pods,namespaces||get,list,watch' \
+  '|configmaps||get' \
+  'discovery.k8s.io|endpointslices||get,list,watch' \
+  'networking.k8s.io|ingresses||get,list,watch' \
+  '||/metrics,/metrics/cadvisor|get')" \
+  "Target Allocator ClusterRole rules"
+assert_equal "$(NVCF_ROLE="$target_allocator_role" yq -N -r '
+  select(.kind == "ClusterRoleBinding") |
+  .roleRef.kind + "/" + .roleRef.name + "|" +
+  ([.subjects[] | .kind + "/" + .namespace + "/" + .name] | join(","))
+' "$collector_manifests")" \
+  "ClusterRole/$target_allocator_role|ServiceAccount/$collector_namespace/$target_allocator_account" \
+  "Target Allocator ClusterRoleBinding"
+# Nothing but the allocator ClusterRole, its binding, and the release namespace
+# Role and RoleBinding may carry RBAC.
+assert_equal "$(yq -N -r '
+  select(.kind == "ClusterRole" or .kind == "ClusterRoleBinding" or
+    .kind == "Role" or .kind == "RoleBinding") |
+  .kind + "/" + (.metadata.namespace // "-") + "/" + .metadata.name
+' "$collector_manifests")" "$(printf '%s\n' \
+  "ClusterRole/-/$target_allocator_role" \
+  "ClusterRoleBinding/-/$target_allocator_role-targetallocator" \
+  "Role/$collector_namespace/$target_allocator_secrets_role" \
+  "RoleBinding/$collector_namespace/$target_allocator_secrets_binding")" \
+  "Target Allocator RBAC objects"
+
+# secretNamespaces reaches the OpenTelemetryCollector resource unchanged, and
+# the chart grants Secret access in the release namespace only. A namespace the
+# user lists must get its own Role and RoleBinding from the user.
+secret_role_scopes='
+  select(.kind == "Role" or .kind == "RoleBinding" or .kind == "ClusterRole") |
+  .kind + "/" + (.metadata.namespace // "-") + "/" + .metadata.name +
+  ([(.rules // [])[] | select((.resources // []) | any_c(. == "secrets")) |
+    ":" + (.verbs | join(","))] | join(""))'
+default_secret_scopes="$(yq -N -r "$secret_role_scopes" "$collector_manifests")"
+helm template otel-collector "$stack_dir/charts/nvcf-otel-collector" \
+  --namespace "$collector_namespace" \
+  --values "$collector_values" \
+  --set-json 'targetAllocator.prometheusCR.secretNamespaces=["tenant-a","tenant-b"]' \
+  >"$work_dir/collector-manifests-secret-namespaces.yaml"
+assert_equal "$(yq -N -r '
+  select(.kind == "OpenTelemetryCollector") |
+  .spec.targetAllocator.prometheusCR.secretNamespaces | join(",")
+' "$work_dir/collector-manifests-secret-namespaces.yaml")" "tenant-a,tenant-b" \
+  "explicit secretNamespaces reaches the collector resource"
+assert_equal \
+  "$(yq -N -r "$secret_role_scopes" "$work_dir/collector-manifests-secret-namespaces.yaml")" \
+  "$default_secret_scopes" \
+  "explicit secretNamespaces grants no Secret access outside the release namespace"
+# The stack passes collector.targetAllocator through to the chart unchanged.
+secret_namespaces_values="$work_dir/collector-secret-namespaces-values.yaml"
+write_release_values control otel-collector "$secret_namespaces_values" \
+  --state-values-set 'collector.targetAllocator.prometheusCR.secretNamespaces[0]=tenant-a' \
+  --state-values-set 'collector.targetAllocator.prometheusCR.secretNamespaces[1]=tenant-b'
+assert_equal "$(yq -r '
+  .targetAllocator.prometheusCR.secretNamespaces | join(",")
+' "$secret_namespaces_values")" "tenant-a,tenant-b" \
+  "stack collector.targetAllocator secretNamespaces reaches the chart values"
+helm template otel-collector "$stack_dir/charts/nvcf-otel-collector" \
+  --namespace "$collector_namespace" \
+  --values "$secret_namespaces_values" \
+  >"$work_dir/collector-manifests-stack-secret-namespaces.yaml"
+assert_equal "$(yq -N -r '
+  select(.kind == "OpenTelemetryCollector") |
+  .spec.targetAllocator.prometheusCR.secretNamespaces | join(",")
+' "$work_dir/collector-manifests-stack-secret-namespaces.yaml")" "tenant-a,tenant-b" \
+  "stack secretNamespaces reaches the collector resource"
+helm template otel-collector "$stack_dir/charts/nvcf-otel-collector" \
+  --namespace "$collector_namespace" \
+  --values "$collector_values" \
+  --set-json 'targetAllocator.prometheusCR.secretNamespaces=[]' \
+  >"$work_dir/collector-manifests-empty-secret-namespaces.yaml"
+assert_equal \
+  "$(yq -N -r "$secret_role_scopes" "$work_dir/collector-manifests-empty-secret-namespaces.yaml")" \
+  "$default_secret_scopes" \
+  "empty secretNamespaces keeps the release namespace Secret Role"
+helm template otel-collector "$stack_dir/charts/nvcf-otel-collector" \
+  --namespace "$collector_namespace" \
+  --values "$collector_values" \
+  --set targetAllocator.enabled=false \
+  >"$work_dir/collector-manifests-no-allocator.yaml"
+assert_equal "$(yq -N -r '
+  select(.kind == "ClusterRole" or .kind == "ClusterRoleBinding" or
+    .kind == "Role" or .kind == "RoleBinding") | .kind
+' "$work_dir/collector-manifests-no-allocator.yaml")" "" \
+  "Target Allocator RBAC with targetAllocator.enabled=false"
+
 # Every supported external authentication mode must pass validation and retain
 # the external collector endpoint. Autoscaler-specific auth values are covered
 # by the self-managed observability test.
