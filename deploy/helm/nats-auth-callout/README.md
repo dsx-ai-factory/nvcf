@@ -241,13 +241,35 @@ helm install my-release ./deploy \
   --set metrics.port=9090
 ```
 
-### With metrics and Grafana dashboard enabled
+### With metrics, a ServiceMonitor and a Grafana dashboard enabled
+
+The ServiceMonitor renders only when both `metrics.enabled` and
+`metrics.serviceMonitor.enabled` are true, and needs the Prometheus Operator
+CRDs. Setting only `metrics.enabled=true` renders the metrics Service and no
+ServiceMonitor. The dashboard queries use `job="<metrics Service name>"`, the
+value Prometheus assigns to the targets of the chart's ServiceMonitor. Without
+that monitor, panels stay empty unless the scrape config sets the same `job`
+name.
 
 ```bash
 helm install my-release ./deploy \
   --set metrics.enabled=true \
   --set metrics.port=9090 \
+  --set metrics.serviceMonitor.enabled=true \
   --set dashboard.enabled=true
+```
+
+### Discovery by the bundled observability Target Allocator
+
+The bundled Target Allocator selects only ServiceMonitors labelled
+`nvcf.nvidia.com/observability-target: "true"`. The chart does not add this
+label, so set it through `metrics.serviceMonitor.labels`:
+
+```bash
+helm install my-release ./deploy \
+  --set metrics.enabled=true \
+  --set metrics.serviceMonitor.enabled=true \
+  --set-string 'metrics.serviceMonitor.labels.nvcf\.nvidia\.com/observability-target=true'
 ```
 
 ### With custom health check configuration

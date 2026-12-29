@@ -44,6 +44,10 @@ metrics:
     interval: "15s" # Scrape interval
     path: "/metrics" # Metrics path
     labels: {} # Additional labels for the ServiceMonitor
+    # The bundled observability Target Allocator only selects monitors that carry
+    # this label, so set it when that allocator should scrape the callout:
+    # labels:
+    #   nvcf.nvidia.com/observability-target: "true"
     relabelings: [] # Prometheus relabeling rules
     # Example relabelings:
     # - sourceLabels: [__meta_kubernetes_pod_label_app]
