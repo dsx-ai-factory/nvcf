@@ -407,6 +407,12 @@ certManager:
 
 openbao:
   enabled: true
+  # Under highAvailability.mode none, openbao.server.ha.replicas is ignored
+  # unless this is the boolean true. It has no effect under preferred and
+  # enforced. See docs/self-managed/high-availability.md before setting it on
+  # an installed cluster, because it resizes the Raft cluster, and before using
+  # a count below 3, which needs a wrapper chart with a replica-aware init hook.
+  applyReplicasInNonHA: false
   migrations:
     issuerDiscovery:
       enabled: false

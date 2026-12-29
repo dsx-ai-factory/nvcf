@@ -191,6 +191,20 @@ NGC_API_KEY=<key> SAMPLE_NGC_ORG=<org> SAMPLE_NGC_TEAM=<team> \
 NGC_API_KEY=<key> SAMPLE_NGC_ORG=<org> SAMPLE_NGC_TEAM=<team> \
   go test -run '^TestSingleClusterHA$' -timeout 90m -v
 
+# One-member OpenBao install (highAvailability.mode none with
+# openbao.applyReplicasInNonHA true and one server replica). Opt-in: it passes
+# only against a stack pin whose OpenBao wrapper chart sizes its initialization
+# hook from the StatefulSet replica count. Every earlier wrapper waits for three
+# pods. The scenario is tagged @requires-openbao-init-fix and skips unless
+# BDD_OPENBAO_INIT_FIX is set.
+BDD_OPENBAO_INIT_FIX=1 \
+  NGC_API_KEY=<key> SAMPLE_NGC_ORG=<org> SAMPLE_NGC_TEAM=<team> \
+  go test -run '^TestSingleClusterOpenBaoOneMember$' -timeout 90m -v
+
+# Render-only check that replicas without the opt-in keep three OpenBao pods.
+NGC_API_KEY=<key> SAMPLE_NGC_ORG=<org> SAMPLE_NGC_TEAM=<team> \
+  go test -run '^TestOpenBaoReplicasCompat$' -timeout 30m -v
+
 # Focused single-cluster Helmfile feature for the documented public Docker Hub
 # NATS reloader and API bootstrap Alpine Kubernetes utility image. The feature
 # installs the dependency group, ESS API, NATS auth callout, and API rather

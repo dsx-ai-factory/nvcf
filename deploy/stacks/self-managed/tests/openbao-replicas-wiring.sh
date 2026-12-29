@@ -3,12 +3,15 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # Test that openbao.server.ha.replicas in environments/<env>.yaml reaches the
-# openbao-server release when highAvailability.mode is none, so a small install
-# can size the Raft cluster. Unset, nothing is emitted and the chart default
-# stands. Under HA the value keeps its floor of 3. Under none an explicit value
-# that is not a YAML integer from 1 to 2147483647 fails the render. With OpenBao
-# disabled the value is not validated or forwarded under none, so a stale one
-# cannot break the other releases that share global.yaml.gotmpl.
+# openbao-server release when highAvailability.mode is none only after
+# openbao.applyReplicasInNonHA is set to the boolean true, so a small install
+# can size the Raft cluster. Without that opt-in the value is ignored under
+# none, as it was before the opt-in existed, so an existing environment renders
+# exactly as before. With the opt-in, a value that is not a YAML integer from 1
+# to 2147483647 fails the render. Under HA the value keeps its floor of 3 and
+# the opt-in has no effect. With OpenBao disabled nothing is validated or
+# forwarded under none, so a stale value cannot break the other releases that
+# share global.yaml.gotmpl.
 set -euo pipefail
 
 stack_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -56,9 +59,9 @@ values="$work_dir/none-unset.yaml"
 render_values "$values"
 assert_yaml_value "$values" '.openbao.server.ha.replicas' null "none, unset: replicas must not be emitted"
 
-# 2. Set, mode none: the value reaches the chart, including 1.
+# 2. Set with the opt-in, mode none: the value reaches the chart, including 1.
 for want in 1 2 3 5 2147483647; do
-  printf 'highAvailability:\n  mode: none\nopenbao:\n  server:\n    ha:\n      replicas: %s\n' "$want" >"$environment_file"
+  printf 'highAvailability:\n  mode: none\nopenbao:\n  applyReplicasInNonHA: true\n  server:\n    ha:\n      replicas: %s\n' "$want" >"$environment_file"
   values="$work_dir/none-$want.yaml"
   render_values "$values"
   assert_yaml_value "$values" '.openbao.server.ha.replicas' "$want" "none, replicas $want"
@@ -77,10 +80,10 @@ for mode in preferred enforced; do
   done
 done
 
-# 4. Under none, an explicit value that is not a YAML integer from 1 to 2147483647 is
-# rejected with a field-specific error, not ignored or passed to the chart.
+# 4. Under none with the opt-in, an explicit value that is not a YAML integer from 1 to
+# 2147483647 is rejected with a field-specific error, not ignored or passed to the chart.
 for raw in '0' '-1' '"3"' '"0"' '""' 'null' '' 'true' 'false' 'abc' '1.5' '[1]' '{a: 1}' '99999999999999999999' '2147483648' '9223372036854775807'; do
-  printf 'highAvailability:\n  mode: none\nopenbao:\n  server:\n    ha:\n      replicas: %s\n' "$raw" >"$environment_file"
+  printf 'highAvailability:\n  mode: none\nopenbao:\n  applyReplicasInNonHA: true\n  server:\n    ha:\n      replicas: %s\n' "$raw" >"$environment_file"
   if render_values "$work_dir/none-invalid.yaml" 2>"$work_dir/invalid.err"; then
     fail "none, replicas '$raw': expected the render to fail"
   fi
@@ -106,7 +109,11 @@ render_values "$work_dir/nats-disabled-unset.yaml" nats
 stale_case=0
 for raw in '0' '-1' '"3"' 'null' 'abc' '1.5' '[1]' '2147483648' '5'; do
   stale_case=$((stale_case + 1))
-  printf 'highAvailability:\n  mode: none\nopenbao:\n  enabled: false\n  server:\n    ha:\n      replicas: %s\n' "$raw" >"$environment_file"
+  # The opt-in, even with a value of the wrong type, changes nothing while OpenBao is disabled.
+  opt_in_line='  applyReplicasInNonHA: true'
+  [[ $((stale_case % 3)) == 0 ]] && opt_in_line='  applyReplicasInNonHA: "yes"'
+  [[ $((stale_case % 3)) == 1 ]] && opt_in_line=''
+  printf 'highAvailability:\n  mode: none\nopenbao:\n  enabled: false\n%s\n  server:\n    ha:\n      replicas: %s\n' "$opt_in_line" "$raw" >"$environment_file"
   values="$work_dir/nats-disabled-stale-$stale_case.yaml"
   render_values "$values" nats || fail "OpenBao disabled, stale replicas '$raw': the NATS render failed"
   [[ -s "$values" ]] || fail "OpenBao disabled, stale replicas '$raw': the NATS values are empty"
@@ -130,20 +137,96 @@ render_values "$values" nats
 assert_yaml_value "$values" '.openbao.server.ha.enabled' true "preferred, OpenBao disabled: ha.enabled"
 assert_yaml_value "$values" '.openbao.server.ha.replicas' 3 "preferred, OpenBao disabled: replicas keeps the floor"
 
-# 7. Omitted and explicit true enablement behave the same: the value is validated and forwarded.
+# 7. Omitted and explicit true enablement behave the same: with the opt-in the value is
+# validated and forwarded.
 for enabled_line in '' '  enabled: true'; do
   label=omitted
   [[ -n "$enabled_line" ]] && label=true
-  printf 'highAvailability:\n  mode: none\nopenbao:\n%s\n  server:\n    ha:\n      replicas: 1\n' "$enabled_line" >"$environment_file"
+  printf 'highAvailability:\n  mode: none\nopenbao:\n%s\n  applyReplicasInNonHA: true\n  server:\n    ha:\n      replicas: 1\n' "$enabled_line" >"$environment_file"
   values="$work_dir/enabled-$label.yaml"
   render_values "$values"
   assert_yaml_value "$values" '.openbao.server.ha.replicas' 1 "OpenBao enabled '$label', replicas 1"
-  printf 'highAvailability:\n  mode: none\nopenbao:\n%s\n  server:\n    ha:\n      replicas: 0\n' "$enabled_line" >"$environment_file"
+  printf 'highAvailability:\n  mode: none\nopenbao:\n%s\n  applyReplicasInNonHA: true\n  server:\n    ha:\n      replicas: 0\n' "$enabled_line" >"$environment_file"
   if render_values "$work_dir/enabled-invalid.yaml" 2>"$work_dir/invalid.err"; then
     fail "OpenBao enabled '$label', replicas 0: expected the render to fail"
   fi
   grep -q 'openbao.server.ha.replicas must be a YAML integer' "$work_dir/invalid.err" ||
     fail "OpenBao enabled '$label', replicas 0: expected the field-specific error"
 done
+
+# 8. Backward compatibility: under none without the opt-in (absent, false or null) the
+# replica value is ignored whatever it is, as it was before the opt-in existed. The
+# openbao-server and NATS values equal the render without the value, so an environment
+# that already carries a replica count does not resize its cluster or fail to render.
+printf 'highAvailability:\n  mode: none\n' >"$environment_file"
+render_values "$work_dir/nats-none-unset.yaml" nats
+compat_case=0
+for opt_in_line in '' '  applyReplicasInNonHA: false' '  applyReplicasInNonHA: null' '  applyReplicasInNonHA:'; do
+  for raw in '1' '2' '3' '5' '0' '-1' '"3"' 'null' 'abc' '1.5' '[1]' '2147483648'; do
+    compat_case=$((compat_case + 1))
+    printf 'highAvailability:\n  mode: none\nopenbao:\n%s\n  server:\n    ha:\n      replicas: %s\n' "$opt_in_line" "$raw" >"$environment_file"
+    values="$work_dir/compat-$compat_case.yaml"
+    render_values "$values" || fail "no opt-in '$opt_in_line', replicas '$raw': the openbao-server render failed"
+    cmp -s "$values" "$work_dir/none-unset.yaml" ||
+      fail "no opt-in '$opt_in_line', replicas '$raw': the openbao-server values differ from the render without the value"
+    render_values "$work_dir/compat-nats-$compat_case.yaml" nats ||
+      fail "no opt-in '$opt_in_line', replicas '$raw': the NATS render failed"
+    cmp -s "$work_dir/compat-nats-$compat_case.yaml" "$work_dir/nats-none-unset.yaml" ||
+      fail "no opt-in '$opt_in_line', replicas '$raw': the NATS values differ from the render without the value"
+  done
+done
+
+# 9. Only the boolean true opts in. Any other type is rejected with a field-specific
+# error while OpenBao is enabled under none, so a quoted "true" is never taken as consent.
+for raw in '"true"' '"false"' 'yes' '1' '0' '[true]' '{a: true}'; do
+  printf 'highAvailability:\n  mode: none\nopenbao:\n  applyReplicasInNonHA: %s\n  server:\n    ha:\n      replicas: 1\n' "$raw" >"$environment_file"
+  if render_values "$work_dir/opt-in-invalid.yaml" 2>"$work_dir/invalid.err"; then
+    fail "applyReplicasInNonHA '$raw': expected the render to fail"
+  fi
+  grep -q 'openbao.applyReplicasInNonHA must be the boolean true or false' "$work_dir/invalid.err" ||
+    fail "applyReplicasInNonHA '$raw': expected the field-specific error, got: $(tail -n 3 "$work_dir/invalid.err")"
+done
+
+# 10. The opt-in is a stack setting: it never reaches the chart values, and it has no effect
+# under HA, where the floor of 3 and larger values stay as they are, even for a wrong type.
+printf 'highAvailability:\n  mode: none\nopenbao:\n  applyReplicasInNonHA: true\n  server:\n    ha:\n      replicas: 1\n' >"$environment_file"
+values="$work_dir/opt-in-leak.yaml"
+render_values "$values"
+if grep -q 'applyReplicasInNonHA' "$values"; then
+  fail "applyReplicasInNonHA reached the openbao-server values"
+fi
+for mode in preferred enforced; do
+  for pair in 1:3 5:5; do
+    set_value="${pair%%:*}" want="${pair##*:}"
+    printf 'highAvailability:\n  mode: %s\nopenbao:\n  server:\n    ha:\n      replicas: %s\n' "$mode" "$set_value" >"$environment_file"
+    render_values "$work_dir/ha-plain.yaml"
+    for opt_in in true false '"true"'; do
+      printf 'highAvailability:\n  mode: %s\nopenbao:\n  applyReplicasInNonHA: %s\n  server:\n    ha:\n      replicas: %s\n' "$mode" "$opt_in" "$set_value" >"$environment_file"
+      values="$work_dir/ha-opt-in.yaml"
+      render_values "$values"
+      cmp -s "$values" "$work_dir/ha-plain.yaml" ||
+        fail "$mode, replicas $set_value, applyReplicasInNonHA $opt_in: the values differ from the render without the opt-in"
+      assert_yaml_value "$values" '.openbao.server.ha.replicas' "$want" "$mode, replicas $set_value, applyReplicasInNonHA $opt_in"
+    done
+  done
+done
+
+# 11. With the opt-in and no replica value, the chart default stands.
+printf 'highAvailability:\n  mode: none\nopenbao:\n  applyReplicasInNonHA: true\n' >"$environment_file"
+values="$work_dir/opt-in-unset.yaml"
+render_values "$values"
+cmp -s "$values" "$work_dir/none-unset.yaml" || fail "opt-in without a replica value: the values differ from the default render"
+
+# 12. The template default is also off: with the key removed from environments/base.yaml,
+# as in an environment built on an older base file, the replica value is still ignored.
+yq -i 'del(.openbao.applyReplicasInNonHA)' "$test_stack_dir/environments/base.yaml"
+printf 'highAvailability:\n  mode: none\n' >"$environment_file"
+render_values "$work_dir/no-base-key-unset.yaml"
+printf 'highAvailability:\n  mode: none\nopenbao:\n  server:\n    ha:\n      replicas: 1\n' >"$environment_file"
+values="$work_dir/no-base-key.yaml"
+render_values "$values"
+cmp -s "$values" "$work_dir/no-base-key-unset.yaml" ||
+  fail "no applyReplicasInNonHA in base.yaml, replicas 1: the values differ from the render without the value"
+assert_yaml_value "$values" '.openbao.server.ha.replicas' null "no applyReplicasInNonHA in base.yaml: replicas must not be emitted"
 
 echo "openbao-replicas-wiring: OK"

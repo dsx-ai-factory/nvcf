@@ -973,6 +973,185 @@ func TestSingleClusterHAFeatureFileWiresToSteps(t *testing.T) {
 	}
 }
 
+// openBaoInitFixEnv opts in to the one-member OpenBao install. Every published
+// OpenBao wrapper chart waits for three pods in its initialization hook, so
+// the scenario passes live only against a stack pin that carries the fix.
+const openBaoInitFixEnv = "BDD_OPENBAO_INIT_FIX"
+
+const openBaoOneInstallCommand = "make -C deploy/stacks/self-managed install HELMFILE_ENV=local-bdd-openbao-one"
+const openBaoOneStatusCommand = "kubectl --context k3d-ncp-local exec -n vault-system openbao-server-0 -- bao status -format=json"
+
+func openBaoOneMemberResults(status string) map[string]harness.Result {
+	return map[string]harness.Result{
+		"k3d cluster get ncp-local-cp":                                    {ExitCode: 1},
+		"helm list --all-namespaces --kube-context k3d-ncp-local -o json": {ExitCode: 0, Stdout: helmListAllNamespacesJSON()},
+		"kubectl get statefulset/openbao-server --namespace vault-system --context k3d-ncp-local -o yaml": {
+			ExitCode: 0,
+			Stdout:   "apiVersion: apps/v1\nkind: StatefulSet\nmetadata:\n  name: openbao-server\nspec:\n  replicas: 1\nstatus:\n  readyReplicas: 1\n",
+		},
+		"kubectl get job/openbao-server-initialize-cluster --namespace vault-system --context k3d-ncp-local -o yaml": {
+			ExitCode: 0,
+			Stdout:   "apiVersion: batch/v1\nkind: Job\nmetadata:\n  name: openbao-server-initialize-cluster\nstatus:\n  succeeded: 1\n",
+		},
+		openBaoOneStatusCommand: {ExitCode: 0, Stdout: status},
+	}
+}
+
+func runOpenBaoOneMemberFeature(t *testing.T, results map[string]harness.Result) (int, string, *fakeRunner, *harness.Suite) {
+	t.Helper()
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("NGC_API_KEY", "test-key")
+	t.Setenv("SAMPLE_NGC_ORG", "test-org")
+	t.Setenv("SAMPLE_NGC_TEAM", "test-team")
+	runner := newFakeRunner(results)
+	suite := newWiringSuite(t, runner)
+	seedHelmfileLocalBDDFixture(t, suite.Config.RepoRoot)
+	seedStackSecretsTemplate(t, suite.Config.RepoRoot)
+	sc := steps.NewScenarioContext(suite)
+	var out strings.Builder
+	status := godog.TestSuite{
+		Name: "single-cluster-openbao-one-member-wiring",
+		ScenarioInitializer: func(ctx *godog.ScenarioContext) {
+			steps.RegisterAll(ctx, sc)
+		},
+		Options: &godog.Options{
+			Format: "pretty",
+			Paths:  []string{mustResolveFeaturePath(t, "single-cluster-openbao-one-member.feature")},
+			Strict: true,
+			Output: &out,
+		},
+	}.Run()
+	return status, out.String(), runner, suite
+}
+
+// TestOpenBaoOneMemberFeatureFileWiresToSteps runs the one-member OpenBao
+// install feature against a fake runner and checks the authored environment
+// keeps replicas an integer and the opt-in a boolean.
+func TestOpenBaoOneMemberFeatureFileWiresToSteps(t *testing.T) {
+	status, out, runner, suite := runOpenBaoOneMemberFeature(t,
+		openBaoOneMemberResults("{\n  \"initialized\": true,\n  \"sealed\": false\n}\n"))
+	if status != 0 {
+		t.Fatalf("godog suite status = %d\n%s", status, out)
+	}
+	for _, command := range []string{openBaoOneInstallCommand, openBaoOneStatusCommand} {
+		if !commandRanExactly(runner.runs, command) {
+			t.Fatalf("one-member feature command was never invoked: %s", command)
+		}
+	}
+	envFile := filepath.Join(suite.Config.RepoRoot, "deploy", "stacks", "self-managed", "environments", "local-bdd-openbao-one.yaml")
+	body, err := os.ReadFile(envFile)
+	if err != nil {
+		t.Fatalf("read environment: %v", err)
+	}
+	for _, want := range []string{"applyReplicasInNonHA: true\n", "replicas: 1\n"} {
+		if !strings.Contains(string(body), want) {
+			t.Fatalf("environment lacks %q:\n%s", want, body)
+		}
+	}
+	for _, quoted := range []string{"applyReplicasInNonHA: \"true\"", "replicas: \"1\""} {
+		if strings.Contains(string(body), quoted) {
+			t.Fatalf("environment carries a string where a typed value is required: %s", quoted)
+		}
+	}
+}
+
+// TestOpenBaoOneMemberFeatureRejectsSealedServer proves a Ready, deployed
+// release is not enough: a sealed server must fail the scenario.
+func TestOpenBaoOneMemberFeatureRejectsSealedServer(t *testing.T) {
+	status, out, _, _ := runOpenBaoOneMemberFeature(t,
+		openBaoOneMemberResults("{\n  \"initialized\": true,\n  \"sealed\": true\n}\n"))
+	if status == 0 {
+		t.Fatal("sealed server passed the one-member feature")
+	}
+	if !strings.Contains(out, `"sealed": false`) {
+		t.Fatalf("feature failed for another reason:\n%s", out)
+	}
+}
+
+// TestOpenBaoOneMemberFeatureRejectsStaleReplicaCount proves a StatefulSet
+// that kept three replicas fails the scenario.
+func TestOpenBaoOneMemberFeatureRejectsStaleReplicaCount(t *testing.T) {
+	results := openBaoOneMemberResults("{\n  \"initialized\": true,\n  \"sealed\": false\n}\n")
+	results["kubectl get statefulset/openbao-server --namespace vault-system --context k3d-ncp-local -o yaml"] = harness.Result{
+		ExitCode: 0,
+		Stdout:   "apiVersion: apps/v1\nkind: StatefulSet\nspec:\n  replicas: 3\nstatus:\n  readyReplicas: 3\n",
+	}
+	status, out, _, _ := runOpenBaoOneMemberFeature(t, results)
+	if status == 0 {
+		t.Fatal("a three-replica StatefulSet passed the one-member feature")
+	}
+	if !strings.Contains(out, "statefulset/openbao-server") || !strings.Contains(out, "replicas") {
+		t.Fatalf("feature failed for another reason:\n%s", out)
+	}
+}
+
+// TestOpenBaoReplicasCompatFeatureFileWiresToSteps runs the render-only
+// compatibility feature. The fake render reports the chart default.
+func TestOpenBaoReplicasCompatFeatureFileWiresToSteps(t *testing.T) {
+	run := func(t *testing.T, replicas string) (int, string) {
+		t.Helper()
+		t.Setenv("HOME", t.TempDir())
+		t.Setenv("NGC_API_KEY", "test-key")
+		t.Setenv("SAMPLE_NGC_ORG", "test-org")
+		t.Setenv("SAMPLE_NGC_TEAM", "test-team")
+		var awkCommand string
+		runner := newFakeRunner(nil)
+		runner.respond = func(command string) (harness.Result, bool) {
+			if strings.Contains(command, "openbao-server-replicas=") {
+				awkCommand = command
+				return harness.Result{ExitCode: 0, Stdout: "openbao-server-replicas=" + replicas + "\n"}, true
+			}
+			return harness.Result{}, false
+		}
+		suite := newWiringSuite(t, runner)
+		t.Setenv("REPO_ROOT", suite.Config.RepoRoot)
+		seedHelmfileLocalBDDFixture(t, suite.Config.RepoRoot)
+		seedStackSecretsTemplate(t, suite.Config.RepoRoot)
+		sc := steps.NewScenarioContext(suite)
+		var out strings.Builder
+		status := godog.TestSuite{
+			Name: "openbao-replicas-compat-wiring",
+			ScenarioInitializer: func(ctx *godog.ScenarioContext) {
+				steps.RegisterAll(ctx, sc)
+			},
+			Options: &godog.Options{
+				Format: "pretty",
+				Paths:  []string{mustResolveFeaturePath(t, "openbao-replicas-compat.feature")},
+				Strict: true,
+				Output: &out,
+			},
+		}.Run()
+		if awkCommand == "" {
+			t.Fatal("the rendered replica probe was never invoked")
+		}
+		return status, out.String()
+	}
+	if status, out := run(t, "3"); status != 0 {
+		t.Fatalf("default three replicas failed the compat feature\n%s", out)
+	}
+	if status, _ := run(t, "1"); status == 0 {
+		t.Fatal("a rendered single replica passed the compat feature")
+	}
+}
+
+// openBaoOneMemberEnabled reports whether the opt-in variable is set.
+func openBaoOneMemberEnabled() bool {
+	return os.Getenv(openBaoInitFixEnv) != ""
+}
+
+// TestOpenBaoOneMemberIsOptIn keeps the scenario away from a live run against
+// a stack pin whose wrapper chart still waits for three pods.
+func TestOpenBaoOneMemberIsOptIn(t *testing.T) {
+	t.Setenv(openBaoInitFixEnv, "")
+	if openBaoOneMemberEnabled() {
+		t.Fatalf("one-member scenario enabled without %s", openBaoInitFixEnv)
+	}
+	t.Setenv(openBaoInitFixEnv, "1")
+	if !openBaoOneMemberEnabled() {
+		t.Fatalf("one-member scenario disabled with %s set", openBaoInitFixEnv)
+	}
+}
+
 // writeValidRenderedWorkload simulates the Helmfile template command output
 // consumed by the rendered-image assertion in the wiring test.
 func writeValidRenderedWorkload(repoRoot string) error {
@@ -1530,9 +1709,9 @@ func observabilityAllHelmListJSON() string {
 // grpcAcquisitionWaitHolderLogCommand reads back the background worker holder
 // in the multi-cluster gRPC acquisition wait scenario.
 const (
-	grpcAcquisitionWaitHolderLog        = "tests/bdd/out/grpc-acquisition-wait-holder.log"
-	grpcAcquisitionWaitWaiterStart      = "tests/bdd/out/grpc-acquisition-wait-waiter-start"
-	grpcAcquisitionWaitDurationCommand  = `/bin/bash -c 'waited=$(( $(date +%s) - $(cat ` + grpcAcquisitionWaitWaiterStart + `) )); ` +
+	grpcAcquisitionWaitHolderLog       = "tests/bdd/out/grpc-acquisition-wait-holder.log"
+	grpcAcquisitionWaitWaiterStart     = "tests/bdd/out/grpc-acquisition-wait-waiter-start"
+	grpcAcquisitionWaitDurationCommand = `/bin/bash -c 'waited=$(( $(date +%s) - $(cat ` + grpcAcquisitionWaitWaiterStart + `) )); ` +
 		`echo "waiter-waited=$waited"; test "$waited" -ge 40'`
 	grpcAcquisitionWaitHolderLogCommand = `/bin/bash -c 'for attempt in $(seq 1 15); do ` +
 		`if grep -q "^holder-finished " ` + grpcAcquisitionWaitHolderLog + `; ` +
@@ -3474,6 +3653,29 @@ func TestSingleClusterHA(t *testing.T) {
 		t.Skip("live run skipped under -short")
 	}
 	runLiveFeature(t, "single-cluster-ha.feature")
+}
+
+// TestSingleClusterOpenBaoOneMember is the live entry point for the one-member
+// OpenBao install. It skips under -short and unless BDD_OPENBAO_INIT_FIX is
+// set, because it needs a stack-pinned OpenBao wrapper chart whose
+// initialization hook is sized from the StatefulSet replica count.
+func TestSingleClusterOpenBaoOneMember(t *testing.T) {
+	if testing.Short() {
+		t.Skip("live run skipped under -short")
+	}
+	if !openBaoOneMemberEnabled() {
+		t.Skipf("%s is not set: the pinned wrapper chart may still wait for three pods", openBaoInitFixEnv)
+	}
+	runLiveFeature(t, "single-cluster-openbao-one-member.feature")
+}
+
+// TestOpenBaoReplicasCompat is the live entry point for the render-only
+// compatibility feature. Skipped under -short.
+func TestOpenBaoReplicasCompat(t *testing.T) {
+	if testing.Short() {
+		t.Skip("live run skipped under -short")
+	}
+	runLiveFeature(t, "openbao-replicas-compat.feature")
 }
 
 // TestSingleClusterHelmfileLLMPKI is the live entry point for the

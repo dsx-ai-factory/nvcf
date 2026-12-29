@@ -85,6 +85,13 @@ logic into `dsl/`.
   excludes it unless `BDD_GRPC_ACQUISITION_WAIT` is set, because it needs a
   gRPC proxy that reads `nvcf-poll-seconds`. Its wiring test is
   `TestGrpcAcquisitionWaitScenarioIsOptIn`.
+- The one-member OpenBao scenario (`@requires-openbao-init-fix`) is opt-in:
+  `TestSingleClusterOpenBaoOneMember` skips unless `BDD_OPENBAO_INIT_FIX` is
+  set, because every published OpenBao wrapper chart waits for three pods in
+  its init hook. Its wiring tests are `TestOpenBaoOneMemberFeatureFileWiresToSteps`
+  and the two `...Rejects...` tests. Set `openbao.server.ha.replicas` and the
+  boolean `openbao.applyReplicasInNonHA` with the typed YAML docstring step, never
+  a table step; the shared fixture's `openbao.injector.replicas` is the injector.
 - The BYOO feature reads its task sample from `SAMPLE_BYOO_TASK_IMAGE` and its
   function sample from `SAMPLE_BYOO_FUNCTION_IMAGE`. Tag every BYOO
   scenario that installs, upgrades, or removes a release with `@stack-change`

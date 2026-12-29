@@ -285,24 +285,55 @@ below.
 #### OpenBao replica count
 
 Under `preferred` and `enforced`, OpenBao runs at least 3 replicas, and
-`openbao.server.ha.replicas` can raise that. Under `highAvailability.mode: none`,
-the chart default of 3 applies unless you set `openbao.server.ha.replicas` in
-your environment file. A fresh dev or single-node install can set it to `1`.
+`openbao.server.ha.replicas` can raise that. A value below 3 is raised to 3 and
+the value is not validated.
+
+Under `highAvailability.mode: none`, the chart default of 3 applies, and
+`openbao.server.ha.replicas` is ignored unless you also set
+`openbao.applyReplicasInNonHA: true`. A fresh dev or single-node install that
+wants one OpenBao server sets both:
+
+```yaml
+highAvailability:
+  mode: none
+openbao:
+  applyReplicasInNonHA: true
+  server:
+    ha:
+      replicas: 1
+```
+
 Use 1 or an odd number: a count of 2 gives no fault tolerance, because quorum
 is 2 of 2. Under `none` the stack does not set `ha.enabled`, so a count of 1
-runs a one-member Raft cluster. Under `none` the value must be a YAML integer
-from 1 to 2147483647, not quoted; anything else fails the render with an error
-that names the setting. Some other YAML number forms are normalized before the
-check: `1.0` is read as 1 and `010` as octal 8. When `openbao.enabled` is not
-`true` the value is not validated, so a stale value cannot fail the other
-releases. Under `preferred` and `enforced` the value is not validated and a
-value below 3 is raised to 3.
+runs a one-member Raft cluster.
 
-Upgrade hazard: before this setting was forwarded, `openbao.server.ha.replicas`
-was ignored under `none`, whatever its value. It now takes effect on the next
-`helmfile apply`, so a value below 3 shrinks an installed cluster and a value
-above 3 grows it. Check the value in every environment file and overlay before
-you upgrade an installed cluster, and remove or correct one you did not intend.
+A count below 3 on a fresh install needs an `openbao-server` wrapper chart whose
+init hook sizes itself from the StatefulSet replica count. Wrapper chart
+versions through 1.0.0 wait for three pods, so the post-install hook times out
+with a count of 1 or 2. Check the `openbao-server` version in
+`helmfile.d/01-dependencies.yaml.gotmpl` before you use a count below 3.
+
+`openbao.applyReplicasInNonHA` defaults to `false`. Only the boolean `true`
+applies the replica count; a quoted `"true"` or a number fails the render with
+an error that names the setting. It has no effect under `preferred` and
+`enforced`, and it is a stack setting that is not passed to the OpenBao chart.
+With it set to `true`, the replica count must be a YAML integer from 1 to
+2147483647, not quoted; anything else fails the render with an error that names
+the setting. Some other YAML number forms are normalized before the check:
+`1.0` is read as 1 and `010` as octal 8. With no replica count set, the chart
+default of 3 still applies. When `openbao.enabled` is not `true`, neither
+setting is validated, so a stale value cannot fail the other releases.
+
+Existing installations: `openbao.server.ha.replicas` in an environment file has
+always been ignored under `none`, and it still is until you set
+`openbao.applyReplicasInNonHA` to `true`. An upgrade therefore does not resize an installed cluster or fail to
+render because of a replica count that an environment file already carries.
+Setting `openbao.applyReplicasInNonHA` to `true` on an installed cluster makes
+the replica count take effect on the next `helmfile apply`: a value below the
+current count shrinks the cluster and a value above it grows it. Check the
+value in every environment file and overlay before you set it. Setting it back
+to `false` later returns the count to the chart default of 3, which is itself a
+resize: it does not restore the earlier Raft membership.
 
 Do not lower the count of an installed cluster by editing the value alone. The
 StatefulSet removes the pods with the highest ordinals, but their members stay
