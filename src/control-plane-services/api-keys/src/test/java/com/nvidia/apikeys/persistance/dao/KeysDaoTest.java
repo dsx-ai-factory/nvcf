@@ -551,6 +551,46 @@ class KeysDaoTest {
         assertThat(writes("owner_status_by_account", "batch")).isEqualTo(1);
     }
 
+    @Test
+    void newAccountOwnerStatusRowTakesTheOwnerStatusTimeAsCreatedAt() {
+        var legacyStatusTime = TEST_TIME.minusSeconds(3600);
+        var owner = KEY_OWNER_VO_1.toBuilder().ownerStatusUpdatedAt(legacyStatusTime).build();
+        mockOwnerStatusBatch(owner);
+        when(ownerStatusRepository.findByNcaIdAndOwnerTypeAndOwnerId(
+                NCA_ID, owner.getOwnerType(), owner.getOwnerId())).thenReturn(Optional.empty());
+        when(cassandraBatchOperationsMock.execute()).thenReturn(writeResultMock);
+        when(writeResultMock.wasApplied()).thenReturn(true);
+        mockOwnerReadBack(owner);
+
+        dao.save(owner);
+
+        var statements = ArgumentCaptor.forClass(SimpleStatement.class);
+        verify(cassandraBatchOperationsMock, times(2)).addStatement(statements.capture());
+        assertThat(statements.getAllValues().get(1).getPositionalValues()).containsExactly(
+                NCA_ID, owner.getOwnerType().name(), owner.getOwnerId(),
+                owner.getOwnerStatus().name(), legacyStatusTime, legacyStatusTime);
+    }
+
+    @Test
+    void newAccountOwnerStatusRowFallsBackToTheWriteTimeWithoutAStatusTime() {
+        var owner = KEY_OWNER_VO_1.toBuilder().ownerStatusUpdatedAt(null).build();
+        mockOwnerStatusBatch(owner);
+        when(ownerStatusRepository.findByNcaIdAndOwnerTypeAndOwnerId(
+                NCA_ID, owner.getOwnerType(), owner.getOwnerId())).thenReturn(Optional.empty());
+        when(clockMock.instant()).thenReturn(TEST_TIME);
+        when(cassandraBatchOperationsMock.execute()).thenReturn(writeResultMock);
+        when(writeResultMock.wasApplied()).thenReturn(true);
+        mockOwnerReadBack(owner);
+
+        dao.save(owner);
+
+        var statements = ArgumentCaptor.forClass(SimpleStatement.class);
+        verify(cassandraBatchOperationsMock, times(2)).addStatement(statements.capture());
+        assertThat(statements.getAllValues().get(1).getPositionalValues()).containsExactly(
+                NCA_ID, owner.getOwnerType().name(), owner.getOwnerId(),
+                owner.getOwnerStatus().name(), TEST_TIME, null);
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void keyWriteUsesConfiguredAccountForStatusAndResolvedAccountForKey(boolean batchTimeout) {

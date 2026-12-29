@@ -282,11 +282,13 @@ public class KeysDao {
                 .orElseThrow(() -> new CassandraException("failed to read saved key owner"));
     }
 
+    // A new row takes the owner's status time, as the migration backfill does, not the time of this write.
     private OwnerStatusByAccountModel toAccountStatusModel(String ncaId, KeyOwnerVo owner) {
         var createdAt = ownerStatusRepository.findByNcaIdAndOwnerTypeAndOwnerId(
                         ncaId, owner.getOwnerType(), owner.getOwnerId())
                 .map(OwnerStatusByAccountModel::getCreatedAt)
-                .orElseGet(clock::instant);
+                .orElseGet(() -> Optional.ofNullable(owner.getOwnerStatusUpdatedAt())
+                        .orElseGet(clock::instant));
         return OwnerStatusByAccountModel.builder()
                 .ncaId(ncaId)
                 .ownerType(owner.getOwnerType())
