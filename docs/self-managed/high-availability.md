@@ -288,37 +288,78 @@ Under `preferred` and `enforced`, OpenBao runs at least 3 replicas, and
 `openbao.server.ha.replicas` can raise that. Under `highAvailability.mode: none`,
 the chart default of 3 applies unless you set `openbao.server.ha.replicas` in
 your environment file. A fresh dev or single-node install can set it to `1`.
-
-Use 1 or an odd number. A count of 2 gives no fault tolerance, because quorum
+Use 1 or an odd number: a count of 2 gives no fault tolerance, because quorum
 is 2 of 2. Under `none` the stack does not set `ha.enabled`, so a count of 1
-runs a one-member Raft cluster.
+runs a one-member Raft cluster. Under `none` the value must be a YAML integer
+from 1 to 2147483647, not quoted; anything else fails the render with an error
+that names the setting. Under `preferred` and `enforced` the value is not
+validated and a value below 3 is raised to 3.
 
-Do not lower this value on an installed cluster by editing it alone. The
+Upgrade hazard: before this setting was forwarded, `openbao.server.ha.replicas`
+was ignored under `none`, whatever its value. It now takes effect on the next
+`helmfile apply`, so a value below 3 shrinks an installed cluster and a value
+above 3 grows it. Check the value in every environment file and overlay before
+you upgrade an installed cluster, and remove or correct one you did not intend.
+
+Do not lower the count of an installed cluster by editing the value alone. The
 StatefulSet removes the pods with the highest ordinals, but their members stay
-in the Raft peer set, and the pods that remain can lose quorum. Before you
-lower it, run these commands with a token that can manage `sys/storage/raft/*`,
-such as the root token described in [Troubleshooting](./troubleshooting.md).
-Run them in the active node's `openbao` container in `vault-system`, for
-example:
+in the Raft peer set, and the pods that remain can lose quorum. Plan the change
+before you start:
 
-```bash
-kubectl exec -it openbao-server-0 -c openbao -n vault-system -- \
-  env BAO_TOKEN=$BAO_ROOT_TOKEN \
-  bao operator raft list-peers
-```
+- Reach OpenBao through an interactive session, not a one-line command.
+  Never put a token in a command line, because it is visible in local process
+  listings and in the Kubernetes exec request and its audit record. Open a
+  shell with `kubectl exec -it openbao-server-0 -c openbao -n vault-system -- sh`,
+  then run `bao login -no-print` and paste the token at the hidden prompt.
+  `-no-print` keeps the token out of the terminal output, but not if the
+  token helper cannot write its file: OpenBao 2.6 then prints the token for
+  your records. `bao login` stores the token in the token helper file, by
+  default `~/.vault-token`, in the pod's home directory, which the chart mounts
+  as an emptyDir. Delete that file when you are done and before you exit the
+  shell. If the session drops before you do, the file stays until the pod is
+  replaced, so delete it from a new session.
+- Use a token with the least privilege that works. The Raft peer commands need
+  access to the `sys/storage/raft/` paths, and `bao operator step-down` needs
+  root or `sudo` on `sys/step-down`, which a Raft policy does not grant.
+- Take a snapshot with `bao operator raft snapshot save <file>`, then copy the
+  file off the pod, for example with `kubectl cp`. A file left in the pod is
+  lost with the pod.
+- A Ready pod is not necessarily unsealed, because the readiness probe accepts
+  a sealed pod. Run `bao operator raft autopilot state` and confirm that the
+  cluster is healthy and that every peer you are keeping is a healthy voter.
+  `list-peers` shows no health.
+- The stack does not set `setNodeId`, so the Node column of
+  `bao operator raft list-peers` is a generated ID, not the pod name. Match each
+  peer to its pod by the Address column, which names the pod.
 
-1. List the peers with `bao operator raft list-peers`. The Node column of the
-   output is the `<server_id>` to use below.
-2. Remove the peers that belong to the pods with the highest ordinals, for
-   example `openbao-server-2` when going from 3 to 2, with
-   `bao operator raft remove-peer <server_id>`. If the active node is one of
-   them, make it step down first with `bao operator step-down`.
-3. Confirm that a quorum of voters remains after each removal, then apply the
-   new value.
+Then, for each extra peer, starting with the highest ordinal:
 
-A removed member keeps stale Raft data on its volume. Delete the persistent
-volume claim of each removed pod before you raise the count again, or the
-member cannot rejoin.
+1. Run `bao operator raft list-peers` and find the peer whose address names the
+   pod you are removing.
+2. If that peer is the leader, run `bao operator step-down`, then list the
+   peers again. A node can win the election again after a step-down, so repeat
+   until the leader is a pod you are keeping.
+3. Remove the peer with `bao operator raft remove-peer <server_id>`, using the
+   Node value from step 1.
+4. Run `bao operator raft autopilot state` again and confirm that the remaining
+   voters are healthy and form a quorum, then continue with the next peer.
+
+After the last removal, apply the lower count promptly. INFERRED, not verified:
+a removed pod that is still running can stay Ready and behind the
+`openbao-server` Service until the StatefulSet stops it. Then list the peers
+once more and confirm that only the pods you kept are members.
+
+A removed member keeps stale Raft data on its volume, and OpenBao requires that
+data to be deleted before the member can join a cluster again. Only when you
+raise the count again later, delete the data PersistentVolumeClaim of each pod
+that was removed and has stopped, after you have confirmed with
+`kubectl get pvc -n vault-system` which claim belongs to which pod. A new pod
+with empty data then joins through the retry join settings in the chart's Raft
+config. Do not delete the claim of any pod that is still a peer.
+
+See the OpenBao documentation for [`operator raft`](https://openbao.org/docs/2.6.x/commands/operator/raft/),
+[`operator step-down`](https://openbao.org/docs/2.6.x/commands/operator/step-down/)
+and [`login`](https://openbao.org/docs/2.6.x/commands/login/).
 
 #### Zone spread for the quorum services
 

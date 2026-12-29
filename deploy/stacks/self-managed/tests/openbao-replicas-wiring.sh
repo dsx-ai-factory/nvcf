@@ -5,7 +5,8 @@
 # Test that openbao.server.ha.replicas in environments/<env>.yaml reaches the
 # openbao-server release when highAvailability.mode is none, so a small install
 # can size the Raft cluster. Unset, nothing is emitted and the chart default
-# stands. Under HA the value keeps its floor of 3.
+# stands. Under HA the value keeps its floor of 3. Under none an explicit value
+# that is not a YAML integer from 1 to 2147483647 fails the render.
 set -euo pipefail
 
 stack_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -54,7 +55,7 @@ render_values "$values"
 assert_yaml_value "$values" '.openbao.server.ha.replicas' null "none, unset: replicas must not be emitted"
 
 # 2. Set, mode none: the value reaches the chart, including 1.
-for want in 1 2; do
+for want in 1 2 3 5 2147483647; do
   printf 'highAvailability:\n  mode: none\nopenbao:\n  server:\n    ha:\n      replicas: %s\n' "$want" >"$environment_file"
   values="$work_dir/none-$want.yaml"
   render_values "$values"
@@ -70,6 +71,25 @@ for pair in 1:3 5:5; do
   render_values "$values"
   assert_yaml_value "$values" '.openbao.server.ha.replicas' "$want" "preferred, replicas $set_value"
   assert_yaml_value "$values" '.openbao.server.ha.enabled' true "preferred, replicas $set_value: ha.enabled"
+done
+
+# 4. Under none, an explicit value that is not a YAML integer from 1 to 2147483647 is
+# rejected with a field-specific error, not ignored or passed to the chart.
+for raw in '0' '-1' '"3"' '"0"' '""' 'null' '' 'true' 'false' 'abc' '1.5' '[1]' '{a: 1}' '99999999999999999999' '2147483648' '9223372036854775807'; do
+  printf 'highAvailability:\n  mode: none\nopenbao:\n  server:\n    ha:\n      replicas: %s\n' "$raw" >"$environment_file"
+  if render_values "$work_dir/none-invalid.yaml" 2>"$work_dir/invalid.err"; then
+    fail "none, replicas '$raw': expected the render to fail"
+  fi
+  grep -q 'openbao.server.ha.replicas must be a YAML integer from 1 to 2147483647' "$work_dir/invalid.err" ||
+    fail "none, replicas '$raw': expected the field-specific error, got: $(tail -n 3 "$work_dir/invalid.err")"
+done
+
+# 5. HA modes keep their existing behaviour for these values: the floor of 3.
+for mode in preferred enforced; do
+  printf 'highAvailability:\n  mode: %s\nopenbao:\n  server:\n    ha:\n      replicas: 0\n' "$mode" >"$environment_file"
+  values="$work_dir/ha-zero-$mode.yaml"
+  render_values "$values"
+  assert_yaml_value "$values" '.openbao.server.ha.replicas' 3 "$mode, replicas 0 keeps the floor"
 done
 
 echo "openbao-replicas-wiring: OK"

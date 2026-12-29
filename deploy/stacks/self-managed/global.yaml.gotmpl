@@ -531,8 +531,13 @@ openbao:
       enabled: true
       replicas: {{ max 3 (dig "openbao" "server" "ha" "replicas" 3 .Values | int) }}
       {{- else }}
-      {{- with dig "openbao" "server" "ha" "replicas" nil .Values }}
-      replicas: {{ . }}
+      {{- $openbaoHaValues := dig "openbao" "server" "ha" dict .Values }}
+      {{- if hasKey $openbaoHaValues "replicas" }}
+      {{- $openbaoReplicas := index $openbaoHaValues "replicas" }}
+      {{- if not (and (or (kindIs "int" $openbaoReplicas) (kindIs "int64" $openbaoReplicas)) (ge (int64 $openbaoReplicas) 1) (le (int64 $openbaoReplicas) 2147483647)) }}
+      {{- fail (printf "openbao.server.ha.replicas must be a YAML integer from 1 to 2147483647 when highAvailability.mode is none. Quoted strings, null, empty values, zero, negative and larger numbers are rejected. Got %q" (toString $openbaoReplicas)) }}
+      {{- end }}
+      replicas: {{ $openbaoReplicas }}
       {{- end }}
       {{- end }}
       {{- $openbaoDisruptionBudget := dig "openbao" "server" "ha" "disruptionBudget" dict .Values }}
