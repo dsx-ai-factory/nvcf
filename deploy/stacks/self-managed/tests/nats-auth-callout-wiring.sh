@@ -211,8 +211,27 @@ test "$(yq -r 'select(.kind == "Deployment") | .spec.template.spec.containers[0]
 test "$(yq -r 'select(.kind == "Deployment") | .spec.template.spec.containers[0].env[] | select(.name == "NVCF_NATS_AUTH_CALLOUT_SERVICE_METRICS_ENABLED") | .value' "$forwarded_metrics_manifest")" = true ||
   fail "forwarded metrics.enabled did not reach the container environment"
 test "$(yq -r 'select(.kind == "Service" and (.metadata.name | test("-metrics$"))) | .spec.ports[0].port' "$forwarded_metrics_manifest")" = 9191 ||
-  fail "metrics Service did not render on the forwarded port"
+  fail "forwarded metrics must render exactly one -metrics Service, on port 9191"
 test "$(yq -r 'select(.kind == "ServiceMonitor") | .spec.endpoints[0].interval' "$forwarded_metrics_manifest")" = 30s ||
   fail "ServiceMonitor did not render with the forwarded interval"
+
+service_names() {
+  yq -r 'select(.kind == "Service") | .metadata.name' "$1" | { grep -v -E '^---$|^$' || true; }
+}
+
+for manifest in "$default_metrics_manifest" "$forwarded_metrics_manifest"; do
+  names="$(service_names "$manifest")"
+  test -n "$names" || fail "no Service rendered in the default or the forwarded-metrics chart render"
+  invalid_services="$(printf '%s\n' "$names" | { grep -v -E '^[a-z]([-a-z0-9]{0,61}[a-z0-9])?$' || true; })"
+  test -z "$invalid_services" ||
+    fail "Service names are not valid Kubernetes names (63 characters at most): $invalid_services"
+  duplicate_services="$(printf '%s\n' "$names" | sort | uniq -d)"
+  test -z "$duplicate_services" ||
+    fail "Services are not distinct: $duplicate_services"
+done
+test "$(service_names "$default_metrics_manifest" | wc -l | tr -d ' ')" = 1 ||
+  fail "default render must contain exactly one Service"
+test "$(service_names "$forwarded_metrics_manifest" | wc -l | tr -d ' ')" = 2 ||
+  fail "forwarded metrics must add exactly one Service next to the API Service"
 
 echo "nats-auth-callout-wiring: ok"
