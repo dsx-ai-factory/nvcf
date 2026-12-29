@@ -346,8 +346,16 @@ nats:
   # to the NATS chart, so enabling it also lets you pin or mirror its image
   # (default docker.io/natsio/prometheus-nats-exporter:0.17.3) and set container
   # settings. Enabling or changing it restarts the NATS pods.
+  # With the PodMonitor CRD installed, enable podMonitor and add the label
+  # below for discovery by the default observability Target Allocator.
   # promExporter:
   #   enabled: true
+  #   podMonitor:
+  #     enabled: true
+  #     merge:
+  #       metadata:
+  #         labels:
+  #           nvcf.nvidia.com/observability-target: "true"
   #   image:
   #     registry: <your-registry>
   #     repository: <your-repository>/prometheus-nats-exporter
