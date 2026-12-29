@@ -898,7 +898,8 @@ prompt. The NGC key is used only for `nvcr.io`. The script
 from `REGISTRY_PASSWORD`.
 
 1. Reference the secret in your Helmfile environment. The Helmfile propagates
-   `imagePullSecrets` to all NVCF charts automatically. Add the secret name to
+   `imagePullSecrets` to the NVCF charts automatically, except the observability
+   releases (see the note after this step). Add the secret name to
    your environment YAML (e.g. `environments/<your-env>.yaml`):
 
 ```yaml
