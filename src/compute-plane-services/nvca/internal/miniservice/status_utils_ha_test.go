@@ -462,6 +462,29 @@ func TestHAStatusReplicasStillStartingIsNotAFailure(t *testing.T) {
 
 // TestHAStatusAfterAnNVCARestart checks that status is derived from the cluster, not from memory: a fresh Reconciler
 // reaches the same answer, with the HA record and without it (NVCA stopped between creating the Deployment and recording).
+// TestHAStatusWorkerScheduledMessage pins the worker-readiness message and phase while the utils replicas wait,
+// matching the bare utils pod: only scheduled replicas move the instance to Starting.
+func TestHAStatusWorkerScheduledMessage(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	t.Run("no replica scheduled yet: not scheduled, not Starting", func(t *testing.T) {
+		run := runStatus(t, statusMS(true, "2"), now, ownedUtilsDeployment()...)
+		require.NoError(t, run.err)
+		assert.NotEqual(t, v1alpha1.MiniServiceStarting, run.ms.Status.Phase)
+		c := cond(run.ms, v1alpha1.MiniServiceConditionWorkersHealthy)
+		require.NotNil(t, c)
+		assert.Contains(t, c.Message, "Worker pod is not scheduled")
+	})
+	t.Run("both replicas scheduled and starting: scheduled, Starting", func(t *testing.T) {
+		objs := append(ownedUtilsDeployment(), startingReplica("utils-h1-a", now), startingReplica("utils-h1-b", now))
+		run := runStatus(t, statusMS(true, "2"), now, objs...)
+		require.NoError(t, run.err)
+		assert.Equal(t, v1alpha1.MiniServiceStarting, run.ms.Status.Phase)
+		c := cond(run.ms, v1alpha1.MiniServiceConditionWorkersHealthy)
+		require.NotNil(t, c)
+		assert.Contains(t, c.Message, "Worker pod is scheduled, waiting on readiness")
+	})
+}
+
 func TestHAStatusAfterAnNVCARestart(t *testing.T) {
 	now := time.Now()
 	objs := append(ownedUtilsDeployment(), servingReplica("utils-h1-a", now), failingReplica("utils-h1-b", now))

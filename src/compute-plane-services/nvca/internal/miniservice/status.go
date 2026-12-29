@@ -665,7 +665,7 @@ func (r *Reconciler) doStatusByWorkerReadiness(
 	} else {
 		workerScheduled := nvcak8sutil.IsPodScheduled(utilsPod.Status)
 		if haView != nil {
-			workerScheduled = utilsStatus.Scheduling
+			workerScheduled = !utilsStatus.Scheduling
 		}
 		var message string
 		if workerScheduled {
