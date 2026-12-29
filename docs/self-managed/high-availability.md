@@ -344,8 +344,8 @@ Then, for each extra peer, starting with the highest ordinal:
 4. Run `bao operator raft autopilot state` again and confirm that the remaining
    voters are healthy and form a quorum, then continue with the next peer.
 
-After the last removal, apply the lower count promptly. INFERRED, not verified:
-a removed pod that is still running can stay Ready and behind the
+After the last removal, apply the lower count promptly. A removed pod that is
+still running may stay Ready and keep receiving traffic through the
 `openbao-server` Service until the StatefulSet stops it. Then list the peers
 once more and confirm that only the pods you kept are members.
 
