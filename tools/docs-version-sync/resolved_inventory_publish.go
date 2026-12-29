@@ -40,6 +40,9 @@ type resolvedInventoryState struct {
 	Path          string   `yaml:"path"`
 	BaseOverrides []string `yaml:"baseOverrides,omitempty"`
 	FullOverrides []string `yaml:"fullOverrides,omitempty"`
+	// OptionalImages lists direct images of a required release that only an optional
+	// setting adds, so the release's own requirement does not apply to them.
+	OptionalImages []resolvedInventoryOptionalImage `yaml:"optionalImages,omitempty"`
 }
 
 type resolvedInventoryCommandRunner interface {
@@ -321,6 +324,7 @@ func collectResolvedStackInventory(repoRoot, configPath string, source stackSour
 			}
 		}
 		existing = append(existing, releases...)
+		plane.OptionalImages = append(plane.OptionalImages, state.OptionalImages...)
 		plane.ReleaseList, err = json.Marshal(existing)
 		if err != nil {
 			return resolvedStackInventory{}, err
@@ -520,6 +524,11 @@ func loadResolvedInventoryConfig(repoRoot, configPath string) (resolvedInventory
 				return resolvedInventoryConfig{}, fmt.Errorf("resolved inventory state path %s is duplicated", state.Path)
 			}
 			seenStates[state.Path] = struct{}{}
+			for _, optional := range state.OptionalImages {
+				if !validResolvedInventoryChartName(optional.Release) || !validResolvedInventoryOptionalRepository(optional.Repository) {
+					return resolvedInventoryConfig{}, fmt.Errorf("resolved inventory state %s has invalid optional image release %q repository %q", state.Path, optional.Release, optional.Repository)
+				}
+			}
 			for _, override := range append(append([]string{}, state.BaseOverrides...), state.FullOverrides...) {
 				name, value, found := strings.Cut(override, "=")
 				if !found || !validResolvedInventoryRenderValueName(name) || value == "" || value != strings.TrimSpace(value) {

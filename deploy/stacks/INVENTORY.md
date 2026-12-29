@@ -154,7 +154,10 @@ When adding, removing, or changing a dependency:
 2. Add an explicit condition for an optional release.
 3. Update the state in the owning stack's `release-inventory.yaml`.
    Add the optional setting to its `fullOverrides`, or add a state entry when
-   the dependency belongs to a new Helmfile state.
+   the dependency belongs to a new Helmfile state. When the setting adds a
+   direct image to a release that is itself required, also list the image in the
+   state's `optionalImages` (release and repository), or the renderer records it
+   as required. An entry that matches no rendered image fails the inventory run.
 4. Add a `sourceCharts` entry when an independently released chart must be
    rendered from an immutable source tag. Update the renderer when an indirect
    artifact uses an input form it does not recognize.

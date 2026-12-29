@@ -10,6 +10,10 @@ states:
     fullOverrides:
       - addons.llm.enabled=true
       - nats.promExporter.enabled=true
+    # The exporter is an optional sidecar of the required nats release.
+    optionalImages:
+      - release: nats
+        repository: docker.io/natsio/prometheus-nats-exporter
   - plane: control-plane
     path: deploy/stacks/self-managed/helmfile.d/02-core.yaml.gotmpl
     fullOverrides:

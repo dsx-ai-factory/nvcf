@@ -288,6 +288,8 @@ For a chart or image deployed by any stack:
    - For a release behind a new optional setting, add that setting to the
      matching `fullOverrides` entry in
      owning `release-inventory.yaml`.
+   - For an optional image that a setting adds to a required release, also list
+     it under `optionalImages` (release and repository) in the same state.
    - For a new Helmfile state, add a `states` entry in that file.
    - If an independently released chart must be rendered from its immutable
      GitHub tag, add it to
