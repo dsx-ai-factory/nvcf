@@ -292,8 +292,11 @@ Use 1 or an odd number: a count of 2 gives no fault tolerance, because quorum
 is 2 of 2. Under `none` the stack does not set `ha.enabled`, so a count of 1
 runs a one-member Raft cluster. Under `none` the value must be a YAML integer
 from 1 to 2147483647, not quoted; anything else fails the render with an error
-that names the setting. Under `preferred` and `enforced` the value is not
-validated and a value below 3 is raised to 3.
+that names the setting. Some other YAML number forms are normalized before the
+check: `1.0` is read as 1 and `010` as octal 8. When `openbao.enabled` is not
+`true` the value is not validated, so a stale value cannot fail the other
+releases. Under `preferred` and `enforced` the value is not validated and a
+value below 3 is raised to 3.
 
 Upgrade hazard: before this setting was forwarded, `openbao.server.ha.replicas`
 was ignored under `none`, whatever its value. It now takes effect on the next
