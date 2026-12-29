@@ -552,8 +552,9 @@ func canonicalImageRepository(repository string) string {
 }
 
 func validResolvedInventoryOptionalRepository(repository string) bool {
-	return repository != "" && repository == strings.TrimSpace(repository) && !strings.ContainsAny(repository, "{}$@:") &&
-		!strings.HasPrefix(repository, "/") && !strings.HasSuffix(repository, "/") && strings.Contains(repository, "/")
+	return repository != "" && repository == strings.TrimSpace(repository) && !strings.ContainsAny(repository, "{}$@") &&
+		!strings.HasPrefix(repository, "/") && !strings.HasSuffix(repository, "/") && strings.Contains(repository, "/") &&
+		!strings.Contains(repository[strings.LastIndex(repository, "/")+1:], ":")
 }
 
 func mergeResolvedArtifact(artifacts map[string]*resolvedInventoryArtifact, candidate resolvedInventoryArtifact) {

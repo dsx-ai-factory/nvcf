@@ -682,6 +682,11 @@ func TestLoadResolvedInventoryConfig(t *testing.T) {
 			wantErr: "invalid optional image",
 		},
 		{
+			name:    "tagged optional image repository with a registry port",
+			body:    "states:\n  - plane: control-plane\n    path: deploy/stacks/self-managed/helmfile.d/01-dependencies.yaml.gotmpl\n    optionalImages:\n      - release: nats\n        repository: registry.example.com:5000/team/prometheus-nats-exporter:0.17.3\n",
+			wantErr: "invalid optional image",
+		},
+		{
 			name:    "optional image without a release",
 			body:    "states:\n  - plane: control-plane\n    path: deploy/stacks/self-managed/helmfile.d/01-dependencies.yaml.gotmpl\n    optionalImages:\n      - repository: docker.io/natsio/prometheus-nats-exporter\n",
 			wantErr: "invalid optional image",
@@ -694,6 +699,11 @@ func TestLoadResolvedInventoryConfig(t *testing.T) {
 				t.Fatalf("state validation error = %v, want substring %q", err, test.wantErr)
 			}
 		})
+	}
+
+	writeFile(t, configPath, "schemaVersion: 1\npublishedChartRepository: "+testPublishedChartRepository+"\nstates:\n  - plane: control-plane\n    path: deploy/stacks/self-managed/helmfile.d/01-dependencies.yaml.gotmpl\n    optionalImages:\n      - release: nats\n        repository: registry.example.com:5000/team/prometheus-nats-exporter\n")
+	if _, err := loadResolvedInventoryConfig(repo, ""); err != nil {
+		t.Fatalf("optional image repository with a registry port: %v", err)
 	}
 
 	externalConfig := filepath.Join(t.TempDir(), "release-inventory.yaml")

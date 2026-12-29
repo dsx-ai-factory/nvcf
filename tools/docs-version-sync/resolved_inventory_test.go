@@ -904,12 +904,12 @@ func TestCanonicalImageRepository(t *testing.T) {
 }
 
 func TestValidResolvedInventoryOptionalRepository(t *testing.T) {
-	for _, valid := range []string{natsExporterRepository, "natsio/prometheus-nats-exporter"} {
+	for _, valid := range []string{natsExporterRepository, "natsio/prometheus-nats-exporter", "registry.example.com:5000/team/prometheus-nats-exporter"} {
 		if !validResolvedInventoryOptionalRepository(valid) {
 			t.Errorf("%q must be valid", valid)
 		}
 	}
-	for _, invalid := range []string{"", " docker.io/x/y", "prometheus-nats-exporter", "docker.io/x/y:0.17.3", "docker.io/x/y@sha256:abc", "docker.io/x/y/", "/x/y", "docker.io/{{ x }}/y"} {
+	for _, invalid := range []string{"", " docker.io/x/y", "prometheus-nats-exporter", "docker.io/x/y:0.17.3", "registry.example.com:5000/team/y:0.17.3", "docker.io/x/y@sha256:abc", "docker.io/x/y/", "/x/y", "docker.io/{{ x }}/y"} {
 		if validResolvedInventoryOptionalRepository(invalid) {
 			t.Errorf("%q must be invalid", invalid)
 		}
