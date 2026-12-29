@@ -2012,16 +2012,8 @@ func TestNewInputFileContentAndInputDecodeErrorPathsCoverage(t *testing.T) {
 func TestInputContentNilDataMarshalAndOutputContentDecodeEdgesCoverage(t *testing.T) {
 	t.Run("input_content_nil_data_marshal", func(t *testing.T) {
 		data, err := json.Marshal(InputContent{Type: ContentTypeInputText})
-		if err != nil {
-			assert.Error(t, err)
-			return
-		}
-		if string(data) == "null" {
-			return
-		}
-		var obj map[string]any
-		require.NoError(t, json.Unmarshal(data, &obj))
-		assert.Equal(t, ContentTypeInputText, obj["type"])
+		require.NoError(t, err)
+		assert.JSONEq(t, `{"type":"input_text"}`, string(data))
 	})
 
 	t.Run("input_content_raw_marshal", func(t *testing.T) {
@@ -2035,26 +2027,27 @@ func TestInputContentNilDataMarshalAndOutputContentDecodeEdgesCoverage(t *testin
 		name     string
 		raw      string
 		wantType string
+		wantText string
+		wantErr  bool
 	}{
-		{"non_string_type", `{"type":123}`, ""},
-		{"missing_type", `{"text":"missing type"}`, ""},
-		{"output_text_bad_text", `{"type":"output_text","text":123}`, ContentTypeOutputText},
-		{"refusal_bad_refusal", `{"type":"refusal","refusal":123}`, ContentTypeRefusal},
-		{"reasoning_bad_text", `{"type":"reasoning_text","text":123}`, ContentTypeReasoningText},
-		{"unknown_type", `{"type":"unknown_output_content","value":1}`, "unknown_output_content"},
+		{"non_string_type", `{"type":123}`, "", "", true},
+		{"missing_type", `{"text":"missing type"}`, "", "missing type", false},
+		{"output_text_bad_text", `{"type":"output_text","text":123}`, ContentTypeOutputText, "", true},
+		{"refusal_bad_refusal", `{"type":"refusal","refusal":123}`, ContentTypeRefusal, "", true},
+		{"reasoning_bad_text", `{"type":"reasoning_text","text":123}`, ContentTypeReasoningText, "", true},
+		{"unknown_type", `{"type":"unknown_output_content","value":1}`, "unknown_output_content", "", false},
 	}
 	for _, tc := range cases {
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
 			var oc OutputContent
 			err := json.Unmarshal([]byte(tc.raw), &oc)
-			if err != nil {
-				assert.Error(t, err)
+			if tc.wantErr {
+				require.Error(t, err)
 				return
 			}
-			if tc.wantType != "" {
-				assert.Equal(t, tc.wantType, oc.Type)
-			}
+			require.NoError(t, err)
+			assert.Equal(t, OutputContent{Type: tc.wantType, Text: tc.wantText}, oc)
 		})
 	}
 }

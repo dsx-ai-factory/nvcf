@@ -21,18 +21,25 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	echo "github.com/labstack/echo/v4"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
 	"github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/config"
+	"github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/lastcluster"
+	"github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/models"
 	"github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/nvcf"
+	"github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/provider"
+	"github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/ratelimit"
+	"github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/requestctx"
 )
 
 func TestNVCFAuthHTTPErrorMapsCodes(t *testing.T) {
@@ -1123,11 +1130,24 @@ func openAIEndpointCoverageInvokeFailingBody(t *testing.T, path string, handler 
 	t.Helper()
 	e := echo.New()
 	e.Use(NewContextMiddleware(config.Default()))
-	e.POST(path, handler)
-	req := httptest.NewRequest(http.MethodPost, path, openAIEndpointCoverageFailingReader{})
+	reached := false
+	e.POST(path, func(c echo.Context) error {
+		reached = true
+		c.Request().Body = io.NopCloser(openAIEndpointCoverageFailingReader{})
+		err := handler(c)
+		httpErr, ok := err.(*echo.HTTPError)
+		if !ok || httpErr.Code != http.StatusBadRequest || httpErr.Message != "failed to read request body" {
+			t.Fatalf("handler error = %v, want body-read-specific 400", err)
+		}
+		return err
+	})
+	req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{}`))
 	req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 	rec := httptest.NewRecorder()
 	e.ServeHTTP(rec, req)
+	if !reached {
+		t.Fatal("middleware did not reach the endpoint handler")
+	}
 	return rec
 }
 
@@ -1240,7 +1260,7 @@ func TestOpenAIRerankingCoverageForwardsValidRequest(t *testing.T) {
 	h := openAIAudioRemainingProxyHandlers()
 	body := []byte(`{"model":"fn-chat/company-name/model-name","query":"q","docs":["doc-a","doc-b"]}`)
 	rec := openAIEndpointCoverageInvoke(t, "/v1/rerank", h.Reranking, body, echo.MIMEApplicationJSON, true, nil)
-	if rec.Code == http.StatusBadRequest || rec.Code == http.StatusUnsupportedMediaType {
+	if rec.Code != http.StatusNotImplemented || !strings.Contains(rec.Body.String(), "proxy endpoint is not configured") {
 		t.Fatalf("valid reranking request rejected: status=%d body=%s", rec.Code, rec.Body.String())
 	}
 }
@@ -1249,7 +1269,7 @@ func TestOpenAITextToSpeechCoverageForwardsValidRequest(t *testing.T) {
 	h := openAIAudioRemainingProxyHandlers()
 	body := []byte(`{"model":"fn-chat/orpheus","input":"hello","voice":"autumn","response_format":"wav"}`)
 	rec := openAIEndpointCoverageInvoke(t, "/v1/audio/speech", h.TextToSpeech, body, echo.MIMEApplicationJSON, true, nil)
-	if rec.Code == http.StatusBadRequest || rec.Code == http.StatusUnsupportedMediaType {
+	if rec.Code != http.StatusNotImplemented || !strings.Contains(rec.Body.String(), "proxy endpoint is not configured") {
 		t.Fatalf("valid text-to-speech request rejected: status=%d body=%s", rec.Code, rec.Body.String())
 	}
 }
@@ -2293,20 +2313,10 @@ func (messagesCoverageErrorReader) Close() error {
 }
 
 func TestMessagesHandlerCaptureRequestBodyErrorCoverage(t *testing.T) {
-	e := echo.New()
-	e.Use(NewContextMiddleware(config.Default()))
 	h := &MessagesHandlers{}
-	e.POST(messagesEndpointPath, h.ServeMessages)
-
-	req := httptest.NewRequest(http.MethodPost, messagesEndpointPath, strings.NewReader(`{}`))
-	req.Body = messagesCoverageErrorReader{}
-	req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
-	rec := httptest.NewRecorder()
-
-	e.ServeHTTP(rec, req)
-
-	if rec.Code == http.StatusOK || rec.Code == http.StatusNoContent {
-		t.Fatalf("status = %d, want body read error response", rec.Code)
+	rec := openAIEndpointCoverageInvokeFailingBody(t, messagesEndpointPath, h.ServeMessages)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400", rec.Code)
 	}
 }
 
@@ -3685,7 +3695,8 @@ func TestHandlersNormalizeAdmissionPlanVariantsCoverage(t *testing.T) {
 
 				h := &Handlers{
 					config:        config.Default(),
-					limitResolver: &CallerLimitResolver{},
+					limitResolver: CompositeLimitResolver{&CallerLimitResolver{}, &AccountLimitResolver{}},
+					rateLimiter:   ratelimit.AllowAll,
 				}
 
 				normalized, err, panicked := handlersUncoveredTryNormalize(
@@ -3696,9 +3707,16 @@ func TestHandlersNormalizeAdmissionPlanVariantsCoverage(t *testing.T) {
 					gc,
 				)
 				if panicked {
-					return ec.NoContent(http.StatusNoContent)
+					t.Fatal("normalizeChatRequest panicked")
+				}
+				wantError := strings.Contains(tc.name, "malformed")
+				if wantError != (err != nil) {
+					t.Fatalf("normalization error = %v, want error=%v", err, wantError)
 				}
 				if err != nil {
+					if !strings.Contains(err.Error(), "rate limit") {
+						t.Fatalf("unexpected normalization error: %v", err)
+					}
 					if normalized != nil {
 						t.Errorf("normalized request = %#v, want nil on admission error", normalized)
 					}
@@ -3711,15 +3729,21 @@ func TestHandlersNormalizeAdmissionPlanVariantsCoverage(t *testing.T) {
 				ctx, cancel := context.WithCancel(ec.Request().Context())
 				cancel()
 
-				handlersUncoveredTryFinalize(
+				if handlersUncoveredTryFinalize(
 					t,
 					usageJSON,
 					h.finalizeTokenConsumption,
 					ctx,
 					normalized,
-				)
-				handlersUncoveredTryRelease(h.releaseReservedTokenConsumption, ctx, normalized)
-				handlersUncoveredTryRelease(h.releaseReservedTokenConsumption, ctx, normalized)
+				) {
+					t.Fatal("finalizeTokenConsumption panicked")
+				}
+				if handlersUncoveredTryRelease(h.releaseReservedTokenConsumption, ctx, normalized) {
+					t.Fatal("releaseReservedTokenConsumption panicked")
+				}
+				if handlersUncoveredTryRelease(h.releaseReservedTokenConsumption, ctx, normalized) {
+					t.Fatal("releaseReservedTokenConsumption panicked")
+				}
 
 				return ec.NoContent(http.StatusNoContent)
 			})
@@ -3949,15 +3973,7 @@ func TestDecisionRoutesCaptureRequestBodyErrors(t *testing.T) {
 
 	for _, tc := range routes {
 		t.Run(tc.name, func(t *testing.T) {
-			e := echo.New()
-			e.Use(NewContextMiddleware(config.Default()))
-			e.POST(tc.path, tc.handler(&OpenAIProxyHandlers{}))
-
-			req := httptest.NewRequest(http.MethodPost, tc.path, nil)
-			req.Body = decisionRouteCaptureErrorReader{}
-			rec := httptest.NewRecorder()
-
-			e.ServeHTTP(rec, req)
+			rec := openAIEndpointCoverageInvokeFailingBody(t, tc.path, tc.handler(&OpenAIProxyHandlers{}))
 
 			if rec.Code != http.StatusBadRequest {
 				t.Fatalf("status = %d, want %d", rec.Code, http.StatusBadRequest)
@@ -4760,259 +4776,26 @@ func allocFinalizeTokenCallCoverage[Req, Usage any](
 }
 
 func TestHandlersFinalizeTokenConsumptionErrorLogCoverage(t *testing.T) {
-	authClient := &stubInvocationAuthClient{
-		authResponse: &nvcf.InvocationAuthResponse{
-			RoutingKey:   "fn-chat",
-			ClientAuthID: "subject-123",
-			AuthContext:  map[string]string{"ncaId": "nca-456"},
-			RateLimitKey: "nca-456",
-			ModelSpecs: map[string]nvcf.ModelSpec{
-				"company-name/model-name": {
-					TokenRateLimit: "9000-M,100000-D",
-				},
-			},
-		},
-	}
-
-	cfg := config.Default()
-	h := &Handlers{
-		config:        cfg,
-		limitResolver: &CallerLimitResolver{},
-	}
-
-	body := `{"model":"fn-chat/company-name/model-name","messages":[{"role":"user","content":"hello"}]}`
-	bodyBytes := []byte(body)
-
-	_, usage := allocFinalizeTokenCallCoverage((*Handlers).finalizeTokenConsumption)
-	_ = json.Unmarshal([]byte(`{"prompt_tokens":7,"completion_tokens":11,"total_tokens":18}`), usage)
-
-	var normalizeErr error
-	var normalizedSeen bool
-
-	e := echo.New()
-	e.Use(NewContextMiddleware(cfg))
-	e.Use(NewNVCFAuthMiddleware(authClient))
-	e.POST("/v1/chat/completions", func(ec echo.Context) error {
-		gc := ec.(*GatewayContext)
-		request := allocNormalizeChatRequestCoverage((*Handlers).normalizeChatRequest)
-		if err := json.Unmarshal(bodyBytes, request); err != nil {
-			return err
-		}
-
-		normalized, err := h.normalizeChatRequest(gc, request, bodyBytes)
-		normalizeErr = err
-		normalizedSeen = normalized != nil
-		if normalized != nil {
-			ctx, cancel := context.WithCancel(ec.Request().Context())
-			cancel()
-			h.finalizeTokenConsumption(ctx, normalized, usage)
-		}
-
-		return ec.NoContent(http.StatusNoContent)
-	})
-
-	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(bodyBytes))
-	req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
-	req.Header.Set(echo.HeaderAuthorization, "Bearer sk-live")
-	rec := httptest.NewRecorder()
-
-	e.ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusNoContent {
-		t.Fatalf("status = %d, want %d: %s", rec.Code, http.StatusNoContent, rec.Body.String())
-	}
-	if normalizeErr == nil && !normalizedSeen {
-		t.Fatal("normalizeChatRequest returned neither a normalized request nor an error")
-	}
+	assertTokenAccountingError(t, false)
 }
 
 func TestHandlersReleaseReservedTokenConsumptionErrorLogCoverage(t *testing.T) {
-	authClient := &stubInvocationAuthClient{
-		authResponse: &nvcf.InvocationAuthResponse{
-			RoutingKey:   "fn-chat",
-			ClientAuthID: "subject-123",
-			AuthContext:  map[string]string{"ncaId": "nca-456"},
-			RateLimitKey: "nca-456",
-			ModelSpecs: map[string]nvcf.ModelSpec{
-				"company-name/model-name": {
-					TokenRateLimit: "9000-M,100000-D",
-				},
-			},
-		},
-	}
-
-	cfg := config.Default()
-	h := &Handlers{
-		config:        cfg,
-		limitResolver: &CallerLimitResolver{},
-	}
-
-	body := `{"model":"fn-chat/company-name/model-name","messages":[{"role":"user","content":"hello"}]}`
-	bodyBytes := []byte(body)
-
-	var normalizeErr error
-	var normalizedSeen bool
-
-	e := echo.New()
-	e.Use(NewContextMiddleware(cfg))
-	e.Use(NewNVCFAuthMiddleware(authClient))
-	e.POST("/v1/chat/completions", func(ec echo.Context) error {
-		gc := ec.(*GatewayContext)
-		request := allocNormalizeChatRequestCoverage((*Handlers).normalizeChatRequest)
-		if err := json.Unmarshal(bodyBytes, request); err != nil {
-			return err
-		}
-
-		normalized, err := h.normalizeChatRequest(gc, request, bodyBytes)
-		normalizeErr = err
-		normalizedSeen = normalized != nil
-		if normalized != nil {
-			ctx, cancel := context.WithCancel(ec.Request().Context())
-			cancel()
-			h.releaseReservedTokenConsumption(ctx, normalized)
-		}
-
-		return ec.NoContent(http.StatusNoContent)
-	})
-
-	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(bodyBytes))
-	req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
-	req.Header.Set(echo.HeaderAuthorization, "Bearer sk-live")
-	rec := httptest.NewRecorder()
-
-	e.ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusNoContent {
-		t.Fatalf("status = %d, want %d: %s", rec.Code, http.StatusNoContent, rec.Body.String())
-	}
-	if normalizeErr == nil && !normalizedSeen {
-		t.Fatal("normalizeChatRequest returned neither a normalized request nor an error")
-	}
+	assertTokenAccountingError(t, true)
 }
 
 func TestHandlersNormalizeChatRequestAdmissionFailureCoverage(t *testing.T) {
-	authClient := &stubInvocationAuthClient{
-		authResponse: &nvcf.InvocationAuthResponse{
-			RoutingKey:   "fn-chat",
-			ClientAuthID: "subject-123",
-			AuthContext:  map[string]string{"ncaId": "nca-456"},
-			RateLimitKey: "nca-456",
-			ModelSpecs: map[string]nvcf.ModelSpec{
-				"company-name/model-name": {
-					TokenRateLimit: "9000-M,100000-D",
-				},
-			},
-		},
-	}
-
-	cfg := config.Default()
-	h := &Handlers{
-		config:        cfg,
-		limitResolver: &CallerLimitResolver{},
-	}
-
-	body := `{"model":"fn-chat/company-name/model-name","messages":[{"role":"user","content":"hello"}]}`
-	bodyBytes := []byte(body)
-
-	var normalizeErr error
-	var normalizedSeen bool
-
-	e := echo.New()
-	e.Use(NewContextMiddleware(cfg))
-	e.Use(NewNVCFAuthMiddleware(authClient))
-	e.POST("/v1/chat/completions", func(ec echo.Context) error {
-		gc := ec.(*GatewayContext)
-		request := allocNormalizeChatRequestCoverage((*Handlers).normalizeChatRequest)
-		if err := json.Unmarshal(bodyBytes, request); err != nil {
-			return err
-		}
-
-		canceledCtx, cancel := context.WithCancel(ec.Request().Context())
-		cancel()
-		ec.SetRequest(ec.Request().WithContext(canceledCtx))
-
-		normalized, err := h.normalizeChatRequest(gc, request, bodyBytes)
-		normalizeErr = err
-		normalizedSeen = normalized != nil
-
-		return ec.NoContent(http.StatusNoContent)
-	})
-
-	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(bodyBytes))
-	req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
-	req.Header.Set(echo.HeaderAuthorization, "Bearer sk-live")
-	rec := httptest.NewRecorder()
-
-	e.ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusNoContent {
-		t.Fatalf("status = %d, want %d: %s", rec.Code, http.StatusNoContent, rec.Body.String())
-	}
-	if normalizeErr == nil && !normalizedSeen {
-		t.Fatal("normalizeChatRequest returned neither a normalized request nor an error")
+	_, _, normalized, err := normalizeReviewRequest(t, ratelimit.RejectAll, "9000-M,100000-D")
+	httpErr, ok := err.(*echo.HTTPError)
+	if normalized != nil || !ok || httpErr.Code != http.StatusTooManyRequests || httpErr.Message != "rate limit exceeded" {
+		t.Fatalf("normalizeChatRequest() = (%+v, %v), want nil and rate-limit-specific 429", normalized, err)
 	}
 }
 
 func TestHandlersNormalizeChatRequestMalformedRateLimitCoverage(t *testing.T) {
-	invalidLimit := "not-a-number-M,still-not-a-number-D"
-	authClient := &stubInvocationAuthClient{
-		authResponse: &nvcf.InvocationAuthResponse{
-			RoutingKey:   "fn-chat",
-			ClientAuthID: "subject-123",
-			AuthContext:  map[string]string{"ncaId": "nca-456"},
-			RateLimitKey: "nca-456",
-			ModelSpecs: map[string]nvcf.ModelSpec{
-				"company-name/model-name": {
-					TokenRateLimit: invalidLimit,
-				},
-				"fn-chat/company-name/model-name": {
-					TokenRateLimit: invalidLimit,
-				},
-			},
-		},
-	}
-
-	cfg := config.Default()
-	h := &Handlers{
-		config:        cfg,
-		limitResolver: &CallerLimitResolver{},
-	}
-
-	body := `{"model":"fn-chat/company-name/model-name","messages":[{"role":"user","content":"hello"}]}`
-	bodyBytes := []byte(body)
-
-	var normalizeErr error
-	var normalizedSeen bool
-
-	e := echo.New()
-	e.Use(NewContextMiddleware(cfg))
-	e.Use(NewNVCFAuthMiddleware(authClient))
-	e.POST("/v1/chat/completions", func(ec echo.Context) error {
-		gc := ec.(*GatewayContext)
-		request := allocNormalizeChatRequestCoverage((*Handlers).normalizeChatRequest)
-		if err := json.Unmarshal(bodyBytes, request); err != nil {
-			return err
-		}
-
-		normalized, err := h.normalizeChatRequest(gc, request, bodyBytes)
-		normalizeErr = err
-		normalizedSeen = normalized != nil
-
-		return ec.NoContent(http.StatusNoContent)
-	})
-
-	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(bodyBytes))
-	req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
-	req.Header.Set(echo.HeaderAuthorization, "Bearer sk-live")
-	rec := httptest.NewRecorder()
-
-	e.ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusNoContent {
-		t.Fatalf("status = %d, want %d: %s", rec.Code, http.StatusNoContent, rec.Body.String())
-	}
-	if normalizeErr == nil && !normalizedSeen {
-		t.Fatal("normalizeChatRequest returned neither a normalized request nor an error")
+	_, _, normalized, err := normalizeReviewRequest(t, ratelimit.AllowAll, "not-a-number-M,still-not-a-number-D")
+	httpErr, ok := err.(*echo.HTTPError)
+	if normalized != nil || !ok || httpErr.Code != http.StatusInternalServerError || !strings.Contains(err.Error(), "parse token rate limit") {
+		t.Fatalf("normalizeChatRequest() = (%+v, %v), want nil and token-limit parse error", normalized, err)
 	}
 }
 
@@ -5372,9 +5155,10 @@ func TestLastClusterResponsesPayloadInputBranchesCoverage(t *testing.T) {
 					t.Fatal("request context was not set")
 				}
 
-				setLastClusterPayloadSessionSourceCoverage(reqCtx, func() bool {
-					return h.payloadLastClusterEligible(reqCtx)
-				})
+				reqCtx.SessionSource = requestctx.SessionSourcePayload
+				reqCtx.OrgID, reqCtx.ProjectID = "org-test", "project-test"
+				reqCtx.LastClusterLookupKey, reqCtx.LastClusterWriteKey = "previous-lookup", "previous-write"
+
 				if !h.payloadLastClusterEligible(reqCtx) {
 					t.Fatal("request context was not marked as payload-session eligible")
 				}
@@ -5386,6 +5170,34 @@ func TestLastClusterResponsesPayloadInputBranchesCoverage(t *testing.T) {
 					tc.rawBody,
 				); err != nil {
 					t.Fatalf("decode fixture request: %v", err)
+				}
+
+				wantLookup, wantWrite := "previous-lookup", "previous-write"
+				var items []json.RawMessage
+				var output []bool
+				switch tc.name {
+				case "string input":
+					items = []json.RawMessage{json.RawMessage(`{"content":"hello","role":"user"}`)}
+					output = []bool{false}
+				case "array input with assistant and user messages":
+					items = []json.RawMessage{json.RawMessage(`{"role":"assistant","content":"hi"}`), json.RawMessage(`{"role":"user","content":"hello"}`)}
+					output = []bool{true, false}
+				}
+				if items != nil {
+					var err error
+					wantLookup, wantWrite, err = lastcluster.PayloadSessionValues(lastcluster.PayloadInput{
+						Endpoint: lastcluster.EndpointResponses, OrgID: reqCtx.OrgID, ProjectID: reqCtx.ProjectID,
+						Leading: []json.RawMessage{nil, nil}, Items: items, Output: output,
+					})
+					if err != nil {
+						t.Fatal(err)
+					}
+					if wantWrite == "" {
+						t.Fatal("fixture must produce a write key")
+					}
+				}
+				if reqCtx.LastClusterLookupKey != wantLookup || reqCtx.LastClusterWriteKey != wantWrite {
+					t.Fatalf("last-cluster keys = (%q, %q), want (%q, %q)", reqCtx.LastClusterLookupKey, reqCtx.LastClusterWriteKey, wantLookup, wantWrite)
 				}
 				return ec.NoContent(http.StatusNoContent)
 			})
@@ -12056,5 +11868,71 @@ func TestDecisionTokenCountNestedSlotAggregationAndInputImageFields(t *testing.T
 				t.Fatalf("estimatedTokenCountForDecisionBody() = %d, want %d", got, tc.want)
 			}
 		})
+	}
+}
+
+type accountingFailureLimiter struct {
+	recordingRateLimiter
+	fail bool
+}
+
+func (r *accountingFailureLimiter) CheckLimit(ctx context.Context, key string, limit ratelimit.RateLimit, requested int64, testOnly bool, requestID string, mustConsume bool) (*ratelimit.RateLimitResult, error) {
+	result, err := r.recordingRateLimiter.CheckLimit(ctx, key, limit, requested, testOnly, requestID, mustConsume)
+	if r.fail {
+		return nil, context.Canceled
+	}
+	return result, err
+}
+
+func normalizeReviewRequest(t *testing.T, limiter ratelimit.RateLimiter, limit string) (*Handlers, *GatewayContext, *provider.NormalizedRequest, error) {
+	t.Helper()
+	gc, _ := newRateLimitGatewayContext()
+	gc.store.Set(contextKeyRequestContext, &requestctx.RequestContext{
+		RequestID: "req-test", OrgID: "nca-456", RoutingKey: "fn-chat", Model: "company-name/model-name",
+		ModelSpecs: map[string]nvcf.ModelSpec{"company-name/model-name": {TokenRateLimit: limit}},
+	})
+	h := &Handlers{config: config.Default(), limitResolver: &CallerLimitResolver{}, rateLimiter: limiter}
+	raw := []byte(`{"model":"fn-chat/company-name/model-name","messages":[{"role":"user","content":"hello"}],"max_tokens":16}`)
+	var request models.ChatCompletionRequest
+	if err := json.Unmarshal(raw, &request); err != nil {
+		t.Fatal(err)
+	}
+	normalized, err := h.normalizeChatRequest(gc, &request, raw)
+	return h, gc, normalized, err
+}
+
+func assertTokenAccountingError(t *testing.T, release bool) {
+	t.Helper()
+	limiter := &accountingFailureLimiter{}
+	h, gc, normalized, err := normalizeReviewRequest(t, limiter, "9000-M,100000-D")
+	if err != nil || normalized == nil || normalized.AdmissionPlan == nil {
+		t.Fatalf("normalization = (%+v, %v), want active admission plan", normalized, err)
+	}
+	before := len(limiter.Calls())
+	limiter.fail = true
+	ctx, cancel := context.WithCancel(gc.UserContext())
+	cancel()
+	wantTokens := int64(78 - normalized.InputTokens - normalized.MaxOutputTokens)
+	if release {
+		wantTokens = -int64(normalized.MaxOutputTokens)
+		h.releaseReservedTokenConsumption(ctx, normalized)
+	} else {
+		h.finalizeTokenConsumption(ctx, normalized, &models.ChatCompletionUsage{PromptTokens: 37, CompletionTokens: 41, TotalTokens: 78})
+	}
+	calls := limiter.Calls()[before:]
+	key := rateLimitSubjectKey("nca-456", "", "fn-chat")
+	wantLimits := map[string]ratelimit.RateLimit{
+		key + ":tokens_minute": {Limit: 9000, Period: time.Minute},
+		key + ":tokens_day":    {Limit: 100000, Period: 24 * time.Hour},
+	}
+	if len(calls) != len(wantLimits) {
+		t.Fatalf("accounting calls = %+v, want one call per caller limit", calls)
+	}
+	for _, call := range calls {
+		wantLimit, ok := wantLimits[call.key]
+		if !ok || call.limit != wantLimit || call.tokensRequested != wantTokens || call.testOnly || !call.mustConsume || call.requestID != "req-test" || call.contextErr != context.Canceled {
+			t.Fatalf("accounting call = %+v, want %d tokens committed to caller limits with canceled context", call, wantTokens)
+		}
+		delete(wantLimits, call.key)
 	}
 }

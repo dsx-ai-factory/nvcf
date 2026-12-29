@@ -19,8 +19,11 @@ package nvcf
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -317,8 +320,13 @@ func TestReadNVCFAPIToken_ReadAndJSONErrors(t *testing.T) {
 	if token, err := readNVCFAPIToken("/nonexistent/nvcf-secrets.json"); err == nil || token != "" {
 		t.Fatalf("readNVCFAPIToken(missing) = (%q, %v), want empty and error", token, err)
 	}
-	if token, err := readNVCFAPIToken("client.go"); err == nil || token != "" {
-		t.Fatalf("readNVCFAPIToken(client.go) = (%q, %v), want empty and error", token, err)
+	path := filepath.Join(t.TempDir(), "invalid.json")
+	if err := os.WriteFile(path, []byte(`{"token":`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var syntaxError *json.SyntaxError
+	if token, err := readNVCFAPIToken(path); token != "" || !errors.As(err, &syntaxError) {
+		t.Fatalf("readNVCFAPIToken(invalid JSON) = (%q, %v), want empty and JSON error", token, err)
 	}
 }
 
@@ -326,7 +334,11 @@ func TestNewCachedTokenSource_ReturnsCachedOnReadAndParseErrors(t *testing.T) {
 	if got := newCachedTokenSource("/nonexistent/nvcf-secrets.json")(); got != "" {
 		t.Fatalf("token from missing file = %q, want empty", got)
 	}
-	if got := newCachedTokenSource("client.go")(); got != "" {
+	path := filepath.Join(t.TempDir(), "invalid.json")
+	if err := os.WriteFile(path, []byte(`{"token":`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := newCachedTokenSource(path)(); got != "" {
 		t.Fatalf("token from invalid json = %q, want empty", got)
 	}
 }

@@ -19,6 +19,7 @@ package ratelimitsync
 
 import (
 	"context"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -492,29 +493,22 @@ func TestNewPublisherRuntimeBuildsOrRejectsPubSubClient(t *testing.T) {
 	runtime.Stop()
 }
 
-func TestRunPubSubWorkerHandlesCanceledContext(t *testing.T) {
-	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", "/nonexistent/ratelimitsync-test-credentials.json")
+func TestRunPubSubWorkerReportsClientConstructionFailure(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "missing-credentials.json")
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", path)
 	t.Setenv("PUBSUB_EMULATOR_HOST", "")
-
 	cfg := config.Default()
 	cfg.RateLimitSync.Transport = "pubsub"
 	cfg.RateLimitSync.ClusterName = "cluster-a"
 	cfg.RateLimitSync.PubSub.ProjectID = "project-a"
 	cfg.RateLimitSync.PubSub.Topic = "topic-a"
 	cfg.RateLimitSync.PubSub.Subscription = "subscription-a"
-
 	if _, err := validatedPubSubWorkerConfig(cfg); err != nil {
-		t.Fatalf("test fixture invalid: validatedPubSubWorkerConfig() error = %v", err)
+		t.Fatal(err)
 	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	err := runPubSubWorker(ctx, cfg, nil)
-	if err != nil {
-		lower := strings.ToLower(err.Error())
-		if testContainsAny(lower, "cluster", "project", "topic", "subscription") {
-			t.Fatalf("runPubSubWorker() rejected valid fixture: %v", err)
-		}
+	err := runPubSubWorker(context.Background(), cfg, nil)
+	if err == nil || !strings.Contains(err.Error(), "create Pub/Sub client") || !strings.Contains(err.Error(), path) {
+		t.Fatalf("runPubSubWorker() error = %v, want missing credential client error", err)
 	}
 }
 

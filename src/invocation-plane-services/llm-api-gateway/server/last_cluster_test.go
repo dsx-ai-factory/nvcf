@@ -30,6 +30,7 @@ import (
 	"github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/config"
 	"github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/internal/olrictest"
 	"github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/provider"
+	"github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/ratelimit"
 )
 
 // hintingStargate answers chat completions with x-stargate-cluster-id:
@@ -210,6 +211,10 @@ func TestNewRateLimiterWithoutOlricUsesConfiguredFailMode(t *testing.T) {
 			if stop == nil {
 				t.Fatal("newRateLimiter() stop = nil")
 			}
+			result, err := limiter.CheckLimit(t.Context(), "key", ratelimit.RateLimit{Limit: 10, Period: time.Minute}, 1, true, "request-id", false)
+			if err != nil || result == nil || result.Allowed() != tc.failOpen {
+				t.Fatalf("limiter result = %+v, error = %v, want allowed=%v", result, err, tc.failOpen)
+			}
 			stop()
 		})
 	}
@@ -228,6 +233,10 @@ func TestNewRateLimiterDisabledReturnsAllowAllAndNoop(t *testing.T) {
 	}
 	if stop == nil {
 		t.Fatal("newRateLimiter() stop = nil")
+	}
+	result, err := limiter.CheckLimit(t.Context(), "key", ratelimit.RateLimit{Limit: 10, Period: time.Minute}, 1, true, "request-id", false)
+	if err != nil || result == nil || !result.Allowed() {
+		t.Fatalf("disabled limiter result = %+v, error = %v, want allow", result, err)
 	}
 	// The noop stop function must be safe to call more than once.
 	stop()

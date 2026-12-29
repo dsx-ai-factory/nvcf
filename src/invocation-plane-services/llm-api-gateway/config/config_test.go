@@ -20,6 +20,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -566,136 +567,69 @@ func TestLoadFromEnvReadsTelemetryRegionAndStargateSettings(t *testing.T) {
 
 func TestLoadFromEnvReadsOlricNetworkSettings(t *testing.T) {
 	for k, v := range map[string]string{
-		"OLRIC_BIND_ADDR":          "127.0.0.1:3320",
-		"OLRIC_BIND_PORT":          "3320",
-		"OLRIC_ADVERTISE_ADDR":     "127.0.0.1:3320",
-		"OLRIC_ADVERTISE_PORT":     "3320",
-		"OLRIC_PEERS":              "127.0.0.1:3320,127.0.0.2:3320",
-		"OLRIC_REPLICA_COUNT":      "1",
-		"OLRIC_READ_QUORUM":        "1",
-		"OLRIC_WRITE_QUORUM":       "1",
-		"OLRIC_VIRTUAL_NODES":      "1",
-		"OLRIC_VIRTUAL_NODE_COUNT": "1",
-		"OLRIC_MAX_ENTRIES":        "100",
-		"OLRIC_MAX_ENTRY_SIZE":     "1024",
-		"OLRIC_DMAP_NAME":          "gateway-test",
-		"OLRIC_LOG_LEVEL":          "error",
+		"OLRIC_ENV": "wan", "OLRIC_BIND_ADDR": "127.0.0.9", "OLRIC_BIND_PORT": "3320",
+		"OLRIC_MEMBERLIST_BIND_ADDR": "127.0.0.8", "OLRIC_MEMBERLIST_BIND_PORT": "3321",
+		"OLRIC_PEERS": "127.0.0.1:3320,127.0.0.2:3320", "OLRIC_K8S_LABEL_SELECTOR": "app=test",
 	} {
 		t.Setenv(k, v)
 	}
-
 	cfg, err := LoadFromEnv()
 	if err != nil {
-		t.Fatalf("LoadFromEnv() error = %v", err)
+		t.Fatal(err)
 	}
-	if cfg == nil {
-		t.Fatal("LoadFromEnv() returned nil config")
-	}
-	if cfg.Stargate.LastCluster.TTL != 10*time.Minute {
-		t.Fatalf("last cluster ttl = %s, want unchanged default 10m", cfg.Stargate.LastCluster.TTL)
+	want := Default().Olric
+	want.Environment = "wan"
+	want.BindAddr, want.BindPort = "127.0.0.9", 3320
+	want.MemberlistBindAddr, want.MemberlistBindPort = "127.0.0.8", 3321
+	want.Peers = []string{"127.0.0.1:3320", "127.0.0.2:3320"}
+	want.K8sLabelSelector = "app=test"
+	if !reflect.DeepEqual(cfg.Olric, want) {
+		t.Fatalf("Olric = %+v, want %+v", cfg.Olric, want)
 	}
 }
 
 func TestLoadFromEnvReadsOlricRuntimeSettings(t *testing.T) {
 	for k, v := range map[string]string{
-		"OLRIC_ENABLED":          "true",
-		"OLRIC_STARTUP_TIMEOUT":  "5s",
-		"OLRIC_SHUTDOWN_TIMEOUT": "6s",
-		"OLRIC_IDLE_TIMEOUT":     "1m",
-		"OLRIC_DMAP_NAME":        "dmap-test",
-		"OLRIC_MAX_ENTRIES":      "123",
-		"OLRIC_MAX_ENTRY_SIZE":   "1024",
-		"OLRIC_MAX_MEMORY":       "1048576",
-		"OLRIC_LOG_LEVEL":        "error",
-		"OLRIC_EMBEDDED":         "true",
-		"OLRIC_NODE_NAME":        "test-node",
-		"OLRIC_VIRTUAL_NODES":    "1",
+		"OLRIC_ENABLED": "true", "OLRIC_STARTUP_TIMEOUT": "5s", "OLRIC_SHUTDOWN_TIMEOUT": "6s",
+		"OLRIC_DMAP_NAME": "dmap-test", "OLRIC_LOG_LEVEL": "error", "OLRIC_REPLICA_COUNT": "3",
+		"OLRIC_PARTITION_COUNT": "17",
 	} {
 		t.Setenv(k, v)
 	}
-
 	cfg, err := LoadFromEnv()
 	if err != nil {
-		t.Fatalf("LoadFromEnv() error = %v", err)
+		t.Fatal(err)
 	}
-	if !cfg.Olric.Enabled {
-		t.Fatal("OLRIC_ENABLED=true was not applied")
+	want := Default().Olric
+	want.Enabled, want.ReplicaCount, want.PartitionCount = true, 3, 17
+	want.DMapName, want.LogLevel = "dmap-test", "error"
+	want.StartupTimeout, want.ShutdownTimeout = 5*time.Second, 6*time.Second
+	if !reflect.DeepEqual(cfg.Olric, want) {
+		t.Fatalf("Olric = %+v, want %+v", cfg.Olric, want)
 	}
 }
 
 func TestLoadFromEnvReadsRateLimitSettings(t *testing.T) {
 	for k, v := range map[string]string{
-		"RATE_LIMIT_ENABLED":                     "true",
-		"RATE_LIMITER_ENABLED":                   "true",
-		"RATE_LIMIT_BUCKET_TTL":                  "1m",
-		"RATE_LIMIT_CLEANUP_INTERVAL":            "30s",
-		"RATE_LIMIT_MAX_BUCKETS":                 "100",
-		"RATE_LIMIT_LOCAL_CACHE_SIZE":            "100",
-		"RATE_LIMIT_LOCAL_CACHE_TTL":             "1m",
-		"RATE_LIMIT_KEY_PREFIX":                  "rate-limit-test",
-		"RATE_LIMIT_FAIL_OPEN":                   "true",
-		"RATE_LIMIT_WINDOW":                      "0",
-		"RATE_LIMIT_MAX_KEYS":                    "100",
-		"RATE_LIMIT_SYNC_ENABLED":                "true",
-		"RATE_LIMIT_SYNC_INTERVAL":               "5s",
-		"RATE_LIMIT_SYNC_TTL":                    "5s",
-		"RATE_LIMIT_SYNC_KEY_PREFIX":             "rate-limit-sync-test",
-		"RATE_LIMIT_SYNC_TRANSPORT":              "nats",
-		"RATE_LIMIT_SYNC_CLUSTER_NAME":           "cluster-test",
-		"RATE_LIMIT_SYNC_APPLY_REMOTE":           "true",
-		"RATE_LIMIT_SYNC_NATS_URL":               "nats://127.0.0.1:4222",
-		"RATE_LIMIT_SYNC_NATS_SUBJECT":           "rate-limit-test",
-		"RATE_LIMIT_SYNC_NATS_CONNECT_TIMEOUT":   "3s",
-		"RATE_LIMIT_SYNC_NATS_MAX_RECONNECTS":    "5",
-		"RATE_LIMIT_SYNC_NATS_RECONNECT_WAIT":    "1s",
-		"RATE_LIMIT_SYNC_NATS_PING_INTERVAL":     "2s",
-		"RATE_LIMIT_SYNC_NATS_PUBLISH_TIMEOUT":   "2s",
-		"RATE_LIMIT_SYNC_NATS_SUBSCRIBE_TIMEOUT": "2s",
-		"RATE_LIMIT_SYNC_NATS_DRAIN_TIMEOUT":     "2s",
-		"RATE_LIMIT_SYNC_NATS_FLUSH_TIMEOUT":     "2s",
-		"RATE_LIMIT_SYNC_NATS_NAME":              "gateway-test",
-		"RATE_LIMIT_SYNC_NATS_CLIENT_NAME":       "gateway-test",
-		"RATE_LIMIT_SYNC_NATS_QUEUE_GROUP":       "gateway-test",
-		"RATE_LIMIT_SYNC_NATS_USER":              "test-user",
-		"RATE_LIMIT_SYNC_NATS_USERNAME":          "test-user",
-		"RATE_LIMIT_SYNC_NATS_PASSWORD":          "test-password",
-		"RATE_LIMIT_SYNC_NATS_TOKEN":             "test-token",
-		"RATE_LIMIT_SYNC_NATS_CREDENTIALS":       "test-credentials",
-		"RATE_LIMIT_SYNC_NATS_CREDENTIALS_FILE":  "test-credentials",
-		"RATE_LIMIT_SYNC_NATS_TLS_CA":            "test-ca",
-		"RATE_LIMIT_SYNC_NATS_TLS_CA_FILE":       "test-ca",
-		"RATE_LIMIT_SYNC_NATS_TLS_CERT":          "test-cert",
-		"RATE_LIMIT_SYNC_NATS_TLS_CERT_FILE":     "test-cert",
-		"RATE_LIMIT_SYNC_NATS_TLS_KEY":           "test-key",
-		"RATE_LIMIT_SYNC_NATS_TLS_KEY_FILE":      "test-key",
-		"RATE_LIMIT_SYNC_NATS_TLS_SKIP_VERIFY":   "true",
-		"RATE_LIMIT_SYNC_NATS_TLS_ENABLED":       "true",
+		"RATE_LIMIT_ENABLED": "false", "RATE_LIMIT_FAIL_OPEN": "false",
+		"RATE_LIMIT_SYNC_TRANSPORT": "nats", "RATE_LIMIT_SYNC_CLUSTER_NAME": "cluster-test",
+		"RATE_LIMIT_SYNC_APPLY_REMOTE": "false", "RATE_LIMIT_SYNC_NATS_URL": "nats://127.0.0.1:4223",
+		"RATE_LIMIT_SYNC_NATS_SUBJECT": "rate-limit-test", "RATE_LIMIT_SYNC_NATS_CONNECT_TIMEOUT": "3s",
 	} {
 		t.Setenv(k, v)
 	}
-
 	cfg, err := LoadFromEnv()
 	if err != nil {
-		t.Fatalf("LoadFromEnv() error = %v", err)
+		t.Fatal(err)
 	}
-
-	if cfg.RateLimitSync.Transport != "nats" {
-		t.Fatalf("transport = %q, want nats", cfg.RateLimitSync.Transport)
+	if cfg.RateLimiter != (RateLimiterConfig{Enabled: false, FailOpen: false}) {
+		t.Fatalf("RateLimiter = %+v, want disabled and fail closed", cfg.RateLimiter)
 	}
-	if cfg.RateLimitSync.ClusterName != "cluster-test" {
-		t.Fatalf("cluster name = %q, want cluster-test", cfg.RateLimitSync.ClusterName)
-	}
-	if !cfg.RateLimitSync.ApplyRemote {
-		t.Fatal("RATE_LIMIT_SYNC_APPLY_REMOTE=true was not applied")
-	}
-	if cfg.RateLimitSync.NATS.URL != "nats://127.0.0.1:4222" {
-		t.Fatalf("nats url = %q, want nats://127.0.0.1:4222", cfg.RateLimitSync.NATS.URL)
-	}
-	if cfg.RateLimitSync.NATS.Subject != "rate-limit-test" {
-		t.Fatalf("nats subject = %q, want rate-limit-test", cfg.RateLimitSync.NATS.Subject)
-	}
-	if cfg.RateLimitSync.NATS.ConnectTimeout != 3*time.Second {
-		t.Fatalf("nats connect timeout = %s, want 3s", cfg.RateLimitSync.NATS.ConnectTimeout)
+	want := Default().RateLimitSync
+	want.Transport, want.ClusterName, want.ApplyRemote = "nats", "cluster-test", false
+	want.NATS = RateLimitNATSConfig{URL: "nats://127.0.0.1:4223", Subject: "rate-limit-test", ConnectTimeout: 3 * time.Second}
+	if cfg.RateLimitSync != want {
+		t.Fatalf("RateLimitSync = %+v, want %+v", cfg.RateLimitSync, want)
 	}
 }
 

@@ -179,6 +179,9 @@ func TestSanitizeServerLabelEmptyFallback(t *testing.T) {
 	t.Parallel()
 
 	fallback := SanitizeServerLabel("")
+	if fallback != "server" {
+		t.Fatalf("SanitizeServerLabel(\"\") = %q, want server", fallback)
+	}
 	for _, input := range []string{"", "!!!", "---", "___", " / "} {
 		got := SanitizeServerLabel(input)
 		if got != fallback {

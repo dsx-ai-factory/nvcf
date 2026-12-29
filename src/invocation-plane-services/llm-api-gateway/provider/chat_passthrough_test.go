@@ -767,8 +767,9 @@ func TestStargateProviderStreamReportsMalformedTruncatedAndOversizedStreams(t *t
 	t.Parallel()
 
 	for _, tc := range []struct {
-		name string
-		body io.ReadCloser
+		name      string
+		body      io.ReadCloser
+		wantError string
 	}{
 		{
 			name: "malformed chunk",
@@ -782,8 +783,9 @@ func TestStargateProviderStreamReportsMalformedTruncatedAndOversizedStreams(t *t
 			},
 		},
 		{
-			name: "oversized event",
-			body: io.NopCloser(strings.NewReader("data: " + strings.Repeat("x", sseMaxToken+1) + "\n\n")),
+			name:      "oversized event",
+			body:      io.NopCloser(strings.NewReader("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"" + strings.Repeat("x", sseMaxToken+1) + "\"}}]}\n\ndata: [DONE]\n\n")),
+			wantError: "token too long",
 		},
 	} {
 		provider := newStargateProviderWithTestTransport(t, roundTripFunc(func(*http.Request) (*http.Response, error) {
@@ -801,6 +803,9 @@ func TestStargateProviderStreamReportsMalformedTruncatedAndOversizedStreams(t *t
 		)
 		if err != nil {
 			require.Error(t, err, tc.name)
+			if tc.wantError != "" {
+				require.ErrorContains(t, err, tc.wantError)
+			}
 			continue
 		}
 		require.NotNil(t, events, tc.name)
@@ -811,6 +816,9 @@ func TestStargateProviderStreamReportsMalformedTruncatedAndOversizedStreams(t *t
 			}
 		}
 		require.Error(t, streamErr, tc.name)
+		if tc.wantError != "" {
+			require.ErrorContains(t, streamErr, tc.wantError)
+		}
 	}
 }
 

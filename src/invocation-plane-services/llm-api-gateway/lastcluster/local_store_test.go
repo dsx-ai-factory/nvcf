@@ -21,6 +21,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -114,12 +115,10 @@ func TestOlricStoreNilDMap(t *testing.T) {
 }
 
 type lookupResultStore struct {
-	returned chan struct{}
-	value    string
+	value string
 }
 
 func (s *lookupResultStore) Get(ctx context.Context, key string) (string, bool, error) {
-	defer close(s.returned)
 	return s.value, true, nil
 }
 
@@ -128,8 +127,7 @@ func (s *lookupResultStore) Set(ctx context.Context, key, value string, ttl time
 }
 
 type lookupDeadlineContext struct {
-	storeReturned <-chan struct{}
-	done          chan struct{}
+	done chan struct{}
 }
 
 func (c *lookupDeadlineContext) Deadline() (time.Time, bool) {
@@ -137,8 +135,9 @@ func (c *lookupDeadlineContext) Deadline() (time.Time, bool) {
 }
 
 func (c *lookupDeadlineContext) Done() <-chan struct{} {
-	<-c.storeReturned
-	time.Sleep(5 * time.Millisecond)
+	// Let the lookup goroutine deliver its buffered result before making both
+	// select branches ready. This does not depend on wall-clock scheduling.
+	synctest.Wait()
 	return c.done
 }
 
@@ -151,18 +150,20 @@ func (c *lookupDeadlineContext) Value(key any) any {
 }
 
 func TestTrackerRunLookupPrefersResultAtDeadline(t *testing.T) {
-	for i := 0; i < 30; i++ {
-		store := &lookupResultStore{returned: make(chan struct{}), value: "cluster-a"}
-		tracker := NewTracker(store, Options{TTL: time.Minute, LookupTimeout: time.Second})
-		ctx := &lookupDeadlineContext{storeReturned: store.returned, done: make(chan struct{})}
-		close(ctx.done)
+	synctest.Test(t, func(t *testing.T) {
+		for i := 0; i < 30; i++ {
+			store := &lookupResultStore{value: "cluster-a"}
+			tracker := NewTracker(store, Options{TTL: time.Minute, LookupTimeout: time.Second})
+			ctx := &lookupDeadlineContext{done: make(chan struct{})}
+			close(ctx.done)
 
-		tracker.lookupSlots <- struct{}{}
-		res := tracker.runLookup(ctx, "key")
-		if res.err != nil || !res.ok || res.value != "cluster-a" {
-			t.Fatalf("call %d: runLookup() = %+v, want cluster-a result even at deadline", i, res)
+			tracker.lookupSlots <- struct{}{}
+			res := tracker.runLookup(ctx, "key")
+			if res.err != nil || !res.ok || res.value != "cluster-a" {
+				t.Fatalf("call %d: runLookup() = %+v, want cluster-a result even at deadline", i, res)
+			}
 		}
-	}
+	})
 }
 
 func TestTrackerDrainReturnsWhenContextDone(t *testing.T) {

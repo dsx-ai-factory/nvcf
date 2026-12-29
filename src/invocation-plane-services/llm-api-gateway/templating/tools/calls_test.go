@@ -1473,7 +1473,9 @@ func TestGLMParseConfigParseTools_ParsesParallelAndNonParallelCalls(t *testing.T
 	require.NotEmpty(t, calls[0].ID)
 
 	require.Equal(t, "count_items", calls[1].Name)
-	require.Equal(t, "5", fmt.Sprint(calls[1].Arguments["limit"]))
+	arguments, err := json.Marshal(calls[1].Arguments)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"limit":5,"enabled":true}`, string(arguments))
 	require.Equal(t, true, calls[1].Arguments["enabled"])
 	require.NotEmpty(t, calls[1].ID)
 	require.NotEqual(t, calls[0].ID, calls[1].ID)
@@ -1499,10 +1501,9 @@ func TestGLMParseConfigParseTools_ParsesJSONArgumentsAndEmptyValue(t *testing.T)
 	require.Len(t, calls, 1)
 	require.Equal(t, "configure", calls[0].Name)
 
-	options, ok := calls[0].Arguments["options"].(map[string]any)
-	require.True(t, ok)
-	require.Equal(t, "3", fmt.Sprint(options["retries"]))
-	require.Equal(t, "false", fmt.Sprint(options["verbose"]))
+	arguments, err := json.Marshal(calls[0].Arguments)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"options":{"retries":3,"verbose":false},"empty":""}`, string(arguments))
 	require.Equal(t, "", calls[0].Arguments["empty"])
 }
 

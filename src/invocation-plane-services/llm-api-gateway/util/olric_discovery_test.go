@@ -18,6 +18,11 @@ limitations under the License.
 package util
 
 import (
+	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/rest"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 
 	olricconfig "github.com/olric-data/olric/config"
@@ -436,38 +441,18 @@ func newOlricDiscoveryCanceledContext(t *testing.T) olricDiscoveryContextStub {
 // ensures the Pods().List error is returned by DiscoverPeers. The canceled
 // context prevents any actual network request from being made.
 func TestK8sDiscovery_DiscoverPeersReportsClientError(t *testing.T) {
-	t.Setenv(PodNamespaceEnv, "olric-coverage-ns")
-	t.Setenv("KUBERNETES_SERVICE_HOST", "127.0.0.1")
-	t.Setenv("KUBERNETES_SERVICE_PORT", "1")
-
-	ctx := newOlricDiscoveryCanceledContext(t)
-	d, err := NewK8sDiscovery(ctx, "app=olric-coverage")
-	if err != nil {
-		require.Nil(t, d)
-		require.Contains(t, err.Error(), "kubernetes")
-		return
-	}
-
-	require.NotNil(t, d)
-	require.Equal(t, "olric-coverage-ns", d.namespace)
-	require.Equal(t, "app=olric-coverage", d.labelSelector)
-	require.NotNil(t, d.clientset)
-
-	peers, err := d.DiscoverPeers()
-	require.Error(t, err)
-	require.Nil(t, peers)
+	assertDiscoveryListError(t, "olric-coverage-ns", "app=olric-coverage")
 }
 
-// TestNewK8sDiscovery_InvalidInClusterHostReturnsClientError verifies that a
-// malformed API server host returned by rest.InClusterConfig is rejected while
-// building the Kubernetes clientset.
 func TestNewK8sDiscovery_InvalidInClusterHostReturnsClientError(t *testing.T) {
 	t.Setenv(PodNamespaceEnv, "olric-coverage-ns")
 	t.Setenv("KUBERNETES_SERVICE_HOST", "invalid host")
 	t.Setenv("KUBERNETES_SERVICE_PORT", "443")
-
-	d, err := NewK8sDiscovery(newOlricDiscoveryCanceledContext(t), "app=olric-coverage")
-	require.Error(t, err)
+	if _, err := rest.InClusterConfig(); err != nil {
+		t.Skipf("client construction requires in-cluster credentials: %v", err)
+	}
+	d, err := NewK8sDiscovery(t.Context(), "app=olric")
+	require.ErrorContains(t, err, "invalid")
 	require.Nil(t, d)
 }
 
@@ -602,41 +587,19 @@ func olricK8sTestStringContains(s, substr string) bool {
 }
 
 func TestNewK8sDiscovery_InClusterClientConstructionAndDiscoverPeersListError(t *testing.T) {
-	t.Setenv("KUBERNETES_SERVICE_HOST", "127.0.0.1")
-	t.Setenv("KUBERNETES_SERVICE_PORT", "6443")
-	t.Setenv(PodNamespaceEnv, "olric-k8s-test-ns")
-
-	selector := "app.kubernetes.io/part-of=llm-api-gateway"
-	d, err := NewK8sDiscovery(nil, selector)
-	if err != nil {
-		require.True(t, olricK8sTestStringContains(err.Error(), "token"), "unexpected in-cluster setup error: %v", err)
-		return
-	}
-
-	require.NotNil(t, d)
-	require.Equal(t, "olric-k8s-test-ns", d.namespace)
-	require.Equal(t, selector, d.labelSelector)
-	require.NotNil(t, d.clientset)
-
-	peers, err := d.DiscoverPeers()
-	require.Error(t, err)
-	require.Nil(t, peers)
+	assertDiscoveryListError(t, "olric-k8s-test-ns", "app.kubernetes.io/part-of=llm-api-gateway")
 }
 
 func TestNewK8sDiscovery_MalformedInClusterHostExercisesClientCreationError(t *testing.T) {
+	t.Setenv(PodNamespaceEnv, "olric-coverage-ns")
 	t.Setenv("KUBERNETES_SERVICE_HOST", "bad host")
 	t.Setenv("KUBERNETES_SERVICE_PORT", "443")
-	t.Setenv(PodNamespaceEnv, "olric-k8s-test-ns")
-
-	d, err := NewK8sDiscovery(nil, "app=olric")
-	require.Error(t, err)
-	require.Nil(t, d)
-
-	if olricK8sTestStringContains(err.Error(), "token") {
-		return
+	if _, err := rest.InClusterConfig(); err != nil {
+		t.Skipf("client construction requires in-cluster credentials: %v", err)
 	}
-
-	require.Contains(t, err.Error(), "invalid")
+	d, err := NewK8sDiscovery(t.Context(), "app=olric")
+	require.ErrorContains(t, err, "invalid")
+	require.Nil(t, d)
 }
 
 func TestDefaultEnv_WanIsSupported(t *testing.T) {
@@ -814,4 +777,26 @@ func TestNewK8sDiscovery_NamespaceEnvIsRequiredBeforeInClusterConfig(t *testing.
 		require.Equal(t, "second-ns", d2.namespace)
 		require.NotEqual(t, d1.namespace, d2.namespace)
 	})
+}
+
+func assertDiscoveryListError(t *testing.T, namespace, selector string) {
+	t.Helper()
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if r.URL.Path != "/api/v1/namespaces/"+namespace+"/pods" || r.URL.Query().Get("labelSelector") != selector {
+			t.Errorf("unexpected pod list request: %s", r.URL)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(`{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"Forbidden","message":"fixture denied pod list","code":403}`))
+	}))
+	t.Cleanup(server.Close)
+	client, err := kubernetes.NewForConfig(&rest.Config{Host: server.URL})
+	require.NoError(t, err)
+	discovery := &k8sDiscovery{ctx: t.Context(), namespace: namespace, labelSelector: selector, clientset: client}
+	peers, err := discovery.DiscoverPeers()
+	require.ErrorContains(t, err, "fixture denied pod list")
+	require.Nil(t, peers)
+	require.Equal(t, int32(1), calls.Load())
 }
