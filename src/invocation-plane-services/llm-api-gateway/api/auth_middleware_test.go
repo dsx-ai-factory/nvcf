@@ -11936,3 +11936,347 @@ func assertTokenAccountingError(t *testing.T, release bool) {
 		delete(wantLimits, call.key)
 	}
 }
+
+func TestOpenAIEndpointGapValidationBranches(t *testing.T) {
+	disabled := false
+	cfg := config.Default()
+	cfg.ModelCapabilities = map[string]config.ModelCapabilities{
+		"orpheus":                 {Embeddings: &disabled, TextToSpeech: &disabled},
+		"company-name/model-name": {Reranking: &disabled},
+	}
+	h := NewHandlers(cfg, nil, nil).AsOpenAIProxyHandlers()
+	e := echo.New()
+	ctx := NewGatewayContext(e.NewContext(
+		httptest.NewRequest(http.MethodPost, "/v1/embeddings", nil),
+		httptest.NewRecorder(),
+	))
+	if _, err := h.validateEmbeddingRequest(ctx, &requestctx.RequestContext{}, &models.CreateEmbeddingRequest{
+		Model: "fn-chat/orpheus",
+	}); err == nil {
+		t.Fatal("validateEmbeddingRequest() error = nil, want disabled-capability error")
+	}
+	if _, err := h.validateRerankingRequest(&requestctx.RequestContext{}, &models.RerankingRequest{
+		Model: "company-name/model-name", Query: "q", Docs: []string{"doc"},
+	}); err == nil {
+		t.Fatal("validateRerankingRequest() error = nil, want disabled-capability error")
+	}
+	if _, err := h.validateTextToSpeechRequest(&requestctx.RequestContext{}, &models.TextToSpeechRequest{
+		Model: "orpheus", Input: "hello", Voice: "autumn",
+	}); err == nil {
+		t.Fatal("validateTextToSpeechRequest() error = nil, want disabled-capability error")
+	}
+
+	defaultHandlers := NewHandlers(config.Default(), nil, nil).AsOpenAIProxyHandlers()
+	if _, err := defaultHandlers.validateRerankingRequest(&requestctx.RequestContext{}, &models.RerankingRequest{
+		Model: "model", Docs: []string{"doc"},
+	}); err == nil {
+		t.Fatal("empty reranking query error = nil, want error")
+	}
+	if _, err := defaultHandlers.validateRerankingRequest(&requestctx.RequestContext{}, &models.RerankingRequest{
+		Model: "model", Query: "q", Docs: []string{"ok", ""},
+	}); err == nil {
+		t.Fatal("empty reranking document error = nil, want error")
+	}
+	if _, err := defaultHandlers.validateTextToSpeechRequest(&requestctx.RequestContext{}, &models.TextToSpeechRequest{
+		Model: "canopylabs/orpheus-v1-english", Input: "!!!", Voice: "autumn",
+	}); err == nil {
+		t.Fatal("punctuation-only TTS input error = nil, want error")
+	}
+	if _, err := defaultHandlers.validateTextToSpeechRequest(&requestctx.RequestContext{}, &models.TextToSpeechRequest{
+		Model: "orpheus", Input: "hello",
+	}); err == nil {
+		t.Fatal("empty TTS voice error = nil, want error")
+	}
+	if _, err := defaultHandlers.validateTextToSpeechRequest(&requestctx.RequestContext{}, &models.TextToSpeechRequest{
+		Model: "canopylabs/orpheus-v1-english", Input: "hello", Voice: "alloy",
+	}); err == nil {
+		t.Fatal("unsupported TTS voice error = nil, want error")
+	}
+	rate := uint32(8000)
+	format := models.AudioFormatOgg
+	if _, err := defaultHandlers.validateTextToSpeechRequest(&requestctx.RequestContext{}, &models.TextToSpeechRequest{
+		Model: "playai-tts", Input: "hello", Voice: "Aaliyah-PlayAI", SampleRate: &rate, ResponseFormat: &format,
+	}); err == nil {
+		t.Fatal("unsupported TTS sample rate and response format error = nil, want error")
+	}
+}
+
+type openAIErrorLimitResolver struct{}
+
+func (openAIErrorLimitResolver) ResolveLimits(context.Context, *requestctx.RequestContext, string) ([]ratelimit.ResourceLimit, error) {
+	return nil, status.Error(codes.Internal, "forced limit resolver error")
+}
+
+type openAINoopRateLimiter struct{}
+
+func (openAINoopRateLimiter) CheckLimit(context.Context, string, ratelimit.RateLimit, int64, bool, string, bool) (*ratelimit.RateLimitResult, error) {
+	return nil, nil
+}
+
+func (openAINoopRateLimiter) Reset(context.Context, ...string) error { return nil }
+
+func TestOpenAIEndpointGapAdmissionErrors(t *testing.T) {
+	tests := []struct {
+		name    string
+		path    string
+		handler func(*OpenAIProxyHandlers) echo.HandlerFunc
+		body    string
+	}{
+		{
+			name:    "embeddings",
+			path:    "/v1/embeddings",
+			handler: func(h *OpenAIProxyHandlers) echo.HandlerFunc { return h.Embeddings },
+			body:    `{"model":"fn-chat/company-name/model-name","input":"hello"}`,
+		},
+		{
+			name:    "reranking",
+			path:    "/v1/rerank",
+			handler: func(h *OpenAIProxyHandlers) echo.HandlerFunc { return h.Reranking },
+			body:    `{"model":"fn-chat/company-name/model-name","query":"q","docs":["doc"]}`,
+		},
+		{
+			name:    "text to speech",
+			path:    "/v1/audio/speech",
+			handler: func(h *OpenAIProxyHandlers) echo.HandlerFunc { return h.TextToSpeech },
+			body:    `{"model":"fn-chat/orpheus","input":"hello","voice":"autumn","response_format":"wav"}`,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			h := NewHandlers(config.Default(), nil, openAINoopRateLimiter{}).AsOpenAIProxyHandlers()
+			h.handlers.limitResolver = openAIErrorLimitResolver{}
+			rec := openAIEndpointCoverageInvoke(t, tc.path, tc.handler(h), []byte(tc.body), echo.MIMEApplicationJSON, true, openAIEndpointCoverageAuthResponse())
+			if rec.Code != http.StatusInternalServerError {
+				t.Fatalf("status = %d, want %d: %s", rec.Code, http.StatusInternalServerError, rec.Body.String())
+			}
+		})
+	}
+}
+
+func TestResponsesGapAggregateRelaysNonSuccessResponse(t *testing.T) {
+	const upstreamBody = `{"error":"rate limited"}`
+	rec, err := responsesGapRunResponses(t, responsesGapAuthResponse(), func(gc *GatewayContext) error {
+		h := &ResponsesHandlers{handlers: &Handlers{}}
+		return h.aggregateNativeResponsesStream(gc, nil, &provider.ProxyResponse{
+			StatusCode: http.StatusTooManyRequests,
+			Header:     http.Header{"X-Upstream-Error": []string{"rate limited"}},
+			Body:       io.NopCloser(strings.NewReader(upstreamBody)),
+		})
+	})
+	if err != nil {
+		t.Fatalf("aggregateNativeResponsesStream() error = %v", err)
+	}
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("status = %d, want %d", rec.Code, http.StatusTooManyRequests)
+	}
+	if got := rec.Header().Get("X-Upstream-Error"); got != "rate limited" {
+		t.Fatalf("upstream error header = %q, want rate limited", got)
+	}
+	if got := rec.Body.String(); got != upstreamBody {
+		t.Fatalf("body = %q, want %q", got, upstreamBody)
+	}
+}
+
+type responsesGapUnsupportedProxyProvider struct{}
+
+func (responsesGapUnsupportedProxyProvider) Proxy(context.Context, *requestctx.RequestContext, *provider.ProxyRequest) (*provider.ProxyResponse, error) {
+	return nil, provider.ErrProxyNotSupported
+}
+
+func TestResponsesGapDispatchMapsUnsupportedProxy(t *testing.T) {
+	_, err := responsesGapRunResponses(t, responsesGapAuthResponse(), func(gc *GatewayContext) error {
+		h := &ResponsesHandlers{handlers: &Handlers{proxyProvider: responsesGapUnsupportedProxyProvider{}}}
+		_, err := h.dispatchNativeResponsesRequest(gc, &provider.NormalizedRequest{}, []byte(`{}`))
+		return err
+	})
+	if code := responsesGapHTTPErrorCode(t, err); code != http.StatusNotImplemented {
+		t.Fatalf("dispatch error status = %d, want %d", code, http.StatusNotImplemented)
+	}
+}
+
+func TestAudioRemainingGapExplicitCapabilitiesRejected(t *testing.T) {
+	disabled := false
+	cfg := config.Default()
+	cfg.ModelCapabilities = map[string]config.ModelCapabilities{
+		"fn-gap/whisper-1":        {Transcription: &disabled, Translation: &disabled},
+		"company-name/model-name": {SpeechToSpeech: &disabled},
+	}
+	h := NewHandlers(cfg, nil, nil).AsOpenAIProxyHandlers()
+	authClient := audioRemainingGapAuthClient("fn-gap", audioRemainingGapSpecs("whisper-1", "company-name/model-name"), "", "")
+
+	for _, tc := range []struct {
+		name string
+		path string
+		body func() ([]byte, string)
+	}{
+		{
+			name: "transcription",
+			path: audioTranscriptionsEndpoint,
+			body: func() ([]byte, string) {
+				body, contentType, _ := audioRemainingGapMultipart(t, audioRemainingGapAudioFields("fn-gap/whisper-1"), 1, "audio")
+				return body, contentType
+			},
+		},
+		{
+			name: "translation",
+			path: audioTranslationsEndpoint,
+			body: func() ([]byte, string) {
+				body, contentType, _ := audioRemainingGapMultipart(t, audioRemainingGapAudioFields("fn-gap/whisper-1"), 1, "audio")
+				return body, contentType
+			},
+		},
+		{
+			name: "speech to speech",
+			path: "/v1/audio/x/sts",
+			body: func() ([]byte, string) {
+				model := "fn-gap/company-name/model-name"
+				body, contentType, _ := audioRemainingGapMultipart(t, audioRemainingGapSTSFields(model, model), 1, "audio")
+				return body, contentType
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body, contentType := tc.body()
+			rec := audioRemainingGapServe(t, h, authClient, tc.path, body, contentType, nil)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d, want %d: %s", rec.Code, http.StatusBadRequest, rec.Body.String())
+			}
+		})
+	}
+}
+
+func TestAudioRemainingGapAdmissionResolverErrors(t *testing.T) {
+	h := NewHandlers(config.Default(), nil, openAINoopRateLimiter{}).AsOpenAIProxyHandlers()
+	h.handlers.limitResolver = openAIErrorLimitResolver{}
+	authClient := audioRemainingGapAuthClient("fn-gap", audioRemainingGapSpecs("whisper-1", "company-name/model-name"), "", "")
+	cases := []struct {
+		name string
+		path string
+		body func() ([]byte, string)
+	}{
+		{
+			name: "transcription",
+			path: audioTranscriptionsEndpoint,
+			body: func() ([]byte, string) {
+				body, contentType, _ := audioRemainingGapMultipart(t, audioRemainingGapAudioFields("fn-gap/whisper-1"), 1, "audio")
+				return body, contentType
+			},
+		},
+		{
+			name: "translation",
+			path: audioTranslationsEndpoint,
+			body: func() ([]byte, string) {
+				body, contentType, _ := audioRemainingGapMultipart(t, audioRemainingGapAudioFields("fn-gap/whisper-1"), 1, "audio")
+				return body, contentType
+			},
+		},
+		{
+			name: "speech to speech",
+			path: "/v1/audio/x/sts",
+			body: func() ([]byte, string) {
+				model := "fn-gap/company-name/model-name"
+				body, contentType, _ := audioRemainingGapMultipart(t, audioRemainingGapSTSFields(model, model), 1, "audio")
+				return body, contentType
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			body, contentType := tc.body()
+			rec := audioRemainingGapServe(t, h, authClient, tc.path, body, contentType, nil)
+			if rec.Code != http.StatusInternalServerError {
+				t.Fatalf("status = %d, want %d: %s", rec.Code, http.StatusInternalServerError, rec.Body.String())
+			}
+		})
+	}
+}
+
+func TestSpeechToSpeechRejectsMultipleNestedFields(t *testing.T) {
+	for _, key := range []string{"stt", "llm", "tts"} {
+		form := &multipart.Form{Value: map[string][]string{key: {"{}", "{}"}}}
+		if _, err := parseSpeechToSpeechRequest(form); err == nil || !strings.Contains(err.Error(), key) {
+			t.Errorf("parseSpeechToSpeechRequest(%s) error = %v, want duplicate-field error", key, err)
+		}
+	}
+}
+
+func TestAudioRemainingGapRoutesWriteProxyResponses(t *testing.T) {
+	authClient := audioRemainingGapAuthClient("fn-gap", audioRemainingGapSpecs("whisper-1", "company-name/model-name"), "", "")
+	cases := []struct {
+		name string
+		path string
+		body func() ([]byte, string)
+	}{
+		{
+			name: "transcription",
+			path: audioTranscriptionsEndpoint,
+			body: func() ([]byte, string) {
+				body, contentType, _ := audioRemainingGapMultipart(t, audioRemainingGapAudioFields("fn-gap/whisper-1"), 1, "audio")
+				return body, contentType
+			},
+		},
+		{
+			name: "translation",
+			path: audioTranslationsEndpoint,
+			body: func() ([]byte, string) {
+				body, contentType, _ := audioRemainingGapMultipart(t, audioRemainingGapAudioFields("fn-gap/whisper-1"), 1, "audio")
+				return body, contentType
+			},
+		},
+		{
+			name: "speech to speech",
+			path: "/v1/audio/x/sts",
+			body: func() ([]byte, string) {
+				model := "fn-gap/company-name/model-name"
+				body, contentType, _ := audioRemainingGapMultipart(t, audioRemainingGapSTSFields(model, model), 1, "audio")
+				return body, contentType
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			body, contentType := tc.body()
+			proxy := &audioRemainingResponseProxy{response: &provider.ProxyResponse{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{echo.HeaderContentType: []string{"application/octet-stream"}},
+				Body:       io.NopCloser(strings.NewReader("proxy-audio")),
+			}}
+			h := NewHandlers(config.Default(), proxy, nil).AsOpenAIProxyHandlers()
+			rec := audioRemainingGapServe(t, h, authClient, tc.path, body, contentType, nil)
+			if rec.Code != http.StatusOK || rec.Body.String() != "proxy-audio" {
+				t.Fatalf("response = %d %q, want 200 and proxy-audio", rec.Code, rec.Body.String())
+			}
+		})
+	}
+}
+
+type audioRemainingResponseProxy struct {
+	provider.InferenceProvider
+	response *provider.ProxyResponse
+}
+
+func (p *audioRemainingResponseProxy) Proxy(context.Context, *requestctx.RequestContext, *provider.ProxyRequest) (*provider.ProxyResponse, error) {
+	return p.response, nil
+}
+
+func TestSpeechToSpeechParserDefaultAndModelValidationErrors(t *testing.T) {
+	params, err := parseSpeechToSpeechRequest(nil)
+	if err != nil {
+		t.Fatalf("parseSpeechToSpeechRequest(nil) error = %v", err)
+	}
+	if params.LLM.Model != "compound-beta" || params.TTS.Model != "playai-tts" {
+		t.Fatalf("default speech request = LLM %q, TTS %q", params.LLM.Model, params.TTS.Model)
+	}
+
+	h := NewHandlers(config.Default(), nil, nil).AsOpenAIProxyHandlers()
+	if _, err := h.validateRerankingRequest(&requestctx.RequestContext{}, &models.RerankingRequest{
+		Query: "query", Docs: []string{"doc"},
+	}); err == nil {
+		t.Fatal("validateRerankingRequest() error = nil, want missing model error")
+	}
+	if _, err := h.validateTextToSpeechRequest(&requestctx.RequestContext{}, &models.TextToSpeechRequest{
+		Input: "hello", Voice: "autumn",
+	}); err == nil {
+		t.Fatal("validateTextToSpeechRequest() error = nil, want missing model error")
+	}
+}

@@ -18,6 +18,7 @@ limitations under the License.
 package api
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -30,6 +31,49 @@ import (
 	"github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/models"
 	"github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/requestctx"
 )
+
+func TestApplyResponsesSessionAffinityRejectsMalformedRawInputItem(t *testing.T) {
+	t.Parallel()
+
+	ctx := newSessionAffinityTestContext()
+	request := &openairesponses.CreateRequest{
+		Input: openairesponses.Input{
+			Items: []openairesponses.InputItem{{Raw: json.RawMessage("{")}},
+		},
+	}
+
+	err := applyResponsesSessionAffinity(ctx, request)
+	if err == nil {
+		t.Fatal("applyResponsesSessionAffinity returned nil error")
+	}
+	httpErr, ok := err.(*echo.HTTPError)
+	if !ok || httpErr.Code != http.StatusBadRequest {
+		t.Fatalf("error = %#v, want *echo.HTTPError with status %d", err, http.StatusBadRequest)
+	}
+	if got := fmt.Sprint(httpErr.Message); !strings.HasPrefix(got, "marshal response input for session affinity:") {
+		t.Fatalf("message = %q, want response input marshal diagnostic", got)
+	}
+}
+
+func TestApplyChatSessionAffinityRejectsMalformedRawMessage(t *testing.T) {
+	t.Parallel()
+
+	ctx := newSessionAffinityTestContext()
+	messages := []models.ChatMessage{{Raw: json.RawMessage("{")}}
+	request := &models.ChatCompletionRequest{Messages: &messages}
+
+	err := applyChatSessionAffinity(ctx, request)
+	if err == nil {
+		t.Fatal("applyChatSessionAffinity returned nil error")
+	}
+	httpErr, ok := err.(*echo.HTTPError)
+	if !ok || httpErr.Code != http.StatusBadRequest {
+		t.Fatalf("error = %#v, want *echo.HTTPError with status %d", err, http.StatusBadRequest)
+	}
+	if got := fmt.Sprint(httpErr.Message); !strings.HasPrefix(got, "marshal chat messages for session affinity:") {
+		t.Fatalf("message = %q, want chat messages marshal diagnostic", got)
+	}
+}
 
 func TestApplyResponsesSessionAffinityPrefersConversationOverHeader(t *testing.T) {
 	t.Parallel()

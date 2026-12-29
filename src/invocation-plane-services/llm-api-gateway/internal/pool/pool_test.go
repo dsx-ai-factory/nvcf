@@ -477,3 +477,27 @@ func TestFixedPoolGetWithContextCancellation(t *testing.T) {
 		p.Put(held)
 	})
 }
+
+func TestFixedPoolClosedInternalChannelAtCapacity(t *testing.T) {
+	p := NewFixedPool(func() int { return 42 }, 1)
+	item, ok := p.TryGet()
+	if !ok || item != 42 {
+		t.Fatalf("TryGet() = (%d, %v), want (42, true)", item, ok)
+	}
+	if p.Used() != 1 || p.Cap() != 1 {
+		t.Fatalf("Used()=%d, Cap()=%d, want 1, 1", p.Used(), p.Cap())
+	}
+
+	// Emulate the close/select race without introducing a concurrent test race.
+	// The test owns this channel directly, so it must not call p.Close().
+	close(p.pool)
+
+	got, err := p.GetWithContext(context.Background())
+	if got != 0 || !errors.Is(err, ErrPoolClosed) {
+		t.Fatalf("GetWithContext() = (%d, %v), want (0, %v)", got, err, ErrPoolClosed)
+	}
+	got, ok = p.TryGet()
+	if got != 0 || ok {
+		t.Fatalf("TryGet() = (%d, %v), want (0, false)", got, ok)
+	}
+}

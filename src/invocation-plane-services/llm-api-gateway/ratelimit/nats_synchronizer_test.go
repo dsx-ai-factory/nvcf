@@ -29,8 +29,14 @@ import (
 
 type fakeNATSJetStream struct {
 	published         []fakePublishedMessage
+	publishErr        error
 	streamInfoErr     error
 	consumerInfoErr   error
+	addStreamErr      error
+	updateStreamErr   error
+	addConsumerErr    error
+	updateConsumerErr error
+	queueSubscribeErr error
 	addedStream       *nats.StreamConfig
 	updatedStream     *nats.StreamConfig
 	addedConsumer     *nats.ConsumerConfig
@@ -47,6 +53,16 @@ type fakeNATSDrainer struct {
 	closed  bool
 }
 
+type fakeNATSDrainerWithError struct {
+	fakeNATSDrainer
+	err error
+}
+
+func (f *fakeNATSDrainerWithError) Drain() error {
+	f.drained = true
+	return f.err
+}
+
 type fakeNATSMessage struct {
 	data   []byte
 	acked  bool
@@ -60,6 +76,9 @@ type fakePublishedMessage struct {
 
 func (f *fakeNATSJetStream) Publish(subject string, data []byte, _ ...nats.PubOpt) (*nats.PubAck, error) {
 	f.published = append(f.published, fakePublishedMessage{subject: subject, data: data})
+	if f.publishErr != nil {
+		return nil, f.publishErr
+	}
 	return &nats.PubAck{}, nil
 }
 
@@ -71,11 +90,17 @@ func (f *fakeNATSJetStream) StreamInfo(_ string, _ ...nats.JSOpt) (*nats.StreamI
 }
 
 func (f *fakeNATSJetStream) AddStream(cfg *nats.StreamConfig, _ ...nats.JSOpt) (*nats.StreamInfo, error) {
+	if f.addStreamErr != nil {
+		return nil, f.addStreamErr
+	}
 	f.addedStream = cfg
 	return &nats.StreamInfo{Config: *cfg}, nil
 }
 
 func (f *fakeNATSJetStream) UpdateStream(cfg *nats.StreamConfig, _ ...nats.JSOpt) (*nats.StreamInfo, error) {
+	if f.updateStreamErr != nil {
+		return nil, f.updateStreamErr
+	}
 	f.updatedStream = cfg
 	return &nats.StreamInfo{Config: *cfg}, nil
 }
@@ -92,6 +117,9 @@ func (f *fakeNATSJetStream) AddConsumer(
 	cfg *nats.ConsumerConfig,
 	_ ...nats.JSOpt,
 ) (*nats.ConsumerInfo, error) {
+	if f.addConsumerErr != nil {
+		return nil, f.addConsumerErr
+	}
 	f.addedConsumerTo = stream
 	f.addedConsumer = cfg
 	return &nats.ConsumerInfo{Config: *cfg}, nil
@@ -102,6 +130,9 @@ func (f *fakeNATSJetStream) UpdateConsumer(
 	cfg *nats.ConsumerConfig,
 	_ ...nats.JSOpt,
 ) (*nats.ConsumerInfo, error) {
+	if f.updateConsumerErr != nil {
+		return nil, f.updateConsumerErr
+	}
 	f.updatedConsumerTo = stream
 	f.updatedConsumer = cfg
 	return &nats.ConsumerInfo{Config: *cfg}, nil
@@ -113,6 +144,9 @@ func (f *fakeNATSJetStream) QueueSubscribe(
 	cb nats.MsgHandler,
 	_ ...nats.SubOpt,
 ) (*nats.Subscription, error) {
+	if f.queueSubscribeErr != nil {
+		return nil, f.queueSubscribeErr
+	}
 	f.subscribeSubject = subj
 	f.subscribeQueue = queue
 	f.subscribeHandler = cb
@@ -374,5 +408,272 @@ func TestHandleNATSMessageDoesNotAckOnHandlerError(t *testing.T) {
 
 	if msg.acked {
 		t.Fatal("expected NATS message to remain unacked")
+	}
+}
+
+func TestNewNATSSyncConfigEmptyInputsAdditional(t *testing.T) {
+	cases := []struct {
+		subject     string
+		clusterName string
+	}{
+		{subject: "", clusterName: "cluster-a"},
+		{subject: "rate-limit-events", clusterName: ""},
+	}
+
+	for _, tc := range cases {
+		if _, err := NewNATSSyncConfig(tc.subject, tc.clusterName); err == nil {
+			t.Fatalf(
+				"NewNATSSyncConfig(%q, %q) error = nil, want error",
+				tc.subject,
+				tc.clusterName,
+			)
+		}
+	}
+}
+
+func TestEnsureNATSStreamErrorBranchesAdditional(t *testing.T) {
+	cfg := NATSSyncConfig{
+		Subject: "rate-limit-events",
+		Stream:  "rate-limit-events-stream",
+	}
+
+	lookupErr := errors.New("stream lookup failed")
+	addErr := errors.New("stream add failed")
+	updateErr := errors.New("stream update failed")
+	concurrentUpdateErr := errors.New("concurrent stream update failed")
+	cases := []struct {
+		name            string
+		streamInfoErr   error
+		addStreamErr    error
+		updateStreamErr error
+		wantErr         error
+	}{
+		{
+			name:          "lookup error",
+			streamInfoErr: lookupErr,
+			wantErr:       lookupErr,
+		},
+		{
+			name:          "add error",
+			streamInfoErr: nats.ErrStreamNotFound,
+			addStreamErr:  addErr,
+			wantErr:       addErr,
+		},
+		{
+			name:            "update error",
+			updateStreamErr: updateErr,
+			wantErr:         updateErr,
+		},
+		{
+			name:            "already in use then update error",
+			streamInfoErr:   nats.ErrStreamNotFound,
+			addStreamErr:    nats.ErrStreamNameAlreadyInUse,
+			updateStreamErr: concurrentUpdateErr,
+			wantErr:         concurrentUpdateErr,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			js := &fakeNATSJetStream{
+				streamInfoErr:   tc.streamInfoErr,
+				addStreamErr:    tc.addStreamErr,
+				updateStreamErr: tc.updateStreamErr,
+			}
+
+			err := EnsureNATSStream(js, cfg)
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("error = %v, want wrapping %v", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestEnsureNATSConsumerErrorBranchesAdditional(t *testing.T) {
+	cfg := NATSSyncConfig{
+		Stream:  "rate-limit-events-stream",
+		Durable: "rate-limit-sync-cluster-a",
+	}
+
+	lookupErr := errors.New("consumer lookup failed")
+	addErr := errors.New("consumer add failed")
+	updateErr := errors.New("consumer update failed")
+	cases := []struct {
+		name              string
+		consumerInfoErr   error
+		addConsumerErr    error
+		updateConsumerErr error
+		wantErr           error
+	}{
+		{
+			name:            "lookup error",
+			consumerInfoErr: lookupErr,
+			wantErr:         lookupErr,
+		},
+		{
+			name:            "add error",
+			consumerInfoErr: nats.ErrConsumerNotFound,
+			addConsumerErr:  addErr,
+			wantErr:         addErr,
+		},
+		{
+			name:              "update error",
+			updateConsumerErr: updateErr,
+			wantErr:           updateErr,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			js := &fakeNATSJetStream{
+				consumerInfoErr:   tc.consumerInfoErr,
+				addConsumerErr:    tc.addConsumerErr,
+				updateConsumerErr: tc.updateConsumerErr,
+			}
+
+			err := EnsureNATSConsumer(js, cfg)
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("error = %v, want wrapping %v", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestSubscribeNATSQueueSubscribeErrorAdditional(t *testing.T) {
+	subscribeErr := errors.New("queue subscribe failed")
+	js := &fakeNATSJetStream{queueSubscribeErr: subscribeErr}
+	cfg := NATSSyncConfig{
+		Subject: "rate-limit-events",
+		Stream:  "rate-limit-events-stream",
+		Durable: "rate-limit-sync-cluster-a",
+		Queue:   "rate-limit-sync-cluster-a",
+	}
+
+	stop, err := SubscribeNATS(
+		context.Background(),
+		js,
+		cfg,
+		func(context.Context, *RateLimitEventWireFormat) error { return nil },
+	)
+	if !errors.Is(err, subscribeErr) {
+		t.Fatalf("SubscribeNATS() error = %v, want wrapping %v", err, subscribeErr)
+	}
+	if stop != nil {
+		t.Fatal("SubscribeNATS() stop = non-nil, want nil")
+	}
+}
+
+func TestHandleNATSMessageMalformedJSONAdditional(t *testing.T) {
+	msg := &fakeNATSMessage{data: []byte("{")}
+	called := false
+
+	handleNATSMessage(
+		context.Background(),
+		"rate-limit-events",
+		msg,
+		func(context.Context, *RateLimitEventWireFormat) error {
+			called = true
+			return nil
+		},
+	)
+
+	if called {
+		t.Fatal("handler called for malformed JSON")
+	}
+	if msg.acked {
+		t.Fatal("malformed JSON message was acked")
+	}
+}
+
+func TestHandleNATSMessageAckErrorAdditional(t *testing.T) {
+	payload, err := json.Marshal(&RateLimitEventWireFormat{RequestID: "req-ack-error"})
+	if err != nil {
+		t.Fatalf("json.Marshal() error = %v", err)
+	}
+
+	msg := &fakeNATSMessage{
+		data:   payload,
+		ackErr: errors.New("ack failed"),
+	}
+	called := false
+
+	handleNATSMessage(
+		context.Background(),
+		"rate-limit-events",
+		msg,
+		func(context.Context, *RateLimitEventWireFormat) error {
+			called = true
+			return nil
+		},
+	)
+
+	if !called {
+		t.Fatal("expected handler to be called")
+	}
+	if msg.acked {
+		t.Fatal("message marked acked despite Ack error")
+	}
+}
+
+func TestNATSSynchronizerStopClosesDrainerOnDrainErrorAdditional(t *testing.T) {
+	drainer := &fakeNATSDrainerWithError{err: errors.New("drain failed")}
+	synchronizer := &natsSynchronizer{drainer: drainer}
+
+	synchronizer.Stop()
+
+	if !drainer.drained {
+		t.Fatal("expected Drain() to be called")
+	}
+	if !drainer.closed {
+		t.Fatal("expected Close() to be called after Drain() error")
+	}
+}
+
+func TestNATSProcessorDropsStaleAndContinuesAfterPublishErrorAdditional(t *testing.T) {
+	js := &fakeNATSJetStream{publishErr: errors.New("publish failed")}
+	synchronizer := &natsSynchronizer{
+		publisher:  js,
+		cfg:        NATSSyncConfig{Subject: "rate-limit-events"},
+		resultChan: make(chan *RateLimitEventWireFormat, 3),
+	}
+
+	staleCreatedAt := time.Now().
+		Add(-time.Duration(dropMessagesOlderThan+1) * time.Second).
+		Unix()
+	freshCreatedAt := time.Now().Add(time.Second).Unix()
+	synchronizer.resultChan <- &RateLimitEventWireFormat{
+		RequestID: "stale",
+		CreatedAt: staleCreatedAt,
+	}
+	synchronizer.resultChan <- &RateLimitEventWireFormat{
+		RequestID: "fresh-1",
+		CreatedAt: freshCreatedAt,
+	}
+	synchronizer.resultChan <- &RateLimitEventWireFormat{
+		RequestID: "fresh-2",
+		CreatedAt: freshCreatedAt,
+	}
+	close(synchronizer.resultChan)
+
+	synchronizer.processor(0)
+
+	if len(js.published) != 2 {
+		t.Fatalf("publish attempts = %d, want 2", len(js.published))
+	}
+
+	attempted := make(map[string]bool, len(js.published))
+	for _, published := range js.published {
+		var event RateLimitEventWireFormat
+		if err := json.Unmarshal(published.data, &event); err != nil {
+			t.Fatalf("json.Unmarshal() error = %v", err)
+		}
+		attempted[event.RequestID] = true
+	}
+
+	if attempted["stale"] {
+		t.Fatal("stale event was published")
+	}
+	if !attempted["fresh-1"] || !attempted["fresh-2"] {
+		t.Fatalf("attempted request IDs = %#v, want fresh-1 and fresh-2", attempted)
 	}
 }
