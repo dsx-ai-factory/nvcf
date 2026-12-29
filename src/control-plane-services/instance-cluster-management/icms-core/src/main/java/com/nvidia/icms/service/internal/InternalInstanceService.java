@@ -16,6 +16,7 @@
  */
 package com.nvidia.icms.service.internal;
 
+import static com.nvidia.icms.outbound.cassandra.byoc.ClusterRepository.AUTHORIZED_NCA_IDS_WILDCARD;
 import static com.nvidia.icms.service.byoc.nvca.clustermanagement.ClusterCreationService.getClusterIdFromAuthClientId;
 import static com.nvidia.icms.service.telemetry.TelemetryEventClient.EventMetaData.MESSAGE_BATCH_STATUS;
 import static com.nvidia.icms.service.telemetry.TelemetryEventClient.EventMetaData.REQUEST_BODY;
@@ -54,6 +55,8 @@ import com.nvidia.icms.outbound.sqs.model.CapacityType;
 import com.nvidia.icms.service.AppAuditService;
 import com.nvidia.icms.service.ByocService;
 import com.nvidia.icms.service.InstanceServiceHelper;
+import com.nvidia.icms.service.account.GpuUsageFilter;
+import com.nvidia.icms.service.extensions.api.PlatformStatusUpdateClusterResolver;
 import com.nvidia.icms.service.internal.InternalInstanceServiceHelper.InstancePlacementValidationResponse;
 import com.nvidia.icms.service.platform.ComputePlatformService;
 import com.nvidia.icms.service.telemetry.TelemetryEventClient;
@@ -79,6 +82,8 @@ import jakarta.annotation.Nullable;
 import lombok.AllArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
+import org.springframework.security.access.AccessDeniedException;
+import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.stereotype.Service;
 
 @Slf4j
@@ -114,6 +119,8 @@ public class InternalInstanceService {
 
     private final ComputePlatformService computePlatformService;
 
+    private final PlatformStatusUpdateClusterResolver platformStatusUpdateClusterResolver;
+
     public void updateInstanceStatus(
             @Nullable String instanceRequestId,
             @NotNull String instanceId,
@@ -138,20 +145,16 @@ public class InternalInstanceService {
         validateCapacityType(updateRequest);
         validateInstanceCount(updateRequest);
 
-        // 1. "requestId" must be valid
-        // 2. Existing request in DB must be in "open" state else error
-        // 3. Check if status in request body == "pending-fulfillment" or "schedule-expired" else error
-        // 4. Request must come within "RequestCancelDurationInMin" (configurable) for "pending-fulfillment" else error
-        // 5. handle each request state update and update state in DB
-
-        // 1. "requestId" must be valid
         InstanceRequestV2Entity instanceRequestEntity =
                 instanceRequestV2Repository.findRequestById(requestId).orElseThrow(
                         () -> new IcmsNotFoundException(
                                 "Cannot find request with id " + requestId)
                 );
 
-        // 2. Existing request in DB must be in "open" or "active" state else error
+        // Bind the callback to an authenticated cluster before using placement for batch ownership.
+        Optional<ClusterEntity> authorizedCluster = resolveRequestStatusUpdateCluster(
+                clientId, instanceRequestEntity, getClusterIdFromRequest(updateRequest));
+
         if (!InstanceServiceHelper
                 .isRequestInOpenOrActiveState(instanceRequestEntity, icmsConfigurationProperties)) {
             String errMsg = String.format(
@@ -165,7 +168,21 @@ public class InternalInstanceService {
         CloudProvider cloudProvider = computePlatformService.primaryComputePlatformCloudProvider()
                 .orElse(CloudProvider.UNKNOWN);
         String clusterName = null;
-        if (isMessageBatchIdProvided(updateRequest)) {
+        if (authorizedCluster.isPresent()) {
+            ClusterEntity cluster = authorizedCluster.get();
+            clusterName = cluster.getClusterName();
+            cloudProvider = CloudProvider.getCloudProviderFromClusterProvider(cluster.getClusterProvider());
+            // Batch owners are stored as cluster IDs for BYOC and as zone names for platform queues.
+            String owner = computePlatformService.isPlatformCluster(cluster.getClusterGroupName())
+                    ? clusterName : cluster.getClusterId();
+            String suppliedZone = getClusterIdFromRequest(updateRequest);
+            if (StringUtils.isNotEmpty(suppliedZone) && !owner.equals(suppliedZone)) {
+                throw new AccessDeniedException("Placement does not match the authenticated cluster");
+            }
+            if (isMessageBatchIdProvided(updateRequest)) {
+                updateRequest.setPlacement(new InstancePlacement(owner));
+            }
+        } else if (isMessageBatchIdProvided(updateRequest)) {
             InstancePlacementValidationResponse validationResponse =
                     internalInstanceServiceHelper.validateInstancePlacement(
                             updateRequest.getPlacement(),
@@ -174,8 +191,8 @@ public class InternalInstanceService {
             cloudProvider = validationResponse.getCloudProvider();
             clusterName = validationResponse.getClusterName();
 
-            // If message-batch-id not provided then finding cloudProvider from clientId
         } else if (instanceRequestEntity.getResourceProvider() == ResourceProvider.BYOC) {
+            // Legacy BYOC updates omit the batch ID. Resolve cloud metadata from the caller.
             ClusterEntity clusterEntity = byocService.validateAndGetClusterEntityFromByocClusterId(clientId);
             clusterName = clusterEntity.getClusterName();
             cloudProvider = CloudProvider.getCloudProviderFromClusterProvider(
@@ -205,7 +222,6 @@ public class InternalInstanceService {
                 .withReservationId(updateRequest.getReservationId())
                 .withGpuSpecificationId(instanceRequestEntity.getGpuSpecificationId());
 
-        // 3. Check if status in request body == "pending-fulfillment" or "schedule-expired" or "cannot-fulfill" else error
         switch (updateRequest.getStatus()) {
             case SCHEDULE_EXPIRED ->
                     handleScheduledExpiredStateUpdate(updateRequest, instanceRequestEntity,
@@ -228,6 +244,43 @@ public class InternalInstanceService {
                 throw new IcmsBadRequestException(errMsg);
             }
         }
+    }
+
+    private Optional<ClusterEntity> resolveRequestStatusUpdateCluster(
+            String clientId, InstanceRequestV2Entity instanceRequest, @Nullable String reportedZone) {
+        if (!icmsConfigurationProperties.isRequestStatusUpdateClusterValidationEnabled()
+                || instanceRequest.getClusters().isEmpty()) {
+            return Optional.empty();
+        }
+
+        var filter = GpuUsageFilter.builder().clusterNames(instanceRequest.getClusters()).build();
+        var cluster = StringUtils.isBlank(clientId) ? Optional.<ClusterEntity>empty()
+                : byocService.getClusterEntityFromByocClusterId(clientId);
+        String ncaId = instanceRequest.getNcaId();
+        Optional<ClusterEntity> authorized = cluster
+                .filter(c -> isClusterAuthorizedForAccount(c, ncaId));
+        if (cluster.isEmpty() && StringUtils.isNotBlank(reportedZone)) {
+            authorized = platformStatusUpdateClusterResolver.resolve(
+                    SecurityContextHolder.getContext().getAuthentication(), reportedZone, ncaId)
+                    .filter(c -> computePlatformService.isPlatformCluster(c.getClusterGroupName())
+                            && reportedZone.equals(c.getClusterName()));
+        }
+        authorized = authorized.filter(c -> StringUtils.isNotBlank(c.getClusterName())
+                && filter.isClusterNameAllowed(c.getClusterName()));
+        if (authorized.isEmpty()) {
+            log.warn("Denied instance request status update: requestId={}, clusterId={}, ncaId={}",
+                    instanceRequest.getRequestId(), cluster.map(ClusterEntity::getClusterId)
+                            .orElseGet(() -> StringUtils.isBlank(clientId) ? null
+                                    : getClusterIdFromAuthClientId(clientId)), ncaId);
+            throw new AccessDeniedException("Cluster is not authorized to update this request");
+        }
+        return authorized;
+    }
+
+    private boolean isClusterAuthorizedForAccount(ClusterEntity cluster, String ncaId) {
+        return cluster.getAuthorizedNcaIds().contains(AUTHORIZED_NCA_IDS_WILDCARD)
+                || (!StringUtils.isBlank(ncaId) && (ncaId.equals(cluster.getNcaId())
+                        || cluster.getAuthorizedNcaIds().contains(ncaId)));
     }
 
     private void populateAuditValuesForUpdateInstanceRequest(

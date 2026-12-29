@@ -20,6 +20,7 @@ import static com.nvidia.icms.inbound.rest.model.SpotRequestStatusCode.CANNOT_FU
 import static com.nvidia.icms.inbound.rest.model.SpotRequestStatusCode.PENDING_EVALUATION;
 import static com.nvidia.icms.inbound.rest.model.SpotRequestStatusCode.PENDING_FULFILLMENT;
 import static com.nvidia.icms.inbound.rest.model.SpotRequestStatusCode.SCHEDULE_EXPIRED;
+import static com.nvidia.icms.outbound.cassandra.byoc.ClusterRepository.AUTHORIZED_NCA_IDS_WILDCARD;
 import static com.nvidia.icms.service.telemetry.TelemetryEventClient.EventMetaData.MESSAGE_BATCH_STATUS;
 import static com.nvidia.icms.service.telemetry.TelemetryEventClient.EventMetaData.REQUEST_BODY;
 import static com.nvidia.icms.service.telemetry.TelemetryEventClient.EventMetaData.REQUEST_STATUS;
@@ -71,6 +72,7 @@ import com.nvidia.icms.inbound.rest.model.SpotInstanceRequestState;
 import com.nvidia.icms.inbound.rest.model.SpotInstanceRequestStatusUpdateRequest;
 import com.nvidia.icms.inbound.rest.model.SpotInstanceStatusUpdateRequest;
 import com.nvidia.icms.inbound.rest.model.SpotRequestStatusCode;
+import com.nvidia.icms.outbound.cassandra.byoc.entity.ClusterEntity;
 import com.nvidia.icms.outbound.cassandra.request.InstanceRequestV2Repository;
 import com.nvidia.icms.outbound.cassandra.request.entity.InstanceRequestV2Entity;
 import com.nvidia.icms.outbound.cassandra.reservation.entity.ReservationEntity;
@@ -81,6 +83,7 @@ import com.nvidia.icms.outbound.sqs.model.CapacityType;
 import com.nvidia.icms.service.AppAuditService;
 import com.nvidia.icms.service.ByocService;
 import com.nvidia.icms.service.InstanceServiceHelper;
+import com.nvidia.icms.service.extensions.api.PlatformStatusUpdateClusterResolver;
 import com.nvidia.icms.service.platform.ComputePlatformTestFixtures;
 import com.nvidia.icms.service.telemetry.TelemetryEventClient;
 import com.nvidia.icms.service.telemetry.model.Events;
@@ -93,6 +96,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -103,7 +107,11 @@ import org.junit.jupiter.params.provider.NullSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mock;
 import org.mockito.Mockito;
+import org.mockito.Spy;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.security.access.AccessDeniedException;
+import org.springframework.security.authentication.TestingAuthenticationToken;
+import org.springframework.security.core.context.SecurityContextHolder;
 
 @ExtendWith(MockitoExtension.class)
 class InternalInstanceServiceTest {
@@ -119,8 +127,8 @@ class InternalInstanceServiceTest {
     @Mock
     private AppAuditService auditService;
 
-    @Mock
-    private IcmsConfigurationProperties icmsConfigurationProperties;
+    @Spy
+    private IcmsConfigurationProperties icmsConfigurationProperties = new IcmsConfigurationProperties();
 
     @Mock
     private InstanceUpdateService instanceUpdateService;
@@ -140,6 +148,9 @@ class InternalInstanceServiceTest {
     @Mock
     private ReservationCapacityValidationHelper reservationCapacityValidationHelper;
 
+    @Mock
+    private PlatformStatusUpdateClusterResolver platformStatusUpdateClusterResolver;
+
     private Map<String, Object> auditProps;
 
     @BeforeEach
@@ -152,7 +163,177 @@ class InternalInstanceServiceTest {
                                         instanceUpdateService, byocService, sqsMessageRepository,
                                         internalInstanceServiceHelper, instanceServiceHelper,
                                         reservationCapacityValidationHelper,
-                                        ComputePlatformTestFixtures.nonByocComputePlatformService());
+                                         ComputePlatformTestFixtures.nonByocComputePlatformService(),
+                                         platformStatusUpdateClusterResolver);
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = SpotRequestStatusCode.class,
+            names = {"PENDING_FULFILLMENT", "CANNOT_FULFILL", "SCHEDULE_EXPIRED"})
+    void updateInstanceRequestStatus_rejectsUnlistedClusterBeforeProcessingBatch(
+            SpotRequestStatusCode status) {
+        stubTargetedRequest(Set.of("target-cluster"));
+        var cluster = ClusterEntity.builder()
+                .clusterId(DUMMY_CLUSTER_ID).clusterName("other-cluster")
+                .ncaId(DUMMY_BYOC_NCA_ID).build();
+        when(byocService.getClusterEntityFromByocClusterId(DUMMY_CLUSTER_ID))
+                .thenReturn(Optional.of(cluster));
+
+        assertClusterUpdateDenied(status);
+    }
+
+    @Test
+    void updateInstanceRequestStatus_rejectsSameClusterNameFromUnrelatedAccount() {
+        stubTargetedRequest(Set.of("target-cluster"));
+        var cluster = ClusterEntity.builder()
+                .clusterId(DUMMY_CLUSTER_ID).clusterName("target-cluster")
+                .ncaId("other-account").build();
+        when(byocService.getClusterEntityFromByocClusterId(DUMMY_CLUSTER_ID))
+                .thenReturn(Optional.of(cluster));
+
+        assertClusterUpdateDenied(PENDING_FULFILLMENT);
+    }
+
+    @Test
+    void updateInstanceRequestStatus_rejectsUnresolvedCluster() {
+        stubTargetedRequest(Set.of("target-cluster"));
+        when(byocService.getClusterEntityFromByocClusterId(DUMMY_CLUSTER_ID))
+                .thenReturn(Optional.empty());
+
+        assertClusterUpdateDenied(PENDING_FULFILLMENT);
+    }
+
+    @ParameterizedTest
+    @NullSource
+    @ValueSource(strings = {DUMMY_BYOC_NCA_ID, AUTHORIZED_NCA_IDS_WILDCARD})
+    void updateInstanceRequestStatus_acceptsRegisteredTargetCluster(String authorizedNcaId) {
+        stubTargetedRequest(Set.of("target-cluster"));
+        var cluster = ClusterEntity.builder()
+                .clusterId("canonical-cluster-id").clusterName("Target-Cluster")
+                .ncaId(authorizedNcaId == null ? DUMMY_BYOC_NCA_ID : "other-account")
+                .authorizedNcaIds(authorizedNcaId == null ? Set.of() : Set.of(authorizedNcaId))
+                .build();
+        when(byocService.getClusterEntityFromByocClusterId(DUMMY_CLUSTER_ID))
+                .thenReturn(Optional.of(cluster));
+        assertScheduleExpiredUpdateSucceeds();
+        verify(byocService).getClusterEntityFromByocClusterId(DUMMY_CLUSTER_ID);
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = SpotRequestStatusCode.class,
+            names = {"PENDING_FULFILLMENT", "CANNOT_FULFILL", "SCHEDULE_EXPIRED"})
+    void listedClusterCannotClaimAnotherTargetsPlacement(SpotRequestStatusCode status) {
+        stubTargetedRequest(Set.of("target-cluster", DUMMY_ZONE));
+        var cluster = ClusterEntity.builder().clusterId(DUMMY_CLUSTER_ID)
+                .clusterName("target-cluster").ncaId(DUMMY_BYOC_NCA_ID).build();
+        when(byocService.getClusterEntityFromByocClusterId(DUMMY_CLUSTER_ID))
+                .thenReturn(Optional.of(cluster));
+        assertClusterUpdateDenied(status);
+        verifyNoInteractions(platformStatusUpdateClusterResolver);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void platformServiceIdentityCanOnlyUpdateAListedZone(boolean listed) {
+        stubTargetedRequest(Set.of(listed ? DUMMY_ZONE : "different-zone"));
+        var zone = ClusterEntity.builder().clusterId(DUMMY_ZONE).clusterName(DUMMY_ZONE)
+                .clusterGroupName(ComputePlatformTestFixtures.PLATFORM_CLUSTER_GROUP_NAME).build();
+        var caller = new TestingAuthenticationToken(DUMMY_CLUSTER_ID, null, "spot-status-update");
+        when(platformStatusUpdateClusterResolver.resolve(caller, DUMMY_ZONE, DUMMY_BYOC_NCA_ID))
+                .thenReturn(Optional.of(zone));
+        var context = SecurityContextHolder.createEmptyContext();
+        context.setAuthentication(caller);
+        SecurityContextHolder.setContext(context);
+        try {
+            if (!listed) {
+                assertClusterUpdateDenied(SCHEDULE_EXPIRED);
+                return;
+            }
+
+            var update = new SpotInstanceRequestStatusUpdateRequest(SCHEDULE_EXPIRED,
+                    DUMMY_MESSAGE_BATCH_ID, 1, getDummyInstancePlacement(), null, CapacityType.SPOT);
+            assertScheduleExpiredUpdateSucceeds(update);
+            verify(sqsMessageRepository)
+                    .findByRequestIdAndMessageBatchId(DUMMY_REQUEST_ID, DUMMY_MESSAGE_BATCH_ID);
+            verifyNoInteractions(internalInstanceServiceHelper);
+        } finally {
+            SecurityContextHolder.clearContext();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void targetedBatchUsesRegisteredOwner(boolean platform) {
+        stubTargetedRequest(Set.of("target-cluster"));
+        var cluster = ClusterEntity.builder().clusterId("canonical-id").clusterName("target-cluster")
+                .clusterGroupName(platform ? ComputePlatformTestFixtures.PLATFORM_CLUSTER_GROUP_NAME : "byoc")
+                .ncaId(DUMMY_BYOC_NCA_ID).build();
+        when(byocService.getClusterEntityFromByocClusterId(DUMMY_CLUSTER_ID))
+                .thenReturn(Optional.of(cluster));
+        var update = new SpotInstanceRequestStatusUpdateRequest(SCHEDULE_EXPIRED, DUMMY_MESSAGE_BATCH_ID,
+                1, null, null, CapacityType.SPOT);
+        String owner = platform ? "target-cluster" : "canonical-id";
+        var batch = SqsMessageEntity.builder().zone(owner).build();
+        when(sqsMessageRepository.findByRequestIdAndMessageBatchId(DUMMY_REQUEST_ID, DUMMY_MESSAGE_BATCH_ID))
+                .thenReturn(Optional.of(batch));
+        when(instanceServiceHelper.getLaunchSpecificationForTelemetry(Mockito.any())).thenReturn(
+                getDummyClientRequestDataModel(DUMMY_BYOC_INSTANCE_TYPE, DUMMY_BYOC_NCA_ID,
+                        DUMMY_REQUEST_ID, CloudProvider.UNKNOWN.toString()).getLaunchSpecification());
+
+        internalInstanceService.updateInstanceRequestStatus(DUMMY_CLUSTER_ID, DUMMY_REQUEST_ID, update, auditProps);
+        verify(sqsMessageRepository).update(batch);
+        assertEquals(owner, update.getPlacement().getAvailabilityZone());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void updateInstanceRequestStatus_skipsClusterValidationWhenUntargetedOrDisabled(
+            boolean validationEnabled) {
+        icmsConfigurationProperties.setRequestStatusUpdateClusterValidationEnabled(validationEnabled);
+        stubTargetedRequest(validationEnabled ? Set.of() : Set.of("target-cluster"));
+        var cluster = ClusterEntity.builder().clusterId(DUMMY_CLUSTER_ID).build();
+        when(byocService.validateAndGetClusterEntityFromByocClusterId(DUMMY_CLUSTER_ID))
+                .thenReturn(cluster);
+
+        assertScheduleExpiredUpdateSucceeds();
+        verify(byocService, never()).getClusterEntityFromByocClusterId(Mockito.anyString());
+    }
+
+    private void stubTargetedRequest(Set<String> clusters) {
+        var request = InstanceRequestV2Entity.builder()
+                .requestId(DUMMY_REQUEST_ID).state(SpotInstanceRequestState.OPEN)
+                .resourceProvider(ResourceProvider.BYOC).ncaId(DUMMY_BYOC_NCA_ID)
+                .clusters(clusters).build();
+        when(instanceRequestV2Repository.findRequestById(DUMMY_REQUEST_ID))
+                .thenReturn(Optional.of(request));
+    }
+
+    private void assertClusterUpdateDenied(SpotRequestStatusCode status) {
+        var update = new SpotInstanceRequestStatusUpdateRequest(status, DUMMY_MESSAGE_BATCH_ID, 1,
+                getDummyInstancePlacement(), null, CapacityType.SPOT);
+
+        assertThrows(AccessDeniedException.class, () -> internalInstanceService
+                .updateInstanceRequestStatus(DUMMY_CLUSTER_ID, DUMMY_REQUEST_ID, update, auditProps));
+        verify(instanceRequestV2Repository).findRequestById(DUMMY_REQUEST_ID);
+        verifyNoMoreInteractions(instanceRequestV2Repository);
+        verifyNoInteractions(internalInstanceServiceHelper, sqsMessageRepository, auditService);
+    }
+
+    private void assertScheduleExpiredUpdateSucceeds() {
+        assertScheduleExpiredUpdateSucceeds(new SpotInstanceRequestStatusUpdateRequest(
+                SCHEDULE_EXPIRED, null, null, null, null, CapacityType.SPOT));
+    }
+
+    private void assertScheduleExpiredUpdateSucceeds(SpotInstanceRequestStatusUpdateRequest update) {
+        when(instanceServiceHelper.getLaunchSpecificationForTelemetry(Mockito.any())).thenReturn(
+                getDummyClientRequestDataModel(DUMMY_BYOC_INSTANCE_TYPE, DUMMY_BYOC_NCA_ID,
+                        DUMMY_REQUEST_ID, CloudProvider.UNKNOWN.toString()).getLaunchSpecification());
+
+        internalInstanceService.updateInstanceRequestStatus(
+                DUMMY_CLUSTER_ID, DUMMY_REQUEST_ID, update, auditProps);
+
+        verify(telemetryEventClient).triggerEvent(Mockito.argThat(metrics -> metrics.size() == 1
+                && Events.SCHEDULE_EXPIRED_STATE_UPDATE.toString().equals(metrics.get(0).getEventName())));
     }
 
     @Test

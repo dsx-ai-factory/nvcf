@@ -733,7 +733,8 @@ class InternalInstanceServiceConcurrencyTest {
                 auditService, configuration, mock(InstanceUpdateService.class),
                 mock(ByocService.class), messageRepository, placementHelper, instanceHelper,
                 reservationValidation,
-                ComputePlatformTestFixtures.nonByocComputePlatformService());
+                 ComputePlatformTestFixtures.nonByocComputePlatformService(),
+                 (caller, zone, ncaId) -> Optional.empty());
     }
 
     private InstanceRequestV2Entity requestEntity(SpotRequestStatusCode status, boolean trackBatches) {

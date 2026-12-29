@@ -304,6 +304,8 @@ icms:
   # Feature flag to enable request state transition from OPEN to ACTIVE when first instance is created
   # Set to true to enable the new behavior, false to maintain backward compatibility
   request-state-transition-to-active-enabled: false
+  # Require the authenticated cluster to be on the request's cluster list when present.
+  request-status-update-cluster-validation-enabled: true
   gpu-usage-per-instance-task-enabled: false
   # Lock duration should be less than cron job duration to make lock is released before next job run
   # keeping lock duration as 30 mins and cron job duration is 0th min of every hour

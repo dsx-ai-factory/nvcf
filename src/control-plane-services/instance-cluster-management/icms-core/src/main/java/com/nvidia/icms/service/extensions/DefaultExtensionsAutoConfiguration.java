@@ -27,6 +27,7 @@ import com.nvidia.icms.service.extensions.api.InstanceLifecycleService;
 import com.nvidia.icms.service.extensions.api.InstanceLifecycleHelper;
 import com.nvidia.icms.service.extensions.api.LaunchSpecificationService;
 import com.nvidia.icms.service.extensions.api.InstanceDestinationProvider;
+import com.nvidia.icms.service.extensions.api.PlatformStatusUpdateClusterResolver;
 import com.nvidia.icms.service.extensions.api.ReservationProcessor;
 import com.nvidia.icms.service.extensions.api.ReservedBackupInstanceProcessor;
 import com.nvidia.icms.service.extensions.api.InstanceTerminationService;
@@ -46,6 +47,7 @@ import com.nvidia.icms.service.extensions.impl.NoOpReservationProcessor;
 import com.nvidia.icms.service.extensions.impl.NoOpReservedBackupInstanceProcessor;
 import com.nvidia.icms.service.extensions.impl.NoOpInstanceTerminationService;
 import com.nvidia.icms.service.extensions.impl.NoOpUnhealthyInstanceService;
+import java.util.Optional;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.context.annotation.Bean;
@@ -62,6 +64,12 @@ import org.springframework.context.annotation.Bean;
  */
 @AutoConfiguration
 public class DefaultExtensionsAutoConfiguration {
+
+    @Bean
+    @ConditionalOnMissingBean
+    public PlatformStatusUpdateClusterResolver defaultPlatformStatusUpdateClusterResolver() {
+        return (caller, zone, ncaId) -> Optional.empty();
+    }
 
     @Bean
     @ConditionalOnMissingBean
