@@ -309,6 +309,9 @@ navigation:
     - page: Cluster Configuration
       path: ../docs/compute-plane/cluster-management/configuration.md
       slug: cluster-configuration
+    - page: Workload Security Policies
+      path: ../docs/compute-plane/cluster-management/workload-security.md
+      slug: workload-security-policies
     - page: KAI Scheduler
       path: ../docs/compute-plane/cluster-management/kai-scheduler.md
       slug: kai-scheduler

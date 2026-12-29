@@ -5,7 +5,7 @@ SPDX-License-Identifier: Apache-2.0
 
 # deploy/k8s/benchmarks
 
-Source and restore pod manifests for the benchmark workloads, one pair per
+Source and restore pod manifests for the benchmark workloads, grouped by
 model (for example `gpt-oss-120b.yaml` and `gpt-oss-120b-restore.yaml`).
 
 ## Used by
@@ -16,8 +16,10 @@ model (for example `gpt-oss-120b.yaml` and `gpt-oss-120b-restore.yaml`).
 
 ## Key files
 
-Each `<name>.yaml` is a source pod and `<name>-restore.yaml` its restore
-pod, except Whisper, which `test-bench.sh` restores from
-`whisper-large-v3-rootfs-restore.yaml`; `whisper-large-v3-restore.yaml` is
-referenced nowhere. The `case` arms of `test-bench.sh` name the pair each
-workload uses.
+The `case` arms in `test-bench.sh` usually select `<name>.yaml` as the
+source and `<name>-restore.yaml` as the restore template. On the default
+`rootfs` path, [restore_template_for_workload](../../../scripts/lib/e2e.sh)
+prefers `<name>-rootfs-restore.yaml` when that file exists. Gemma uses
+`gemma-4-31b-nim-rootfs-restore.yaml` for rootfs and
+`gemma-4-31b-nim-restore.yaml` for CRIU. Whisper explicitly selects
+`whisper-large-v3-rootfs-restore.yaml`.

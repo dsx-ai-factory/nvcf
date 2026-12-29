@@ -103,6 +103,7 @@ assert_tags "${set_manifest}" "1.2.3-test" "${byoo_repository}:4.5.6-test" "expl
 # no OTEL_COLLECTOR_IMAGE_TAG and no BYOO_OTEL_COLLECTOR_CONTAINER override.
 empty_manifest="${work_dir}/empty.yaml"
 render "${empty_manifest}" \
+  --set otelCollector.enabled=false \
   --set-string otelCollector.imageTag= \
   --set-string agent.byooOtelCollector.imageTag=
 assert_tags "${empty_manifest}" "" "" "empty tag"
@@ -111,6 +112,7 @@ assert_tags "${empty_manifest}" "" "" "empty tag"
 # literal tag that the release bump does not maintain.
 null_manifest="${work_dir}/null.yaml"
 render "${null_manifest}" \
+  --set otelCollector.enabled=false \
   --set otelCollector.imageTag=null \
   --set agent.byooOtelCollector.imageTag=null
 assert_tags "${null_manifest}" "" "" "null tag"
@@ -119,6 +121,7 @@ assert_tags "${null_manifest}" "" "" "null tag"
 # enabled backend collector with its own tag does not need the operator tag.
 backend_tag_manifest="${work_dir}/backend-tag.yaml"
 render "${backend_tag_manifest}" \
+  --set otelCollector.enabled=false \
   --set-string otelCollector.imageTag= \
   --set selfManaged.otelCollector.enabled=true
 assert_tags "${backend_tag_manifest}" "" \
@@ -145,6 +148,7 @@ expect_render_failure "enabled with null tag" \
   --set otelCollector.enabled=true \
   --set otelCollector.imageTag=null
 expect_render_failure "enabled backend collector without a tag" \
+  --set otelCollector.enabled=false \
   --set selfManaged.otelCollector.enabled=true \
   --set-string selfManaged.otelCollector.imageTag= \
   --set-string otelCollector.imageTag=

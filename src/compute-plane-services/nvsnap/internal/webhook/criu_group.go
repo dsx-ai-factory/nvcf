@@ -20,6 +20,7 @@ import (
 
 	"github.com/sirupsen/logrus"
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/election"
@@ -54,6 +55,8 @@ type CRIUGroup struct {
 	Checkpoints []string
 	Nodes       []string
 	GPUShare    bool
+	// ColdUntil limits cold starts after an orphan or late opt-out to that instance.
+	ColdUntil map[string]time.Time
 	// Companion marks the members without GPUs (by slot), captured with
 	// the GPU ranks, which hold slots 0 to Ranks()-1.
 	Companion []bool
@@ -93,6 +96,9 @@ type CRIUGroup struct {
 	// sibling is leaving, not running. Empty for none.
 	Leaving   []string
 	LeavingAt time.Time
+	// RetryLeaving holds each departing restored UID's timestamp and
+	// claims. Several instances can retry the same capture at once.
+	RetryLeaving map[string]string
 }
 
 // Ranks is the number of GPU ranks of the group.
@@ -127,10 +133,11 @@ func (g CRIUGroup) CompanionSlots() []int {
 // what differs from the first.
 func matchingSlots(slots []int, recorded []string, pc string) (match []int, changed []string) {
 	for _, s := range slots {
-		var c []string
+		var saved string
 		if s < len(recorded) {
-			c = ProcessConfigChanges(recorded[s], pc)
+			saved = recorded[s]
 		}
+		c := ProcessConfigChanges(saved, pc)
 		if len(c) == 0 {
 			match = append(match, s)
 		} else if changed == nil {
@@ -140,11 +147,35 @@ func matchingSlots(slots []int, recorded []string, pc string) (match []int, chan
 	return match, changed
 }
 
+// CRIURankMatches checks a multi-rank placeholder against the index
+// its controller gave it, independently of its restore annotations.
+func CRIURankMatches(pod *corev1.Pod, ordinal int) bool {
+	// The webhook mounted the original checkpoint when it admitted
+	// the rank. Unlike a controller's worker label, this volume cannot
+	// be changed after admission.
+	for i := range pod.Spec.Volumes {
+		v := &pod.Spec.Volumes[i]
+		if v.Name == criuCheckpointsVolume && (v.HostPath == nil || !strings.HasSuffix(v.HostPath.Path, "/"+pod.Annotations[CRIURestoreAnnotation])) {
+			return false
+		}
+	}
+	if _, ok := pod.Labels[GroveScalingGroupPodLabel]; ok {
+		return pod.Labels[GroveScalingGroupPodLabel] == strconv.Itoa(ordinal)
+	}
+	if _, ok := pod.Labels[lwsWorkerIndexLabel]; ok {
+		return pod.Labels[lwsWorkerIndexLabel] == strconv.Itoa(ordinal)
+	}
+	if ref := metav1.GetControllerOf(pod); ref != nil && ref.Kind == "StatefulSet" {
+		return strings.HasSuffix(pod.Name, "-"+strconv.Itoa(ordinal))
+	}
+	return ordinal == 0
+}
+
 // criuGroupRestorePatches admits pod as its member's restore placeholder
 // when a group capture of its configuration exists, else returns nil: a
 // GPU rank by its ordinal in its instance, a companion by the slot its own
 // configuration names.
-func (m *Mutator) criuGroupRestorePatches(ctx context.Context, pod *corev1.Pod) []PatchOp {
+func (m *Mutator) criuGroupRestorePatches(ctx context.Context, plan *admissionPlan, pod *corev1.Pod) []PatchOp {
 	if m.CRIUGroups == nil || pod.Annotations[CRIUGroupAnnotation] != "" {
 		return nil
 	}
@@ -152,8 +183,11 @@ func (m *Mutator) criuGroupRestorePatches(ctx context.Context, pod *corev1.Pod) 
 	if !ok {
 		return nil
 	}
-	g, ok := m.CRIUGroups(ctx, pod.Namespace, CRIUURI(uri, pod), ProcessConfig(pod))
+	g, ok := m.CRIUGroups(ctx, pod.Namespace, CRIUURI(uri, pod), admissionProcess(ctx, pod))
 	if !ok {
+		if g.Key != "" && gpuRequest(pod) > 0 && m.CRIUGPUShareOptedOut != nil {
+			plan.skipGPUShare = m.CRIUGPUShareOptedOut(ctx, pod, "", &g)
+		}
 		return nil
 	}
 	key := g.Key
@@ -183,7 +217,7 @@ func (m *Mutator) criuGroupRestorePatches(ctx context.Context, pod *corev1.Pod) 
 		// pod's configuration: companions that share a cache URI can
 		// differ in fields it leaves out.
 		var changed []string
-		slots, changed = matchingSlots(slots, g.ProcessConfigs, ProcessConfig(pod))
+		slots, changed = matchingSlots(slots, g.ProcessConfigs, admissionProcess(ctx, pod))
 		if len(slots) == 0 {
 			log.WithField("changed", strings.Join(changed, ", ")).
 				Info("CRIU group restore: the companion's process configuration differs from its checkpoint's, which the restored process would keep; cold start")
@@ -202,7 +236,7 @@ func (m *Mutator) criuGroupRestorePatches(ctx context.Context, pod *corev1.Pod) 
 		}
 		ranks := m.groupSize(ctx, pod)
 		ordinal = podOrdinal(pod)
-		if ranks != g.Ranks() || ordinal >= ranks {
+		if ranks != g.Ranks() || ordinal < 0 || ordinal >= ranks {
 			log.WithFields(logrus.Fields{"ordinal": ordinal, "size": ranks, "captured": g.Ranks()}).
 				Info("CRIU group restore: the capture is of a different instance size; cold start")
 			admit(metrics.AdmitCold, "size-mismatch")
@@ -210,13 +244,20 @@ func (m *Mutator) criuGroupRestorePatches(ctx context.Context, pod *corev1.Pod) 
 		}
 		// The restored process keeps the configuration it was captured
 		// with (process_config.go).
+		var saved string
 		if ordinal < len(g.ProcessConfigs) {
-			if changed := ProcessConfigChanges(g.ProcessConfigs[ordinal], ProcessConfig(pod)); len(changed) > 0 {
-				log.WithFields(logrus.Fields{"ordinal": ordinal, "changed": strings.Join(changed, ", ")}).
-					Info("CRIU group restore: the pod's process configuration differs from its checkpoint's, which the restored process would keep; cold start")
-				admit(metrics.AdmitCold, "config-changed")
-				return nil
-			}
+			saved = g.ProcessConfigs[ordinal]
+		}
+		if changed := ProcessConfigChanges(saved, admissionProcess(ctx, pod)); len(changed) > 0 {
+			log.WithFields(logrus.Fields{"ordinal": ordinal, "changed": strings.Join(changed, ", ")}).
+				Info("CRIU group restore: the pod's process configuration differs from its checkpoint's, which the restored process would keep; cold start")
+			admit(metrics.AdmitCold, "config-changed")
+			return nil
+		}
+		if g.GPUShare && m.CRIUGPUShareOptedOut != nil && m.CRIUGPUShareOptedOut(ctx, pod, g.Checkpoints[ordinal], &g) {
+			plan.skipGPUShare = true
+			admit(metrics.AdmitCold, "not-restorable-as-group")
+			return nil
 		}
 		// Only an instance of several ranks waits for all of them; one
 		// pod restores alone whatever its controller, unless it restores
@@ -247,9 +288,7 @@ func (m *Mutator) criuGroupRestorePatches(ctx context.Context, pod *corev1.Pod) 
 		}
 	}
 	man := checkpointstore.Manifest{SourcePodMeta: map[string]string{}}
-	if g.GPUShare && !companion {
-		man.SourcePodMeta["gpushare"] = "true"
-	}
+	man.SourcePodMeta["gpushare"] = strconv.FormatBool(g.GPUShare && !companion)
 	if ordinal < len(g.Nodes) && g.Nodes[ordinal] != "" {
 		man.CapturedOnNodes = []string{g.Nodes[ordinal]}
 	}

@@ -6,6 +6,7 @@ package agent
 import (
 	"strings"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -127,12 +128,67 @@ func TestAgentsSettledOn(t *testing.T) {
 		want   string
 	}{
 		"a rollout in progress":             {[]corev1.Pod{settled[0], agentPod("a2", "n2", "r1", true)}, []string{"n1"}, "two revisions"},
-		"an agent not ready":                {[]corev1.Pod{settled[0], agentPod("a2", "n2", "r2", false)}, []string{"n1"}, "not ready"},
+		"an agent not ready":                {[]corev1.Pod{settled[0], agentPod("a2", "n2", "r2", false)}, []string{"n1", "n2"}, "not ready"},
 		"an agent terminating":              {[]corev1.Pod{settled[0], terminating}, []string{"n1"}, "terminating"},
 		"a member's node without its agent": {settled[:1], []string{"n1", "n2"}, "no agent runs on node n2"},
 	} {
 		if err := agentsSettledOn(tc.agents, tc.nodes); err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%s: %v, want %q", name, err, tc.want)
 		}
+	}
+}
+
+// A one-rank capture only needs its own ready agent. A rollout remains
+// unsafe, but it must not keep this pod out of service indefinitely.
+func TestCaptureGroupAgentReadiness(t *testing.T) {
+	for _, scenario := range []string{"evicted", "unrelated unready", "member unready", "rollout", "stuck rollout", "stuck member"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx := t.Context()
+			b := newRefusalBed(t, pfrOld)
+			leader := b.newLeader(pfrOld)
+			pods := b.cs.CoreV1().Pods(b.a.criuFailedNamespace())
+			own, err := pods.Get(ctx, "nvsnap-agent-n0", metav1.GetOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			own.Labels["controller-revision-hash"] = "r2"
+			if scenario == "member unready" || scenario == "stuck member" {
+				own.Status.Conditions[0].Status = corev1.ConditionFalse
+			}
+			if _, err = pods.Update(ctx, own, metav1.UpdateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			peer := agentPod("agent-other", "n1", "r2", false)
+			peer.Namespace = own.Namespace
+			peer.Labels["app"] = "nvsnap-agent"
+			switch scenario {
+			case "evicted":
+				peer.Status.Phase = corev1.PodFailed
+				peer.Status.Reason = "Evicted"
+				peer.Labels["controller-revision-hash"] = "r1"
+			case "rollout", "stuck rollout":
+				peer.Labels["controller-revision-hash"] = "r1"
+			}
+			if _, err = pods.Create(ctx, &peer, metav1.CreateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			if strings.HasPrefix(scenario, "stuck") {
+				b.c.agentWaitSince.Store(leader.UID, time.Now().Add(-agentArrivalWait-time.Minute))
+			}
+			scope, err := b.a.criuGroupScope(ctx, pfrOld)
+			if err != nil {
+				t.Fatal(err)
+			}
+			retry := b.c.captureGroup(ctx, leader, scope, 1)
+			if want := scenario == "rollout" || scenario == "member unready"; retry != want {
+				t.Errorf("retry=%v, want %v", retry, want)
+			}
+			if want := scenario == "evicted" || scenario == "unrelated unready"; (b.preflighted(pfrOld) > 0) != want {
+				t.Errorf("preflight count %d, wanted preflight=%v", b.preflighted(pfrOld), want)
+			}
+			if strings.HasPrefix(scenario, "stuck") && b.fallsBack(pfrOld) {
+				t.Error("an agent outage poisoned a configuration")
+			}
+		})
 	}
 }

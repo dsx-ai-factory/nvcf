@@ -66,6 +66,7 @@ GO_TEST_PKGS = $(shell go list ./... | grep -v '/ui/node_modules/')
 
 # Run all unit tests
 test:
+	bash scripts/tests/uninstall-nvsnap_test.sh
 	go test -v $(GO_TEST_PKGS)
 
 # Run all unit tests with coverage profile (used by CI).

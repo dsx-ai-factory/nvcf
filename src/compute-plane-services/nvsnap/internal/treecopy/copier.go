@@ -137,17 +137,25 @@ func NewCopier(excludes []string, log logrus.FieldLogger) *Copier {
 	return &Copier{
 		excludes: excludeSet,
 		inodeMap: make(map[uint64]string),
-		workers:  resolveWorkers(),
+		workers:  DefaultWorkers(),
 		log:      log,
 	}
 }
 
-// resolveWorkers picks the worker-pool size. Order:
-//  1. NVSNAP_TREECOPY_WORKERS env (positive int wins)
-//  2. defaultWorkers, capped at 2x GOMAXPROCS to avoid pathological
-//     misconfigurations on small machines (e.g. user sets 64 on a
-//     2-CPU dev box and OOMs the agent).
-func resolveWorkers() int {
+var configuredWorkers atomic.Int64
+
+// ConfigureDefaultWorkers sets the process default for new copiers.
+// Zero leaves the environment in control. SetWorkers still wins per copy.
+func ConfigureDefaultWorkers(n int) {
+	configuredWorkers.Store(int64(n))
+}
+
+// DefaultWorkers reports the agent override, the legacy environment
+// setting or the built-in count capped at twice GOMAXPROCS.
+func DefaultWorkers() int {
+	if n := configuredWorkers.Load(); n > 0 {
+		return int(n)
+	}
 	if s := os.Getenv(envWorkers); s != "" {
 		if n, err := strconv.Atoi(s); err == nil && n > 0 {
 			return n

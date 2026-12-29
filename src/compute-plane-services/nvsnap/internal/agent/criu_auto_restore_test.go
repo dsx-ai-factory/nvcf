@@ -135,23 +135,58 @@ func TestRecordCRIUCapture_FirstCaptureOfAHashWins(t *testing.T) {
 func TestRecordCRIUCapture_RecordsTheTenantScope(t *testing.T) {
 	const hash = "5c0be5c0be5c0be5c0be5c0be5c0be5c0be5c0be5c0be5c0be5c0be5c0be5c0"
 	ctx, log := context.Background(), logrus.NewEntry(logrus.New())
-	labelled := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "scope-fv-ns", Labels: map[string]string{"function-version-id": "fv-1"}}}
-	plain := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "scope-plain-ns"}}
-	for ns, want := range map[string]string{"scope-fv-ns": "function-version/fv-1", "scope-plain-ns": "namespace/scope-plain-ns"} {
+	labelled := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "scope-fv-ns", UID: "live", Labels: map[string]string{"function-version-id": "fv-1", "owner": "one"}}}
+	plain := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "scope-plain-ns", UID: "source-ns"}}
+	for ns, want := range map[string]string{"scope-fv-ns": "function-version/fv-1", "scope-plain-ns": "namespace/scope-plain-ns/source-ns"} {
 		local, err := checkpointstore.NewLocal(t.TempDir())
 		if err != nil {
 			t.Fatal(err)
 		}
 		cm := checkpointstore.NewConfigMapBackend(local, fake.NewSimpleClientset(), "nvsnap-system", logrus.New())
-		pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "p", Namespace: ns}}
-		a := &Agent{captureBackend: cm, kubeClient: fake.NewSimpleClientset(labelled, plain, pod), log: logrus.New(), config: Config{NodeName: "n1"}}
-		a.recordCRIUCapture(ctx, hash, "5c0b__1", CheckpointRequest{Namespace: ns, PodName: "p"}, "img", false, log)
+		pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "p", Namespace: ns, UID: "source"}}
+		kube := fake.NewSimpleClientset(labelled, plain, pod)
+		a := &Agent{captureBackend: cm, kubeClient: kube, log: logrus.New(), config: Config{NodeName: "n1"}}
+		if ns == labelled.Name {
+			a.config.TenantLabel = "owner"
+		}
+		req := CheckpointRequest{Namespace: ns, PodName: "p", SourcePodUID: string(pod.UID)}
+		l2 := a.recordCRIUCapture(ctx, hash, "5c0b__1", req, "img", false, log)
 		got, err := cm.Stat(ctx, hash)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if got.SourcePodMeta[checkpointstore.CRIUScopeMetaKey] != want {
 			t.Errorf("%s: recorded scope %q, want %q", ns, got.SourcePodMeta[checkpointstore.CRIUScopeMetaKey], want)
+		}
+		if ns == labelled.Name && got.SourcePodMeta[checkpointstore.SourceTenantMetaKey] != "tenant:owner=one" {
+			t.Errorf("missing recorded tenant: %+v", got.SourcePodMeta)
+		}
+		if l2[checkpointstore.CRIUScopeMetaKey] != want || l2[checkpointstore.SourceTenantMetaKey] != got.SourcePodMeta[checkpointstore.SourceTenantMetaKey] {
+			t.Errorf("L2 scope differs: %v", l2)
+		}
+		reads, podReads := 0, 0
+		for _, action := range kube.Actions() {
+			if action.Matches("get", "pods") {
+				podReads++
+			}
+			if action.Matches("get", "namespaces") {
+				reads++
+			}
+		}
+		if reads != 1 {
+			t.Errorf("scope and tenant should come from one namespace read, got %d", reads)
+		}
+		if podReads != 1 {
+			t.Errorf("capture metadata came from %d pod reads, want one UID-verified snapshot", podReads)
+		}
+		a.config.TenantLabel = ""
+		req.SourcePodUID = "prior"
+		if other := a.recordCRIUCapture(ctx, hash, "5c0b__1", req, "img", false, log); other != nil {
+			t.Errorf("used the replacement pod's scope without tenant labels: %v", other)
+		}
+		a.config.TenantLabel = "owner"
+		if other := a.recordCRIUCapture(ctx, hash, "5c0b__1", req, "img", false, log); other != nil {
+			t.Errorf("used the replacement pod's tenant: %v", other)
 		}
 	}
 
@@ -177,13 +212,13 @@ func TestRecordCRIUCapture_RecordsTheTenantScope(t *testing.T) {
 func TestRecordCRIUCapture_RecordsGPUShareMountsTheProcessDidNotUse(t *testing.T) {
 	const hash = "7a117a117a117a117a117a117a117a117a117a117a117a117a117a117a117a11"
 	ctx, log := context.Background(), logrus.NewEntry(logrus.New())
-	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "fn-ns"}}
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "fn-ns", UID: "namespace-uid"}}
 	podWith := func(name string, mounts ...string) *corev1.Pod {
 		var vms []corev1.VolumeMount
 		for _, m := range mounts {
 			vms = append(vms, corev1.VolumeMount{Name: "v", MountPath: m})
 		}
-		return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "fn-ns"},
+		return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "fn-ns", UID: "original"},
 			Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "inference", VolumeMounts: vms}}}}
 	}
 	for _, tc := range []struct {
@@ -202,8 +237,15 @@ func TestRecordCRIUCapture_RecordsGPUShareMountsTheProcessDidNotUse(t *testing.T
 		}
 		cm := checkpointstore.NewConfigMapBackend(local, fake.NewSimpleClientset(), "nvsnap-system", logrus.New())
 		a := &Agent{captureBackend: cm, kubeClient: fake.NewSimpleClientset(ns, tc.pod), log: logrus.New(), config: Config{NodeName: "n1"}}
-		req := CheckpointRequest{Namespace: "fn-ns", PodName: tc.pod.Name, ContainerName: "inference"}
-		a.recordCRIUCapture(ctx, hash, "7a11__1", req, "img", tc.gpushare, log)
+		req := CheckpointRequest{Namespace: "fn-ns", SourcePodUID: "original", PodName: tc.pod.Name, ContainerName: "inference"}
+		l2 := a.recordCRIUCapture(ctx, hash, "7a11__1", req, "img", tc.gpushare, log)
+		want := "false"
+		if tc.want {
+			want = "true"
+		}
+		if l2["gpushare"] != want {
+			t.Errorf("%s: L2 recorded gpushare=%q, want %q", tc.name, l2["gpushare"], want)
+		}
 		got, err := cm.Stat(ctx, hash)
 		if err != nil {
 			t.Fatalf("%s: %v", tc.name, err)
@@ -219,12 +261,12 @@ func TestRecordCRIUCapture_RecordsGPUShareMountsTheProcessDidNotUse(t *testing.T
 func TestRecordCRIUCapture_KeepsTheProcessConfig(t *testing.T) {
 	const hash = "9c0f9c0f9c0f9c0f9c0f9c0f9c0f9c0f9c0f9c0f9c0f9c0f9c0f9c0f9c0f9c0f"
 	ctx, log := context.Background(), logrus.NewEntry(logrus.New())
-	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "fn-ns"}}
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "fn-ns", UID: "namespace-uid"}}
 	for name, annotations := range map[string]map[string]string{
 		"stamped":     {webhook.ProcessConfigAnnotation: "v1 inference/args=0a"},
 		"not stamped": nil,
 	} {
-		pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "p", Namespace: "fn-ns", Annotations: annotations},
+		pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "p", Namespace: "fn-ns", UID: "original", Annotations: annotations},
 			Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "inference"}}}}
 		local, err := checkpointstore.NewLocal(t.TempDir())
 		if err != nil {
@@ -232,13 +274,26 @@ func TestRecordCRIUCapture_KeepsTheProcessConfig(t *testing.T) {
 		}
 		cm := checkpointstore.NewConfigMapBackend(local, fake.NewSimpleClientset(), "nvsnap-system", logrus.New())
 		a := &Agent{captureBackend: cm, kubeClient: fake.NewSimpleClientset(ns, pod), log: logrus.New(), config: Config{NodeName: "n1"}}
-		a.recordCRIUCapture(ctx, hash, "9c0f__1", CheckpointRequest{Namespace: "fn-ns", PodName: "p", ContainerName: "inference"}, "img", false, log)
+		req := CheckpointRequest{Namespace: "fn-ns", SourcePodUID: "original", PodName: "p", ContainerName: "inference"}
+		l2 := a.recordCRIUCapture(ctx, hash, "9c0f__1", req, "img", false, log)
+		if l2[webhook.ProcessConfigMeta] != annotations[webhook.ProcessConfigAnnotation] {
+			t.Errorf("%s: L2 missing the process configuration", name)
+		}
 		got, err := cm.Stat(ctx, hash)
 		if err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
 		if got.SourcePodMeta[webhook.ProcessConfigMeta] != annotations[webhook.ProcessConfigAnnotation] {
 			t.Errorf("%s: recorded %q, want %q", name, got.SourcePodMeta[webhook.ProcessConfigMeta], annotations[webhook.ProcessConfigAnnotation])
+		}
+		// L2 can publish a different checkpoint of the same hash, or
+		// publish without a local manifest recorder.
+		for _, id := range []string{"9c0f__2", "9c0f__3"} {
+			meta := a.recordCRIUCapture(ctx, hash, id, req, "img", true, log)
+			if meta["gpushare"] != "true" || meta[webhook.ProcessConfigMeta] != annotations[webhook.ProcessConfigAnnotation] {
+				t.Errorf("%s: %s lost restore metadata for L2", name, id)
+			}
+			a.captureBackend = nil
 		}
 	}
 }
@@ -248,8 +303,8 @@ func TestRecordCRIUCapture_KeepsTheProcessConfig(t *testing.T) {
 func TestRecordCRIUCapture_UnreadablePodLeavesNoRecord(t *testing.T) {
 	const hash = "7e3d7e3d7e3d7e3d7e3d7e3d7e3d7e3d7e3d7e3d7e3d7e3d7e3d7e3d7e3d7e3d"
 	ctx, log := context.Background(), logrus.NewEntry(logrus.New())
-	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "fn-ns"}}
-	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "p", Namespace: "fn-ns", Annotations: map[string]string{webhook.ProcessConfigAnnotation: "v1 inference/args=0a"}}}
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "fn-ns", UID: "namespace-uid"}}
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "p", Namespace: "fn-ns", UID: "original", Annotations: map[string]string{webhook.ProcessConfigAnnotation: "v1 inference/args=0a"}}}
 	kc := fake.NewSimpleClientset(ns, pod)
 	kc.PrependReactor("get", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
 		return true, nil, errors.New("apiserver unavailable")
@@ -260,7 +315,7 @@ func TestRecordCRIUCapture_UnreadablePodLeavesNoRecord(t *testing.T) {
 	}
 	cm := checkpointstore.NewConfigMapBackend(local, fake.NewSimpleClientset(), "nvsnap-system", logrus.New())
 	a := &Agent{captureBackend: cm, kubeClient: kc, log: logrus.New(), config: Config{NodeName: "n1"}}
-	a.recordCRIUCapture(ctx, hash, "7e3d__1", CheckpointRequest{Namespace: "fn-ns", PodName: "p", ContainerName: "inference"}, "img", false, log)
+	a.recordCRIUCapture(ctx, hash, "7e3d__1", CheckpointRequest{Namespace: "fn-ns", SourcePodUID: "original", PodName: "p", ContainerName: "inference"}, "img", false, log)
 	if _, err := cm.Stat(ctx, hash); !errors.Is(err, checkpointstore.ErrNotFound) {
 		t.Errorf("capture recorded although its pod could not be read: %v", err)
 	}

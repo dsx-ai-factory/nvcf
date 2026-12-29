@@ -444,3 +444,152 @@ func TestPlaceholderRanks(t *testing.T) {
 		t.Errorf("ranks of a missing pod = %d, want 0", n)
 	}
 }
+
+// Recorded vLLM timing fragments, without rank and timestamp prefixes.
+const vllmStartup = `INFO Loading weights took 0.09 s
+INFO Model loading took 0.27 GiB memory and 1.818991 seconds
+INFO torch.compile took 10.07 s in total
+INFO Graph capturing finished in 10 secs
+INFO init engine (profile, create kv cache, warmup model) took 103.16 s (compilation: 70.04 s)
+`
+
+func TestReadyStartup(t *testing.T) {
+	for _, scenario := range []string{"timings", "zero", "unknown", "restarted", "failed", "blocked", "oversize", "replaced"} {
+		t.Run(scenario, func(t *testing.T) {
+			c, rec := lifecycleAgent(t, "startup")
+			p := admittedPod(0, 1, 180*time.Second)
+			p.Status.InitContainerStatuses = []corev1.ContainerStatus{
+				{State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+					StartedAt: p.CreationTimestamp, FinishedAt: metav1.NewTime(p.CreationTimestamp.Add(11 * time.Second)),
+				}}},
+				{State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{FinishedAt: p.CreationTimestamp}}},
+			}
+			p.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: gpuContainer(p), ContainerID: "containerd://engine", State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}}}
+			if scenario == "zero" {
+				p.Status.InitContainerStatuses[0].State.Terminated.FinishedAt = p.CreationTimestamp
+			}
+			pods := c.a.kubeClient.CoreV1().Pods(p.Namespace)
+			if _, err := pods.Create(t.Context(), p, metav1.CreateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			started := make(chan struct{}, 2)
+			release := make(chan struct{})
+			labels := map[string]string{"method": metrics.MethodCold, "phase": "compile"}
+			before := metricValue(t, metrics.PodStartPhaseSeconds, labels)
+			c.a.kubeClient = plantedLogs{Interface: c.a.kubeClient, read: func(ctx context.Context, ns, pod string, opts *corev1.PodLogOptions) ([]byte, error) {
+				deadline, bounded := ctx.Deadline()
+				if opts.Container != gpuContainer(p) || opts.Previous || opts.LimitBytes == nil || *opts.LimitBytes > 2<<20 ||
+					opts.TailLines == nil || !bounded || time.Until(deadline) > 3*time.Second {
+					t.Errorf("unbounded or wrong run, options %+v deadline %v", opts, deadline)
+				}
+				started <- struct{}{}
+				switch scenario {
+				case "zero":
+					return []byte("torch.compile took 0.00 s in total\n"), nil
+				case "unknown":
+					return []byte("CANARY took 9 seconds\nLoading weights took -7 s\n"), nil
+				case "oversize":
+					return []byte(strings.Repeat("x", 2<<20) + "\n" + vllmStartup), nil
+				case "replaced":
+					if err := pods.Delete(ctx, p.Name, metav1.DeleteOptions{}); err != nil {
+						t.Error(err)
+					}
+					changed := p.DeepCopy()
+					changed.UID = "another"
+					if _, err := pods.Create(ctx, changed, metav1.CreateOptions{}); err != nil {
+						t.Error(err)
+					}
+				case "restarted":
+					changed := p.DeepCopy()
+					changed.Status.ContainerStatuses[0].ContainerID = "containerd://replacement"
+					if _, err := pods.UpdateStatus(ctx, changed, metav1.UpdateOptions{}); err != nil {
+						t.Error(err)
+					}
+				case "failed":
+					return nil, errors.New("CANARY")
+				case "blocked":
+					select {
+					case <-release:
+					case <-ctx.Done():
+						t.Error("Ready handler waited for logs")
+					}
+					return nil, errors.New("CANARY")
+				}
+				return []byte("CANARY\n" + vllmStartup + "Loading weights took 0.02 s\n"), nil
+			}}
+			c.observePodReady(t.Context(), p)
+			c.observePodReady(t.Context(), p)
+			close(release)
+			select {
+			case e := <-rec.Events:
+				want := 0.0
+				if scenario == "timings" || scenario == "zero" {
+					want = 1
+				}
+				if got := metricValue(t, metrics.PodStartPhaseSeconds, labels) - before; got != want {
+					t.Errorf("compile observations %g, want %g", got, want)
+				}
+				initField := "init=11s"
+				if scenario == "zero" {
+					initField = "init=0s"
+				}
+				if !strings.Contains(e, initField) || !strings.Contains(e, "NvsnapStarted") || strings.Contains(e, "CANARY") || len(started) != 1 {
+					t.Fatalf("unexpected event %q, reads %d", e, len(started))
+				}
+				if strings.Contains(e, "compile=0s") != (scenario == "zero") || strings.Contains(e, "model=0s") {
+					t.Errorf("wrong zero-valued phase in %q", e)
+				}
+				for _, part := range []string{"weights=90ms", "model=1.819s", "compile=10.07s", "graphs=10s", "engine=1m43.16s"} {
+					if strings.Contains(e, part) != (scenario == "timings") {
+						t.Errorf("wrong timing %q in %q", part, e)
+					}
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("no Ready event")
+			}
+		})
+	}
+}
+
+func TestStartupTimingVariants(t *testing.T) {
+	var s logScan
+	s.vllmTiming([]byte("INFO torch.compile takes 12.34 s in total"))
+	s.vllmTiming([]byte("init engine (profile, create kv cache, warmup model) took 3.91 seconds"))
+	if s.compile != 12340*time.Millisecond || s.engine != 3910*time.Millisecond {
+		t.Fatalf("compile %s, engine %s", s.compile, s.engine)
+	}
+}
+
+func TestReadyStartupOverload(t *testing.T) {
+	c, rec := lifecycleAgent(t, "startup")
+	p := admittedPod(0, 1, time.Minute)
+	p.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: gpuContainer(p), ContainerID: "containerd://engine"}}
+	c.a.kubeClient = plantedLogs{Interface: c.a.kubeClient, onRead: func() { t.Error("unexpected log read") }}
+	c.a.tenantScans.init()
+	for range cap(c.a.tenantScans.slots) {
+		if err := c.a.tenantScans.acquire(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(c.a.tenantScans.release)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	for i := 0; i < 9; i++ {
+		p.UID = types.UID(strconv.Itoa(i))
+		c.observePodReady(ctx, p)
+	}
+	if e := event(rec); !strings.Contains(e, "NvsnapStarted") || c.a.startupPending.Load() != 8 {
+		t.Fatalf("overflow event %q, pending=%d", e, c.a.startupPending.Load())
+	}
+	cancel()
+	for range 8 {
+		select {
+		case e := <-rec.Events:
+			if !strings.Contains(e, "NvsnapStarted") {
+				t.Fatal(e)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("cancelled scan lost a Ready event")
+		}
+	}
+}

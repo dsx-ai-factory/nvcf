@@ -27,7 +27,6 @@ import (
 	log "github.com/sirupsen/logrus"
 
 	"github.com/nats-io/nats.go"
-	"github.com/nats-io/nats.go/jetstream"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/queue"
 )
@@ -123,27 +122,5 @@ func NewClientWithTokenFetcherURLAndHostOverride(
 		return buildAuthCalloutToken("APP", "oidc", jwt)
 	})
 
-	opts := []nats.Option{
-		tokenHandler,
-		nats.Name(fmt.Sprintf("nvca-queue-client/%s", clusterID)),
-	}
-	opts = append(opts, natsHostOverrideOptions(natsURL, natsHostOverride)...)
-
-	nc, err := nats.Connect(natsURLOrDefault(natsURL), opts...)
-	if err != nil {
-		return nil, fmt.Errorf("connect to NATS: %w", err)
-	}
-
-	js, err := jetstream.New(nc)
-	if err != nil {
-		_ = nc.Drain()
-		return nil, fmt.Errorf("init jetstream: %w", err)
-	}
-
-	return &client{
-		clusterID: clusterID,
-		nc:        nc,
-		js:        js,
-		consumers: map[string]jetstream.Consumer{},
-	}, nil
+	return newClientWithAuth(ctx, natsURL, natsHostOverride, clusterID, tokenHandler)
 }

@@ -105,10 +105,6 @@ func stdioInheritFDs(c pidNSCapture) []string {
 	return args
 }
 
-// PIDNSStdioEnv tells the restore helper to put the placeholder's stdout
-// and stderr on the two fds after the listeners.
-const PIDNSStdioEnv = "NVSNAP_PIDNS_STDIO"
-
 // UnixListener is a listening unix socket bound to a filesystem path.
 type UnixListener struct {
 	Inode uint64 `json:"inode"`

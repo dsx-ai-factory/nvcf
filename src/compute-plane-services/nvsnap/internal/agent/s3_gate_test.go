@@ -113,11 +113,16 @@ func TestS3SupersededMarkerSurvivesAnUnrecordedRank(t *testing.T) {
 // volume holds cacheTree, for captureFallbackRank.
 func fallbackCapturePod(t *testing.T) *corev1.Pod {
 	t.Helper()
+	return fallbackCapturePodForRank(t, 1)
+}
+
+func fallbackCapturePodForRank(t *testing.T, rank int) *corev1.Pod {
+	t.Helper()
 	pods := t.TempDir()
 	w, s, r := cachedirWarmup, cachedirSettle, cachedirPodsRoot
 	t.Cleanup(func() { cachedirWarmup, cachedirSettle, cachedirPodsRoot = w, s, r })
 	cachedirWarmup, cachedirSettle, cachedirPodsRoot = 0, 0, pods
-	pod := ready(enginePod(1))
+	pod := ready(enginePod(rank))
 	pod.Annotations[webhook.FallbackReasonAnnotation] = "failed"
 	pod.Spec.Volumes = []corev1.Volume{{Name: webhook.CacheDirVolumeName, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}}
 	vol := filepath.Join(pods, string(pod.UID), "volumes", "kubernetes.io~empty-dir", webhook.CacheDirVolumeName)

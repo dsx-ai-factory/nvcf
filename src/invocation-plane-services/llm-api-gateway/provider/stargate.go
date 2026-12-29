@@ -27,17 +27,22 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
+	"syscall"
 	"time"
 
+	echo "github.com/labstack/echo/v4"
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	"go.opentelemetry.io/otel/attribute"
 	otelmetric "go.opentelemetry.io/otel/metric"
 
 	"github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/config"
+	jsonenc "github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/internal/encoding/json"
 	"github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/internal/ptr"
 	"github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/lastcluster"
 	"github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/models"
@@ -72,6 +77,10 @@ const (
 
 	upstreamName = "llm-request-router"
 
+	// Why an upstream request repeated a connection attempt.
+	retryReasonRefusedDial = "refused_dial"
+	retryReasonResend      = "resend"
+
 	sseMaxToken = 4 * 1024 * 1024
 )
 
@@ -95,6 +104,7 @@ type StargateProvider struct {
 	requestTimeout          time.Duration
 	upstreamRequestsTotal   otelmetric.Int64Counter
 	upstreamRequestDuration otelmetric.Float64Histogram
+	upstreamRetriesTotal    otelmetric.Int64Counter
 	// lastCluster is nil when last-cluster hints are disabled.
 	lastCluster *lastcluster.Tracker
 }
@@ -122,8 +132,13 @@ func NewStargateProvider(cfg config.StargateConfig) (*StargateProvider, error) {
 		}
 		transport.DialContext = dialer.DialContext
 	}
+	upstreamRetriesTotal := telemetry.UpstreamRetriesTotal()
+	for _, reason := range []string{retryReasonRefusedDial, retryReasonResend} {
+		// A zero sample per reason, so absent() and rate() work before the first retry.
+		telemetry.Add(upstreamRetriesTotal, 0, retryAttributes(reason)...)
+	}
 
-	return &StargateProvider{
+	p := &StargateProvider{
 		baseURL: parsed,
 		client: &http.Client{
 			// rejectRedirectTransport fails a 3xx before the client parses
@@ -146,7 +161,10 @@ func NewStargateProvider(cfg config.StargateConfig) (*StargateProvider, error) {
 		requestTimeout:          cfg.RequestTimeout,
 		upstreamRequestsTotal:   telemetry.UpstreamRequestsTotal(),
 		upstreamRequestDuration: telemetry.UpstreamRequestDuration(),
-	}, nil
+		upstreamRetriesTotal:    upstreamRetriesTotal,
+	}
+	transport.DialContext = redialRefused(transport.DialContext, p.countRefusedRedial)
+	return p, nil
 }
 
 // do sends a request to Stargate and fails on any redirect status.
@@ -163,7 +181,19 @@ func (p *StargateProvider) do(req *http.Request) (*http.Response, error) {
 		}
 		return nil, err
 	}
-	resp, err := p.client.Do(req)
+	ctx, attempts := withConnectionAttempts(req.Context())
+	outbound := req.WithContext(ctx)
+	// With either header and a rewindable body, net/http sends a POST again
+	// even after the router read it. Stargate does not deduplicate on these
+	// keys, so such a request gets no transport resend. net/http looks the
+	// headers up the same way.
+	_, key := outbound.Header["Idempotency-Key"]
+	_, xKey := outbound.Header["X-Idempotency-Key"]
+	if key || xKey {
+		outbound.GetBody = nil
+	}
+	resp, err := p.client.Do(outbound)
+	p.recordConnectionAttempts(ctx, req.Header, attempts)
 	if err != nil {
 		// A refused redirect comes back as a *url.Error naming the redirect
 		// target, which can carry credentials or tokens. Return the
@@ -179,6 +209,107 @@ func (p *StargateProvider) do(req *http.Request) (*http.Response, error) {
 		return nil, redirectStatusError(resp.StatusCode)
 	}
 	return resp, nil
+}
+
+// refusedRedialWindow bounds how long redialRefused keeps dialing, counted
+// from the first dial, dial time included.
+const refusedRedialWindow = 1500 * time.Millisecond
+
+// redialRefused dials again while the connection is refused, until about
+// 1.5 s after the first dial started. A router that shuts down stops
+// listening a moment before kube-proxy stops sending it new connections, and
+// nothing was sent on a refused connection. onRedial runs before each redial.
+func redialRefused(
+	dial func(context.Context, string, string) (net.Conn, error),
+	onRedial func(context.Context),
+) func(context.Context, string, string) (net.Conn, error) {
+	return func(ctx context.Context, network, address string) (net.Conn, error) {
+		deadline := time.Now().Add(refusedRedialWindow)
+		conn, err := dial(ctx, network, address)
+		if err == nil || !errors.Is(err, syscall.ECONNREFUSED) {
+			return conn, err
+		}
+		redialCtx, cancel := context.WithDeadline(ctx, deadline)
+		defer cancel()
+		for wait := 50 * time.Millisecond; ; wait *= 2 {
+			select {
+			case <-redialCtx.Done():
+				return nil, err
+			case <-time.After(wait):
+			}
+			if attempts := connectionAttemptsFrom(ctx); attempts != nil {
+				attempts.refusedDials.Add(1)
+			}
+			onRedial(ctx)
+			conn, err = dial(redialCtx, network, address)
+			if err == nil || !errors.Is(err, syscall.ECONNREFUSED) {
+				return conn, err
+			}
+		}
+	}
+}
+
+// connectionAttempts counts the connection attempts one request repeated.
+type connectionAttempts struct {
+	// refusedDials counts dials repeated after a refused connection, up to
+	// when the request returned.
+	refusedDials atomic.Int64
+	// conns counts the connections the request got. net/http sends a request
+	// again on a new connection when it failed on a reused one before any of
+	// it was written.
+	conns atomic.Int64
+}
+
+type connectionAttemptsKey struct{}
+
+func withConnectionAttempts(ctx context.Context) (context.Context, *connectionAttempts) {
+	attempts := &connectionAttempts{}
+	ctx = context.WithValue(ctx, connectionAttemptsKey{}, attempts)
+	return httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		GotConn: func(httptrace.GotConnInfo) { attempts.conns.Add(1) },
+	}), attempts
+}
+
+// connectionAttemptsFrom returns the counts of the request that started a
+// dial. net/http keeps the request's context values for the dial.
+func connectionAttemptsFrom(ctx context.Context) *connectionAttempts {
+	attempts, _ := ctx.Value(connectionAttemptsKey{}).(*connectionAttempts)
+	return attempts
+}
+
+func (p *StargateProvider) recordConnectionAttempts(
+	ctx context.Context,
+	headers http.Header,
+	attempts *connectionAttempts,
+) {
+	refusedDials := attempts.refusedDials.Load()
+	resends := max(attempts.conns.Load()-1, 0)
+	if refusedDials == 0 && resends == 0 {
+		return
+	}
+	if resends > 0 {
+		telemetry.AddWithContext(ctx, p.upstreamRetriesTotal, resends, retryAttributes(retryReasonResend)...)
+	}
+	telemetry.Logger(ctx).Warn().
+		Str("upstream", upstreamName).
+		Str("request_id", headers.Get(headerRequestID)).
+		Str("routing_key", headers.Get(headerRoutingKey)).
+		Int64("refused_dials_repeated", refusedDials).
+		Int64("resends", resends).
+		Msg("upstream request needed another connection attempt")
+}
+
+// countRefusedRedial counts a redial when it happens. net/http keeps dialing
+// after the request that started the dial ends, so do cannot count them all.
+func (p *StargateProvider) countRefusedRedial(ctx context.Context) {
+	telemetry.AddWithContext(ctx, p.upstreamRetriesTotal, 1, retryAttributes(retryReasonRefusedDial)...)
+}
+
+func retryAttributes(reason string) []attribute.KeyValue {
+	return []attribute.KeyValue{
+		attribute.String("upstream", upstreamName),
+		attribute.String("reason", reason),
+	}
 }
 
 func setStargateRetryBudget(req *http.Request) error {
@@ -432,6 +563,9 @@ func (p *StargateProvider) newOutboundRequest(
 	if err != nil {
 		return nil, err
 	}
+	if err := checkOutboundBodySize(reqCtx, int64(len(body))); err != nil {
+		return nil, err
+	}
 
 	target := p.baseURL.ResolveReference(&url.URL{Path: stargateChatCompletionsPath})
 	req, err := http.NewRequest(http.MethodPost, target.String(), bytes.NewReader(body))
@@ -476,6 +610,21 @@ func (p *StargateProvider) newOutboundRequest(
 	return req, nil
 }
 
+// checkOutboundBodySize returns 413 when a body the gateway would forward is
+// over the request's outbound limit, so the body never reaches Stargate. The
+// error wraps ErrOutboundBodyTooLarge.
+func checkOutboundBodySize(reqCtx *requestctx.RequestContext, size int64) error {
+	if reqCtx == nil || reqCtx.MaxOutboundBodyBytes <= 0 || size <= reqCtx.MaxOutboundBodyBytes {
+		return nil
+	}
+	return echo.NewHTTPError(
+		http.StatusRequestEntityTooLarge,
+		http.StatusText(http.StatusRequestEntityTooLarge),
+	).SetInternal(fmt.Errorf(
+		"%w: %d bytes, limit %d", ErrOutboundBodyTooLarge, size, reqCtx.MaxOutboundBodyBytes,
+	))
+}
+
 func setTargetRegionHeaders(headers http.Header, targetRegion string) {
 	headers.Set(headerTargetRegion, targetRegion)
 	headers.Set(headerLegacyTargetRegion, targetRegion)
@@ -492,6 +641,9 @@ func (p *StargateProvider) Proxy(
 	if request.Path == "" {
 		return nil, errors.New("proxy path is required")
 	}
+	if err := checkOutboundBodySize(reqCtx, request.ContentLength); err != nil {
+		return nil, err
+	}
 
 	var lastClusterModel, lastClusterKey, lastClusterID string
 	if reqCtx != nil {
@@ -504,11 +656,18 @@ func (p *StargateProvider) Proxy(
 		Path:     request.Path,
 		RawQuery: request.RawQuery,
 	})
+	var body io.Reader = request.Body
+	if inMemory, ok := request.Body.(bytesBody); ok {
+		// net/http rewinds a *bytes.Reader from a snapshot of it, without
+		// copying the bytes, so the transport can send the request again when
+		// a reused connection failed before any of it was written.
+		body = inMemory.Reader
+	}
 	outbound, err := http.NewRequestWithContext(
 		requestCtx,
 		request.Method,
 		target.String(),
-		request.Body,
+		body,
 	)
 	if err != nil {
 		cancel()
@@ -723,7 +882,7 @@ func outboundChatRequestBody(request *NormalizedRequest, stream bool) ([]byte, e
 		return nil, err
 	}
 
-	body, err := json.Marshal(payload)
+	body, err := jsonenc.MarshalNoEscapeHTML(payload)
 	if err != nil {
 		return nil, fmt.Errorf("marshal stargate request: %w", err)
 	}
@@ -756,7 +915,7 @@ func outboundStreamOptions(
 		return nil, err
 	}
 
-	encoded, err := json.Marshal(options)
+	encoded, err := jsonenc.MarshalNoEscapeHTML(options)
 	if err != nil {
 		return nil, fmt.Errorf("marshal stream_options: %w", err)
 	}
@@ -764,7 +923,7 @@ func outboundStreamOptions(
 }
 
 func setJSONField(payload map[string]json.RawMessage, key string, value any) error {
-	encoded, err := json.Marshal(value)
+	encoded, err := jsonenc.MarshalNoEscapeHTML(value)
 	if err != nil {
 		return fmt.Errorf("marshal %s: %w", key, err)
 	}

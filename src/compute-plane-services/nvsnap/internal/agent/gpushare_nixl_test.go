@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/sirupsen/logrus"
 	corev1 "k8s.io/api/core/v1"
@@ -20,6 +21,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/containerd"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
 
@@ -834,8 +836,7 @@ func bundledSession(t *testing.T, env []string) (a *Agent, base string) {
 
 // The host preflight's container checks apply the release: an opted-in
 // pod's engine RDMA is information, a pod that did not opt in is blocked.
-// Drives containerFindings, which hostPreflight returns.
-func TestContainerFindings_ReleasesAnOptedInEngine(t *testing.T) {
+func TestHostPreflight_ReleasesAnOptedInEngine(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		pod     *corev1.Pod
@@ -847,7 +848,20 @@ func TestContainerFindings_ReleasesAnOptedInEngine(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			a, base := bundledSession(t, nil)
 			a.kubeClient = fake.NewSimpleClientset(tc.pod)
-			fs := a.containerFindings(context.Background(), base, 5000, []int{5000, 5100}, "ns", "w", "engine")
+			a.runtime = pidRuntime{pid: 5000}
+			root := t.TempDir()
+			prev := cgroupRoot
+			t.Cleanup(func() { cgroupRoot = prev })
+			cgroupRoot = func() string { return root }
+			const cg = "/kubepods/pod1/engine"
+			fakeCgroups(t, root, map[string]string{cg: "5000\n5100\n"})
+			if err := os.WriteFile(filepath.Join(base, "5000", "cgroup"), []byte("0::"+cg+"\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			fs, err := a.hostPreflight(t.Context(), base, "ns", "w", "engine")
+			if err != nil {
+				t.Fatal(err)
+			}
 			sev := ""
 			for _, f := range fs {
 				if f.Check == "rdma" && f.PID == 5100 {
@@ -944,5 +958,42 @@ func TestNIXLResumeFor_BuildsTheTailsStep(t *testing.T) {
 	}
 	if !slices.Equal(*calls, []string{"--host 10.1.253.45 nixl-resume@99 [7]"}) {
 		t.Errorf("calls = %v, want the restored tree's resume at the new address", *calls)
+	}
+}
+
+// A fenced dump on a node whose bundle predates nixl-resume must fail
+// before CRIU attempts to restore the tree.
+func TestRestoreV2_RefusesAnOldNIXLToolBeforeCRIU(t *testing.T) {
+	ctx, _ := toolLogCtx(t, "restore-nixl")
+	a, proc := bundledSession(t, nil)
+	a.findGPUProcesses = func(context.Context) ([]int, error) { return nil, nil }
+	init := filepath.Join(proc, "5000")
+	root := filepath.Join(init, "root")
+	dir := t.TempDir()
+	for _, d := range []string{filepath.Join(init, "ns"), filepath.Join(root, webhook.RestoreWorkMountPath), filepath.Join(root, "store")} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink("pid:[123]", filepath.Join(init, "ns", "pid")); err != nil {
+		t.Fatal(err)
+	}
+	for path, content := range map[string]string{
+		filepath.Join(dir, "inventory.img"):                              "",
+		filepath.Join(root, "store", "chunks"):                           "",
+		filepath.Join(root, v2BinDirInContainer, pidNSRestoreHelperName): "",
+		filepath.Join(root, v2BinDirInContainer, gpushareToolName):       mxToolText,
+	} {
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := writePIDNSMarkerAs(dir, pidNSNIXLMarkerFile, pidNSCapture{}); err != nil {
+		t.Fatal(err)
+	}
+	meta := &CheckpointMetadata{GPUShare: &GPUShareInfo{StorePath: "/store", NIXL: true}}
+	got, err := a.restoreV2(ctx, proc, meta, dir, &containerd.ContainerInfo{PID: 5000}, time.Now(), restoreV2Group{Session: "s1"}, testLog())
+	if got != nil || !errors.Is(err, errNIXLResumeUnavailable) || !errors.Is(err, errCheckpointUnavailable) {
+		t.Fatalf("restore = %+v, %v, want a pre-CRIU NIXL refusal", got, err)
 	}
 }

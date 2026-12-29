@@ -56,6 +56,7 @@ percentiles there.
 | Series | Labels | What it measures |
 |---|---|---|
 | `nvsnap_pod_start_seconds` | `method`, `gpu`, `ranks` | **Scale-up**: a GPU pod from scheduled (its GPUs given) to Ready |
+| `nvsnap_pod_start_phase_seconds` | `method`, `phase` | Startup by method (`cold`, `cachedir`, `criu`). `init` sums completed init containers. `weights`, `model`, `compile`, `graphs` and `engine` are the longest vLLM timings per phase in the GPU container. Totals overlap. A missing phase has no sample. |
 | `nvsnap_pod_ready_seconds` | `method`, `gpu`, `ranks` | A GPU pod from created to Ready, including the wait for GPUs |
 | `nvsnap_restore_phase_seconds` | `method`, `phase`, `gpu`, `ranks` | Per rank: `criu`, `gpu` (GPU reload and resume), `clock_wait`, `rank`. Per instance: `group` (placeholders running to all ranks restored), `ready` |
 | `nvsnap_restore_outcomes_total` | `method`, `outcome`, `reason`, `gpu`, `ranks` | `restored`, `failed`, `not-run` (could not run; pods replaced), `gpu-fault` (failed on a faulty GPU; not counted against the capture) |
@@ -85,7 +86,7 @@ percentiles there.
 | `nvsnap_nscold_capture_skips_total` | `reason` | Cold namespace captures that published nothing: `engine-unknown` (the engine's identity could not be read), `still-changing`, `source-changed` (changed while copied), `oversize`, `empty` (no compile cache yet). Alerting on it is an open question for SRE |
 | `nvsnap_nscold_seed_skips_total` | `reason` | Cold namespace pods given no seed although their rank has a capture: `target-unknown` (the pod's identity is not known from its spec). Alerting on it is an open question for SRE |
 | `nvsnap_nscold_rank_releases_total` | `reason` | Complete cold namespace ranks released so the next pod captures them again: `files-lost`, `node-gone`, `disk` |
-| `nvsnap_namespace_capture_rule_recapture_spent_total` | `class` | Rule recaptures of older-rule namespace records spent by refusals of the namespaces admission held for them (`structural`: one refusal; `transient`: 3 held namespaces, `agents-unsettled` and `record-busy` refusals not counted); each leaves its configuration cold until its record is retired; see [NAMESPACE-CAPTURE-V2.md](../design/NAMESPACE-CAPTURE-V2.md) |
+| `nvsnap_namespace_capture_rule_recapture_spent_total` | `class` | Rule recaptures of older-rule namespace records spent by refusals of the namespaces admission held for them (`structural`: one refusal; `transient`: 3 held namespaces, `agents-unsettled` and `record-busy` refusals not counted, `no-node-agent` counted); each leaves its configuration cold until its record is retired; see [NAMESPACE-CAPTURE-V2.md](../design/NAMESPACE-CAPTURE-V2.md) |
 | `nvsnap_agent_data_fs_check` | `result` | 1 on the agent's startup check result: `ok`, `shared_fs` (image and kubelet on one filesystem), `on_image_fs`, `unknown` or `private_dir_unsafe` (the agent is not running), `on_image_fs_allowed`, `unknown_allowed` ([Node data paths](INSTALL.md#node-data-paths)) |
 | `nvsnap_agent_data_fs_bytes` | `fs`, `kind` | Size and available bytes of the `data`, `image` and `kubelet` filesystems at agent start |
 | `nvsnap_agent_data_fs_smaller_than_image` | none | 1 when the data filesystem is smaller than a separate image filesystem |

@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"mime"
 	"net"
 	"net/http"
 	"strconv"
@@ -43,10 +44,14 @@ const (
 	CallKindModelAccess = "model_access"
 )
 
-// responseCompleteMetricName is the instrument name. The Prometheus exporter
-// appends the unit, so it is exported as
-// nvcf_vanity_gateway_upstream_response_complete_seconds.
-const responseCompleteMetricName = "nvcf_vanity_gateway_upstream_response_complete"
+// Instrument names. The Prometheus exporter appends the unit, so they are
+// exported with a _seconds suffix.
+const (
+	responseCompleteMetricName  = "nvcf_vanity_gateway_upstream_response_complete"
+	responseCompleteDescription = "Time from sending the upstream request to the end of the response body. error.type is set to aborted or read_error when the body was closed before EOF."
+	firstEventMetricName        = "nvcf_vanity_gateway_upstream_first_event"
+	firstEventDescription       = "Time from sending the upstream request to the first complete event with data in a text/event-stream response. error.type is set to canceled or timeout when the request had ended, even if an event arrived, or else to read_error, aborted or no_data when the stream ended before one."
+)
 
 type callKindContextKey struct{}
 
@@ -83,14 +88,14 @@ var responseCompleteHistogramBoundaries = []float64{
 	3, 5, 10, 15, 30, 60, 120, 300, 600, 900,
 }
 
-// newResponseCompleteHistogram creates the histogram that measures the time
-// from sending the upstream request to the end of the response body. It
-// returns nil if the instrument cannot be created, which disables recording.
-func newResponseCompleteHistogram(mp metric.MeterProvider) metric.Float64Histogram {
+// newUpstreamHistogram creates a histogram of the time from sending the
+// upstream request to a point in the response body. It returns nil if the
+// instrument cannot be created, which disables recording.
+func newUpstreamHistogram(mp metric.MeterProvider, name, description string) metric.Float64Histogram {
 	histogram, err := mp.Meter("vanity-gateway/middleware").Float64Histogram(
-		responseCompleteMetricName,
+		name,
 		metric.WithUnit("s"),
-		metric.WithDescription("Time from sending the upstream request to the end of the response body. error.type is set to aborted or read_error when the body was closed before EOF."),
+		metric.WithDescription(description),
 		metric.WithExplicitBucketBoundaries(responseCompleteHistogramBoundaries...),
 	)
 	if err != nil {
@@ -104,6 +109,9 @@ type clientMetricsRoundTripper struct {
 	http.RoundTripper
 	// complete records the duration to end of body. It may be nil.
 	complete metric.Float64Histogram
+	// firstEvent records the duration to the first event of a streamed
+	// response. It may be nil.
+	firstEvent metric.Float64Histogram
 }
 
 func (rt clientMetricsRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) {
@@ -136,53 +144,162 @@ func (rt clientMetricsRoundTripper) RoundTrip(r *http.Request) (*http.Response, 
 	//
 	// A 101 Switching Protocols body is the upgraded connection and must stay an
 	// io.Writer for httputil.ReverseProxy, so it is not wrapped.
-	if rt.complete != nil && err == nil && response != nil && response.Body != nil &&
+	if (rt.complete != nil || rt.firstEvent != nil) && err == nil && response != nil && response.Body != nil &&
 		response.StatusCode != http.StatusSwitchingProtocols {
-		response.Body = &completeTimingBody{
-			ReadCloser: response.Body,
-			record: func(errorType string) {
-				attrs := completeAttributes(r, response, labeler)
-				if errorType != "" {
-					attrs = append(attrs, attribute.String("error.type", errorType))
-				}
-				rt.complete.Record(r.Context(), time.Since(start).Seconds(),
-					metric.WithAttributes(attrs...))
-			},
+		observe := func(histogram metric.Float64Histogram, errorType string) {
+			attrs := completeAttributes(r, response, labeler)
+			if errorType != "" {
+				attrs = append(attrs, attribute.String("error.type", errorType))
+			}
+			histogram.Record(r.Context(), time.Since(start).Seconds(),
+				metric.WithAttributes(attrs...))
 		}
+		body := &completeTimingBody{ReadCloser: response.Body, record: func(string) {}}
+		if rt.complete != nil {
+			body.record = func(errorType string) { observe(rt.complete, errorType) }
+		}
+		// Upstreams can send headers and keep-alive comments long before the
+		// first event, so neither marks the first token of a streamed call.
+		if rt.firstEvent != nil && isEventStream(response.Header) {
+			body.firstEvent = func(errorType string) {
+				observe(rt.firstEvent, firstEventErrorType(r.Context(), errorType))
+			}
+		}
+		response.Body = body
 	}
 	return response, err
 }
 
-// Bounded values of the error.type label on the response complete histogram.
-// A body that reaches EOF carries no error.type.
+// isEventStream reports whether the body is an event stream the scanner can
+// read: a compressed body is passed through as is, so it is skipped.
+func isEventStream(h http.Header) bool {
+	for _, encoding := range h.Values("Content-Encoding") {
+		if encoding != "" && !strings.EqualFold(encoding, "identity") {
+			return false
+		}
+	}
+	mediaType, _, _ := mime.ParseMediaType(h.Get("Content-Type"))
+	return mediaType == "text/event-stream"
+}
+
+// firstEventErrorType labels a first event observation. The request context
+// decides first: a caller that went away or a passed deadline also fails the
+// upstream read, and an event read after that never reached the caller.
+func firstEventErrorType(ctx context.Context, errorType string) string {
+	switch err := ctx.Err(); {
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	case err != nil:
+		return "timeout"
+	}
+	return errorType
+}
+
+// sseDataScanner finds the end of the first event with data in a server-sent
+// event stream read in chunks: the blank line after a line that starts with
+// "data:" or is just "data", which is when a client dispatches the event. Comment lines such as
+// ": ping" and other fields are not data. As the SSE format requires, CR, LF
+// and CRLF all end a line, and one leading byte order mark is skipped. Its
+// zero value is ready to use.
+type sseDataScanner struct {
+	bom     int  // bytes of a leading byte order mark seen so far
+	started bool // past the point where a byte order mark can occur
+	midLine bool // the current line is neither blank nor a data line
+	matched int  // bytes of "data:" matched at the start of the current line
+	hasData bool // the pending event has a data line
+	cr      bool // the last byte was a CR, so an LF now ends no line
+	found   bool
+}
+
+// scan reports true only for the chunk that ends the first event with data.
+func (s *sseDataScanner) scan(p []byte) bool {
+	const field, bom = "data:", "\xef\xbb\xbf"
+	if s.found {
+		return false
+	}
+	for _, c := range p {
+		if !s.started {
+			if c == bom[s.bom] {
+				s.bom++
+				s.started = s.bom == len(bom)
+				continue
+			}
+			// A partial mark is not one, so the first line is not data.
+			s.started, s.midLine = true, s.bom > 0
+		}
+		if c == '\n' && s.cr {
+			s.cr = false
+			continue
+		}
+		s.cr = c == '\r'
+		switch {
+		case c == '\n' || c == '\r':
+			switch {
+			case s.matched == len(field) || (s.matched == len(field)-1 && !s.midLine):
+				s.hasData = true
+			case !s.midLine && s.matched == 0 && s.hasData:
+				s.found = true
+				return true
+			}
+			s.midLine, s.matched = false, 0
+		case s.midLine || s.matched == len(field):
+		case c == field[s.matched]:
+			s.matched++
+		default:
+			s.midLine = true
+		}
+	}
+	return false
+}
+
+// Bounded values of the error.type label on the response complete and first
+// event histograms. A body that reaches EOF carries no error.type on the
+// response complete histogram, and no_data on the first event histogram if no
+// event came first.
 const (
 	completeErrorAborted   = "aborted"
 	completeErrorReadError = "read_error"
+	firstEventErrorNoData  = "no_data"
 )
 
 // completeTimingBody calls record once: on io.EOF with no error type, or on
 // Close without EOF, tagged completeErrorReadError if a read failed or
 // completeErrorAborted otherwise (for example the client went away).
+//
+// firstEvent, when set, is called once: with no error type when the first
+// server-sent event with data is read, or when the body ends first, at that
+// moment: firstEventErrorNoData on EOF, completeErrorReadError on a failed
+// read, or completeErrorAborted on Close.
 type completeTimingBody struct {
 	io.ReadCloser
 	once       sync.Once
 	readFailed atomic.Bool
 	record     func(errorType string)
+
+	firstEvent     func(errorType string)
+	firstEventOnce sync.Once
+	sse            sseDataScanner
 }
 
 func (b *completeTimingBody) Read(p []byte) (int, error) {
 	n, err := b.ReadCloser.Read(p)
+	if b.firstEvent != nil && b.sse.scan(p[:n]) {
+		b.recordFirstEvent("")
+	}
 	switch {
 	case err == io.EOF:
+		b.recordFirstEvent(firstEventErrorNoData)
 		b.once.Do(func() { b.record("") })
 	case err != nil:
 		b.readFailed.Store(true)
+		b.recordFirstEvent(completeErrorReadError)
 	}
 	return n, err
 }
 
 func (b *completeTimingBody) Close() error {
 	err := b.ReadCloser.Close()
+	b.recordFirstEvent(completeErrorAborted)
 	b.once.Do(func() {
 		if b.readFailed.Load() {
 			b.record(completeErrorReadError)
@@ -191,6 +308,12 @@ func (b *completeTimingBody) Close() error {
 		}
 	})
 	return err
+}
+
+func (b *completeTimingBody) recordFirstEvent(errorType string) {
+	if b.firstEvent != nil {
+		b.firstEventOnce.Do(func() { b.firstEvent(errorType) })
+	}
 }
 
 // completeAttributes mirrors the labels otelhttp v0.65.0 puts on

@@ -360,6 +360,30 @@ func TestGPUShareByDefault_FabricForMultiPodEngines(t *testing.T) {
 	}
 }
 
+func TestCRIURestoreFromRespectsGPUShareOptOut(t *testing.T) {
+	p := podWithAnnotation("abc123")
+	p.Spec = criuFunctionPod().Spec
+	p.Spec.Containers[1].Resources.Limits = corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1")}
+	p.Annotations[GPUShareAnnotation] = "false"
+	for _, mode := range []string{"true", "", "false"} {
+		man := criuCaptureRecord()
+		if mode != "" {
+			man.SourcePodMeta["gpushare"] = mode
+		}
+		m := criuMutator(t, man)
+		m.GPUShareByDefault = true
+		patches, err := m.Mutate(t.Context(), p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := applyPatches(t, p, patches)
+		restore := got.Annotations[CRIURestoreAnnotation] != ""
+		if restore != (mode == "false") || podHasVolume(got, gpushareStoreVolume) {
+			t.Errorf("L2 gpushare=%q, opted-out pod restored=%v", mode, restore)
+		}
+	}
+}
+
 // A gpushare checkpoint restores with the checkpoint's chunk store at the
 // store path and the library mounted, and without the pod's own store.
 func TestCRIURestore_GPUShareCheckpoint(t *testing.T) {

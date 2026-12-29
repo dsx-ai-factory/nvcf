@@ -296,6 +296,13 @@ presentation, and validate. Preserve the embedded product manifest and all
 catalog artifact versions, source identities, distribution locations, and
 compatibility inputs. Do not synchronize that catalog to newer stack releases.
 
+For schema 2 revisions, you can add an optional supplemental image already
+registered in the product catalog at a newer independently published version.
+It must have no stack ownership and must be absent from the selected
+inventories. Keep its registered name, registry, repository, and optional
+classification, and add the exact matching publication record. Regenerate the
+manifest. This does not change the product's stack selection or release assets.
+
 After the maintained branch change lands, run `umbrella docs-revise` from
 canonical `main` with the same version, product commit, and manifest digest,
 and the newly reviewed docs commit. Review and merge the registry-only change.

@@ -13,11 +13,14 @@ package agent
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os/exec"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -40,6 +43,9 @@ const (
 	// criuRestoreFailedConfigMap lists checkpoints that failed to restore
 	// (key: checkpoint id, value: when and why).
 	criuRestoreFailedConfigMap = "nvsnap-criu-restore-failed"
+	// A short hold for replacements of verified lone placeholders that
+	// opted out too late and could not start cold in place.
+	criuOptOutConfigMap = "nvsnap-criu-opt-outs"
 	// criuAutoRestoreTimeout bounds a restore, the fetch of a checkpoint
 	// from another node's copy included (a rank of a large model holds
 	// its GPU memory: a TB and more).
@@ -90,8 +96,8 @@ type criuAutoRestorer struct {
 	// bundleWaitSince: leader pod UID -> when its capture first found a
 	// companion's node bundle missing (companionBundlesPending).
 	bundleWaitSince sync.Map
-	// agentWaitSince: leader pod UID -> when its capture first found a
-	// node of the instance whose agent is not running yet.
+	// agentWaitSince maps a leader UID to the first time this capture
+	// waited for agent discovery, readiness or a rollout.
 	agentWaitSince sync.Map
 	// attemptsFullSince: leader pod UID -> when its group restore first
 	// found the record's attempts full (errAttemptsFull).
@@ -123,7 +129,6 @@ type criuAutoRestorer struct {
 	leaseSeen    sync.Map
 	leaseRenewed sync.Map
 	goneSince    sync.Map // restored pod UID -> when its engine was first seen gone
-	verdicts     sync.Map // pod UID, checkpoint, group key -> why its restore is refused ("" admitted); restore_trust.go
 	seenReady    sync.Map // pod UID -> struct{}: seen Ready, so its failures are not a failed start (criu_fallback.go)
 	// pendingRefusals: group key -> a structural refusal whose commit
 	// failed, written again by the recovery sweep (retryRefusals).
@@ -247,6 +252,11 @@ func (c *criuAutoRestorer) consider(ctx context.Context, pod *corev1.Pod) {
 		return
 	}
 	if !c.admitted(ctx, pod) {
+		if !ns2 && isGroupPlaceholder(pod) {
+			c.recoverOrphanedRank(ctx, pod)
+		} else {
+			c.recoverFailedPublication(ctx, pod)
+		}
 		return
 	}
 	c.prefetch(ctx, pod)
@@ -267,16 +277,31 @@ func (c *criuAutoRestorer) consider(ctx context.Context, pod *corev1.Pod) {
 	go c.restore(ctx, pod.Namespace, pod.Name, pod.UID, id, container, pod.Annotations[webhook.CRIUGroupAnnotation], kubeDiscoveryRank(pod))
 }
 
+// A superseded capture authorizes no new restore, but a failed
+// publication for this exact UID can still need disposal after restart.
+func (c *criuAutoRestorer) recoverFailedPublication(ctx context.Context, pod *corev1.Pod) {
+	id, container, ready := criuRestoreTarget(pod)
+	if !ready {
+		return
+	}
+	rec, ok := c.restoredRecordOf(pod.UID)
+	if !ok || !rec.Failed || !rec.UnmarkedFailure || rec.Namespace != pod.Namespace ||
+		rec.Pod != pod.Name || rec.Container != container || rec.Checkpoint != id {
+		return
+	}
+	if _, done := c.attempted.LoadOrStore(pod.UID, struct{}{}); !done {
+		go c.retryLoneMark(ctx, pod.UID, &pendingLoneMark{record: rec, group: pod.Annotations[webhook.CRIUGroupAnnotation]})
+	}
+}
+
 // admitted reports whether the restorer may act on pod's restore
-// annotations (restore_trust.go). A pod refused is left as it is: nothing
-// is fetched or restored for it, no checkpoint is blocked and the pod is
-// not deleted, which a controller recreating it with the same annotations
-// would only repeat.
+// annotations (restore_trust.go). A refusal permits no prefetch or
+// restore, including retries. Cleanup has separate identity checks.
 func (c *criuAutoRestorer) admitted(ctx context.Context, pod *corev1.Pod) bool {
 	if pod.DeletionTimestamp != nil || pod.Annotations[webhook.CRIURestoredAnnotation] != "" || coldStarted(pod) {
 		return true // nothing to fetch or restore; considerRestored has its own check
 	}
-	why, err := c.restoreRefusal(ctx, pod)
+	why, err := c.targetRefusal(ctx, pod)
 	log := c.a.log.WithFields(logrus.Fields{"pod": pod.Namespace + "/" + pod.Name,
 		"checkpoint": pod.Annotations[webhook.CRIURestoreAnnotation], "criuGroup": pod.Annotations[webhook.CRIUGroupAnnotation]})
 	if err != nil {
@@ -285,7 +310,7 @@ func (c *criuAutoRestorer) admitted(ctx context.Context, pod *corev1.Pod) bool {
 	}
 	if why != "" {
 		if _, logged := c.attempted.LoadOrStore("refused/"+string(pod.UID), struct{}{}); !logged {
-			log.WithField("reason", why).Warn("CRIU restore refused: the pod names a restore it may not have; leaving it as it is")
+			log.WithField("reason", why).Warn("CRIU restore refused: the pod names a restore it may not have")
 		}
 		return false
 	}
@@ -489,6 +514,8 @@ func (c *criuAutoRestorer) restore(ctx context.Context, ns, pod string, uid type
 			CheckpointID:             id,
 			PlaceholderNamespace:     ns,
 			PlaceholderPodName:       pod,
+			PlaceholderPodUID:        string(uid),
+			VerifyPlaceholder:        true,
 			PlaceholderContainerName: container,
 			ReservePIDs:              true,
 		}
@@ -501,7 +528,6 @@ func (c *criuAutoRestorer) restore(ctx context.Context, ns, pod string, uid type
 				refusedPod = target
 				return serr
 			}
-			req.PlaceholderPodUID = string(uid)
 		}
 		_, err := restoreForRequest(a, rctx, req)
 		finished = time.Now()
@@ -684,7 +710,14 @@ func (c *criuAutoRestorer) restore(ctx context.Context, ns, pod string, uid type
 	}
 	recordFailed := func(change func(map[string]string) bool) { record(withRestoreEvidence(evidence, change)) }
 	inPlace := false
+	var optedOutID string
 	switch {
+	case errors.Is(err, errRankOptedOut):
+		// A later webhook can opt out every replacement too. A cold
+		// start runs the pod's command without the checkpoint's library.
+		log.WithError(err).Warn("CRIU auto-restore refused: the pod opted out of gpushare after admission")
+		optedOutID = id
+		inPlace = a.coldInPlaceAllowed(context.WithoutCancel(ctx), ns, uid, kube, log)
 	case errors.Is(err, errNIXLResumeUnavailable):
 		// The node's, not the checkpoint's nor the configuration's: not a
 		// stall (recordFailure). The pod starts cold in place, where a
@@ -706,8 +739,12 @@ func (c *criuAutoRestorer) restore(ctx context.Context, ns, pod string, uid type
 	default:
 		log.WithError(err).Error("CRIU auto-restore failed; its capture was verified, so it is kept and the replacement restores from it again")
 	}
-	if a.disposeFailedPlaceholderIn(context.WithoutCancel(ctx), ns, pod, uid, container, inPlace, log) {
+	if a.disposeFailedPlaceholderIn(context.WithoutCancel(ctx), ns, pod, uid, container, inPlace, optedOutID, log) {
 		releaseNotServing(err)
+	} else if optedOutID != "" {
+		// Nothing was restored. On the next pod event (or informer
+		// resync), verify the live placeholder again before retrying.
+		c.attempted.CompareAndDelete(uid, struct{}{})
 	}
 }
 
@@ -716,6 +753,112 @@ func (a *Agent) criuFailedNamespace() string {
 		return ns
 	}
 	return "nvsnap-system"
+}
+
+// A replacement keeps its controller UID even when the pod's name changes.
+// Keep its opt-out separate from the failed-checkpoint list: another
+// controller can still restore the very same capture.
+func loneOptOutKey(pod *corev1.Pod, id string) string {
+	owner := metav1.GetControllerOf(pod)
+	if owner == nil || owner.UID == "" || pod.Namespace == "" || id == "" || !podRecreatedOnDelete(pod) {
+		return ""
+	}
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(pod.Namespace+"\x00"+string(owner.UID)+"\x00"+id)))
+}
+
+// While a terminating pod still owns its identity the next admission can
+// find a different slot of the pool, or no free slot at all.
+func poolOptOutKey(pod *corev1.Pod, key string) string {
+	base, _, _ := strings.Cut(key, "-s")
+	if _, ok := poolSlotOf(base, key); !ok || base == "" {
+		return ""
+	}
+	return loneOptOutKey(pod, "pool\x00"+base)
+}
+
+func (a *Agent) holdLoneOptOut(ctx context.Context, pod *corev1.Pod, id string) error {
+	key := loneOptOutKey(pod, id)
+	if key == "" || pod.Annotations[webhook.CRIURestoreAnnotation] != id || pod.Annotations[webhook.GPUShareAnnotation] != "false" {
+		return errors.New("cannot confirm the opted-out placeholder and its controller")
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	var poolKey string
+	if group := pod.Annotations[webhook.CRIUGroupAnnotation]; group != "" {
+		d, err := a.groupRecordData(ctx, group)
+		if err != nil && !apierrors.IsNotFound(err) {
+			return err
+		}
+		// A slot retired since verification cannot authorize a new
+		// pool hold. Still finish the old checkpoint's disposal.
+		if d["size"] == "1" && d["checkpoint.0"] == id && (hasIdentity(d) || len(recordInstanceIDs(d)) > 0) {
+			poolKey = poolOptOutKey(pod, group)
+		}
+	}
+	cms := a.kubeClient.CoreV1().ConfigMaps(a.criuFailedNamespace())
+	return retry.OnError(retry.DefaultRetry, func(err error) bool {
+		return apierrors.IsConflict(err) || apierrors.IsAlreadyExists(err)
+	}, func() error {
+		cm, err := cms.Get(ctx, criuOptOutConfigMap, metav1.GetOptions{})
+		create := apierrors.IsNotFound(err)
+		switch {
+		case create:
+			cm = &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: criuOptOutConfigMap,
+				Labels: map[string]string{"app.kubernetes.io/managed-by": "nvsnap"}}}
+		case err != nil:
+			return err
+		case cm.DeletionTimestamp != nil:
+			return errors.New("opt-out record is being deleted")
+		}
+		if cm.Data == nil {
+			cm.Data = map[string]string{}
+		}
+		holdInstanceCold(cm.Data, key)
+		if poolKey != "" {
+			holdInstanceCold(cm.Data, poolKey)
+		}
+		if create {
+			_, err = cms.Create(ctx, cm, metav1.CreateOptions{})
+		} else {
+			_, err = cms.Update(ctx, cm, metav1.UpdateOptions{})
+		}
+		return err
+	})
+}
+
+// Multi-pod attempts already carry the hold in their group record. Read
+// a lone pod's hold live: the replacement may arrive at any replica
+// immediately after the write. A missing list means no holds. On a read
+// failure admit cold because a replacement's opt-out may be hidden.
+func (a *Agent) criuGPUShareOptedOut(ctx context.Context, pod *corev1.Pod, id string, group *webhook.CRIUGroup) bool {
+	if group != nil && len(group.Checkpoints) > 1 {
+		return time.Now().Before(group.ColdUntil[optOutHoldKey(pod)])
+	}
+	key := loneOptOutKey(pod, id)
+	var poolKey string
+	if group != nil {
+		poolKey = poolOptOutKey(pod, group.Key)
+	}
+	if key == "" && poolKey == "" {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	cm, err := a.kubeClient.CoreV1().ConfigMaps(a.criuFailedNamespace()).Get(ctx, criuOptOutConfigMap, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return false
+	}
+	if err != nil {
+		a.log.WithError(err).Warn("CRIU restore: cannot read replacement opt-outs; cold start")
+		return true
+	}
+	for _, k := range []string{key, poolKey} {
+		until, _ := time.Parse(time.RFC3339Nano, cm.Data[orphanHoldPrefix+k])
+		if k != "" && time.Now().Before(until) {
+			return true
+		}
+	}
+	return false
 }
 
 // markFailed records id in the blocked list.
@@ -774,12 +917,31 @@ func (c *criuAutoRestorer) Blocked(ctx context.Context, id string) bool {
 // recordCRIUCapture makes a CRIU checkpoint findable by its hash: the
 // webhook reads capture records to decide how a pod with
 // nvsnap.io/restore-from restores. The checkpoint stays where it is; only
-// the record is written.
-func (a *Agent) recordCRIUCapture(ctx context.Context, hash, checkpointID string, req CheckpointRequest, image string, gpushare bool, log *logrus.Entry) {
+// the record is written. Return the same restore checks for the L2 manifest.
+func (a *Agent) recordCRIUCapture(ctx context.Context, hash, checkpointID string, req CheckpointRequest, image string, gpushare bool, log *logrus.Entry) map[string]string {
+	scope, pod, err := a.criuCaptureScope(ctx, req)
+	if err != nil {
+		log.WithError(err).Warn("CRIU capture not recorded: cannot verify the source pod and namespace")
+		return nil
+	}
+	// L2 can publish this checkpoint even when the local store keeps
+	// an earlier capture of the same hash or has no manifest recorder.
+	// A dump retains gpushare mounts even if the library was never loaded.
+	scope["gpushare"] = strconv.FormatBool(gpushare || webhook.GPUShareMounted(pod, req.ContainerName))
+	if id := webhook.PodBundleID(pod); id != "" {
+		scope[webhook.BundleMeta] = id
+	}
+	pc := pod.Annotations[webhook.ProcessConfigAnnotation]
+	if req.ContainerName != "" {
+		pc = webhook.ProcessConfigOf(pc, req.ContainerName)
+	}
+	if pc != "" {
+		scope[webhook.ProcessConfigMeta] = pc
+	}
 	r, ok := a.captureBackend.(checkpointstore.ManifestRecorder)
 	if !ok || hash == "" {
 		log.Debug("CRIU capture not recorded: no capture record store")
-		return
+		return scope
 	}
 	// The catalog is content-addressed: a later capture of the same hash
 	// keeps the first checkpoint's id. Keep the record on that checkpoint
@@ -789,15 +951,8 @@ func (a *Agent) recordCRIUCapture(ctx context.Context, hash, checkpointID string
 		if id := prev.SourcePodMeta["checkpoint_id"]; id != "" && id != checkpointID && prev.CaptureMethod == "criu" {
 			log.WithFields(logrus.Fields{"hash": checkpointstore.ShortHash(hash), "recorded": id, "new": checkpointID}).
 				Info("CRIU capture of an already recorded hash; restores keep using the recorded checkpoint")
-			return
+			return scope
 		}
-	}
-	// The restore admits only pods of the capture's tenant scope; without
-	// it recorded, no pod could restore this checkpoint.
-	scope, err := a.criuGroupScope(ctx, req.Namespace)
-	if err != nil {
-		log.WithError(err).Warn("CRIU capture not recorded: cannot read the namespace's tenant scope; pods restoring from it will start fresh")
-		return
 	}
 	m := checkpointstore.Manifest{
 		Hash:          hash,
@@ -806,43 +961,14 @@ func (a *Agent) recordCRIUCapture(ctx context.Context, hash, checkpointID string
 		SourcePodMeta: map[string]string{
 			"engine": "criu", "checkpoint_id": checkpointID,
 			"namespace": req.Namespace, "pod": req.PodName, "image": image, "node": a.config.NodeName,
-			checkpointstore.CRIUScopeMetaKey: scope,
 		},
 	}
-	if gpushare || a.podGPUShareMounted(ctx, req.Namespace, req.PodName, req.ContainerName) {
-		// The restore mounts the checkpoint's chunk store and the library.
-		// It must also when the pod had them mounted but its processes
-		// never loaded the library (their GPU state went through the CUDA
-		// plugin): the dump saved those mounts, and CRIU cannot restore a
-		// mount whose mountpoint the placeholder lacks ("Can't stat
-		// mountpoint .../nvsnap").
-		m.SourcePodMeta["gpushare"] = "true"
-	}
-	if id := a.podBundle(ctx, req.Namespace, req.PodName); id != "" {
-		// ... the library of the bundle version the pod ran with.
-		m.SourcePodMeta[webhook.BundleMeta] = id
-	}
-	if entry := a.containerColdEntrypoint(ctx, req.Namespace, req.PodName, req.ContainerName); len(entry) > 0 {
+	maps.Copy(m.SourcePodMeta, scope)
+	if entry := a.podColdEntrypoint(ctx, pod, req.ContainerName); len(entry) > 0 {
 		// A placeholder whose restore fails, in a pod nothing would
 		// recreate, starts the workload in place with it.
 		if b, err := json.Marshal(entry); err == nil {
 			m.SourcePodMeta[webhook.ColdEntrypointMeta] = string(b)
-		}
-	}
-	pc, err := a.podProcessConfig(ctx, req.Namespace, req.PodName)
-	if err != nil {
-		log.WithError(err).Warn("CRIU capture not recorded: cannot read the pod's process configuration; pods restoring from it will start fresh")
-		return
-	}
-	if pc != "" {
-		// A pod restores from it only with the same process configuration
-		// of the checkpointed container (of every container when the
-		// request names none).
-		if req.ContainerName != "" {
-			pc = webhook.ProcessConfigOf(pc, req.ContainerName)
-		}
-		if pc != "" {
-			m.SourcePodMeta[webhook.ProcessConfigMeta] = pc
 		}
 	}
 	if req.CaptureID != "" {
@@ -853,9 +979,10 @@ func (a *Agent) recordCRIUCapture(ctx context.Context, hash, checkpointID string
 	}
 	if err := r.RecordManifest(ctx, hash, m); err != nil {
 		log.WithError(err).Warn("CRIU capture not recorded; pods restoring from it will start fresh")
-		return
+		return scope
 	}
 	log.WithFields(logrus.Fields{"hash": checkpointstore.ShortHash(hash), "checkpoint": checkpointID}).Info("CRIU capture recorded for restore")
+	return scope
 }
 
 // writeLoneRestoreRecord and dropLoneRestoreRecord write and drop the

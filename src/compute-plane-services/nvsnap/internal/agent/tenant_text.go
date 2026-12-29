@@ -16,6 +16,7 @@ package agent
 //   - signatures: the IDs of the failures a fixed catalogue in code
 //     (failureCatalogue) recognizes, each with how many lines matched;
 //     never the matched text;
+//   - at Ready, numeric seconds for a fixed set of startup phases;
 //   - a pointer to the log (logPointer): the pod's namespace, name and
 //     UID, the container, its restart count and the run, so that a human
 //     can read it with kubectl logs;
@@ -234,9 +235,13 @@ type signature struct {
 	Count int   `json:"count"`
 }
 
-// countSignatures adds the signatures in line to counts. A line counts
-// once per row.
-func countSignatures(line []byte, counts map[sigID]int) {
+// countSignatures keeps only durations for a startup scan. For failure
+// evidence a line counts once per matching row.
+func countSignatures(line []byte, counts map[sigID]int, startup *logScan) {
+	if startup != nil {
+		startup.vllmTiming(line)
+		return
+	}
 	py := false
 	for i := range catalogueRows {
 		if r := &catalogueRows[i]; r.mayMatch(line) && r.re.Match(line) {
@@ -269,7 +274,7 @@ func signaturesOf(counts map[sigID]int) []signature {
 func scanText(s string) []signature {
 	counts := map[sigID]int{}
 	for line := range strings.SplitSeq(s, "\n") {
-		countSignatures([]byte(line), counts)
+		countSignatures([]byte(line), counts, nil)
 	}
 	return signaturesOf(counts)
 }
@@ -318,6 +323,7 @@ type word = report.Safe
 var (
 	runPrevious = report.Msg("previous")
 	runCurrent  = report.Msg("current")
+	runStartup  = report.Msg("startup")
 )
 
 // ourError is what may be said of an error nvsnap or the API server made:
@@ -383,6 +389,43 @@ type logScan struct {
 	// in the JSON (unexported), and scalars, as report.JSON takes.
 	seen           bool
 	seenLo, seenHi int32
+	// Startup observations never enter failure evidence or the scan cache.
+	weights, model, compile, graphs, engine time.Duration
+	// A measured phase may round to zero. Keep only scalar observations.
+	sawWeights, sawModel, sawCompile, sawGraphs, sawEngine bool
+}
+
+// One maximum per phase across ranks. The totals include other phases.
+// Keep the numeric grammar narrow and never copy a log fragment to a sink.
+const startupSeconds = `([0-9]{1,5}(?:\.[0-9]{1,9})?) (?:s|secs?|seconds?)\b`
+
+var (
+	weightTime  = regexp.MustCompile(`\bLoading weights took ` + startupSeconds)
+	modelTime   = regexp.MustCompile(`\bModel loading took [0-9]+(?:\.[0-9]+)? GiB memory and ` + startupSeconds)
+	compileTime = regexp.MustCompile(`\btorch\.compile (?:takes|took) ` + startupSeconds + ` in total\b`)
+	graphTime   = regexp.MustCompile(`\bGraph capturing finished in ` + startupSeconds)
+	engineTime  = regexp.MustCompile(`\binit engine \(profile, create kv cache, warmup model\) took ` + startupSeconds)
+)
+
+func (s *logScan) vllmTiming(line []byte) {
+	if !bytes.Contains(line, []byte(" took ")) && !bytes.Contains(line, []byte(" takes ")) && !bytes.Contains(line, []byte(" finished in ")) {
+		return
+	}
+	for _, phase := range [...]struct {
+		pattern *regexp.Regexp
+		maximum *time.Duration
+		seen    *bool
+	}{
+		{weightTime, &s.weights, &s.sawWeights}, {modelTime, &s.model, &s.sawModel}, {compileTime, &s.compile, &s.sawCompile},
+		{graphTime, &s.graphs, &s.sawGraphs}, {engineTime, &s.engine, &s.sawEngine},
+	} {
+		if m := phase.pattern.FindSubmatch(line); m != nil {
+			if d, err := time.ParseDuration(string(m[1]) + "s"); err == nil {
+				*phase.seen = true
+				*phase.maximum = max(*phase.maximum, d)
+			}
+		}
+	}
 }
 
 // saw notes a restart count the scan read from the live pod.
@@ -446,8 +489,15 @@ const (
 // one.
 func tenantLogOptions(container string, run word) *corev1.PodLogOptions {
 	lines := int64(tenantLogLines)
-	return &corev1.PodLogOptions{Container: container, Previous: run == runPrevious, TailLines: &lines}
+	opts := &corev1.PodLogOptions{Container: container, Previous: run == runPrevious, TailLines: &lines}
+	if run == runStartup {
+		limit := int64(startupLogBytes)
+		opts.LimitBytes = &limit
+	}
+	return opts
 }
+
+const startupLogBytes = 1 << 20
 
 const (
 	// tenantScanKeep is how long a run's scan is kept for its next reader:
@@ -583,6 +633,10 @@ func (a *Agent) scanTenantLog(ctx context.Context, pod *corev1.Pod, container st
 	if want != "" && runIDOf(live, container, run) != want {
 		s.Pointer.Unverified = true
 	}
+	if run == runStartup && (want == "" || s.Pointer.Unverified || !known || liveRestarts != restarts) {
+		s.Pointer.Unverified = true
+		return s
+	}
 	key := scanKey{uid: pod.UID, container: container, restartCount: liveRestarts, run: run, runID: lastTerminatedID(live, container)}
 	if k, ok := a.tenantScans.get(key, time.Now()); known && key.runID != "" && ok {
 		s.Signatures, s.Lines, s.LongLines, s.Cut = k.Signatures, k.Lines, k.LongLines, k.Cut
@@ -594,18 +648,29 @@ func (a *Agent) scanTenantLog(ctx context.Context, pod *corev1.Pod, container st
 		return s
 	}
 	counts := map[sigID]int{}
+	budget := tenantLogBytes
+	var startup *logScan
+	if run == runStartup {
+		budget, startup = startupLogBytes, &s
+	}
 	br := bufio.NewReaderSize(r, tenantLineMax)
 	read, ended := 0, false
-	for !ended && read <= tenantLogBytes {
+	for !ended && read <= budget {
+		if startup != nil && ctx.Err() != nil {
+			s.Err = ourErr(ctx.Err())
+			break
+		}
 		line, err := br.ReadSlice('\n')
 		read += len(line)
 		if len(line) > 0 {
 			s.Lines++
-			countSignatures(line, counts)
+			if startup == nil || ((err == nil || err == io.EOF) && read <= budget) {
+				countSignatures(line, counts, startup)
+			}
 		}
 		if err == bufio.ErrBufferFull { // a long line: the rest of it is skipped
 			s.LongLines++
-			for err == bufio.ErrBufferFull && read <= tenantLogBytes {
+			for errors.Is(err, bufio.ErrBufferFull) && read <= budget {
 				var rest []byte
 				rest, err = br.ReadSlice('\n')
 				read += len(rest)
@@ -630,7 +695,7 @@ func (a *Agent) scanTenantLog(ctx context.Context, pod *corev1.Pod, container st
 	s.Signatures = signaturesOf(counts)
 	// A current run that ended with no container ID: the kubelet can serve
 	// an earlier run's log for it.
-	if run == runCurrent && !currentRunNamed(live, container) {
+	if (run == runCurrent || run == runStartup) && !currentRunNamed(live, container) {
 		s.Pointer.Unverified = true
 	}
 	if want != "" && runIDOf(after, container, run) != want {

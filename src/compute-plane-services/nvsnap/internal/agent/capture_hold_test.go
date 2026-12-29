@@ -6,9 +6,13 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/sirupsen/logrus"
+	logtest "github.com/sirupsen/logrus/hooks/test"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -399,6 +403,30 @@ func TestUnholdForCapture(t *testing.T) {
 	cond := capturehold.Get(got)
 	if cond == nil || cond.Reason != capturehold.AwaitingReason || !capturehold.Held(got) {
 		t.Errorf("after an attempt that did not start: %+v", cond)
+	}
+}
+
+// The v1 caller consumes the error itself, without a namespace capturer.
+func TestUnholdForCaptureWarnsOnce(t *testing.T) {
+	c, kc := trustFixture(t)
+	h := held(stsRank("worker", "0", "1", "rs-1", false), time.Now())
+	h.Status.Conditions = append(h.Status.Conditions, corev1.PodCondition{
+		Type: capturehold.Condition, Status: corev1.ConditionFalse, Reason: capturehold.CapturingReason,
+	})
+	createPods(t, kc, h)
+	reset := errors.New("connection reset by peer")
+	kc.PrependReactor("patch", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, reset
+	})
+	logged := logtest.NewLocal(c.a.log)
+	c.unholdForCapture(t.Context(), []*corev1.Pod{h}, logrus.NewEntry(c.a.log))
+	entries := logged.AllEntries()
+	if len(entries) != 1 || entries[0].Level != logrus.WarnLevel {
+		t.Fatalf("want one unmark warning, got %v", entries)
+	}
+	err, _ := entries[0].Data[logrus.ErrorKey].(error)
+	if !errors.Is(err, reset) || !strings.Contains(err.Error(), h.Name) {
+		t.Errorf("warning missing member or patch error: %v", err)
 	}
 }
 

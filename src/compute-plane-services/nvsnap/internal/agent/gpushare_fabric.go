@@ -1150,6 +1150,8 @@ type GroupCheckpointRequest struct {
 	// capture sets 1: a namespace of one pod runs the same vote, with one
 	// voter. Not part of the HTTP request.
 	minMembers int
+	// dispatch is present for automatic captures with a recovery record.
+	dispatch *captureDispatch
 }
 
 // GroupMemberResult is one member's outcome.
@@ -1207,6 +1209,9 @@ func (a *Agent) groupCheckpoint(ctx context.Context, req GroupCheckpointRequest,
 		if pod.DeletionTimestamp != nil || pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
 			return nil, fmt.Errorf("member %s/%s: source pod is ending", m.Namespace, m.PodName)
 		}
+		if !a.captureEnvironmentMatches(ctx, pod, m.ContainerName) {
+			return nil, fmt.Errorf("member %s/%s: environment sources changed or cannot be verified", m.Namespace, m.PodName)
+		}
 		uids[i] = pod.UID
 		req.Members[i].SourcePodUID = string(pod.UID)
 		baselines[i] = baselineOf(pod)
@@ -1234,6 +1239,14 @@ func (a *Agent) groupCheckpoint(ctx context.Context, req GroupCheckpointRequest,
 		}
 	}
 
+	// Only now, after resolving every peer and validating the original
+	// pod UIDs, can another node's agent be involved in stopping pods.
+	if req.dispatch != nil {
+		if err := a.criuRestorer().markDispatch(ctx, req.dispatch, session); err != nil {
+			return nil, fmt.Errorf("record capture dispatch: %w", err)
+		}
+	}
+
 	res := &GroupCheckpointResult{Session: session, Members: make([]GroupMemberResult, len(req.Members))}
 	var mu sync.Mutex
 	finished := make([]bool, len(req.Members))
@@ -1252,6 +1265,7 @@ func (a *Agent) groupCheckpoint(ctx context.Context, req GroupCheckpointRequest,
 		m.GPUShareRankNodes = rankNodes(rankPods)
 		m.GPUShareFabricMembers = len(fabric)
 		m.GroupFreeze = true
+		m.Recovery = req.dispatch
 		wg.Add(1)
 		go func(i int, m CheckpointRequest) {
 			defer wg.Done()

@@ -609,6 +609,11 @@ func TestSpendRuleRecapture(t *testing.T) {
 	if !RuleRecaptureDue(d) || len(d) != len(due()) {
 		t.Fatalf("uncounted refusals changed the record: %v", d)
 	}
+	// A member placed where no agent runs is counted: it recurs with
+	// every pod set placed so, and admission must stop holding for it.
+	if dn := due(); !SpendRuleRecapture(dn, held("sr-n"), refuse(ReasonNoNodeAgent, "no agent runs on node cpu-1")) {
+		t.Fatalf("no-node-agent not counted: %v", dn)
+	}
 
 	// One held namespace refused again and again counts once.
 	d = due()

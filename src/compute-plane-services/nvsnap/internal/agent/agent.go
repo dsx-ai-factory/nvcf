@@ -133,6 +133,8 @@ type Config struct {
 	// agent API. Sourced from a Secret rather than a flag so it does not
 	// land in the pod spec or in `ps` output. Empty disables the check.
 	AuthToken string
+	// SecretEnvKey is dedicated to comparing Secret-backed inputs across deployments.
+	SecretEnvKey []byte `json:"-"`
 	// AuthMode is disabled (default), permissive, or required. See auth.go
 	// for why the rollout needs a permissive state.
 	AuthMode   AuthMode
@@ -146,6 +148,14 @@ type Config struct {
 	// memory limit >= working set (else the warmed cache is reclaimed).
 	// See prewarm.go.
 	Prewarm bool
+
+	// L2FetchWorkers bounds file copies from a mounted L2 checkpoint.
+	// Zero keeps the environment setting or its default.
+	L2FetchWorkers int
+
+	// ReplayEmptyDirLimit applies to each emptyDir outside the replay
+	// allowlist. Nil keeps the environment fallback. Zero is a real limit.
+	ReplayEmptyDirLimit *int64
 
 	// RootfsCapture is the optional rootfs-only capture loop config. Off
 	// by default; opt in per node via cmd flags. See rootfsonly_integration.go.
@@ -372,6 +382,8 @@ type Agent struct {
 	// tenantScans bounds the tenant log scans in flight and keeps a run's
 	// scan for the next reader of the same run (tenant_text.go).
 	tenantScans tenantScanState
+	// Bound the queue of Ready events waiting for a tenant scan.
+	startupPending atomic.Int32
 
 	// identityDisabledSeen holds the identity records admission found
 	// with identity restore off, each counted once (identityRecordVisible).
@@ -457,6 +469,8 @@ type Agent struct {
 	// pre-nvsnap#63 era, the CRIU path does NOT promote into this
 	// backend — that's what l2Backend is for now.
 	captureBackend checkpointstore.Backend
+	localCaptures  *checkpointstore.Local
+	captureFetchMu sync.RWMutex // exclude retirement while a peer fetch publishes
 
 	// l2Backend is the per-capture PVC backend (PerCapturePVCBackend,
 	// nvsnap#63) that the CRIU path promotes its hostPath dump into.
@@ -563,6 +577,23 @@ type Agent struct {
 	// rox mount triggers exactly one sequential prewarm. See prewarm.go.
 	prewarmed sync.Map
 }
+
+// PeerFetchConcurrency reports the shared limit for requests to peers.
+func PeerFetchConcurrency() int { return peerFetchConcurrency }
+
+// ConfigurePeerFetchConcurrency applies the daemon's override once, before
+// the first agent, client request or worker. All peers use this transport.
+func ConfigurePeerFetchConcurrency(workers int) {
+	configurePeerFetch.Do(func() {
+		if workers > 0 {
+			peerFetchConcurrency = workers
+			peerTransport.MaxIdleConns = 2 * workers
+			peerTransport.MaxIdleConnsPerHost = 2 * workers
+		}
+	})
+}
+
+var configurePeerFetch sync.Once
 
 // newAgentLogger is the agent's logger. Every entry is redacted
 // (internal/redact) before any hook or the formatter sees it: a log field
@@ -729,7 +760,7 @@ func (a *Agent) Run(ctx context.Context) error {
 	router := a.newRouter()
 
 	// Node-local model cache: its peer routes and its controller.
-	a.startNodeModelCache(ctx, router)
+	a.startNodeModelCache(ctx, router, buildKubeClient)
 
 	a.server = &http.Server{
 		Addr:              a.config.ListenAddr,
@@ -788,6 +819,7 @@ func (a *Agent) Run(ctx context.Context) error {
 		// Completes writer volumes and binds them into pending readers on
 		// this node (docs/design/helm-shared-model-volume.md).
 		mvc := &ModelVolumeController{
+			peerURL:           a.peerAgentURL,
 			Kube:              a.kubeClient,
 			Provisioner:       a.modelVolume,
 			Minter:            a.modelMinter,
@@ -797,6 +829,7 @@ func (a *Agent) Run(ctx context.Context) error {
 			HolderPullSecrets: l2PullSecrets(a.config.L2),
 			Copier:            NewAgentCopier("/host", a.log.WithField("subsys", "modelvolume.copy")),
 			Cache:             a.cacheVolume,
+			podEvent:          a.podEvent,
 			RefreshDisabled:   a.config.ModelVolume.RefreshDisabled,
 			RefreshCooldown:   a.config.ModelVolume.RefreshCooldown,
 			Log:               a.log.WithField("subsys", "modelvolume"),
@@ -1008,7 +1041,7 @@ func (a *Agent) newRouter() *mux.Router {
 	// {id} with 400 before the caller is authenticated, telling an
 	// unauthenticated client which routes exist and how their variables are
 	// shaped. Authenticate, then validate.
-	if guard := tokenGuard(a.config.AuthMode, a.config.AuthToken, a.log); guard != nil {
+	if guard := tokenGuard(a.config.AuthMode, a.config.AuthToken, a.log, a.checkMountPrep); guard != nil {
 		router.Use(guard)
 		a.log.WithField("mode", a.config.AuthMode).Info("Agent API authentication enabled")
 	} else {
@@ -1105,6 +1138,7 @@ func (a *Agent) newRouter() *mux.Router {
 	// EnsureCaptureLocal (capture_cascade.go) drives these from a peer
 	// agent when the in-agent admission webhook resolves a hash that
 	// landed on a different node than the one answering the webhook.
+	router.HandleFunc("/v1/captures/{hash}", a.retireCaptureHandler).Methods("DELETE")
 	router.HandleFunc("/v1/captures/{hash}/manifest", a.captureManifestHandler).Methods("GET")
 	router.HandleFunc("/v1/captures/{hash}/file", a.captureFileHandler).Methods("GET")
 	// Rootfs cascade fan-out trigger (GH #114). The CRIU sibling
@@ -1169,6 +1203,10 @@ func (a *Agent) listCheckpointsHandler(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 
+		// Old metadata may contain raw argv, including credentials.
+		if info, ok := metadata["catalogInfo"].(map[string]any); ok {
+			delete(info, "engineFlags")
+		}
 		// Add directory size if not in metadata
 		if _, ok := metadata["checkpointSize"]; !ok {
 			dirPath := filepath.Join(a.config.CheckpointDir, entry.Name())
@@ -1351,6 +1389,7 @@ func (a *Agent) listCheckpointFilesHandler(w http.ResponseWriter, r *http.Reques
 func (a *Agent) checkpointManifestHandler(w http.ResponseWriter, r *http.Request) {
 	id := mux.Vars(r)["id"]
 	checkpointDir := filepath.Join(a.config.CheckpointDir, id)
+	stable := peerReadGuard(a.config.CheckpointDir, id)
 	if _, err := os.Stat(checkpointDir); os.IsNotExist(err) {
 		fail(w, http.StatusNotFound, codeNotFound, report.Msg("checkpoint not found"))
 		return
@@ -1383,6 +1422,15 @@ func (a *Agent) checkpointManifestHandler(w http.ResponseWriter, r *http.Request
 		return
 	}
 	private := a.config.privateIDs()
+
+	var nonce string
+	if !cachedir {
+		var err error
+		if nonce, err = readCaptureNonce(checkpointDir); err != nil {
+			fail(w, http.StatusConflict, codeConflict, report.Msg("capture nonce unavailable"))
+			return
+		}
+	}
 
 	type manifestFile struct {
 		Path  string `json:"path"`
@@ -1422,6 +1470,10 @@ func (a *Agent) checkpointManifestHandler(w http.ResponseWriter, r *http.Request
 		failErr(w, http.StatusInternalServerError, err, codeInternal)
 		return
 	}
+	if !stable() {
+		fail(w, http.StatusConflict, codeConflict, report.Msg("checkpoint fetch in progress or changed during read"))
+		return
+	}
 	if cachedir {
 		afterCachedirListed(id)
 		// The listing is of one generation only if it is the same after
@@ -1430,6 +1482,9 @@ func (a *Agent) checkpointManifestHandler(w http.ResponseWriter, r *http.Request
 			fail(w, http.StatusConflict, codeConflict, report.Msg("the capture changed while it was listed"))
 			return
 		}
+	} else if after, err := readCaptureNonce(checkpointDir); err != nil || after != nonce {
+		fail(w, http.StatusConflict, codeConflict, report.Msg("the capture changed while it was listed"))
+		return
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -1441,6 +1496,8 @@ func (a *Agent) checkpointManifestHandler(w http.ResponseWriter, r *http.Request
 	}
 	if cachedir {
 		out["generation"] = generation
+	} else if nonce != "" {
+		out["capture_nonce"] = nonce
 	}
 	_ = json.NewEncoder(w).Encode(out)
 }
@@ -1547,6 +1604,7 @@ func (a *Agent) readCheckpointFileHandler(w http.ResponseWriter, r *http.Request
 	}
 
 	checkpointDir := filepath.Join(a.config.CheckpointDir, id)
+	stable := peerReadGuard(a.config.CheckpointDir, id)
 
 	// Validate checkpoint exists
 	if _, err := os.Stat(checkpointDir); os.IsNotExist(err) {
@@ -1593,6 +1651,17 @@ func (a *Agent) readCheckpointFileHandler(w http.ResponseWriter, r *http.Request
 		fail(w, http.StatusNotFound, codeNotFound, report.Msg("file not found"))
 		return
 	}
+	// Older clients do not pin the request. Always identify this
+	// capture in the response so new clients can reject an ID reuse.
+	var nonce string
+	if generation == "" {
+		want := r.Header.Get(captureNonceHeader)
+		nonce, err = readCaptureNonce(checkpointDir)
+		if err != nil || (want != "" && nonce != want) {
+			fail(w, http.StatusConflict, codeConflict, report.Msg("not the capture asked for"))
+			return
+		}
+	}
 	info, err := os.Stat(targetFile)
 	if err != nil {
 		fail(w, http.StatusNotFound, codeNotFound, report.Msg("file not found"))
@@ -1614,17 +1683,27 @@ func (a *Agent) readCheckpointFileHandler(w http.ResponseWriter, r *http.Request
 		return
 	}
 	defer func() { _ = f.Close() }()
+	if !stable() {
+		fail(w, http.StatusConflict, codeConflict, report.Msg("checkpoint fetch in progress or changed during read"))
+		return
+	}
 	if generation != "" {
 		afterCachedirFileOpened(id)
 		if g, gerr := cachedirGeneration(checkpointDir); gerr != nil || g != generation {
 			fail(w, http.StatusConflict, codeConflict, report.Msg("the capture changed while the file was opened"))
 			return
 		}
-		// What is served is what was opened.
-		if info, err = f.Stat(); err != nil {
-			fail(w, http.StatusNotFound, codeNotFound, report.Msg("file not found"))
-			return
-		}
+	} else if after, nonceErr := readCaptureNonce(checkpointDir); nonceErr != nil || after != nonce {
+		fail(w, http.StatusConflict, codeConflict, report.Msg("the capture changed while the file was opened"))
+		return
+	}
+	// What is served is what was opened.
+	if info, err = f.Stat(); err != nil {
+		fail(w, http.StatusNotFound, codeNotFound, report.Msg("file not found"))
+		return
+	}
+	if nonce != "" {
+		w.Header().Set(captureNonceHeader, nonce)
 	}
 	// Content type based on extension. Most CRIU images are
 	// application/octet-stream; small textual files get text/plain so

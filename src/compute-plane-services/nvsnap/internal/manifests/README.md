@@ -22,6 +22,3 @@ manifests. Build and test time only; no shipped binary imports it.
 - `restore.go`: `RenderRestore` and `IsCRIUV2Source`.
 - `conformance_test.go`: the checks, for example that a restore manifest uses
   its source's image and that multi-GPU sources are not CRIU.
-
-`workloads.yaml` is read by no code or build file here; its header names a
-`source.go` and a `go generate` step that do not exist.

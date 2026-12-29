@@ -12,7 +12,6 @@ import { Settings } from './pages/Settings';
 import { Clusters } from './pages/Clusters';
 import { Events } from './pages/Events';
 import { Demo } from './pages/Demo';
-import { Blobstore } from './pages/Blobstore';
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -37,7 +36,6 @@ function App() {
               <Route path="/checkpoints/:id" element={<CheckpointDetail />} />
               <Route path="/restores" element={<Restores />} />
               <Route path="/nodes" element={<Nodes />} />
-              <Route path="/blobstore" element={<Blobstore />} />
               <Route path="/clusters" element={<Clusters />} />
               <Route path="/events" element={<Events />} />
               <Route path="/policies" element={<Policies />} />

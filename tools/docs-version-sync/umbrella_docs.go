@@ -125,6 +125,13 @@ func validateUmbrellaDocsCatalog(root string, manifest *umbrellaManifest, data [
 	if err := validateUmbrellaDocsOutputs(expected.Outputs, catalog.Outputs); err != nil {
 		return err
 	}
+	if manifest.SchemaVersion == 2 {
+		product, err := catalogAtCommit(root, inputs.ProductCommit)
+		if err != nil {
+			return err
+		}
+		allowUmbrellaDocsSupplementalImages(expected, catalog, product)
+	}
 	// Presentation may evolve; release inputs and published artifact locations cannot.
 	actual := *catalog
 	actual.Outputs = nil

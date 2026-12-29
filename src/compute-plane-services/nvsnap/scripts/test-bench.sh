@@ -33,6 +33,7 @@ set -euo pipefail
 SCRIPT_DIR="$(dirname "$(readlink -f "$0")")"
 PROJECT_ROOT="$(dirname "$SCRIPT_DIR")"
 source "$SCRIPT_DIR/lib/restore-guard.sh"
+source "$SCRIPT_DIR/lib/e2e.sh"
 source "$SCRIPT_DIR/versions.sh"
 source "$SCRIPT_DIR/lib/wait-progress.sh"
 
@@ -43,7 +44,9 @@ TMP_FILES=()
 cleanup_tmp_files() {
     local f
     for f in "${TMP_FILES[@]:-}"; do
-        [ -n "$f" ] && rm -f "$f"
+        if [[ -n $f ]]; then
+            rm -f "$f"
+        fi
     done
 }
 trap cleanup_tmp_files EXIT
@@ -150,9 +153,9 @@ case "$WORKLOAD" in
         # NIM 1.7.1-variant of the same model — kept for parallel measurement.
         # Blocked on Riva ASR cudaHostUnregister post-restore failure (see
         # docs/results/PDF-BENCH-RESULTS.md whisper footnote — same class of bug).
-        POD_NAME="bench-gemma-4-31b"
+        POD_NAME="bench-gemma-4-31b-nim"
         CONTAINER_NAME="nim"
-        RESTORE_POD_NAME="bench-gemma-4-31b-restored"
+        RESTORE_POD_NAME="bench-gemma-4-31b-nim-restored"
         RESTORE_CONTAINER_NAME="restore"
         PORT=8000
         MODEL="google/gemma-4-31b-it"
@@ -443,10 +446,7 @@ verify_infer() {
     out=$(kubectl -n "$NAMESPACE" exec "$pod" -c "$container" -- \
         env LD_PRELOAD= curl -sf -m 30 -X POST "http://localhost:${PORT}${INFER_ENDPOINT}" \
         -H "Content-Type: application/json" -d "$INFER_DATA" 2>/dev/null || true)
-    if echo "$out" | grep -q "$INFER_VERIFY_PATTERN"; then
-        return 0
-    fi
-    return 1
+    inference_response_ok "$INFER_VERIFY_PATTERN" <<< "$out"
 }
 
 # ─── Phase 1: Cold start ──────────────────────────────────────────────────────
@@ -657,8 +657,7 @@ PY
             verify_capture_committed "$CHECKPOINT_ID" || exit 1
         else
             SNAPSHOT_TIME=$(( $(date +%s) - local_start ))
-            CHECKPOINT_ID=$(printf '%s\n' "$CHECKPOINT_OUT" | grep "Checkpoint ID:" | awk '{print $NF}' || true)
-            if [ -z "$CHECKPOINT_ID" ]; then
+            if ! CHECKPOINT_ID=$(checkpoint_id_from_output <<< "$CHECKPOINT_OUT"); then
                 log_error "checkpoint failed; output:"
                 echo "$CHECKPOINT_OUT"
                 exit 1
@@ -674,19 +673,11 @@ if [ "$SKIP_RESTORE" -eq 0 ] && [ -n "$CHECKPOINT_ID" ]; then
     log_info "Phase 4/4: restore ($CAPTURE_PATH path)"
     kubectl -n "$NAMESPACE" delete pod "$POD_NAME" --ignore-not-found --wait=true >/dev/null 2>&1 || true
     R_MANIFEST=$(mktemp); TMP_FILES+=("$R_MANIFEST")
-    if [ "$CAPTURE_PATH" = "rootfs" ]; then
-        # Rootfs restore: just substitute the capture hash; the nvsnap
-        # webhook injects PVC mounts (and nodeAffinity for Local
-        # backend) based on nvsnap.io/restore-from. No nodeName pin.
-        sed -e "s|__CAPTURE_HASH__|$CHECKPOINT_ID|g" \
-            "$RESTORE_MANIFEST_TEMPLATE" > "$R_MANIFEST"
-    else
-        # CRIU restore: substitute CHECKPOINT_ID + pin nodeName.
-        sed -e "s|__CHECKPOINT_ID__|$CHECKPOINT_ID|g" \
-            -e "/name: CHECKPOINT_ID/{n; s|value: \"__CHECKPOINT_ID__\"|value: \"$CHECKPOINT_ID\"|;}" \
-            -e "s|nodeName: __NODE_NAME__|nodeName: $NODE|" \
-            "$RESTORE_MANIFEST_TEMPLATE" > "$R_MANIFEST"
+    RESTORE_MANIFEST_TEMPLATE=$(restore_template_for_workload "$CAPTURE_PATH" "$RESTORE_MANIFEST_TEMPLATE")
+    if [[ $CAPTURE_PATH == rootfs ]]; then
+        RESTORE_CONTAINER_NAME="$CONTAINER_NAME"
     fi
+    render_restore_manifest "$CAPTURE_PATH" "$CHECKPOINT_ID" "$NODE" "$RESTORE_MANIFEST_TEMPLATE" > "$R_MANIFEST"
     # A cold start measured here is published into PDF-BENCH-RESULTS.md as a
     # restore row, so verify before spending the run rather than after.
     assert_no_placeholders "$R_MANIFEST" || exit 1

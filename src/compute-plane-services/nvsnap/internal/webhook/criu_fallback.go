@@ -46,8 +46,8 @@ const (
 	// the namespace to identify its capture or a previous refusal.
 	FallbackScope = "scope-unavailable"
 	// FallbackNSCold is the reason of a GPU pod that namespace capture
-	// admitted cold although its function version has a record (refused,
-	// blocked, no session, or left out of a restore): it gets the cold
+	// admitted cold because a record ruled out a hold or the driver
+	// reports were incomplete. It gets the cold
 	// namespace cachedir (nscold.go), and keeps the gpushare library.
 	FallbackNSCold = metrics.FallbackNSCold
 
@@ -134,8 +134,8 @@ func DriverFallbackRequested(ctx context.Context) bool {
 
 // criuFallback reports whether pod's configuration falls back, and how.
 // Only a GPU pod admitted fresh on a CRIU cluster can: a restore
-// placeholder is CRIU's. A driver refusal selects the driver fallback.
-// With no v1 reason, cold namespace pods can use the compile cache.
+// placeholder is CRIU's. With no v1 reason, a namespace pod starting
+// cold after a record lookup or a skipped hold gets the compile cache.
 func (m *Mutator) criuFallback(ctx context.Context, pod *corev1.Pod, nsa nsAdmission) (CRIUFallback, bool) {
 	if !m.CRIUCapture || m.CRIUFallback == nil || m.CacheDir == "" || gpuRequest(pod) == 0 {
 		return CRIUFallback{}, false
@@ -150,7 +150,7 @@ func (m *Mutator) criuFallback(ctx context.Context, pod *corev1.Pod, nsa nsAdmis
 	if nsa.driverFallback {
 		ctx = context.WithValue(ctx, driverFallbackKey{}, true)
 	}
-	fb, ok := m.CRIUFallback(ctx, pod.Namespace, CRIUURI(uri, pod), podOrdinal(pod), ProcessConfig(pod))
+	fb, ok := m.CRIUFallback(ctx, pod.Namespace, CRIUURI(uri, pod), podOrdinal(pod), admissionProcess(ctx, pod))
 	if !ok || fb.Reason == "" {
 		if nsa.cold {
 			return m.nsColdFallback(ctx, pod, CRIUURI(uri, pod))

@@ -241,7 +241,8 @@ nvsnap-result v1 {"verb":"suspend","outcome":"failed","source":"resumed","class"
   froze, in any order; otherwise it is refused as `unknown`/`holder`.
 - The marker (`STATE_DIR/<pid>.holder`) records
   `<holder pid> <holder start time> <pid's start time> <pids the holder froze>`,
-  start times from `/proc/<pid>/stat`. Pid numbers are reused, and the state
+  start times from `/proc/<pid>/stat`, each as that process reads it (see
+  "The library's own threads" below). Pid numbers are reused, and the state
   directory (the container's `/tmp`) can outlive a container restart:
   - a marker whose pid's start time differs is an earlier process's.
     Nothing of this process is suspended: the marker does not count. Only
@@ -368,6 +369,36 @@ or a task's) or is annotated `nvsnap.io/gpushare: "false"`; elsewhere,
 annotate the pod `nvsnap.io/gpushare: "true"` (`internal/webhook/gpushare.go`
 `gpushareMode`). nvsnap then does the steps in Usage itself, around its
 criu-v2 capture and restore.
+
+An explicit `nvsnap.io/gpushare: "false"` also applies to restores. The
+pod starts cold if a checkpoint used gpushare or an older manifest lacks
+the mode. Either store can return a manifest without a mode. A checkpoint
+explicitly recorded without gpushare remains eligible.
+
+If a GPU rank opts out of a gpushare restore, the instance starts cold
+together. A leader already waiting for that rank records a 10-minute
+hold for the instance before deleting the waiting placeholders. A
+controller can then recreate the leader first, even after the opted-out
+rank has gone.
+
+A later webhook can opt out a v1 pod after nvsnap made it a restore
+placeholder. The agent verifies the placeholder and tries to start a
+lone pod cold in place. If a controller must replace it, the agent
+records a 10-minute hold on that namespace, controller UID and checkpoint
+before deletion. For a worker with an identity pool the hold also covers
+the pool, even while its old pod owns the last slot. This can include
+scale-up replicas of the same controller. Other controllers can still
+restore the checkpoint. A multi-pod restore records the hold for the
+affected instance in its group record.
+
+During the hold the replacement starts cold without a new gpushare
+preload or capture hold. If the agent cannot confirm the lone pod's hold,
+it keeps the placeholder, emits a warning event and retries on the next
+pod event or resync. A missing opt-out list means no holds. If admission
+cannot read the list, the pod also starts cold without gpushare. That pod
+cannot use gpushare for a later capture. See `holdLoneOptOut` and
+`criuGPUShareOptedOut` in `internal/agent/criu_auto_restore.go` and
+`holdInstanceCold` in `internal/agent/criu_group.go`.
 
 ![gpushare in nvsnap: admission, capture, the checkpoint, and the restore of a placeholder](../figures/nvsnap-gpushare-integration.svg)
 
@@ -1747,6 +1778,20 @@ and passes the call on to the caller's UCX copy. No engine code is involved.
   cannot ask `tids` before it lets them run, so it checks each thread it
   left running for its name against `tids` once the control thread
   answers, and fails, leaving them stopped, on a mismatch.
+- Every start time the tool reads (the threads `tids` names, each pid's
+  identity, a marker's pid and holder) is read as the process itself reads
+  it, in the process's own time namespace. The kernel shifts a `/proc`
+  start time by the boottime offset of the reader's time namespace, and a
+  CRIU restore puts the restored tree in a time namespace of its own
+  ([RESTORE-CLOCK-GPU-RELOAD.md](RESTORE-CLOCK-GPU-RELOAD.md)), so the
+  library, reading inside it, and a tool reading outside disagree about
+  the same thread. When the process is in another time namespace than the
+  tool, a child of the tool joins it (`setns`, which needs `CAP_SYS_ADMIN`)
+  and reads the file there; a start time that cannot be read that way is
+  never converted or guessed: the pid counts as lost, or the thread as
+  unproven, and the run refuses. Values read this way do not depend on the
+  namespaces the agent entered to start the tool, so a later run compares
+  them as they were recorded.
 - IMEX and fabric handles. Fabric handles need the process's driver clients
   subscribed to an IMEX channel; a driver restore drops the subscription and
   libcuda does not renew it, so fabric create, import and multicast fail with

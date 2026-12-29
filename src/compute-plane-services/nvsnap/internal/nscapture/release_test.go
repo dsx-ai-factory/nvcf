@@ -77,7 +77,8 @@ func markCapturing(b *captureBed, i int) {
 	b.eng.setHold([]*corev1.Pod{&b.eng.pods[i]}, corev1.ConditionFalse, capturehold.CapturingReason, "")
 }
 
-// Another node is capturing the namespace (it read it differently): an
+// Another node is capturing the namespace (it read it differently, and
+// lost the namespace's lock while it dumps: its record is live): an
 // attempt here that ends with the members running releases nothing a
 // capture is dumping. Not applicable releases none of the namespace;
 // a refusal releases no pod marked as being captured.
@@ -101,6 +102,7 @@ func TestCaptureDecisionNeverReleasesAPodBeingCaptured(t *testing.T) {
 			b := newCaptureBed(t, shapes[0], "sr-a")
 			gateAll(b)
 			markCapturing(b, 0)
+			b.eng.liveNS, b.eng.liveClaim = "sr-a", "another-claim"
 			tc.set(b)
 			if res := b.cap.Attempt(context.Background(), "sr-a"); res.Outcome != tc.outcome {
 				t.Fatalf("outcome %+v, want %s", res, tc.outcome)

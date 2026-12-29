@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"time"
 
 	"github.com/cenkalti/backoff/v4"
@@ -35,6 +36,11 @@ const (
 	SecretsFileCheckInterval = 30 * time.Second
 	secretsFileCheckTimeout  = 180 * time.Second
 )
+
+// secretKeyPattern matches the secret names the telemetry API accepts. Keys and
+// subkeys become file names under the output directory, so they must not
+// contain a path separator or start with a dot.
+var secretKeyPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]*$`)
 
 // validateAndReadSecretFile checks if the secret file exists and is a valid JSON file.
 func validateAndReadSecretFile(secretsFile string, maxElapsedTime time.Duration) ([]byte, error) {
@@ -74,6 +80,7 @@ func validateAndReadSecretFile(secretsFile string, maxElapsedTime time.Duration)
 // RunSecretsExtractor reads a JSON file containing secrets and creates individual files for each secret.
 // - For string values, it creates a single file with the key name as the filename.
 // - For dictionary (map) values, it flattens the dictionary and creates multiple files with filenames formatted as "<key>-<subkey>".
+// Keys and subkeys that are not valid file names are skipped.
 func RunSecretsExtractor(secretsFile, outputDir string) error {
 	start := time.Now()
 	status := metrics.StatusSuccess
@@ -106,6 +113,10 @@ func RunSecretsExtractor(secretsFile, outputDir string) error {
 	}
 
 	for secretName, secretValue := range secrets {
+		if !secretKeyPattern.MatchString(secretName) {
+			logger.Logger.Errorf("Skipping secret %q: name must match %s", secretName, secretKeyPattern)
+			continue
+		}
 		switch value := secretValue.(type) {
 		case string:
 			// Write string values directly to a file named after the key
@@ -119,6 +130,10 @@ func RunSecretsExtractor(secretsFile, outputDir string) error {
 		case map[string]interface{}:
 			// Flatten dictionary values and create files for each subkey
 			for subKey, subValue := range value {
+				if !secretKeyPattern.MatchString(subKey) {
+					logger.Logger.Errorf("Skipping field %q of secret %q: name must match %s", subKey, secretName, secretKeyPattern)
+					continue
+				}
 
 				secretName := fmt.Sprintf("%s-%s", secretName, subKey)
 				subValueStr, ok := subValue.(string)

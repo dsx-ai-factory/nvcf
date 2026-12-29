@@ -9,7 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
-	"time"
+	"testing/synctest"
 
 	"github.com/gorilla/mux"
 	"github.com/sirupsen/logrus"
@@ -34,17 +34,17 @@ import (
 func TestModelCacheTenantScopeReadsTheLabelBeforeTheAgentHasAClient(t *testing.T) {
 	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "team-ns", Labels: map[string]string{"org": "acme"}}}
 	kube := fake.NewSimpleClientset(ns)
-	prev := buildKubeClient
-	buildKubeClient = func() (kubernetes.Interface, error) { return kube, nil }
-	defer func() { buildKubeClient = prev }()
 	a := &Agent{log: logrus.New(), config: Config{AuthMode: AuthRequired, NodeName: "a", TenantLabel: "org",
-		NodeModelCache: NodeModelCacheConfig{Enabled: true, Root: cacheRootOutlivingTheTest(t)}}}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	a.startNodeModelCache(ctx, mux.NewRouter())
-	if got := a.tenantScope("team-ns"); got != "tenant:org=acme" {
-		t.Fatalf("tenant scope = %q, want tenant:org=acme", got)
-	}
+		NodeModelCache: NodeModelCacheConfig{Enabled: true, Root: t.TempDir()}}}
+	// Cancel and join the controller before the test removes its cache.
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		a.startNodeModelCache(ctx, mux.NewRouter(), func() (kubernetes.Interface, error) { return kube, nil })
+		if got := a.tenantScope("team-ns"); got != "tenant:org=acme" {
+			t.Fatalf("tenant scope = %q, want tenant:org=acme", got)
+		}
+	})
 }
 
 // A key being evicted is not served: its files go while the transfer
@@ -182,20 +182,4 @@ func TestModelCachePeerFetchIsTraced(t *testing.T) {
 	if sources == 0 || ok != 1 || failed != 1 {
 		t.Fatalf("spans: %d sources, %d fetches from a, %d failed fetches; want at least 1, 1, 1", sources, ok, failed)
 	}
-}
-
-// cacheRootOutlivingTheTest is a cache root removed after the test on a
-// best effort: the cache's own goroutines, stopped by the test's cancel,
-// may still write in it while t.TempDir's cleanup would fail the test.
-func cacheRootOutlivingTheTest(t *testing.T) string {
-	t.Helper()
-	d, err := os.MkdirTemp("", "nvsnap-model-cache-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		time.Sleep(100 * time.Millisecond)
-		_ = os.RemoveAll(d)
-	})
-	return d
 }

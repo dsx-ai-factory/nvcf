@@ -6,11 +6,9 @@ SPDX-License-Identifier: Apache-2.0
 # docker/
 
 Dockerfiles for the nvsnap images. [`ci/build-image.sh`](../ci/build-image.sh)
-builds them by component (`base`, `agent`, `server`, `l2-wait`; its
-`blobstore` component names `docker/nvsnap-blobstore/Dockerfile`, which does
-not exist), and
+builds them by component (`base`, `agent`, `server`, `l2-wait`).
 [`scripts/build-agent.sh`](../scripts/build-agent.sh) builds the agent's base
-and app images; tags come from [`scripts/versions.sh`](../scripts/versions.sh).
+and app images. Tags come from [`scripts/versions.sh`](../scripts/versions.sh).
 
 ## Image map
 
@@ -34,16 +32,6 @@ alone on distroless/static, so the agent has no CRIU or gpushare and the
 server no UI (the comments beside them). The `image-push-manual` GitHub
 workflow (manual dispatch, or a PR labelled `deploy-to-stg`) finds them by
 their `_index` targets and pushes them to the dev registry.
-
-## Stale or unreferenced
-
-- `Dockerfile.agent`: copies `docker/phase2/criu-src/` and builds
-  `cmd/restore-entrypoint`, neither of which exists; nothing builds it.
-- `phase2/`: built by `scripts/build-container.sh`, which nothing calls and
-  which copies a `bin/restore-entrypoint` whose source no longer exists.
-- `criu-builder/`: nothing references its two Dockerfiles.
-- `ci/build-image.sh blobstore` builds `docker/nvsnap-blobstore/Dockerfile`,
-  which does not exist.
 
 ## Rules
 

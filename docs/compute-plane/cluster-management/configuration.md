@@ -827,6 +827,57 @@ kubectl patch nvcfbackends.nvcf.nvidia.io -n nvca-operator "$nvcf_cluster_name" 
 kubectl get pods -n nvca-system -o yaml | grep HelmSharedStorage
 ```
 
+## Helm Validation Policy
+
+Before NVCA installs a Helm function or task, it asks ReVal to render and
+validate the chart. The `cluster.validationPolicy` NVCA setting selects the
+ReVal policy:
+
+| Policy | Behavior |
+| --- | --- |
+| `Default` | Enforces the object type list, the object count limit, and the Service, volume, and Pod security rules in [Helm Function security constraints](../../overview/helm-functions.md#3-security-constraints). ReVal may set safe defaults, such as `automountServiceAccountToken: false`, before it validates. |
+| `Unrestricted` | Enforces only the object type list and the object count limit. Other objects are installed as rendered. |
+
+<Warning>
+The `nvca-operator` chart and the compute plane stack set `Unrestricted` by
+default. With this default, NVCA does not validate the Pod security of
+workloads. Enforce Pod security with an admission policy engine on the
+cluster. See [Workload Security Policies](./workload-security.md).
+</Warning>
+
+Set the policy through `agentConfig.mergeConfig`. List extra Kubernetes types
+that charts may create, such as Dynamo resources, in
+`allowedExtraKubernetesTypes`:
+
+```yaml
+agentConfig:
+  mergeConfig: |
+    cluster:
+      validationPolicy:
+        name: Default
+        allowedExtraKubernetesTypes:
+          - group: nvidia.com
+            version: v1alpha1
+            kind: DynamoGraphDeployment
+            resource: dynamographdeployments
+```
+
+`agentConfig.mergeConfig` is a single string. A value you set replaces the
+chart default, including its `validationPolicy`. If your value omits
+`cluster.validationPolicy`, ReVal applies `Default`. Set the policy explicitly
+whenever you set `agentConfig.mergeConfig`.
+
+Check the policy in use:
+
+```bash
+kubectl get configmap agent-config-merge -n nvca-operator \
+  -o jsonpath='{.data.config\.yaml}'
+```
+
+`Default` adds checks at function deployment time. It does not replace
+admission policy. ReVal cannot validate objects that operators create at
+runtime, or container functions.
+
 ## Agent Config Merging
 
 The NVIDIA Cluster Agent supports merging custom configuration into the generated NVCA config

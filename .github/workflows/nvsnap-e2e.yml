@@ -1,0 +1,42 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+name: nvsnap e2e harness
+
+on:
+  push:
+    branches: [main, 'release-**']
+    paths: &paths
+      - 'src/compute-plane-services/nvsnap/scripts/lib/**'
+      - 'src/compute-plane-services/nvsnap/scripts/test-e2e.sh'
+      - 'src/compute-plane-services/nvsnap/scripts/test-bench.sh'
+      - 'src/compute-plane-services/nvsnap/scripts/checkpoint.sh'
+      - 'src/compute-plane-services/nvsnap/deploy/k8s/workloads/**'
+      - 'src/compute-plane-services/nvsnap/deploy/k8s/benchmarks/**'
+      - '.github/workflows/nvsnap-e2e.yml'
+  pull_request:
+    branches: [main, 'release-**']
+    paths: *paths
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  shell-tests:
+    name: Check the nvsnap e2e scripts without a cluster
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Check syntax and run shell fixtures
+        working-directory: src/compute-plane-services/nvsnap/scripts
+        shell: bash
+        run: |
+          for script in test-e2e.sh test-bench.sh checkpoint.sh lib/*.sh; do
+            bash -n "$script"
+          done
+          for test_script in lib/*-test.sh; do
+            bash "$test_script"
+          done

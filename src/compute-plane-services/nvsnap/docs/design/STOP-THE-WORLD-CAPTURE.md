@@ -99,12 +99,15 @@ Dynamo workers on Kubernetes discovery are routed to by their
 DynamoWorkerMetadata objects (`internal/agent/kube_discovery.go`). A restore
 writes them in this order:
 
-1. **Before the restore**, nothing is written: a placeholder can look ready
-   before its engine is restored (a sidecar may answer its probe). Each
-   rank's captured registration is moved to its placeholder's addresses
-   (the hosts of its transports and model card files only) and its instance IDs are
-   claimed. A registration that would still name another host stops the
-   restore (`writeRegistrations`).
+1. **Before the restore**, the replacement group waits for all its
+   placeholders and for the previous instance's restored members to be
+   gone or terminating (`restoreGroup`). A placeholder can look ready
+   before its engine is restored (a sidecar may answer its probe), so the
+   agent publishes no registrations yet. It maps the addresses in each
+   captured registration to the placeholder (the hosts of its transports
+   and model card files only), then claims each rank's instance IDs.
+   A registration that would still name another host stops the restore
+   (`writeRegistrations`).
 2. **After the restore succeeded**, the registrations are written,
    all within one budget (`registrationRetry.total`, 30 s). If one cannot be
    written, `writeRestoredRegistrations` returns an error, and the restore
@@ -116,9 +119,32 @@ writes them in this order:
    finished. A lone restore names its pod in the group record before it
    marks it; a group restore marks its ranks, then names them there.
 4. **When a restored engine dies**, the agent tries to remove its rank's
-   registration first, ahead of the GPU probe, then the other ranks', and
-   then to dispose of the pods. A companion's registration is left alone:
-   another live leader may have claimed the companion.
+   registration before the GPU probe, then the other ranks' registrations.
+   It leaves a companion's registration alone because another leader may
+   have claimed it. The restore watch identifies rank zero as the driver
+   even when a follower reports the failure (`failRestored`, `endGroup`).
+
+   Reports from several ranks of one attempt cost at most one retry.
+   When a retry is allowed, the same record update lists the pod UID
+   of each owned, restored member that still matches its captured slot
+   (`listRetryMembers`). Each entry expires after `leavingWindow()`.
+   Admission treats a listed pod as leaving only while it remains marked
+   restored, its restore and companion claims have stayed with the old
+   attempt or been released, and the pod has neither restarted nor become
+   ready since the listing (`leavingAt`, `leaving`).
+
+   Before listing pods, the agent reads the companion slot claims.
+   It retries transient read failures within the same ten-second budget.
+   It releases only claims it observed before the list and that still
+   match at the record update. If the read fails, the claims stay put.
+
+   The agent starts retry deletes in parallel within that window
+   (`deleteMembers`). Each delete checks the UID and resource version.
+   After a conflict the agent checks the rank's restore claim or the
+   companion's leader claim again. It spares a pod if another live
+   attempt holds it or the agent cannot establish whether that attempt
+   is still live. Even when a restore never ran, cleanup spares a rank
+   that started cold in place between the list and the delete.
 
 ## Cost
 

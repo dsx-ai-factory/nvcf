@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/sirupsen/logrus"
 
@@ -942,7 +943,8 @@ func TestCacheVolume_FirstPodMarkedForCapture(t *testing.T) {
 	}
 	v := viewMV(pod, patches)
 	curi := v.annotations[CacheURIAnnotation]
-	if v.labels[CacheCaptureLabel] != "true" || !strings.HasPrefix(curi, "cache://") || strings.Contains(strings.TrimPrefix(curi, "cache://"), "/") ||
+	config, _ := m.SpecCacheURI(pod)
+	if v.labels[CacheCaptureLabel] != "true" || curi != scoped(pod.Namespace, config) ||
 		v.labels[modelvolume.CacheKeyLabel] != modelvolume.Key(curi) || v.annotations[modelvolume.CacheOrdinalAnnotation] != "1" || v.annotations[modelvolume.CacheGroupSizeAnnotation] != "2" ||
 		v.annotations[CacheVolumeAnnotation] != cacheDirVolumeName || v.annotations[CacheSubpathAnnotation] != "cache" {
 		t.Errorf("rank stamps: the set identity has no ordinal, the ordinal and the StatefulSet's replica count are stamped: labels=%v ann=%v", v.labels, v.annotations)
@@ -982,6 +984,7 @@ func TestCacheVolume_SeedKeepsOwnersOfSetsThatKeptThem(t *testing.T) {
 		pod := ngcFunctionPod()
 		pod.Name = "mini-service-kimi-k3-0"
 		curi, _ := m.cacheURI(pod)
+		curi = scoped(pod.Namespace, curi)
 		cpv := &corev1.PersistentVolume{ObjectMeta: metav1.ObjectMeta{Name: "pv-cache",
 			Labels: map[string]string{modelvolume.CacheLabel: modelvolume.Key(curi), modelvolume.CompleteLabel: "true"}},
 			Spec: corev1.PersistentVolumeSpec{Capacity: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Gi")},
@@ -1031,6 +1034,7 @@ func TestCacheVolume_CompleteSeedsCachedir(t *testing.T) {
 	pod := ngcFunctionPod()
 	pod.Name = "mini-service-kimi-k3-0"
 	curi, ok := m.cacheURI(pod)
+	curi = scoped(pod.Namespace, curi)
 	if !ok {
 		t.Fatal("cache uri")
 	}
@@ -1146,6 +1150,7 @@ func TestModelVolume_EngineNGCDownload_FirstPodCapturedAfterReady(t *testing.T) 
 	kc := fake.NewSimpleClientset()
 	m, _ := mvMutatorReader(t, modelvolume.ModeBlock, modelvolume.ReaderPVC, election.RoleLeader, kc)
 	pod := kimiEnginePod()
+	m.Kube = singleRankController(pod)
 	patches, err := m.Mutate(context.Background(), pod)
 	if err != nil {
 		t.Fatal(err)
@@ -1733,6 +1738,7 @@ func TestCacheVolume_RefreshedGenerationGetsItsOwnView(t *testing.T) {
 	probe := ngcFunctionPod()
 	probe.Name = "mini-service-kimi-k3-0"
 	curi, ok := m.cacheURI(probe)
+	curi = scoped(probe.Namespace, curi)
 	if !ok {
 		t.Fatal("cache uri")
 	}
@@ -1816,5 +1822,51 @@ func TestModelVolume_PlaceholderReadsItsTenantsVolume(t *testing.T) {
 	}
 	if got := viewMV(pod, patches).annotations[modelvolume.IdentityAnnotation]; got != own {
 		t.Errorf("placeholder identity %q, want %q", got, own)
+	}
+}
+
+func TestCacheVolumeCannotAttachCompilesLocally(t *testing.T) {
+	kc := fake.NewSimpleClientset()
+	completeModelPV(t, kc, scoped("sr-fn", ngcFunctionKey))
+	m := cacheMutator(t, kc)
+	pod := ngcFunctionPod()
+	pod.Name = "mini-service-kimi-k3-0"
+	raw, ok := m.cacheURI(pod)
+	if !ok {
+		t.Fatal("missing cache identity")
+	}
+	uri := scoped(pod.Namespace, raw)
+	pv := &corev1.PersistentVolume{ObjectMeta: metav1.ObjectMeta{Name: "broken",
+		Labels:      map[string]string{modelvolume.CacheLabel: modelvolume.Key(uri), modelvolume.CompleteLabel: "true"},
+		Annotations: map[string]string{"nvsnap.io/cache-attach-failed": "true", "nvsnap.io/cache-attach-failed-at": time.Now().UTC().Format(time.RFC3339)}}}
+	pv.Spec.CSI = &corev1.CSIPersistentVolumeSource{Driver: "nvmesh-csi.excelero.com", VolumeHandle: "c:csi-c:v"}
+	pv.Spec.PersistentVolumeReclaimPolicy = corev1.PersistentVolumeReclaimRetain
+	pv.Spec.Capacity = corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Gi")}
+	if err := kc.Tracker().Add(pv); err != nil {
+		t.Fatal(err)
+	}
+	ops, err := m.Mutate(t.Context(), pod)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := viewMV(pod, ops)
+	if _, ok := v.volumes[cacheSeedVolumeName]; ok || v.labels[CacheCaptureLabel] != "" {
+		t.Fatal("admitted a cache writer or reader for the failed generation")
+	}
+	for _, init := range v.newInits {
+		if init.Name == cacheSeedInitName {
+			t.Fatal("injected cache seed init for a failed generation")
+		}
+	}
+	// Once the cooldown ends, the next pod is a cold capture candidate.
+	// It must never get the failed generation's volume, even as a seed.
+	m.CacheVolume.Now = func() time.Time { return time.Now().Add(2 * modelvolume.FailureTTL) }
+	ops, err = m.Mutate(t.Context(), pod)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v = viewMV(pod, ops)
+	if _, seeded := v.volumes[cacheSeedVolumeName]; seeded || v.labels[CacheCaptureLabel] != "true" || v.annotations[CacheURIAnnotation] != uri {
+		t.Fatal("recovery must admit a cold capture for this cache identity")
 	}
 }

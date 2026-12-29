@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -39,6 +40,11 @@ import (
 // and nothing on that path passes the gate. Emitting the lambda here would fail
 // config parsing and leave those sidecars unable to start, which is worse than
 // the ingest conflicts the filter avoids.
+
+// telemetryNamePattern matches the telemetry names the API accepts. The name is
+// part of the credential file paths in the rendered config, so it must not
+// contain a path separator or start with a dot.
+var telemetryNamePattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]*$`)
 
 type Telemetry struct {
 	Protocol Protocol `json:"protocol"`
@@ -111,6 +117,10 @@ func RenderOtelConfigFromBytes(inputData []byte, tmplConfig backendconfig.Templa
 }
 
 func RenderOtelConfig(telemetryConfig TelemetryConfig, tmplConfig backendconfig.TemplateConfig) ([]byte, error) {
+	if err := validateTelemetryNames(telemetryConfig.Telemetries); err != nil {
+		return nil, err
+	}
+
 	configData := &bytes.Buffer{}
 	if err := backendconfig.ExecuteTemplate(configData, tmplConfig); err != nil {
 		return nil, fmt.Errorf("execute config template: %v", err)
@@ -159,6 +169,15 @@ func withEscapedEndpoints(config TelemetryConfig) TelemetryConfig {
 	config.Telemetries.Metrics = escape(config.Telemetries.Metrics)
 	config.Telemetries.Traces = escape(config.Telemetries.Traces)
 	return config
+}
+
+func validateTelemetryNames(telemetries Telemetries) error {
+	for _, telemetry := range []*Telemetry{telemetries.Logs, telemetries.Metrics, telemetries.Traces} {
+		if telemetry != nil && !telemetryNamePattern.MatchString(telemetry.Name) {
+			return fmt.Errorf("invalid telemetry name %q: must match %s", telemetry.Name, telemetryNamePattern)
+		}
+	}
+	return nil
 }
 
 func getCredentialsPath() string {

@@ -32,10 +32,6 @@ home: https://github.com/dsx-ai-factory/nvcf/tree/main/src/compute-plane-service
 sources:
   - https://github.com/dsx-ai-factory/nvcf/tree/main/src/compute-plane-services/nvsnap
 
-maintainers:
-  - name: Balaji Ganesan
-    email: you@example.com
-
 # Subchart dependencies.
 #   - cert-manager + gpu-operator: installed alongside NvSnap by default
 #     so a fresh cluster needs only `helm install nvsnap …`. Operators

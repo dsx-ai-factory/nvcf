@@ -60,7 +60,7 @@ var clientVerbs = map[string]string{
 	"DeleteCollection": "deletecollection",
 }
 
-type rbacNeed struct{ group, resource, verb, where string }
+type rbacNeed struct{ group, resource, verb, where, function string }
 
 // typedClientNeeds finds every typed client call of the form
 // <client>.<Group>().<Resource>(ns).<Verb>(...), directly or through a
@@ -137,7 +137,7 @@ func typedClientNeeds(t *testing.T, dir string) []rbacNeed {
 						}
 					}
 				}
-				needs = append(needs, rbacNeed{group, resource, verb, fset.Position(call.Pos()).String()})
+				needs = append(needs, rbacNeed{group, resource, verb, fset.Position(call.Pos()).String(), fn.Name.Name})
 				return true
 			})
 		}
@@ -192,6 +192,7 @@ func agentRules(t *testing.T) map[[2]string]map[string]bool {
 	}
 	allowed := map[[2]string]map[string]bool{}
 	found := false
+	namedGrant := false
 	for _, doc := range strings.Split(strings.Join(lines, "\n"), "\n---") {
 		var role struct {
 			Kind     string `json:"kind"`
@@ -199,13 +200,23 @@ func agentRules(t *testing.T) map[[2]string]map[string]bool {
 				Name string `json:"name"`
 			} `json:"metadata"`
 			Rules []struct {
-				APIGroups []string `json:"apiGroups"`
-				Resources []string `json:"resources"`
-				Verbs     []string `json:"verbs"`
+				APIGroups     []string `json:"apiGroups"`
+				Resources     []string `json:"resources"`
+				ResourceNames any      `json:"resourceNames"`
+				Verbs         []string `json:"verbs"`
 			} `json:"rules"`
 		}
 		if err := yaml.Unmarshal([]byte(doc), &role); err != nil {
 			t.Fatalf("parse %s: %v", agentRBACTemplate, err)
+		}
+		if role.Kind == "Role" {
+			for _, rule := range role.Rules {
+				if len(rule.APIGroups) == 1 && rule.APIGroups[0] == "" &&
+					len(rule.Resources) == 1 && rule.Resources[0] == "secrets" &&
+					len(rule.Verbs) == 1 && rule.Verbs[0] == "get" && rule.ResourceNames == "templated" {
+					namedGrant = true
+				}
+			}
 		}
 		if role.Kind != "ClusterRole" || role.Metadata.Name != "nvsnap-agent" {
 			continue
@@ -228,20 +239,29 @@ func agentRules(t *testing.T) map[[2]string]map[string]bool {
 	if !found {
 		t.Fatalf("%s: no ClusterRole nvsnap-agent", agentRBACTemplate)
 	}
+	if !namedGrant {
+		t.Fatal("missing opt-in named Secret grant")
+	}
 	return allowed
 }
 
-// TestAgentRBACCoversItsClientCalls: every typed Kubernetes call the agent
-// makes is allowed by its ClusterRole in the chart. The function-status
+// TestAgentRBACCoversItsClientCalls checks the ClusterRole and the optional
+// named Secret grant rendered in scripts/test-helm-chart.sh. The function-status
 // labels were written with a configmap patch the role did not allow, which
 // only a cluster showed.
 func TestAgentRBACCoversItsClientCalls(t *testing.T) {
 	allowed := agentRules(t)
+	if len(allowed[[2]string{"", "secrets"}]) != 0 {
+		t.Fatal("workload Secret permissions must stay out of the agent ClusterRole")
+	}
 	var missing []string
 	total := 0
 	for _, dir := range agentPackages {
 		for _, n := range typedClientNeeds(t, dir) {
 			total++
+			if dir == "../webhook" && n.function == "secretSource" && n.group == "" && n.resource == "secrets" && n.verb == "get" {
+				continue
+			}
 			if allowed[[2]string{n.group, n.resource}][n.verb] || allowed[[2]string{n.group, n.resource}]["*"] {
 				continue
 			}

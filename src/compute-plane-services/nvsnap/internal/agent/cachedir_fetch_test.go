@@ -41,6 +41,11 @@ func cachedirPeerVia(t *testing.T, id string, mw func(http.Handler) http.Handler
 	if _, err := src.captureCachedir(cacheTree(t), "/opt/nvsnap", id, nil); err != nil {
 		t.Fatal(err)
 	}
+	return serveCachedirPeer(t, src, mw)
+}
+
+func serveCachedirPeer(t *testing.T, src *Agent, mw func(http.Handler) http.Handler) string {
+	t.Helper()
 	router := mux.NewRouter()
 	router.HandleFunc("/v1/checkpoints/{id}/manifest", src.checkpointManifestHandler).Methods("GET")
 	router.HandleFunc("/v1/checkpoints/{id}/file", src.readCheckpointFileHandler).Methods("GET")
@@ -51,6 +56,83 @@ func cachedirPeerVia(t *testing.T, id string, mw func(http.Handler) http.Handler
 	srv := httptest.NewServer(h)
 	t.Cleanup(srv.Close)
 	return srv.URL
+}
+
+// A refused preflight selects cachedir on the next start. A later pod
+// gets that rank's generation on a different node, even with rails on.
+// The current rails job writes directly to the live directory, so only
+// the staged HTTP path can publish a mutable cachedir capture safely.
+func TestRefusalFallbackFetchOnRailsCluster(t *testing.T) {
+	ctx := t.Context()
+	b := newRefusalBed(t, pfrOld)
+	leader := b.newLeader(pfrOld)
+	if !b.deliver(leader) || b.preflighted(pfrOld) != 1 {
+		t.Fatal("the refusing preflight did not settle")
+	}
+	admit := func(rank int) webhook.CRIUFallback {
+		fb, ok := b.a.criuFallbackFor(ctx, pfrOld, criuURI(leader), rank, webhook.ProcessConfig(leader))
+		if !ok || fb.Reason != criuGroupStateFailed {
+			t.Fatalf("rank %d did not fall back after refusal: %+v", rank, fb)
+		}
+		return fb
+	}
+	first := admit(0)
+	if first.Capture != "" || first.Generation != "" {
+		t.Fatalf("first fallback has an unearned seed: %+v", first)
+	}
+
+	// Stand in for the admitted pod's writable cachedir after warmup.
+	pod := fallbackCapturePodForRank(t, 0)
+	pod.Name, pod.Namespace, pod.Spec.NodeName = "fallback", pfrOld, "n0"
+	pod.Annotations[webhook.FallbackReasonAnnotation] = first.Reason
+	servePod(t, b.a, pod)
+	if retry, err := b.c.captureFallbackRank(ctx, pod); err != nil || retry {
+		t.Fatalf("capture: %v retry %v", err, retry)
+	}
+	next := admit(0)
+	if next.Capture == "" || next.Generation == "" {
+		t.Fatalf("no seed after successful capture: %+v", next)
+	}
+	if other := admit(1); other.Capture != "" || other.Generation != "" {
+		t.Fatalf("another rank received this seed: %+v", other)
+	}
+	var files atomic.Int32
+	peerURL := serveCachedirPeer(t, b.a, func(handler http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, "/file") {
+				files.Add(1)
+				if r.URL.Query().Get(cachedirGenerationParam) != next.Generation {
+					t.Error("peer read was not pinned to the admitted generation")
+				}
+			}
+			handler.ServeHTTP(w, r)
+		})
+	})
+	catalog, added := fakeCatalog(t, []map[string]string{{"node_name": "n0", "agent_url": peerURL}})
+	key, ordinal, ok := parseFallbackCaptureID(next.Capture)
+	if !ok || ordinal != 0 {
+		t.Fatalf("wrong capture for rank zero: %s", next.Capture)
+	}
+	record, err := b.cs.CoreV1().ConfigMaps(b.a.criuFailedNamespace()).Get(ctx, cachedirRecordName(key), metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cluster := newRailsCluster(t, record)
+	dst, _ := railsAgent(t, catalog, cluster)
+	dst.recordedGen = nil // use the actual rank record on the receiver
+	if !dst.railsEnabled() {
+		t.Fatal("fixture requires rails enabled")
+	}
+	if err := dst.EnsureLocal(ctx, next.Capture); err != nil {
+		t.Fatal(err)
+	}
+	assertPublishedWhole(t, dst, next.Capture)
+	if files.Load() == 0 || atomic.LoadInt32(added) == 0 || len(cluster.createdNames()) != 0 || len(cluster.jobArgs()) != 0 {
+		t.Fatalf("HTTP files=%d peer adds=%d pods=%v jobs=%v", files.Load(), atomic.LoadInt32(added), cluster.createdNames(), cluster.jobArgs())
+	}
+	if got := seedOutcome(t, seedHelper(t), dst, next.Capture, next.Generation); got != "code" {
+		t.Fatalf("seeded module %q, want code", got)
+	}
 }
 
 // stagingEntries lists what the cachedir fetches staged under a's

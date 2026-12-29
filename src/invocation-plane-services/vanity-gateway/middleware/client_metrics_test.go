@@ -18,6 +18,7 @@ limitations under the License.
 package middleware
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -25,6 +26,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"strings"
 	"testing"
 	"testing/iotest"
@@ -552,4 +555,219 @@ func TestResponseCompleteLabelsMatchClientDuration(t *testing.T) {
 			require.Equal(t, CallKindInference, kind.AsString())
 		})
 	}
+}
+
+func TestSSEDataScanner(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		chunks []string
+		want   int // index of the chunk that ends the first event with data, -1 for none
+	}{
+		{name: "data first", chunks: []string{"data: {}\n\n"}, want: 0},
+		{name: "after ping", chunks: []string{": ping\n\n", "data: {}\n\n"}, want: 1},
+		{name: "after other field", chunks: []string{"event: message\ndata: {}\n\n"}, want: 0},
+		{name: "carriage return", chunks: []string{": ping\r\rdata:x\r\r"}, want: 0},
+		{name: "CRLF", chunks: []string{": ping\r\n\r\ndata: x\r\n", "\r\n"}, want: 1},
+		{name: "CRLF is one line end", chunks: []string{"data: x\r\n"}, want: -1},
+		{name: "CRLF split across reads", chunks: []string{"data: x\r", "\n"}, want: -1},
+		{name: "split across reads", chunks: []string{": ping\n\nda", "ta: {", "}\n", "\n"}, want: 3},
+		{name: "data line without its blank line", chunks: []string{"data: {}\n"}, want: -1},
+		{name: "multiline event", chunks: []string{"data: a\n", "data: b\n", "\n"}, want: 2},
+		{name: "blank lines without data", chunks: []string{": ping\n\n", "event: x\n\n"}, want: -1},
+		{name: "unterminated data line", chunks: []string{"data: {"}, want: -1},
+		{name: "byte order mark", chunks: []string{"\xef\xbb\xbfdata: {}\n\n"}, want: 0},
+		{name: "byte order mark split across reads", chunks: []string{"\xef", "\xbb\xbfda", "ta: {}\n", "\n"}, want: 3},
+		{name: "partial byte order mark", chunks: []string{"\xefdata: a\n\n", "data: b\n\n"}, want: 1},
+		{name: "byte order mark after the start", chunks: []string{": ping\n\xef\xbb\xbfdata: x\n\n"}, want: -1},
+		{name: "comment mentioning data", chunks: []string{": data: x\n\n"}, want: -1},
+		{name: "not at line start", chunks: []string{"xdata: x\n\n"}, want: -1},
+		{name: "field without colon", chunks: []string{"data\n\n"}, want: 0},
+		{name: "field without colon split across reads", chunks: []string{"dat", "a\n", "\n"}, want: 2},
+		{name: "longer field name", chunks: []string{"datax\n\n"}, want: -1},
+		{name: "only once", chunks: []string{"data: a\n\n", "data: b\n\n"}, want: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var s sseDataScanner
+			got := -1
+			for i, chunk := range tc.chunks {
+				if s.scan([]byte(chunk)) {
+					require.Equal(t, -1, got, "scan matched twice")
+					got = i
+				}
+			}
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func streamTransport(contentType, contentEncoding string, headerDelay time.Duration, body io.Reader) http.RoundTripper {
+	return clientMetricTestTransport(func(*http.Request) (*http.Response, error) {
+		time.Sleep(headerDelay)
+		h := http.Header{}
+		h.Set("Content-Type", contentType)
+		if contentEncoding != "" {
+			h.Set("Content-Encoding", contentEncoding)
+		}
+		return &http.Response{StatusCode: 200, Header: h, Body: io.NopCloser(body)}, nil
+	})
+}
+
+func TestFirstEventRecordedAtFirstDataLine(t *testing.T) {
+	reader := useTestMeterProvider(t)
+	const headerDelay, dataDelay = 30 * time.Millisecond, 60 * time.Millisecond
+	gate := make(chan struct{})
+	// MultiReader returns one part per Read, like chunks off the wire.
+	body := io.MultiReader(strings.NewReader(": ping\n\n"), &gatedBody{gate: gate, reader: strings.NewReader("data: {}\n\n")}, strings.NewReader("data: [DONE]\n\n"))
+	transport := TracedRoundTripper(streamTransport("text/event-stream; charset=utf-8", "", headerDelay, body))
+	resp, err := transport.RoundTrip(completeTestRequest(t))
+	require.NoError(t, err)
+
+	_, err = resp.Body.Read(make([]byte, 64))
+	require.NoError(t, err)
+	require.Empty(t, histogramPoints(t, reader, firstEventMetricName), "a ping is not an event")
+
+	time.AfterFunc(dataDelay, func() { close(gate) })
+	_, err = resp.Body.Read(make([]byte, 64))
+	require.NoError(t, err)
+	points := histogramPoints(t, reader, firstEventMetricName)
+	require.Len(t, points, 1)
+	require.GreaterOrEqual(t, points[0].Sum, (headerDelay + dataDelay).Seconds())
+
+	_, err = io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+
+	points = histogramPoints(t, reader, firstEventMetricName)
+	require.Len(t, points, 1)
+	require.EqualValues(t, 1, points[0].Count)
+	require.Equal(t, responseCompleteHistogramBoundaries, points[0].Bounds)
+	_, hasErrorType := points[0].Attributes.Value("error.type")
+	require.False(t, hasErrorType)
+	client := histogramPoints(t, reader, "http.client.request.duration")
+	require.Len(t, client, 1)
+	require.Equal(t, client[0].Attributes.ToSlice(), points[0].Attributes.ToSlice())
+	require.Len(t, histogramPoints(t, reader, completeMetricName), 1)
+}
+
+func TestFirstEventTagsStreamsEndedBeforeData(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		body       io.Reader
+		cancel     bool
+		deadline   bool
+		closeEarly bool
+		wantError  string
+	}{
+		{name: "caller canceled after a partial data line", body: strings.NewReader("data: {"), cancel: true, wantError: "canceled"},
+		{name: "data line read after the caller canceled", body: strings.NewReader("data: {}\n\n"), cancel: true, wantError: "canceled"},
+		{name: "deadline", body: strings.NewReader(": ping\n\n"), deadline: true, wantError: "timeout"},
+		{name: "read error", body: io.MultiReader(strings.NewReader(": ping\n\n"), iotest.ErrReader(io.ErrUnexpectedEOF)), wantError: "read_error"},
+		{name: "ended with only pings", body: strings.NewReader(": ping\n\n"), wantError: "no_data"},
+		{name: "ended before the blank line", body: strings.NewReader("data: {}\n"), wantError: "no_data"},
+		{name: "closed before the end", body: strings.NewReader(": ping\n\n"), closeEarly: true, wantError: "aborted"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reader := useTestMeterProvider(t)
+			ctx, cancel := context.WithCancel(context.Background())
+			t.Cleanup(cancel)
+			if tc.deadline {
+				var stop context.CancelFunc
+				ctx, stop = context.WithDeadline(ctx, time.Now())
+				t.Cleanup(stop)
+			}
+			req := completeTestRequest(t).WithContext(ctx)
+			resp, err := TracedRoundTripper(streamTransport("text/event-stream", "", 0, tc.body)).RoundTrip(req)
+			require.NoError(t, err)
+			if tc.cancel {
+				cancel()
+			}
+			if !tc.closeEarly {
+				_, _ = io.ReadAll(resp.Body)
+				// Recorded when the body ended, so a later cancel or a slow
+				// Close cannot change it.
+				require.Len(t, histogramPoints(t, reader, firstEventMetricName), 1)
+				cancel()
+			}
+			require.NoError(t, resp.Body.Close())
+
+			points := histogramPoints(t, reader, firstEventMetricName)
+			require.Len(t, points, 1)
+			require.EqualValues(t, 1, points[0].Count)
+			requireCompleteErrorType(t, points[0], tc.wantError)
+		})
+	}
+}
+
+// Each histogram may be nil, so the first event is timed without the other.
+func TestFirstEventRecordedWithoutCompleteHistogram(t *testing.T) {
+	reader := useTestMeterProvider(t)
+	transport := clientMetricsRoundTripper{
+		RoundTripper: streamTransport("text/event-stream", "", 0, strings.NewReader("data: {}\n\n")),
+		firstEvent:   newUpstreamHistogram(otel.GetMeterProvider(), firstEventMetricName, firstEventDescription),
+	}
+	resp, err := transport.RoundTrip(completeTestRequest(t))
+	require.NoError(t, err)
+	_, err = resp.Body.Read(make([]byte, 64))
+	require.NoError(t, err)
+
+	points := histogramPoints(t, reader, firstEventMetricName)
+	require.Len(t, points, 1)
+	_, hasErrorType := points[0].Attributes.Value("error.type")
+	require.False(t, hasErrorType)
+	require.NoError(t, resp.Body.Close())
+}
+
+func TestFirstEventSkipsBodiesItCannotRead(t *testing.T) {
+	for _, tc := range []struct{ name, contentType, contentEncoding string }{
+		{name: "json", contentType: "application/json"},
+		{name: "compressed stream", contentType: "text/event-stream", contentEncoding: "gzip"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reader := useTestMeterProvider(t)
+			transport := TracedRoundTripper(streamTransport(tc.contentType, tc.contentEncoding, 0, strings.NewReader("\x1f\x8b data: {}\n")))
+			resp, err := transport.RoundTrip(completeTestRequest(t))
+			require.NoError(t, err)
+			_, err = io.ReadAll(resp.Body)
+			require.NoError(t, err)
+			require.NoError(t, resp.Body.Close())
+			require.Empty(t, histogramPoints(t, reader, firstEventMetricName))
+			require.Len(t, histogramPoints(t, reader, completeMetricName), 1)
+		})
+	}
+}
+
+// A caller that gives up before the first token, through a real proxy, is
+// recorded as canceled at the time it went away.
+func TestFirstEventRecordsCallerCancelThroughProxy(t *testing.T) {
+	reader := useTestMeterProvider(t)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, ": ping\n\n")
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	t.Cleanup(upstream.Close)
+	target, err := url.Parse(upstream.URL)
+	require.NoError(t, err)
+	proxy := httptest.NewServer(&httputil.ReverseProxy{
+		Rewrite:   func(pr *httputil.ProxyRequest) { pr.SetURL(target) },
+		Transport: TracedRoundTripper(http.DefaultTransport),
+	})
+	t.Cleanup(proxy.Close)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	t.Cleanup(cancel)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, proxy.URL+"/v1/chat/completions", nil)
+	require.NoError(t, err)
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	line, err := bufio.NewReader(resp.Body).ReadString('\n')
+	require.NoError(t, err)
+	require.Equal(t, ": ping\n", line)
+	require.Empty(t, histogramPoints(t, reader, firstEventMetricName))
+
+	cancel()
+	_ = resp.Body.Close()
+	require.Eventually(t, func() bool { return len(histogramPoints(t, reader, firstEventMetricName)) == 1 }, 5*time.Second, 10*time.Millisecond)
+	requireCompleteErrorType(t, histogramPoints(t, reader, firstEventMetricName)[0], "canceled")
 }

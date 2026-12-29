@@ -26,7 +26,7 @@ import (
 // its pods in order waits for each to be Ready before the next, and a held
 // rank 0 would never let the instance whose capture it waits for start.
 func (m *Mutator) captureHoldPatches(ctx context.Context, pod *corev1.Pod, placedGPUShare bool) []PatchOp {
-	if !m.CaptureHold || m.CaptureCandidate == nil || capturehold.HasGate(pod) {
+	if EnvSourcesUnresolved(admissionProcess(ctx, pod)) || !m.CaptureHold || m.CaptureCandidate == nil || capturehold.HasGate(pod) {
 		return nil
 	}
 	if !placedGPUShare && !underGPUShare(pod) {

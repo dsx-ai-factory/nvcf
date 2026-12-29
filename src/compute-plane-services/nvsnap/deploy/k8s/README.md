@@ -31,10 +31,9 @@ The supported install is the Helm chart in [`../helm/nvsnap`](../helm/nvsnap/).
   MutatingWebhookConfiguration for the webhook the agent serves.
 - `namespace.yaml`: the `nvsnap-test` and `nvsnap-system` namespaces.
 - `nvcf-cluster-prep/storage-classes.yaml`: StorageClasses for GKE.
-- `tcpxo-installer.yaml`: a DaemonSet named `nccl-tcpxo-installer`;
-  nothing here references it.
-- `nvsnap-blobstore.yaml`: Deployment, Service and PVC for `nvsnap-blobstore`, whose
-  header names `internal/blobstore/`, which does not exist.
+- `tcpxo-installer.yaml` installs NCCL transport support manually on compatible GPU nodes.
+- `nvsnap-blobstore.yaml` supports existing standalone installations. The version
+  sync scripts still update it. It requires a separately built blobstore image.
 
 ## Subdirectories
 

@@ -23,8 +23,3 @@ outside Helm.
 
 - `nvsnap.io_gpucheckpoints.yaml`: the `gpucheckpoints` and `gpurestores`
   CRDs; the source of the chart's copy.
-- `gpucheckpoint.yaml`, `gpurestore.yaml`: single-CRD files defining the
-  same two resources. Nothing references them by name. `make install-crds`
-  runs `kubectl apply -f deploy/crds/`, which applies the files in name
-  order, so `nvsnap.io_gpucheckpoints.yaml` is applied last and its
-  definitions are the ones that stay.

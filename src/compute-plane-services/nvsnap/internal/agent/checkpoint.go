@@ -19,9 +19,12 @@ package agent
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"os"
 	"os/exec"
@@ -368,6 +371,9 @@ type CheckpointRequest struct {
 	// GroupFreeze makes the member wait at its group's freeze point
 	// (group_freeze.go) before its dump, so the group stops together.
 	GroupFreeze bool `json:"groupFreeze,omitempty"`
+	// Recovery identifies an automatic group capture. Each participating
+	// node records its agent epoch before it can stop the pod.
+	Recovery *captureDispatch `json:"recovery,omitempty"`
 	// KeepPeers, when set, are the addresses of a namespace capture's
 	// members (pod IPs and the cluster IPs of Services that lead only to
 	// members): once the member is released from its freeze point, every
@@ -616,11 +622,47 @@ type ReplayMount struct {
 	Bytes int64 `json:"bytes,omitempty"`
 }
 
+// Two pods may have the same ID in one second. Do not write into, or
+// install failure cleanup for, a directory already owned by another dump.
+func reserveCaptureDir(dir string) error {
+	if err := os.MkdirAll(filepath.Dir(dir), 0o755); err != nil {
+		return err
+	}
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		return err
+	}
+	// Until validation, distinguish this capture from an older checkpoint
+	// without a nonce, even if a peer is still looking for another copy.
+	if err := writeCaptureNonce(dir, nil); err != nil {
+		_ = os.Remove(dir)
+		return err
+	}
+	return nil
+}
+
+func writeCaptureNonce(dir string, nonce []byte) error {
+	d, err := openConfinedDir(dir)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = d.Close() }()
+	return d.writeFileAtomic(captureNonceFile, []byte(hex.EncodeToString(nonce)))
+}
+
 // CheckpointIntegrity holds SHA-256 checksums for checkpoint files.
 type CheckpointIntegrity struct {
 	Algorithm  string            `json:"algorithm"`  // "sha256"
 	FileHashes map[string]string `json:"fileHashes"` // relative path -> hex hash
 	TotalHash  string            `json:"totalHash"`  // hash of sorted concatenated hashes
+}
+
+// dumpOptions carries the driver's capture decisions into the member's dump.
+func (req CheckpointRequest) dumpOptions() dumpV2Opts {
+	return dumpV2Opts{
+		LeaveRunning: req.LeaveRunning, FabricSession: req.GPUShareFabricSession,
+		RankNodes: req.GPUShareRankNodes, FabricMembers: req.GPUShareFabricMembers,
+		SyncOpen: req.GPUShareSyncOpen, ResetPeersOutside: req.ResetPeersOutside,
+	}
 }
 
 // Checkpoint creates a GPU-aware checkpoint of a container
@@ -693,6 +735,12 @@ func (a *Agent) Checkpoint(ctx context.Context, req CheckpointRequest) (_ *Check
 		return nil, fmt.Errorf("%w: container %s", ErrCaptureInProgress, containerInfo.ID)
 	}
 	defer a.capturing.Delete(containerInfo.ID)
+	if req.Recovery != nil {
+		if err = a.acceptCapture(ctx, req); err != nil {
+			discoverSpan.End()
+			return nil, fmt.Errorf("record capture participation: %w", err)
+		}
+	}
 	discoverSpan.SetAttributes(
 		attribute.String("nvsnap.container_id", containerInfo.ID[:12]),
 		attribute.Int("nvsnap.container_pid", int(containerInfo.PID)),
@@ -858,7 +906,14 @@ func (a *Agent) Checkpoint(ctx context.Context, req CheckpointRequest) (_ *Check
 	// The tool logs of the capture go with its checkpoint (the reaper
 	// removes them with it, or once old when the capture failed).
 	ctx = toollog.WithRecord(ctx, checkpointID)
-	if mkErr := os.MkdirAll(checkpointDir, 0o755); mkErr != nil {
+	// A local fetch of this ID clears files in place. Do not wait
+	// behind a long transfer with the source already held.
+	state := fetchState(checkpointID)
+	if !state.TryLock() {
+		return nil, fmt.Errorf("checkpoint %s already in use", checkpointID)
+	}
+	defer state.Unlock()
+	if mkErr := reserveCaptureDir(checkpointDir); mkErr != nil {
 		return nil, fmt.Errorf("failed to create checkpoint dir: %w", mkErr)
 	}
 	defer func() {
@@ -973,8 +1028,8 @@ func (a *Agent) Checkpoint(ctx context.Context, req CheckpointRequest) (_ *Check
 	// legacy path — the artifact contract is identical.
 	_, criuSpan := tracing.Tracer().Start(ctx, "checkpoint.criu_dump")
 	criuSpan.SetAttributes(attribute.String("nvsnap.criu.mode", "v2-inns"))
-	dopts := dumpV2Opts{LeaveRunning: req.LeaveRunning, FabricSession: req.GPUShareFabricSession, RankNodes: req.GPUShareRankNodes, FabricMembers: req.GPUShareFabricMembers,
-		SyncOpen: req.GPUShareSyncOpen, Snapshot: snapshot, ResetPeersOutside: req.ResetPeersOutside}
+	dopts := req.dumpOptions()
+	dopts.Snapshot = snapshot
 	identityChecked := false
 	dopts.IdentityCheck = a.frozenIdentityCheck(ctx, req, &identityChecked)
 	var (
@@ -1174,6 +1229,12 @@ func (a *Agent) Checkpoint(ctx context.Context, req CheckpointRequest) (_ *Check
 	}
 	validateSpan.End()
 
+	var nonce [captureNonceBytes]byte
+	_, _ = rand.Read(nonce[:])
+	if err := writeCaptureNonce(checkpointDir, nonce[:]); err != nil {
+		return nil, fmt.Errorf("write capture nonce: %w", err)
+	}
+
 	duration := time.Since(startTime).Seconds()
 	log.WithField("duration", fmt.Sprintf("%.2fs", duration)).Info("Checkpoint completed")
 	if !req.Companion {
@@ -1257,8 +1318,9 @@ func (a *Agent) Checkpoint(ctx context.Context, req CheckpointRequest) (_ *Check
 	// CatalogStateWriter — see l2_catalog_writer.go) is the source of
 	// truth for L2 progress, independent of CRD Phase or HTTP response
 	// timing.
-	a.recordCRIUCapture(ctx, catalog.Hash, checkpointID, req, containerInfo.Image, gpushareInfo != nil, log)
-	if a.l2Backend != nil {
+	req.SourcePodUID = sourceUID
+	captureScope := a.recordCRIUCapture(ctx, catalog.Hash, checkpointID, req, containerInfo.Image, gpushareInfo != nil, log)
+	if a.l2Backend != nil && captureScope != nil {
 		hostDumpPath, hostPathErr := a.checkpointHostPath(checkpointDir)
 		if hostPathErr != nil {
 			log.WithError(hostPathErr).Warn("L2 promote skipped: cannot translate checkpoint dir to host path")
@@ -1276,11 +1338,7 @@ func (a *Agent) Checkpoint(ctx context.Context, req CheckpointRequest) (_ *Check
 			}
 			// The same restore scope and instance marking as the capture
 			// record (recordCRIUCapture): the webhook may read either.
-			if scope, scopeErr := a.criuGroupScope(ctx, req.Namespace); scopeErr == nil {
-				podMeta[checkpointstore.CRIUScopeMetaKey] = scope
-			} else {
-				log.WithError(scopeErr).Warn("L2 record carries no tenant scope; pods cannot restore from it")
-			}
+			maps.Copy(podMeta, captureScope)
 			if req.CaptureID != "" {
 				podMeta[checkpointstore.InstanceCaptureMetaKey] = "true"
 			}
@@ -1613,7 +1671,7 @@ func (a *Agent) captureReplayMounts(ctx context.Context, containerInfo *containe
 		spanNoted(replaySpan, report.SafeOf(miErr, codeInternal))
 		log.WithError(miErr).Warn("Failed to parse mountinfo for replay-mount snapshot")
 	}
-	emptyDirMax := ReplayEmptyDirMaxBytes()
+	emptyDirMax := a.config.ReplayEmptyDirMaxBytes()
 	for _, mi := range mis {
 		if classifyMount(mi.Root, mi.MountPoint, mi.FsType, mi.Opts, allowlist) != MountClassReplay {
 			continue

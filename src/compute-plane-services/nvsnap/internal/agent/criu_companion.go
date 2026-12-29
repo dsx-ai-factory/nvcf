@@ -55,6 +55,7 @@ import (
 	discoveryv1 "k8s.io/api/discovery/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/modelvolume"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/rootfsonly"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
@@ -468,13 +469,13 @@ func (a *Agent) criuCompanionAdmits(ctx context.Context, pod *corev1.Pod, g webh
 const companionPlaceholderWait = criuGroupPlaceholderWait + 5*time.Minute
 
 // considerCompanionPlaceholder releases a companion placeholder no restore
-// picked up, counting a stall on its record so the configuration starts
-// cold after criuGroupMaxStalls of them.
+// picked up. An explicit opt-out of its GPU rank is not a capture stall.
 func (c *criuAutoRestorer) considerCompanionPlaceholder(ctx context.Context, pod *corev1.Pod) {
 	if !isCompanion(pod) || pod.Annotations[webhook.CRIURestoredAnnotation] != "" || pod.DeletionTimestamp != nil {
 		return
 	}
 	why := ""
+	var rollout []corev1.Pod
 	if time.Since(pod.CreationTimestamp.Time) >= companionPlaceholderWait {
 		why = fmt.Sprintf("companion placeholder not restored after %s", companionPlaceholderWait)
 	} else if pods, err := c.a.kubeClient.CoreV1().Pods(pod.Namespace).List(ctx, metav1.ListOptions{}); err == nil {
@@ -482,6 +483,7 @@ func (c *criuAutoRestorer) considerCompanionPlaceholder(ctx context.Context, pod
 		// took it, its model volume not ready): the instance does not
 		// restore, and the wait would only hold the companion back.
 		if rank := rankAdmittedCold(pod, pods.Items); rank != "" {
+			rollout = pods.Items
 			why = fmt.Sprintf("its instance's GPU pod %s was admitted cold, so the instance does not restore", rank)
 		}
 	}
@@ -493,7 +495,71 @@ func (c *criuAutoRestorer) considerCompanionPlaceholder(ctx context.Context, pod
 	}
 	key := pod.Annotations[webhook.CRIUGroupAnnotation]
 	log := c.a.log.WithFields(logrus.Fields{"pod": pod.Namespace + "/" + pod.Name, "criuGroup": key})
+	if c.companionRankOptedOut(ctx, pod, key, rollout) {
+		// This event owns only the companion it saw. Other companions
+		// have their own events, including ones admitted since the list.
+		c.failRanks(ctx, pod, key, nil, false, errRankOptedOut, log)
+		return
+	}
 	c.failGroup(ctx, pod, key, false, errors.New(why), log)
+}
+
+// Companions have their own controllers. Match the capture and the cold
+// rank's configuration, and check any GPU placeholders of the same group
+// still in the rollout before waiving its stall.
+func (c *criuAutoRestorer) companionRankOptedOut(ctx context.Context, comp *corev1.Pod, key string, pods []corev1.Pod) bool {
+	slot, size, ok := podRank(comp, webhook.CRIUGroupOrdinalAnnotation, webhook.CRIUGroupSizeAnnotation)
+	if !ok || !podLive(pods, comp) {
+		return false
+	}
+	var g webhook.CRIUGroup
+	for i := range pods {
+		p := &pods[i]
+		if !coldRolloutRank(comp, p) || !hasInstance(p) ||
+			p.Annotations[webhook.CRIURestoreAnnotation] != "" || p.Status.Phase == corev1.PodFailed || p.Status.Phase == corev1.PodSucceeded {
+			continue
+		}
+		o, n, ok := podRank(p, modelvolume.CacheOrdinalAnnotation, modelvolume.CacheGroupSizeAnnotation)
+		if !ok || !webhook.CRIURankMatches(p, o) {
+			continue
+		}
+		if g.Key == "" {
+			g, ok = c.a.lookupCRIUGroup(ctx, key)
+			if !ok || !g.GPUShare || g.Key != key || len(g.Checkpoints) != size ||
+				!g.Companion[slot] || g.Checkpoints[slot] != comp.Annotations[webhook.CRIURestoreAnnotation] {
+				return false
+			}
+		}
+		// A late opt-out on the previous placeholder can hold this
+		// replacement cold without marking the replacement itself.
+		now := time.Now()
+		if p.Annotations[webhook.GPUShareAnnotation] != "false" && !now.Before(g.ColdUntil[optOutHoldKey(p)]) {
+			continue
+		}
+		if n != g.Ranks() || c.a.leavingPod(g, p, now) {
+			continue
+		}
+		if why, err := c.groupKeyRefusal(ctx, p, key); err != nil || why != "" {
+			continue
+		}
+		for j := range pods {
+			q := &pods[j]
+			if q.DeletionTimestamp != nil || q.Annotations[webhook.CRIUGroupAnnotation] != key || isCompanion(q) {
+				continue
+			}
+			r, s, ok := podRank(q, webhook.CRIUGroupOrdinalAnnotation, webhook.CRIUGroupSizeAnnotation)
+			if !ok || s != size || r == o || !sameInstance(p, q) || g.Checkpoints[r] != q.Annotations[webhook.CRIURestoreAnnotation] {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func coldRolloutRank(companion, p *corev1.Pod) bool {
+	return p.DeletionTimestamp == nil && hasGPU(p) && p.Annotations[webhook.CRIUGroupAnnotation] == "" &&
+		!p.CreationTimestamp.Time.Before(companion.CreationTimestamp.Add(-companionRolloutSkew))
 }
 
 // rankAdmittedCold returns a GPU pod of companion's namespace that its
@@ -503,16 +569,10 @@ func (c *criuAutoRestorer) considerCompanionPlaceholder(ctx context.Context, pod
 // restore. A rank the restore took carries the group annotation, restored
 // or not.
 func rankAdmittedCold(companion *corev1.Pod, pods []corev1.Pod) string {
-	since := companion.CreationTimestamp.Add(-companionRolloutSkew)
 	for i := range pods {
-		p := &pods[i]
-		if p.DeletionTimestamp != nil || !hasGPU(p) || p.Annotations[webhook.CRIUGroupAnnotation] != "" {
-			continue
+		if coldRolloutRank(companion, &pods[i]) {
+			return pods[i].Name
 		}
-		if p.CreationTimestamp.Time.Before(since) {
-			continue
-		}
-		return p.Name
 	}
 	return ""
 }

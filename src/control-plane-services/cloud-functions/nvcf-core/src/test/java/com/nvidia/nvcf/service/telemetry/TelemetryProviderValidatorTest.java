@@ -262,6 +262,16 @@ class TelemetryProviderValidatorTest {
                              JSON_MAPPER.createObjectNode().put("clientCert", "cert")
                                      .set("nested", object("key", "value")),
                              "secret field 'nested' must be a string"),
+                Arguments.of(TelemetryProviderEnum.GRAFANA_CLOUD, METRICS,
+                             object("instanceId", "123", "apiKey", "key",
+                                    "x/../../config.yaml", "value"),
+                             "secret field 'x/../../config.yaml' must conform to regex"),
+                Arguments.of(TelemetryProviderEnum.KRATOS_THANOS, METRICS,
+                             object("caFile", "ca", "../escape", "value"),
+                             "secret field '../escape' must conform to regex"),
+                Arguments.of(TelemetryProviderEnum.SPLUNK, LOGS,
+                             object(".hidden", "value"),
+                             "secret field '.hidden' must conform to regex"),
                 Arguments.of(TelemetryProviderEnum.SPLUNK, LOGS,
                              JSON_MAPPER.createArrayNode().add("token"),
                              "must be a string or a JSON object"));

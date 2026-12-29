@@ -205,6 +205,18 @@ selfManaged:
 `selfManaged.identitySource` is retained for CLI teardown and is not consumed
 by the NVCA Operator chart.
 
+Set `selfManaged.natsURL` to a single URL that load-balances across the NATS
+servers, such as the control-plane Gateway endpoint that registration writes.
+NVCA does not fail over to other NATS servers at startup. If the first
+connection fails, for example because every server is at its connection limit,
+NVCA retries for up to 5 minutes before it exits and Kubernetes restarts it.
+Once connected, NVCA keeps reconnecting through NATS outages. If NATS rejects
+its credentials for at least a minute while NVCA is disconnected, the NATS
+liveness check fails. The check recovers when NVCA reconnects or when more than
+30 seconds pass without another rejection, even if NVCA is still disconnected.
+Kubernetes restarts the agent after the configured number of consecutive failed
+liveness probes.
+
 The `template`, `install`, and `apply` targets copy this file into `out/` before
 running Helmfile.
 
@@ -465,6 +477,13 @@ kubectl get nvcfbackends -n nvca-operator -o jsonpath='{.items[0].status}' | pyt
 
 # Look for GPU information in the status output
 ```
+
+### Recommended Workload Security Policies
+
+NVCF does not enforce Pod security on workloads by default. Before you run
+workloads you do not fully trust, install Kyverno and the Kubernetes Pod
+Security Standards policies. See
+[Workload Security Policies](./workload-security.md).
 
 ### Optional Nsight Profiling
 

@@ -9,6 +9,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
 	"testing"
 
 	"github.com/sirupsen/logrus"
@@ -24,7 +26,7 @@ func quietLog() *logrus.Logger {
 func served(t *testing.T, mode AuthMode, token, header, path string) (bool, int) {
 	t.Helper()
 	ran := false
-	guard := tokenGuard(mode, token, quietLog())
+	guard := tokenGuard(mode, token, quietLog(), nil)
 	var h http.Handler = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		ran = true
 		w.WriteHeader(http.StatusOK)
@@ -85,12 +87,12 @@ func TestTokenGuardPermissiveServesButCounts(t *testing.T) {
 }
 
 func TestTokenGuardDisabledInstallsNothing(t *testing.T) {
-	if g := tokenGuard(AuthDisabled, "tok", quietLog()); g != nil {
+	if g := tokenGuard(AuthDisabled, "tok", quietLog(), nil); g != nil {
 		t.Error("mode=disabled returned a middleware; caller should skip installing one")
 	}
 	// Permissive with no token could only log every request as
 	// unauthenticated, which is noise; skipping it is correct.
-	if g := tokenGuard(AuthPermissive, "", quietLog()); g != nil {
+	if g := tokenGuard(AuthPermissive, "", quietLog(), nil); g != nil {
 		t.Error("permissive with no token returned a middleware")
 	}
 }
@@ -100,7 +102,7 @@ func TestTokenGuardDisabledInstallsNothing(t *testing.T) {
 // unauthenticated -- a misconfiguration silently becoming an open API is the
 // exact failure this feature exists to prevent.
 func TestTokenGuardRequiredWithoutTokenDeniesAll(t *testing.T) {
-	g := tokenGuard(AuthRequired, "", quietLog())
+	g := tokenGuard(AuthRequired, "", quietLog(), nil)
 	if g == nil {
 		t.Fatal("mode=required with no token returned nil; the API would be served unauthenticated")
 	}
@@ -240,5 +242,29 @@ func TestPeerClientDoesNotFollowRedirects(t *testing.T) {
 	}
 	if err := peerHTTPClient.CheckRedirect(req, nil); err != http.ErrUseLastResponse {
 		t.Errorf("CheckRedirect = %v, want http.ErrUseLastResponse", err)
+	}
+}
+
+// The client is shared across fetches. Exercise its one startup override
+// in a fresh process, away from any worker using the test process's pool.
+func TestPeerClientStartupOverride(t *testing.T) {
+	const run = "GO_WANT_NVSNAP_PEER_STARTUP"
+	if os.Getenv(run) != "1" {
+		cmd := exec.CommandContext(t.Context(), "/proc/self/exe", "-test.run=^TestPeerClientStartupOverride$")
+		cmd.Env = []string{run + "=1", "NVSNAP_PEER_FETCH_CONCURRENCY=4"}
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("peer startup: %v: %s", err, out)
+		}
+		return
+	}
+	if PeerFetchConcurrency() != 4 {
+		t.Fatal("peer setting ignored the legacy environment")
+	}
+	ConfigurePeerFetchConcurrency(6)
+	ConfigurePeerFetchConcurrency(7)
+	auth, ok := peerHTTPClient.Transport.(*authTransport)
+	if !ok || auth.base != peerTransport || PeerFetchConcurrency() != 6 ||
+		peerTransport.MaxIdleConns != 12 || peerTransport.MaxIdleConnsPerHost != 12 {
+		t.Fatal("peer request limit and authenticated client's idle pool disagree after startup")
 	}
 }

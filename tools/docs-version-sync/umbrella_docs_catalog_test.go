@@ -99,13 +99,16 @@ func newSchema2DocsFixture(t *testing.T) schema2DocsFixture {
 		{Name: "pylon", Type: pylon.Type, Version: "99.0.0", Registry: pylon.Registry},
 		{Name: "pylon", Type: pylon.Type, Version: pylon.Version, Registry: pylon.Registry},
 		{Name: "nvcf-cli", Type: ArtifactTypeResource, Version: "0.0.30", Registry: defaultStackRegistry},
+		{Name: "fixture-cache", Type: ArtifactTypeImage, Version: "1.0.0", Registry: defaultImageRegistry},
 	}
 	base.SupplementalArtifacts = append(base.SupplementalArtifacts,
+		Artifact{ID: "fixture-cache-image", Name: "fixture-cache", Type: ArtifactTypeImage, Registry: defaultImageRegistry, Version: "1.0.0"},
 		Artifact{Name: "unselected-runtime", Type: ArtifactTypeImage, Registry: defaultImageRegistry, Version: "99.0.0", Stacks: []string{computePlaneStackKey}},
 		Artifact{Name: "unclassified-addon", Type: ArtifactTypeResource, Registry: defaultStackRegistry, Version: "99.0.0"},
 		Artifact{Name: "disguised-runtime", Type: ArtifactTypeResource, Registry: defaultStackRegistry, Version: "99.0.0", Stacks: []string{computePlaneStackKey}},
 	)
 	base.Manifest.Entries = append(base.Manifest.Entries,
+		ManifestEntry{ArtifactID: "fixture-cache-image", Plane: ManifestPlaneCompute, Kind: ManifestKindServiceImage, Requirement: ManifestOptional, Description: "Optional independently published cache."},
 		ManifestEntry{ArtifactID: "unselected-runtime", Plane: ManifestPlaneCompute, Kind: ManifestKindServiceImage, Description: "Unselected runtime."},
 		ManifestEntry{ArtifactID: "disguised-runtime", Plane: ManifestPlaneShared, Kind: ManifestKindResource, Description: "Still stack-owned."},
 	)

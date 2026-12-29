@@ -180,7 +180,7 @@ func TestWriteRestoredHostNames_RewritesInPlace(t *testing.T) {
 	if _, err := ensureHostAliases(base, 8, 0, aliases); err == nil {
 		t.Error("missing placeholder hosts file: no error (the restore must fail, not run with stale names)")
 	}
-	if err := (&Agent{}).pointRestoredHostNames(base, 8, 0, nil, quietFabricLog()); err != nil {
+	if err := (&Agent{}).pointRestoredHostNames(base, "sr-b", 8, 0, nil, quietFabricLog()); err != nil {
 		t.Errorf("nothing to write: %v", err)
 	}
 }
@@ -255,14 +255,23 @@ func TestHostsFile_LongLineNeitherTruncatesNorHidesNames(t *testing.T) {
 	if got := podHostNames([]byte(hosts), "10.245.21.34"); len(got) != 2 {
 		t.Errorf("names after a 70 KiB line: %v, want 2", got)
 	}
-	base := t.TempDir()
-	p := fakeHostsProc(t, base, 42, hosts, 1)
-	if _, err := ensureHostAliases(base, 42, 0, []hostAlias{{IP: "10.0.0.9", Names: []string{"old-ldr"}}}); err != nil {
+	b, err := withHostAliases([]byte(hosts), []hostAlias{{IP: "10.0.0.9", Names: []string{"old-ldr"}}})
+	if err != nil {
 		t.Fatal(err)
 	}
-	b, _ := os.ReadFile(p)
 	if !strings.HasPrefix(string(b), hosts) || !strings.Contains(string(b), "10.0.0.9\told-ldr\n") {
 		t.Errorf("rewritten file lost lines after the long one (%d bytes, want > %d)", len(b), len(hosts))
+	}
+	// kubelet's lines are over kubeletHostsReserveBytes: refused at the
+	// install, the file left as it is
+	// (TestHostAliasesRefuseKubeletLinesOverTheReserve).
+	base := t.TempDir()
+	p := fakeHostsProc(t, base, 42, hosts, 1)
+	if _, err := ensureHostAliases(base, 42, 0, []hostAlias{{IP: "10.0.0.9", Names: []string{"old-ldr"}}}); err == nil {
+		t.Error("kubelet's lines over the reserve: no error")
+	}
+	if got, _ := os.ReadFile(p); string(got) != hosts {
+		t.Error("kubelet's lines over the reserve: the file was written")
 	}
 	// A line longer than the whole bound: refused, never written back cut.
 	if out, err := withHostAliases([]byte("# x\n"+strings.Repeat("y", maxHostsBytes+2)+"\n10.0.0.1 z\n"),
@@ -383,7 +392,7 @@ func TestHostAliasKeeper_EndsWithThePlaceholder(t *testing.T) {
 	p := fakeHostsProc(t, base, 4242, kubeletHosts, 777)
 	a := hostNamesTestAgent(t, base, 4242)
 	aliases := []hostAlias{{IP: "10.1.0.10", Names: []string{"ldr-0"}}}
-	if err := a.pointRestoredHostNames(base, 4242, 0, aliases, quietFabricLog()); err != nil {
+	if err := a.pointRestoredHostNames(base, "sr-b", 4242, 0, aliases, quietFabricLog()); err != nil {
 		t.Fatal(err)
 	}
 	rec := filepath.Join(a.hostAliasRecordDir(), "4242-777.json")
@@ -454,7 +463,7 @@ func TestHostAliasKeeper_EmptyReadMidKubeletRewriteWritesNothingUntilKubeletsWri
 	p := fakeHostsProc(t, base, 4242, kubeletHosts, 777)
 	a := hostNamesTestAgent(t, base, 4242)
 	aliases := []hostAlias{{IP: "10.1.0.10", Names: []string{"ldr-0"}}}
-	if err := a.pointRestoredHostNames(base, 4242, 0, aliases, quietFabricLog()); err != nil {
+	if err := a.pointRestoredHostNames(base, "sr-b", 4242, 0, aliases, quietFabricLog()); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { setFakeStart(t, base, 4242, 778) })
@@ -469,9 +478,9 @@ func TestHostAliasKeeper_EmptyReadMidKubeletRewriteWritesNothingUntilKubeletsWri
 	if err := os.WriteFile(p, []byte(kubeletHosts), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	// The block is appended after a blank line: it starts on a line of
-	// its own whatever another writer added.
-	want := kubeletHosts + "\n" + hostsBlockBegin + "\n10.1.0.10\tldr-0\n" + hostsBlockEnd + "\n"
+	// The block is appended after a blank line and the padding line: it
+	// starts on a line of its own whatever another writer added.
+	want := appendedBlock(kubeletHosts, hostsBlockBegin+"\n10.1.0.10\tldr-0\n"+hostsBlockEnd+"\n")
 	waitHostsCond(t, func() bool { b, _ := os.ReadFile(p); return string(b) == want }, "block back on kubelet's file")
 }
 
@@ -497,7 +506,7 @@ func TestEnsureHostAliases_RetriesARewriteAndRefusesAnotherFile(t *testing.T) {
 	if len(reads) < 2 || reads[0] != 0 {
 		t.Fatalf("reads %v: want an empty read, then another", reads)
 	}
-	want := kubeletHosts + "\n" + hostsBlockBegin + "\n10.0.0.9\tx\n" + hostsBlockEnd + "\n"
+	want := appendedBlock(kubeletHosts, hostsBlockBegin+"\n10.0.0.9\tx\n"+hostsBlockEnd+"\n")
 	if b, _ := os.ReadFile(p); err != nil || string(b) != want {
 		t.Fatalf("after kubelet's write landed: %q (%v), want %q", b, err, want)
 	}
@@ -573,7 +582,7 @@ func TestPointRestoredHostNames_DestinationCollisionFailsTheRestore(t *testing.T
 	p := fakeHostsProc(t, base, 4242, dest, 777)
 	a := hostNamesTestAgent(t, base, 4242)
 	t.Cleanup(func() { setFakeStart(t, base, 4242, 778) })
-	err := a.pointRestoredHostNames(base, 4242, 0, aliases, quietFabricLog())
+	err := a.pointRestoredHostNames(base, "sr-b", 4242, 0, aliases, quietFabricLog())
 	if err == nil {
 		t.Fatal("a captured name the destination gives another address: restore went on, want it to fail")
 	}
@@ -607,7 +616,7 @@ func TestPointRestoredHostNames_SameAddressIsNoCollision(t *testing.T) {
 		{IP: "10.1.0.10", Names: []string{"ldr-0"}},
 		{IP: "10.245.21.34", Names: []string{"DSV-0-decode-0-decode-ldr-0"}},
 	}
-	if err := a.pointRestoredHostNames(base, 4242, 0, aliases, quietFabricLog()); err != nil {
+	if err := a.pointRestoredHostNames(base, "sr-b", 4242, 0, aliases, quietFabricLog()); err != nil {
 		t.Fatal(err)
 	}
 	b, _ := os.ReadFile(p)
@@ -624,7 +633,7 @@ func TestPointRestoredHostNames_SameAddressIsNoCollision(t *testing.T) {
 	other := kubeletHosts + "10.9.9.9 dsv-0-DECODE-0-decode-ldr-0\n"
 	fakeHostsProc(t, base, 4343, other, 1)
 	t.Cleanup(func() { setFakeStart(t, base, 4343, 2) })
-	if err := a.pointRestoredHostNames(base, 4343, 0, aliases, quietFabricLog()); err == nil {
+	if err := a.pointRestoredHostNames(base, "sr-b", 4343, 0, aliases, quietFabricLog()); err == nil {
 		t.Error("a name another line gives another address, in other case: written, want a collision")
 	}
 }
@@ -658,7 +667,7 @@ func TestHostAliasKeeper_WritesNoPartialBlockOnALaterCollision(t *testing.T) {
 	a := hostNamesTestAgent(t, base, 4242)
 	l, logged := logrustest.NewNullLogger()
 	aliases := []hostAlias{{IP: "10.1.0.10", Names: []string{"ldr-0", "wkr-0"}}}
-	if err := a.pointRestoredHostNames(base, 4242, 0, aliases, logrus.NewEntry(l)); err != nil {
+	if err := a.pointRestoredHostNames(base, "sr-b", 4242, 0, aliases, logrus.NewEntry(l)); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { setFakeStart(t, base, 4242, 778) })
@@ -695,7 +704,7 @@ func TestHostAliasKeeper_KeepsASidecarsLaterAddition(t *testing.T) {
 	p := fakeHostsProc(t, base, 4242, kubeletHosts, 777)
 	a := hostNamesTestAgent(t, base, 4242)
 	aliases := []hostAlias{{IP: "10.1.0.10", Names: []string{"ldr-0"}}}
-	if err := a.pointRestoredHostNames(base, 4242, 0, aliases, quietFabricLog()); err != nil {
+	if err := a.pointRestoredHostNames(base, "sr-b", 4242, 0, aliases, quietFabricLog()); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { setFakeStart(t, base, 4242, 778) })
@@ -718,7 +727,71 @@ func TestHostAliasKeeper_KeepsASidecarsLaterAddition(t *testing.T) {
 	if err := os.WriteFile(p, []byte(rewritten), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	waitHostsCond(t, func() bool { b, _ := os.ReadFile(p); return string(b) == rewritten+"\n"+block }, "block put back after the sidecar's line")
+	waitHostsCond(t, func() bool { b, _ := os.ReadFile(p); return string(b) == appendedBlock(rewritten, block) }, "block put back after the sidecar's line")
+}
+
+// appendedBlock is hosts file cur after ensureHostAliases appends block
+// to it: a newline, the padding line a kubelet rewrite cuts instead of
+// the block (hostsCutPadBytes), and the block.
+func appendedBlock(cur, block string) string {
+	return cur + "\n" + string(hostsPadding(len(cur))) + block
+}
+
+// nodeHosts is kubelet's file plus node lines up to about size bytes, as
+// a host-network pod's copy of a node's /etc/hosts.
+func nodeHosts(size int) string {
+	var b strings.Builder
+	b.WriteString(kubeletHosts)
+	for i := 0; b.Len() < size; i++ {
+		fmt.Fprintf(&b, "10.%d.%d.%d\tnode-%d.example.internal node-%d\n", i>>16&255, i>>8&255, i&255, i, i)
+	}
+	return b.String()
+}
+
+// The padding ahead of the block is short lines: resolvers read a hosts
+// line into a buffer (Go's stops reading the file at a line over 64 KiB,
+// so every restored name after it went to DNS; glibc's gethostbyname_r
+// fails on a line over the caller's buffer), so no line the restore
+// writes may be long, however large the file appended to.
+func TestHostAliasesWriteNoLongLine(t *testing.T) {
+	for _, size := range []int{len(kubeletHosts), 10 << 10, 43 << 10, 60 << 10} {
+		base := t.TempDir()
+		in := nodeHosts(size)
+		p := fakeHostsProc(t, base, 7, in, 1)
+		aliases := []hostAlias{{IP: "10.1.1.12", Names: []string{"worker-0.g-0.old.svc.cluster.local", "worker-0"}}}
+		if _, err := ensureHostAliases(base, 7, 0, aliases); err != nil {
+			t.Fatalf("%d bytes: %v", size, err)
+		}
+		b, _ := os.ReadFile(p)
+		longest := 0
+		for _, l := range strings.Split(string(b), "\n") {
+			longest = max(longest, len(l)+1)
+		}
+		if longest > 200 {
+			t.Errorf("file of %d bytes: a line of %d bytes written (resolvers read hosts lines into a buffer)", size, longest)
+		}
+		if !strings.Contains(string(b), "10.1.1.12\tworker-0.g-0.old.svc.cluster.local") {
+			t.Errorf("file of %d bytes: block not written", size)
+		}
+	}
+}
+
+// kubelet's lines over kubeletHostsReserveBytes (a host-network pod on a
+// node whose /etc/hosts lists many hosts) are refused before anything is
+// written: past the padding's bound, a kubelet rewrite during the append
+// could cut a line of the block and leave a piece of an address that no
+// repair may override.
+func TestHostAliasesRefuseKubeletLinesOverTheReserve(t *testing.T) {
+	base := t.TempDir()
+	in := nodeHosts(kubeletHostsReserveBytes + 1)
+	p := fakeHostsProc(t, base, 7, in, 1)
+	aliases := []hostAlias{{IP: "10.1.1.12", Names: []string{"worker-0"}}}
+	if _, err := ensureHostAliases(base, 7, 0, aliases); err == nil {
+		t.Fatal("kubelet's lines over the reserve: no error")
+	}
+	if b, _ := os.ReadFile(p); string(b) != in {
+		t.Errorf("kubelet's lines over the reserve: the file was written (%d bytes, was %d)", len(b), len(in))
+	}
 }
 
 // kubelet's rewrite truncates the file, then writes it: a capture's read in
@@ -1058,7 +1131,7 @@ func TestPointRestoredHostNames_PidTakenBeforeTheWriteLeavesTheOtherFileAlone(t 
 		fakeHostsProc(t, base, 4343, other, 999)
 	}})
 	t.Cleanup(func() { testHostsHooks.Store(nil); setFakeStart(t, base, 4343, 1000) })
-	_ = a.pointRestoredHostNames(base, 4343, 0, []hostAlias{{IP: "10.1.0.10", Names: []string{"ldr-0"}}}, quietFabricLog())
+	_ = a.pointRestoredHostNames(base, "sr-b", 4343, 0, []hostAlias{{IP: "10.1.0.10", Names: []string{"ldr-0"}}}, quietFabricLog())
 	testHostsHooks.Store(nil)
 	if b, _ := os.ReadFile(filepath.Join(base, "4343", "root", "etc", "hosts")); string(b) != other {
 		t.Errorf("another process's /etc/hosts was written:\n%s", b)
@@ -1183,7 +1256,7 @@ func TestPointRestoredHostNames_WritesOnlyIntoThePlaceholderFound(t *testing.T) 
 	base := t.TempDir()
 	p := fakeHostsProc(t, base, 4747, kubeletHosts, 999)
 	a := hostNamesTestAgent(t, base, 4747)
-	err := a.pointRestoredHostNames(base, 4747, 777, []hostAlias{{IP: "10.1.0.10", Names: []string{"ldr-0"}}}, quietFabricLog())
+	err := a.pointRestoredHostNames(base, "sr-b", 4747, 777, []hostAlias{{IP: "10.1.0.10", Names: []string{"ldr-0"}}}, quietFabricLog())
 	if !errors.Is(err, errPlaceholderGone) {
 		t.Errorf("another process under the placeholder's pid: %v, want errPlaceholderGone", err)
 	}
@@ -1204,7 +1277,7 @@ func TestCompleteClusterDomain_FromThePlaceholdersResolver(t *testing.T) {
 		t.Fatal(err)
 	}
 	a := []hostAlias{{IP: "10.96.1.10", Names: []string{"backend.sr-a", "backend.sr-a.svc"}, InClusterDomain: []string{"backend.sr-a.svc"}}}
-	got, err := completeClusterDomain(base, 7, 1, a)
+	got, err := completeClusterDomain(base, "sr-b", 7, 1, a)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1221,20 +1294,20 @@ func TestCompleteClusterDomain_FromThePlaceholdersResolver(t *testing.T) {
 		t.Errorf("hosts:\n%s", b)
 	}
 
-	// No svc.<domain> search entry: refused, nothing completed.
+	// No <ns>.svc.<domain> search entry: refused, nothing completed.
 	if err := os.WriteFile(resolv, []byte("nameserver 8.8.8.8\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := completeClusterDomain(base, 7, 1, a); err == nil || !strings.Contains(err.Error(), "cluster domain") {
+	if _, err := completeClusterDomain(base, "sr-b", 7, 1, a); err == nil || !strings.Contains(err.Error(), "cluster domain") {
 		t.Errorf("a resolver without the cluster domain: %v, want a failure", err)
 	}
 	// Another process at the pid (another start time): refused.
-	if _, err := completeClusterDomain(base, 7, 2, a); !errors.Is(err, errPlaceholderGone) {
+	if _, err := completeClusterDomain(base, "sr-b", 7, 2, a); !errors.Is(err, errPlaceholderGone) {
 		t.Errorf("another process at the pid: %v, want errPlaceholderGone", err)
 	}
 	// Nothing to complete: no read at all, the aliases as they are.
 	plain := []hostAlias{{IP: "10.0.0.9", Names: []string{"ldr-0"}}}
-	if got, err := completeClusterDomain(base, 99, 0, plain); err != nil || !reflect.DeepEqual(got, plain) {
+	if got, err := completeClusterDomain(base, "sr-b", 99, 0, plain); err != nil || !reflect.DeepEqual(got, plain) {
 		t.Errorf("no InClusterDomain: %v (%v), want the aliases unchanged", got, err)
 	}
 }

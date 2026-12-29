@@ -9,6 +9,7 @@ import (
 	"slices"
 	"testing"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -80,6 +81,46 @@ func TestCRIUGroupRestore_EachRankRestoresItsCheckpoint(t *testing.T) {
 	}
 }
 
+func TestCRIUGroupRestoreGPUShareOptOut(t *testing.T) {
+	source := lwsRank("0")
+	source.Annotations[GPUShareAnnotation] = "true"
+	for _, tc := range []struct {
+		name     string
+		captured bool
+		choice   string
+		want     string
+	}{
+		{"opted out", true, "false", ""},
+		{"opted in", true, "true", "r0__1"},
+		{"cluster default", true, "", "r0__1"},
+		{"plain checkpoint", false, "false", "r0__1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := CRIUGroup{Checkpoints: []string{"r0__1", "r1__1"}, GPUShare: tc.captured,
+				ProcessConfigs: []string{ProcessConfig(source)}}
+			m, _ := groupMutator(t, g, "")
+			m.GPUShareByDefault = true
+			p := source.DeepCopy()
+			if tc.choice == "" {
+				delete(p.Annotations, GPUShareAnnotation)
+			} else {
+				p.Annotations[GPUShareAnnotation] = tc.choice
+			}
+			patches, err := m.Mutate(t.Context(), p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := applyPatches(t, p, patches)
+			if id := got.Annotations[CRIURestoreAnnotation]; id != tc.want {
+				t.Fatalf("selected checkpoint %q, want %q", id, tc.want)
+			}
+			if tc.want == "" && (got.Spec.Containers[0].Command[0] != "vllm" || podHasVolume(got, gpushareStoreVolume)) {
+				t.Error("opted-out pod lost its command or received a gpushare store")
+			}
+		})
+	}
+}
+
 func TestCRIUGroupRestore_ColdStarts(t *testing.T) {
 	two := CRIUGroup{Checkpoints: []string{"r0__1", "r1__1"}}
 	three := CRIUGroup{Checkpoints: []string{"r0__1", "r1__1", "r2__1"}}
@@ -92,7 +133,7 @@ func TestCRIUGroupRestore_ColdStarts(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			m, _ := groupMutator(t, tc.g, tc.blocked)
-			if p := m.criuGroupRestorePatches(context.Background(), lwsRank("0")); p != nil {
+			if p := m.criuGroupRestorePatches(context.Background(), new(admissionPlan), lwsRank("0")); p != nil {
 				t.Errorf("want a cold start, got %d patches", len(p))
 			}
 		})
@@ -225,7 +266,7 @@ func TestCRIUGroupRestore_PlaceholderWithoutTheModelStartsCold(t *testing.T) {
 		return CRIUGroup{Key: "k", Checkpoints: []string{"r0__1"}, GPUShare: true}, true
 	}
 	pod := ngcFunctionPod()
-	if p := m.criuGroupRestorePatches(context.Background(), pod); p != nil {
+	if p := m.criuGroupRestorePatches(context.Background(), new(admissionPlan), pod); p != nil {
 		t.Errorf("admitted as a placeholder without its model landing: %v", p)
 	}
 	if jobs, _ := kc.BatchV1().Jobs("sr-fn").List(context.Background(), metav1.ListOptions{}); len(jobs.Items) != 0 {
@@ -381,4 +422,39 @@ func TestHasCompanion(t *testing.T) {
 	if !hasCompanion(CRIUGroup{Companion: []bool{false, true}}) {
 		t.Error("a record with a companion slot has none")
 	}
+}
+
+func TestCRIUGroupRestoreUnknownStatefulSetSize(t *testing.T) {
+	for _, ids := range [][]string{{"r0__1"}, {"r0__1", "r1__1"}} {
+		for _, missing := range []bool{true, false} {
+			m, _ := groupMutator(t, CRIUGroup{Checkpoints: ids, Nodes: []string{"n0", "n1"}, GPUShare: true}, "")
+			owner := metav1.OwnerReference{Kind: "StatefulSet", Name: "engine", Controller: ptrTrue()}
+			pod := engineRank("engine-0", owner)
+			m.Kube = fake.NewSimpleClientset()
+			if !missing {
+				_, err := m.Kube.AppsV1().StatefulSets(pod.Namespace).Create(context.Background(), &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: owner.Name, Namespace: pod.Namespace}}, metav1.CreateOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			patches, err := m.Mutate(context.Background(), pod)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := applyPatches(t, pod, patches).Annotations[CRIURestoreAnnotation]; got != "" {
+				t.Errorf("missing=%v ids=%v: restored %s with unknown size", missing, ids, got)
+			}
+		}
+	}
+}
+
+// singleRankController gives cache fixtures a known singleton controller.
+func singleRankController(pod *corev1.Pod) *fake.Clientset {
+	one := int32(1)
+	for _, o := range pod.OwnerReferences {
+		if o.Kind == "StatefulSet" {
+			return fake.NewSimpleClientset(&appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: o.Name, Namespace: pod.Namespace, UID: o.UID}, Spec: appsv1.StatefulSetSpec{Replicas: &one}})
+		}
+	}
+	return fake.NewSimpleClientset()
 }

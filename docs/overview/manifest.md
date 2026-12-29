@@ -47,8 +47,10 @@ every image in the render and generated inventory, not just this helper table.
 
 Verify access from cluster nodes. If Docker Hub requires authentication, add
 its pull secret to `global.imagePullSecrets`. The receipt stage forwards this
-list to its bundled chart. Check that each enabled workload renders the
-intended pull secret.
+list to its bundled chart. The OpenTelemetry operator, collector and VictoriaMetrics
+releases use the same list unless `observability.imagePullSecrets` is set; then they
+use that list instead. The default VictoriaMetrics image is on Docker Hub. Check that
+each enabled workload renders the intended pull secret.
 
 If you have mirrored these images into your own registry, redirect them from
 your environment file

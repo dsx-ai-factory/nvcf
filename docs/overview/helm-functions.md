@@ -187,6 +187,21 @@ Progress/partial response reporting is not supported, including any additional a
 
 ### 3. Security Constraints
 
+<Warning>
+Most of the restrictions below are not enforced by default. NVCA asks ReVal to
+validate charts with the policy set in its `cluster.validationPolicy.name`
+setting. The NVCA chart default is `Unrestricted`. With `Unrestricted`, ReVal
+checks only the object type list and the object count. It skips the Service
+type, volume type, and Pod security checks, and it does not modify your
+objects. See
+[Helm Validation Policy](../compute-plane/cluster-management/configuration.md#helm-validation-policy).
+
+ReVal also never sees objects that an operator creates at runtime, such as
+Pods created from a `DynamoGraphDeployment`. To enforce Pod security for every
+workload, cluster operators should run an admission policy engine. See
+[Workload Security Policies](../compute-plane/cluster-management/workload-security.md).
+</Warning>
+
 Helm charts must conform to certain security standards to be deployable as a function.
 This means that certain helm and Kubernetes features are restricted in NVCF backends.
 NVCF will process your helm chart on function creation, then later on deployment with your Helm values and other deployment metadata,
@@ -236,18 +251,47 @@ CustomResourceDefinitions in helm charts will be skipped on installation. There 
 
 </Note>
 
-Helm charts _should_ conform to these additional security standards. While not enforced now, they will be at a later date.
+#### Pod security
 
-- All containers have [resource limits](https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/#requests-and-limits) for at least `cpu` and `memory` (and `nvidia.com/gpu`, `ephemeral-storage` if required for certain containers).
-- All Pod's and resources that define a Pod template conform to the Kubernetes Pod Security Standards [Baseline](https://kubernetes.io/docs/concepts/security/pod-security-standards/#baseline) and [Restricted](https://kubernetes.io/docs/concepts/security/pod-security-standards/#restricted) policies.
-- Pod and container `securityContext`'s conform to these parameters:
-  - `automountServiceAccountToken` must be unset or set to `false`
-  - `runAsNonRoot` must be explicitly set to `true`
-  - `hostIPC`, `hostPID`, and `hostNetwork` must be unset or set to `false`
-  - No privilege escalation, root capabilities, or non-default Seccomp, AppArmor, or SELinux profiles are allowed.
-    See the [Baseline](https://kubernetes.io/docs/concepts/security/pod-security-standards/#baseline)
-    and [Restricted](https://kubernetes.io/docs/concepts/security/pod-security-standards/#restricted)
-    Pod security standards for fields that cannot be explicitly set.
+Every Pod and Pod template in a chart should conform to the Kubernetes Pod
+Security Standards
+[Baseline](https://kubernetes.io/docs/concepts/security/pod-security-standards/#baseline)
+and
+[Restricted](https://kubernetes.io/docs/concepts/security/pod-security-standards/#restricted)
+policies. Who enforces this depends on the cluster:
+
+- With the `Default` validation policy, ReVal rejects charts that break the
+  rules below. It first sets `automountServiceAccountToken: false` and
+  `allowPrivilegeEscalation: false` where they are unset and safe to set.
+- With `Unrestricted`, ReVal enforces none of these rules. The cluster's
+  admission policy, if any, is the only enforcement point.
+
+Write charts that pass both. The `Default` policy checks these fields:
+
+- `automountServiceAccountToken` must be unset or set to `false`.
+- `hostIPC`, `hostPID`, and `hostNetwork` must be unset or set to `false`.
+- `runAsNonRoot` must be set to `true`, and `runAsUser` must not be `0`.
+- `seccompProfile.type` must be `RuntimeDefault` or `Localhost`.
+- `capabilities.drop` must contain `ALL`. `capabilities.add` may contain only
+  `NET_BIND_SERVICE`.
+- `privileged` and `allowPrivilegeEscalation` must not be `true`.
+- `procMount` must be unset or `Default`.
+- `readOnlyRootFilesystem` must be set to `true`.
+- `appArmorProfile.type`, if set, must be `RuntimeDefault` or `Localhost`.
+- `seLinuxOptions` may set only an allowed container `type`, and no `user` or
+  `role`.
+
+The Pod-level `securityContext` can set `runAsNonRoot`, `runAsUser`, and
+`seccompProfile` for all containers.
+
+All containers must also set
+[resource limits](https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/#requests-and-limits)
+for at least `cpu` and `memory`, plus `nvidia.com/gpu` and `ephemeral-storage`
+where needed. The NVCF compute plane stack turns on the NVCA
+`EnforceHelmFunctionResourceLimits` and `EnforceHelmTaskResourceLimits` feature
+gates by default. With them on, NVCA rejects chart Pods and Pod templates whose
+containers do not set `cpu` and `memory` limits, and sets each container's
+resource requests to its limits.
 
 ## Helm Chart Overrides
 

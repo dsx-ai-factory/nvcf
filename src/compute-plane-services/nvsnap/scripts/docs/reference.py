@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Write or check docs/REFERENCE.md, generated from the Go sources.
+"""Write or check docs/REFERENCE.md and the agent environment names.
 
 The reference lists what a user, operator or another component can see of
 nvsnap without reading its code:
@@ -14,7 +14,7 @@ nvsnap without reading its code:
 
 Descriptions are the code's own comments, so the page changes when the code
 does. Usage: ``scripts/docs/reference.py [--check]``; ``--check`` exits 1
-when docs/REFERENCE.md differs from what the sources generate.
+when either file differs from what the sources generate.
 """
 from __future__ import annotations
 
@@ -23,6 +23,7 @@ import pathlib
 import re
 import subprocess
 import sys
+import textwrap
 
 HERE = pathlib.Path(__file__).resolve().parent
 NVSNAP = HERE.parents[1]
@@ -31,6 +32,7 @@ assert _spec and _spec.loader
 _toc = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_toc)
 OUT = NVSNAP / "docs" / "REFERENCE.md"
+AGENT_NAMES = NVSNAP / "cmd" / "agent" / "startup_env_names.go"
 AGENT_ROUTES = NVSNAP / "internal" / "agent" / "agent.go"
 CHART_DAEMONSET = NVSNAP / "deploy" / "helm" / "nvsnap" / "templates" / "agent-daemonset.yaml"
 
@@ -119,6 +121,83 @@ def collect_env(files: list[pathlib.Path]) -> dict[str, set[str]]:
     return env
 
 
+# Group by who owns the setting. Helper inputs belong in the pod that
+# consumes them, even when the daemon constructed that pod.
+ENV_ROLES = {
+    "Process and pod wiring": """
+        HOST_IP KUBERNETES_SERVICE_HOST NODE_NAME POD_IP POD_NAME POD_NAMESPACE POD_UID
+        OTEL_TRACE_PARENT OTEL_TRACE_STATE NVSNAP_AGENT_TOKEN NVSNAP_AGENT_URL
+        NVSNAP_CAPTURED_DIR NVSNAP_CAPTURE_NODE NVSNAP_CAPTURE_PLAN NVSNAP_CHECKPOINT_HASH
+        NVSNAP_CHECKPOINT_HOST_PATH NVSNAP_ORIG_COMMAND NVSNAP_ORIG_CWD
+        NVSNAP_PIDNS_FDS NVSNAP_PIDNS_UNIX_LISTENERS NVSNAP_POD_UID NVSNAP_PREP_MOUNTS
+        NVSNAP_PREP_NAME NVSNAP_PREP_TOKEN NVSNAP_PREP_UID NVSNAP_PREWARM_DIR
+        NVSNAP_RESTORE_HASH NVSNAP_ROOTFS_VOLUMES NVSNAP_RUNTIME_DIRS NVSNAP_SCRATCH_DIR
+        NVSNAP_SERVER_URL NVSNAP_VERSION
+    """,
+    "Deployment settings": """
+        CONTAINERD_RUN_ROOT OTEL_EXPORTER_OTLP_ENDPOINT NVSNAP_CACHEDIR_ENV_FILE
+        NVSNAP_CATALOG_URL NVSNAP_FSSTORE_PATH NVSNAP_IMAGE_STORAGE_DIR NVSNAP_KUBELET_ROOT_DIR
+        NVSNAP_L2_NAMESPACE NVSNAP_L2_SNAPSHOT_CLASS NVSNAP_L2_STORAGE_CLASS
+        NVSNAP_L2_WRITER_IMAGE NVSNAP_L2_WRITER_PULL_SECRET NVSNAP_POD_CACHE_DIR
+        NVSNAP_PREVIOUS_CHECKPOINT_DIRS NVSNAP_RAILS_IMAGE NVSNAP_RAILS_NAMESPACE
+        NVSNAP_RECORD_DIR NVSNAP_REPLICATION_HOME_BUCKET NVSNAP_REPLICATION_PEER_BUCKETS
+        NVSNAP_REPLICATION_PROVIDER NVSNAP_WEBHOOK_AGENT_BASE_URL NVSNAP_WORKLOADS_DIR
+    """,
+    "Agent behavior": """
+        NVSNAP_AGENT_AUTH_MODE NVSNAP_ALLOW_DATA_ON_IMAGE_FS NVSNAP_ALLOW_WHOLE_ROOTFS
+        NVSNAP_CRIU_CAPTURE_OPT_IN NVSNAP_CRIU_V2 NVSNAP_DEFAULT_CAPTURE_PATH NVSNAP_DISABLE_CUDA
+        NVSNAP_PREWARM NVSNAP_REPLAY_MOUNTS NVSNAP_ROOTFS_DIFF_EXCLUDE
+    """,
+    "Transfer and storage tuning": """
+        NVSNAP_L2_FETCH_WORKERS NVSNAP_PEER_FETCH_CONCURRENCY NVSNAP_REPLAY_EMPTYDIR_MAX_BYTES
+        NVSNAP_REPLICATION_POLL_INTERVAL NVSNAP_TREECOPY_WORKERS
+    """,
+    "Helper behavior and timeouts": """
+        NVSNAP_ALLOW_EMPTY_STATE NVSNAP_MAX_POLL_INTERVAL NVSNAP_NO_OVERLAY NVSNAP_POLL_INTERVAL
+        NVSNAP_PREP_DEADLINE NVSNAP_PREP_POLL NVSNAP_WAIT_TIMEOUT
+    """,
+    "Diagnostics": "NVSNAP_GPUSHARE_RESUME_DIAG NVSNAP_WEBHOOK_DEBUG_ENV",
+}
+
+
+def agent_go_files(files: list[pathlib.Path]) -> list[pathlib.Path]:
+    """Follow local imports in gofmt source without installing Go for the docs job."""
+    module = next(line.split()[1] for line in (NVSNAP / "go.mod").read_text(encoding="utf-8").splitlines()
+                  if line.startswith("module "))
+    packages: dict[str, list[pathlib.Path]] = {}
+    for f in files:
+        packages.setdefault(module + "/" + rel(f.parent), []).append(f)
+    # Include files for all build targets. Both single and grouped imports
+    # can have aliases, including blank imports for package initialization.
+    imports = re.compile(r"^import[ \t]+(\(.*?^\)|[^\n]+)", re.MULTILINE | re.DOTALL)
+    path = re.compile(r'^[ \t]*(?:[\w.]+[ \t]+)?["`]([^"`\s]+)["`]', re.MULTILINE)
+    pending = [module + "/cmd/agent"]
+    readers = []
+    while pending:
+        for f in packages.pop(pending.pop(), []):
+            readers.append(f)
+            for block in imports.findall(f.read_text(encoding="utf-8")):
+                pending.extend(path.findall(block))
+    return sorted(readers)
+
+
+def agent_env_source() -> str:
+    """Keep daemon validation in sync with the same reads listed in the reference."""
+    names = sorted(name for name in collect_env(agent_go_files(go_files())) if name.startswith("NVSNAP_"))
+    return "\n".join([
+        "// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.",
+        "// SPDX-License-Identifier: Apache-2.0",
+        "",
+        "// Code generated by scripts/docs/reference.py. DO NOT EDIT.",
+        "",
+        "package main",
+        "",
+        "var agentEnvNames = []string{",
+        *(f'\t"{name}",' for name in names),
+        "}", "",
+    ])
+
+
 def chart_env() -> set[str]:
     if not CHART_DAEMONSET.exists():
         return set()
@@ -178,15 +257,19 @@ def render() -> str:
         "",
         "## Environment variables",
         "",
-        "Every environment variable an nvsnap binary reads. \"Chart\" marks the",
-        "ones the Helm chart sets on the agent DaemonSet",
-        "(`deploy/helm/nvsnap/templates/agent-daemonset.yaml`); the others are",
-        "set by hand through `agent.extraEnv`, or by the pod spec that runs the",
-        "binary.",
+        "The following groups cover the environment reads found in Go source.",
+        "The chart column marks names set in the agent DaemonSet template.",
+        "See [agent settings](../cmd/agent/README.md#configuration) for flag",
+        "precedence, retired names and the CUDA wrapper's `NVSNAP_CUDA_LIB_DIR`",
+        "fallback. Set helper and native library inputs in the consuming pod.",
+        "The daemon rejects unknown `NVSNAP_*` names in its own environment.",
         "",
-        "| Variable | Chart | Read in |",
-        "|---|---|---|",
     ]
+    for role, names in ENV_ROLES.items():
+        variables = ", ".join(f"`{name}`" for name in sorted(names.split()))
+        out.append(textwrap.fill(f"- **{role}** includes {variables}.", width=88,
+                                 subsequent_indent="  ", break_long_words=False))
+    out += ["", "| Variable | Chart | Read in |", "|---|---|---|"]
     for name in sorted(env):
         out.append(f"| `{name}` | {'yes' if name in in_chart else ''} | {', '.join(sorted(env[name]))} |")
     out += [
@@ -205,15 +288,15 @@ def render() -> str:
 
 
 def main(argv: list[str]) -> int:
-    text = render()
-    if "--check" in argv:
-        current = OUT.read_text(encoding="utf-8") if OUT.exists() else ""
-        if current != text:
-            print(f"{rel(OUT)} is stale (run scripts/docs/reference.py)", file=sys.stderr)
-            return 1
-        return 0
-    OUT.write_text(text, encoding="utf-8")
-    print(f"wrote {rel(OUT)}")
+    for path, text in ((OUT, render()), (AGENT_NAMES, agent_env_source())):
+        if "--check" in argv:
+            current = path.read_text(encoding="utf-8") if path.exists() else ""
+            if current != text:
+                print(f"{rel(path)} is stale (run scripts/docs/reference.py)", file=sys.stderr)
+                return 1
+        else:
+            path.write_text(text, encoding="utf-8")
+            print(f"wrote {rel(path)}")
     return 0
 
 

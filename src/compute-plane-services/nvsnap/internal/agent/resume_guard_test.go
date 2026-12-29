@@ -558,6 +558,9 @@ func TestGroupCheckpoint_SendsTheRankNodes(t *testing.T) {
 					if req.SourcePodUID != "uid-"+req.PodName {
 						t.Errorf("driver did not bind %s to the captured UID", req.PodName)
 					}
+					if opts := req.dumpOptions(); opts.RankNodes != req.GPUShareRankNodes {
+						t.Errorf("member dump has %d rank nodes, driver sent %d", opts.RankNodes, req.GPUShareRankNodes)
+					}
 					got = append(got, req.GPUShareRankNodes)
 					mu.Unlock()
 					w.Header().Set("Content-Type", "application/json")

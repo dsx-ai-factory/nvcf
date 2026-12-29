@@ -39,8 +39,8 @@ Build and release:
 Install and clusters:
 
 - `install-nvsnap.sh`, `uninstall-nvsnap.sh`: install and fully remove
-  nvsnap; `tests/uninstall-nvsnap_test.sh`† tests the uninstall against fake
-  `kubectl` and `helm`; `install-nvsnap-test.sh` tests the install's chart
+  nvsnap; `make test` runs `tests/uninstall-nvsnap_test.sh` to test the uninstall against fake
+  `kubectl` and `helm`. `install-nvsnap-test.sh` tests the install's chart
   preflight (the `nvsnap chart` workflow).
 - `bringup-cluster.sh`: prepares a fresh GKE cluster for nvsnap.
 - `cleanup-nodes.sh`†: frees checkpoint and containerd disk space on every
@@ -53,7 +53,9 @@ Install and clusters:
 
 CI and docs:
 
-- `test-helm-chart.sh`: chart smoke tests (the `nvsnap chart` workflow).
+- `test-helm-chart.sh` runs chart smoke tests in the `nvsnap chart` workflow.
+  It calls `test-helm-images.py` to check the bundled image settings, hooks
+  and overrides against the charts from `helm dependency build`.
 - `check-gpushare-build.sh`: compiles gpushare with warnings as errors (the
   `nvsnap gpushare` workflow) and runs `check-gpushare-entry.sh` and
   `check-gpushare-tailcall.sh` on the library.
@@ -76,11 +78,8 @@ Earlier experiments and tools: `validate-milestone-{1,2,3}.sh`†,
 which it names), `test-vanilla-criu.sh`†, `test-lazy-pages.sh`†,
 `test-inference-containers.sh`†, `demo-checkpoint.sh`†,
 `checkpoint-helper.sh`†, `deploy-and-test.sh`†, `deploy-k8s.sh`†,
-`cluster-up.sh`† (a kind cluster), `uninstall.sh`†, `build-container.sh`
-(uses `docker/phase2/`; see
-[`docker/README.md`](../docker/README.md)), `build-criu-bundle.sh`†,
-`build-criu-portable.sh`† (with `_deps.sh`, which it and
-`build-container.sh` source), `spike-rootfs-only.sh`†,
+`cluster-up.sh`† (a kind cluster), `uninstall.sh`†, `build-criu-bundle.sh`†,
+`build-criu-portable.sh`† (with `_deps.sh`), `spike-rootfs-only.sh`†,
 `spike-static-pv-rox-rebind.sh`†, `create-issue.sh`† and
 `Dockerfile.intercept-build`†.
 
@@ -88,7 +87,7 @@ Subdirectories: [`lib/`](lib/) (helpers the test scripts source),
 [`docs/`](docs/) (documentation checks), [`repro/nvmesh-shared-ro/`](repro/nvmesh-shared-ro/)
 (a standalone storage reproduction). `splice-microbench/` and
 `splice-parallel/` hold standalone Go programs that `make test` compiles
-(through `go list ./...`) and nothing runs.
+(through `go list ./...`) for manual storage throughput comparisons. Run them only on a scratch volume.
 
 ## nvsnap test suite
 

@@ -54,7 +54,7 @@ output "next_steps" {
          kubectl --context=... describe node <node> | grep nvidia.com/gpu
          (should show: nvidia.com/gpu: 8)
 
-    3. Deploy nvsnap (from $HOME/personal/gpucr):
+    3. Deploy nvsnap (from the nvsnap source directory):
          ./scripts/build-agent.sh deploy --kubeconfig=...
          ./scripts/test-e2e.sh vllm-small
 

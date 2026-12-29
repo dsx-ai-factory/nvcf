@@ -38,8 +38,14 @@ const (
 	ReasonNotWarm       = "not-warm"
 	ReasonCaptureFailed = "capture-failed"
 	// ReasonAgentsUnsettled: the members' node agents are not settled (a
-	// rollout in progress, one terminating, not Ready or missing).
+	// rollout in progress, one terminating, not Ready, or not there yet on
+	// a node it runs on), or one cannot be reached.
 	ReasonAgentsUnsettled = "agents-unsettled"
+	// ReasonNoNodeAgent: a member runs on a node outside the agent's
+	// placement (AgentPlacement): no agent can capture it, and none will
+	// come, so it is decided before the warm wait and not waited out.
+	// Transient: another pod set may be placed elsewhere.
+	ReasonNoNodeAgent = "no-node-agent"
 	// ReasonRecordBusy: another capture of the same function version is
 	// writing the record.
 	ReasonRecordBusy = "record-busy"
@@ -85,6 +91,7 @@ var reasonClass = map[string]Class{
 	ReasonCaptureFailed: Transient,
 
 	ReasonAgentsUnsettled: Transient,
+	ReasonNoNodeAgent:     Transient,
 	ReasonRecordBusy:      Transient,
 	ReasonOrderedStart:    Structural,
 	ReasonMemberSettling:  Transient,

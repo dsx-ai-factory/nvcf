@@ -117,7 +117,7 @@ lib/gpucr_intercept/tests/test_simple_checkpoint
 credentials
 /agent
 
-# Build-time copy of CRIU source (synced from docker/phase2/criu-src)
+# Local CRIU checkout
 docker/agent/criu-src/
 criu-src-local/
 

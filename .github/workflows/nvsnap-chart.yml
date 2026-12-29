@@ -21,6 +21,7 @@ on:
     paths: &paths
       - 'src/compute-plane-services/nvsnap/deploy/**'
       - 'src/compute-plane-services/nvsnap/scripts/test-helm-chart.sh'
+      - 'src/compute-plane-services/nvsnap/scripts/test-helm-images.py'
       - 'src/compute-plane-services/nvsnap/scripts/nvsnap-data-cleanup*.sh'
       - 'src/compute-plane-services/nvsnap/scripts/install-nvsnap*.sh'
       - '.github/workflows/nvsnap-chart.yml'

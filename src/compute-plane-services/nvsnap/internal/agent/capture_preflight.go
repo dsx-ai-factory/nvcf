@@ -141,6 +141,9 @@ func (a *Agent) podPreflight(pod *corev1.Pod, container string, rank bool) []Pre
 	add := func(c, sev, check, detail string) {
 		fs = append(fs, PreflightFinding{Pod: pod.Name, Container: c, Severity: sev, Check: check, Detail: detail})
 	}
+	if webhook.EnvSourcesUnresolved(pod.Annotations[webhook.ProcessConfigAnnotation]) {
+		add(container, preflightBlock, "environment", "cannot verify the environment sources at admission")
+	}
 	if err := freezeTolerated([]*corev1.Pod{pod}, a.config.Webhook.CaptureLivenessBudget); err != nil {
 		detail := err.Error() + "; the kubelet would restart it during the capture"
 		if !rank {
@@ -193,7 +196,7 @@ func (a *Agent) podPreflight(pod *corev1.Pod, container string, rank bool) []Pre
 // hostPreflight is the host checks of the container of a pod on this
 // node: the deleted files its processes hold (the dump saves their
 // contents, up to the ghost limit) and the memory it dumps.
-func (a *Agent) hostPreflight(ctx context.Context, ns, pod, container string) ([]PreflightFinding, error) {
+func (a *Agent) hostPreflight(ctx context.Context, procBase, ns, pod, container string) ([]PreflightFinding, error) {
 	info, err := a.runtime.FindContainerByPod(ctx, ns, pod, container)
 	if err != nil {
 		return nil, fmt.Errorf("container %s of %s/%s: %w", container, ns, pod, err)
@@ -201,7 +204,6 @@ func (a *Agent) hostPreflight(ctx context.Context, ns, pod, container string) ([
 	if info == nil || info.PID == 0 {
 		return nil, fmt.Errorf("container %s of %s/%s not found", container, ns, pod)
 	}
-	procBase := hostProcBase()
 	cg, err := containerCgroupOf(procBase, int(info.PID))
 	if err != nil {
 		return nil, err
@@ -1168,7 +1170,7 @@ func (a *Agent) fetchHostPreflight(ctx context.Context, pod *corev1.Pod, contain
 // podPreflightHandler serves the host checks of a pod on this node.
 func (a *Agent) podPreflightHandler(w http.ResponseWriter, r *http.Request) {
 	v := mux.Vars(r)
-	fs, err := hostPreflightOf(a, r.Context(), v["namespace"], v["pod"], r.URL.Query().Get("container"))
+	findings, err := hostPreflightOf(a, r.Context(), hostProcBase(), v["namespace"], v["pod"], r.URL.Query().Get("container"))
 	if err != nil {
 		failErr(w, http.StatusNotFound, err, codeNotFound)
 		return
@@ -1176,10 +1178,10 @@ func (a *Agent) podPreflightHandler(w http.ResponseWriter, r *http.Request) {
 	// Only a capture's own preflight asks this node to make room for it
 	// (record_retire.go); an on-demand report changes nothing.
 	if r.URL.Query().Get(captureQuery) == "1" {
-		a.noteCaptureShortfall(fs, time.Now())
+		a.noteCaptureShortfall(findings, time.Now())
 	}
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(fs)
+	_ = json.NewEncoder(w).Encode(findings)
 }
 
 // instancePreflightHandler reports on the instance whose rank 0 is the

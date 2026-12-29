@@ -213,13 +213,17 @@ func (c *criuAutoRestorer) failRestored(ctx context.Context, pod *corev1.Pod, re
 		// instance chose. An entry that names none (written before entries
 		// named their instance) ends the instance as listed.
 		var owned map[types.UID]bool
+		var driver types.UID
 		if uids := restoredPodUIDs(ref.instance); len(uids) > 0 {
 			owned = map[types.UID]bool{pod.UID: true}
 			for _, u := range uids {
 				owned[u] = true
+				if u == pod.UID {
+					driver = uids[0] // the watch records members in slot order
+				}
 			}
 		}
-		c.endGroup(ctx, pod, ref.group, true, true, owned, cause, c.a.log.WithFields(logrus.Fields{"pod": pod.Namespace + "/" + pod.Name, "criuGroup": ref.group}))
+		c.endGroup(ctx, pod, ref.group, true, true, owned, driver, cause, c.a.log.WithFields(logrus.Fields{"pod": pod.Namespace + "/" + pod.Name, "criuGroup": ref.group}))
 		return
 	}
 	id := ref.checkpoint

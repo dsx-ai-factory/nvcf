@@ -53,7 +53,7 @@ func (e *e2eEngine) RecordBlocks(context.Context, string, string) (string, bool,
 	return "", false, nil
 }
 func (e *e2eEngine) MarkCapturing(context.Context, []*corev1.Pod) (string, error)  { return "", nil }
-func (e *e2eEngine) UnmarkCapturing(context.Context, []*corev1.Pod)                {}
+func (e *e2eEngine) UnmarkCapturing(context.Context, []*corev1.Pod) error          { return nil }
 func (e *e2eEngine) Preflight(context.Context, *nscapture.Plan) *nscapture.Refusal { return nil }
 func (e *e2eEngine) InboundConns(context.Context, *corev1.Pod) ([]nscapture.Conn, error) {
 	return nil, nil
@@ -103,8 +103,8 @@ func (e *e2eEngine) DeleteMembers(ctx context.Context, d nscapture.Deletion, pod
 		e.b.live[ns] = keep
 	}
 }
-func (e *e2eEngine) ReleaseEdge(context.Context, []*corev1.Pod, string, string) {}
-func (e *e2eEngine) Sticky(key string) string                                   { return key }
+func (e *e2eEngine) ReleaseEdge(context.Context, []*corev1.Pod, string, string) error { return nil }
+func (e *e2eEngine) Sticky(key string) string                                         { return key }
 
 // e2eRestorer restores every placeholder it is given.
 type e2eRestorer struct{ restored [][]string }
@@ -220,6 +220,10 @@ func TestNSCaptureEndToEndThroughAdmission(t *testing.T) {
 			// and template hashes, restores from it as well.
 			rec.State, rec.SourceNamespace = nscapture.StateComplete, ""
 			b.records[rec.Key] = rec
+			// Remove the old deployment before admission and restore.
+			delete(b.labels, "sr-a")
+			delete(b.live, "sr-a")
+			clear(b.scale)
 			// The new deploy's controllers exist, with as many pods as it
 			// creates: the restore reads their /scale again.
 			for _, p := range sh.pods("sr-b", "2") {

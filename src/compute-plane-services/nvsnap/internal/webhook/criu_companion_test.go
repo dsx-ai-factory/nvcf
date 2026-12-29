@@ -71,7 +71,7 @@ func TestCRIUGroupRestore_Companion(t *testing.T) {
 	}
 
 	m.CRIUCompanionAdmits = func(context.Context, *corev1.Pod, CRIUGroup) (bool, string) { return false, "GPU pod runs" }
-	if p := m.criuGroupRestorePatches(context.Background(), etcdPod()); p != nil {
+	if p := m.criuGroupRestorePatches(context.Background(), new(admissionPlan), etcdPod()); p != nil {
 		t.Errorf("a companion of a running instance must start, got %d patches", len(p))
 	}
 }
@@ -92,7 +92,7 @@ func TestCRIUGroupRestore_RankOfInstanceWithCompanions(t *testing.T) {
 
 	// A pod without GPUs that the record does not name as a companion is
 	// left alone.
-	if p := m.criuGroupRestorePatches(context.Background(), etcdPod()); p != nil {
+	if p := m.criuGroupRestorePatches(context.Background(), new(admissionPlan), etcdPod()); p != nil {
 		t.Errorf("a pod without GPUs restored as a rank: %d patches", len(p))
 	}
 }
@@ -103,7 +103,7 @@ func TestCRIUGroupRestore_IdenticalCompanions(t *testing.T) {
 	g := CRIUGroup{Checkpoints: []string{"w__1", "fe__1", "fe__2"}, Nodes: []string{"n0", "n1", "n2"},
 		Companion: []bool{false, true, true}, Slots: []int{1, 2}}
 	m, _ := groupMutator(t, g, "")
-	if p := m.criuGroupRestorePatches(context.Background(), etcdPod()); p != nil {
+	if p := m.criuGroupRestorePatches(context.Background(), new(admissionPlan), etcdPod()); p != nil {
 		t.Fatalf("identical companions without slot claims must start cold, got %d patches", len(p))
 	}
 	var offered []int
@@ -126,7 +126,7 @@ func TestCRIUGroupRestore_IdenticalCompanions(t *testing.T) {
 	m.CRIUCompanionSlot = func(context.Context, *corev1.Pod, CRIUGroup, []int) (int, error) {
 		return 0, errors.New("every slot taken")
 	}
-	if p := m.criuGroupRestorePatches(context.Background(), etcdPod()); p != nil {
+	if p := m.criuGroupRestorePatches(context.Background(), new(admissionPlan), etcdPod()); p != nil {
 		t.Errorf("a companion without a slot must start cold, got %d patches", len(p))
 	}
 	m.CRIUCompanionSlot = func(context.Context, *corev1.Pod, CRIUGroup, []int) (int, error) {
@@ -134,7 +134,7 @@ func TestCRIUGroupRestore_IdenticalCompanions(t *testing.T) {
 		return 1, nil
 	}
 	m.CRIUCompanionAdmits = func(context.Context, *corev1.Pod, CRIUGroup) (bool, string) { return false, "GPU pod runs" }
-	_ = m.criuGroupRestorePatches(context.Background(), etcdPod())
+	_ = m.criuGroupRestorePatches(context.Background(), new(admissionPlan), etcdPod())
 }
 
 func TestCompanionSlots(t *testing.T) {

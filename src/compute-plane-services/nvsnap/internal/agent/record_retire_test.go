@@ -252,7 +252,7 @@ func TestPodPreflightHandlerNotesOnlyForACapture(t *testing.T) {
 	h.install(t)
 	orig := hostPreflightOf
 	t.Cleanup(func() { hostPreflightOf = orig })
-	hostPreflightOf = func(a *Agent, _ context.Context, _, pod, container string) ([]PreflightFinding, error) {
+	hostPreflightOf = func(a *Agent, _ context.Context, _, _, pod, container string) ([]PreflightFinding, error) {
 		return []PreflightFinding{{Pod: pod, Container: container, Check: diskCheck, Severity: preflightBlock, Node: a.config.NodeName,
 			DiskBytes: 900 << 30, DiskRoom: 584<<30 - 4*tib/5}}, nil
 	}

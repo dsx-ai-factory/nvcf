@@ -63,7 +63,7 @@ import (
 // a GPU workload: a pod restored before, or not a placeholder at all.
 var errNotPlaceholder = report.Sentinel(report.NewCode("NOT_PLACEHOLDER"), report.Msg("refusing to restore into a non-placeholder"))
 
-func (a *Agent) restoreV2(ctx context.Context, metadata *CheckpointMetadata, checkpointDir string, placeholderInfo *containerd.ContainerInfo, startTime time.Time, group restoreV2Group, log *logrus.Entry) (*RestoreResult, error) {
+func (a *Agent) restoreV2(ctx context.Context, procBase string, metadata *CheckpointMetadata, checkpointDir string, placeholderInfo *containerd.ContainerInfo, startTime time.Time, group restoreV2Group, log *logrus.Entry) (*RestoreResult, error) {
 	if placeholderInfo == nil {
 		return nil, fmt.Errorf("criu-v2 restore requires a placeholder pod (placeholderPodName/placeholderNamespace)")
 	}
@@ -73,10 +73,6 @@ func (a *Agent) restoreV2(ctx context.Context, metadata *CheckpointMetadata, che
 		return nil, errors.New("criu-v2: an address map needs a group restore session to unlock the network")
 	}
 	hostPID := int(placeholderInfo.PID)
-	procBase := "/proc"
-	if _, err := os.Stat("/host/proc"); err == nil {
-		procBase = "/host/proc"
-	}
 	root := filepath.Join(procBase, strconv.Itoa(hostPID), "root")
 
 	// Refuse to restore into a container that is running a GPU workload.
@@ -403,7 +399,7 @@ func (a *Agent) restoreV2(ctx context.Context, metadata *CheckpointMetadata, che
 		defer func(t0 time.Time) { times.add("gpu", time.Since(t0)) }(time.Now())
 		_, gsSpan := tracing.Tracer().Start(ctx, "restore.gpushare_resume")
 		gpuMap := gs.StorePath + "/" + gpushareGPUMapFile
-		resumePID := hostPID
+		var target gpuToolTarget
 		{
 			// The restored processes live in the nested pid namespace (or,
 			// for a subtree, the placeholder's own); their saved pids are
@@ -414,7 +410,12 @@ func (a *Agent) restoreV2(ctx context.Context, metadata *CheckpointMetadata, che
 				gsSpan.End()
 				return fmt.Errorf("gpushare resume: %w", err)
 			}
-			resumePID = p
+			target, err = restoredGPUTarget(procBase, p)
+			if err != nil {
+				gsSpan.End()
+				return fmt.Errorf("gpushare resume: %w", err)
+			}
+			toolPID, toolStart = target.pid, target.restoredStart
 			made, err := installPlaceholderGPUs(procBase, hostPID, p)
 			if err != nil {
 				gsSpan.End()
@@ -435,24 +436,22 @@ func (a *Agent) restoreV2(ctx context.Context, metadata *CheckpointMetadata, che
 			// The restored processes write their handle lists into the
 			// session directory, as the user they run as; the agent made it
 			// as root. The capture side hands its session over the same way.
-			if err := sess.dir.own(procBase, resumePID); err != nil {
+			if ownErr := sess.dir.own(procBase, target.pid); ownErr != nil {
 				gsSpan.End()
-				return fmt.Errorf("gpushare resume: hand the fabric session to the restored processes' user: %w", err)
+				return fmt.Errorf("gpushare resume: hand the fabric session to the restored processes' user: %w", ownErr)
 			}
 		}
-		toolPID = resumePID
-		toolStart, _ = procStartTime(procBase, resumePID)
 		// Run to its end under its own deadline: cut off by the agent
 		// stopping, it would leave the tree stopped without its GPU memory.
-		waited, err := gpushareResumeWithGPUsOf(context.WithoutCancel(ctx), resumePID, hostPID, gs.PIDs, gpuMap, fabricDir, holdGate, 0, clockAt, log)
+		waited, resumeErr := gpushareResumeWithGPUsOf(context.WithoutCancel(ctx), target, hostPID, gs.PIDs, gpuMap, fabricDir, holdGate, 0, clockAt, log)
 		clockWait = waited
 		if clockThroughGPU {
 			times.add("clock_wait", waited)
 		}
-		if err != nil {
-			spanFailed(gsSpan, report.Join(report.Msg("gpushare resume failed"), report.SafeOf(err, codeInternal)))
+		if resumeErr != nil {
+			spanFailed(gsSpan, report.Join(report.Msg("gpushare resume failed"), report.SafeOf(resumeErr, codeInternal)))
 			gsSpan.End()
-			return fmt.Errorf("gpushare resume: %w", err)
+			return fmt.Errorf("gpushare resume: %w", resumeErr)
 		}
 		gsSpan.End()
 		return nil
