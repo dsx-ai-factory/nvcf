@@ -1128,6 +1128,12 @@ func (a *Agent) Start(ctx context.Context) error {
 		return fmt.Errorf("unsupported compute backend: %v", a.ComputeBackend)
 	}
 
+	// The worker token audience names this cluster, so a managed cluster with delegated worker identity cannot run
+	// without a cluster ID.
+	if a.managedWorkerIdentityOn() && a.ClusterID == "" {
+		return errors.New("managed worker identity requires a cluster ID")
+	}
+
 	// Re-inject the metrics into the context
 	ctx = nvcametrics.WithMetrics(ctx, a.metrics)
 
@@ -1398,8 +1404,7 @@ func (a *Agent) Start(ctx context.Context) error {
 	// A managed cluster that opted in to delegated worker identity pushes its signing keys to ICMS with NVCA's
 	// managed credentials, so ICMS can verify the utils pods' projected tokens. NVCA's own token only names the
 	// issuer.
-	if managedWorkerIdentityEnabled(a.FeatureFlagFetcher) && workerIdentityEnabled(a.FeatureFlagFetcher,
-		a.AgentOptions.Config.Authz.ClusterIssuedTokenSource) {
+	if a.managedWorkerIdentityOn() {
 		log.WithField("clusterID", a.ClusterID).
 			Info("Managed cluster with delegated worker identity, starting the JWKS updater")
 		if err := a.startJWKSUpdaterFn(ctx, k8sSATokenPath, a.icmsTokenFetcher); err != nil {

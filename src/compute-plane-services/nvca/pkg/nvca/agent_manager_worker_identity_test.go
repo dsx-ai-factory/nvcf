@@ -40,9 +40,22 @@ func TestWorkerIdentityEnabled(t *testing.T) {
 		name   string
 		flags  []*featureflag.FeatureFlag
 		source nvcaconfig.ClusterIssuedTokenSource
+		// noPath leaves the projected token path empty, as in self-hosted Vault mode.
+		noPath bool
 		want   bool
 	}{
 		{name: "self-hosted PSAT", flags: []*featureflag.FeatureFlag{featureflag.SelfHosted}, source: psat, want: true},
+		{
+			name:   "self-hosted without a projected token path (Vault mode)",
+			flags:  []*featureflag.FeatureFlag{featureflag.SelfHosted},
+			source: psat,
+			noPath: true,
+		},
+		{
+			name:   "self-hosted with the managed flag and no projected token path",
+			flags:  []*featureflag.FeatureFlag{featureflag.SelfHosted, featureflag.ManagedWorkerIdentity},
+			noPath: true,
+		},
 		{name: "not self-hosted", source: psat},
 		{
 			name:  "empty identity source defaults to PSAT",
@@ -66,6 +79,13 @@ func TestWorkerIdentityEnabled(t *testing.T) {
 			want:  true,
 		},
 		{
+			// The managed push reads NVCA's own ServiceAccount token, so it needs no projected token path.
+			name:   "managed cluster with the managed flag and no projected token path",
+			flags:  []*featureflag.FeatureFlag{featureflag.ManagedWorkerIdentity},
+			noPath: true,
+			want:   true,
+		},
+		{
 			name:   "managed cluster with the managed flag and identity source none",
 			flags:  []*featureflag.FeatureFlag{featureflag.ManagedWorkerIdentity},
 			source: nvcaconfig.ClusterIssuedTokenSourceNone,
@@ -80,7 +100,11 @@ func TestWorkerIdentityEnabled(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			flags := &featureflagmock.Fetcher{}
 			flags.SetFeatureFlags(tt.flags...)
-			assert.Equal(t, tt.want, workerIdentityEnabled(flags, tt.source))
+			path := "/var/run/secrets/tokens/token"
+			if tt.noPath {
+				path = ""
+			}
+			assert.Equal(t, tt.want, workerIdentityEnabled(flags, tt.source, path))
 		})
 	}
 }
@@ -99,10 +123,19 @@ func TestAgentStartJWKSUpdaterPerFlag(t *testing.T) {
 		name       string
 		flags      []*featureflag.FeatureFlag
 		source     nvcaconfig.ClusterIssuedTokenSource
+		noCluster  bool
 		wantStart  bool
 		wantErrStr string
 	}{
 		{name: "managed flag on", flags: []*featureflag.FeatureFlag{featureflag.ManagedWorkerIdentity}, wantStart: true},
+		{
+			// The worker token audience names the cluster, so an empty cluster ID must stop the agent at start,
+			// before it registers or provisions any worker identity.
+			name:       "managed flag on, empty cluster ID",
+			flags:      []*featureflag.FeatureFlag{featureflag.ManagedWorkerIdentity},
+			noCluster:  true,
+			wantErrStr: "managed worker identity requires a cluster ID",
+		},
 		{name: "managed flag off"},
 		{
 			name:   "managed flag on, identity source none",
@@ -148,6 +181,9 @@ func TestAgentStartJWKSUpdaterPerFlag(t *testing.T) {
 				GPUCapacity:                    2,
 				FeatureFlagFetcher:             flags,
 				MetricsRegisterer:              prometheus.NewRegistry(),
+			}
+			if tt.noCluster {
+				agentOpts.ClusterID = ""
 			}
 			ag := newMockAgentSingleGPU(t, ctx, agentOpts)
 			require.NotNil(t, ag.icmsTokenFetcher)

@@ -217,7 +217,7 @@ func startControllerManagerForAgent(
 			NsightProfilingAllowlist:   a.backendk8scache.nsightProfilingAllowlist,
 			UtilsHAMode:                utilsHAMode,
 			WorkerIdentityEnabled: workerIdentityEnabled(a.FeatureFlagFetcher,
-				a.AgentOptions.Config.Authz.ClusterIssuedTokenSource),
+				a.AgentOptions.Config.Authz.ClusterIssuedTokenSource, a.AgentOptions.TokenFetcherOptions.PSATTokenFilePath),
 			ClusterID: a.ClusterID,
 		},
 	); err != nil {
@@ -302,20 +302,33 @@ func deleteFinalizedSystemJobs(ctx context.Context, crclient client.Client, name
 
 // workerIdentityEnabled reports whether NVCA provisions a delegated worker identity (worker ServiceAccount, projected
 // token, workerAuth registration) for MiniService utils pods. It needs the PSAT identity source and either a self-hosted
-// cluster or a managed cluster with the ManagedWorkerIdentity feature flag. An empty source means PSAT, as in the
-// config defaults and the NATS queue setup.
-func workerIdentityEnabled(ff featureflag.FeatureFlagFetcher, tokenSource nvcaconfig.ClusterIssuedTokenSource) bool {
+// cluster with a projected token path or a managed cluster with the ManagedWorkerIdentity feature flag. An empty source
+// means PSAT, as in the config defaults and the NATS queue setup. A self-hosted cluster without a token path runs in
+// Vault mode, which never starts the JWKS updater, so ICMS could not verify the worker tokens.
+func workerIdentityEnabled(ff featureflag.FeatureFlagFetcher, tokenSource nvcaconfig.ClusterIssuedTokenSource,
+	psatTokenPath string) bool {
 	if tokenSource == "" {
 		tokenSource = nvcaconfig.ClusterIssuedTokenSourcePSAT
 	}
-	return (ff.IsFeatureFlagEnabled(featureflag.SelfHosted) || managedWorkerIdentityEnabled(ff)) &&
-		tokenSource == nvcaconfig.ClusterIssuedTokenSourcePSAT
+	if tokenSource != nvcaconfig.ClusterIssuedTokenSourcePSAT {
+		return false
+	}
+	if ff.IsFeatureFlagEnabled(featureflag.SelfHosted) {
+		return psatTokenPath != ""
+	}
+	return managedWorkerIdentityEnabled(ff)
 }
 
 // managedWorkerIdentityEnabled reports whether a managed (not self-hosted) cluster opted in to delegated worker
 // identity. NVCA then also pushes the cluster's signing keys to ICMS with its managed credentials.
 func managedWorkerIdentityEnabled(ff featureflag.FeatureFlagFetcher) bool {
 	return !ff.IsFeatureFlagEnabled(featureflag.SelfHosted) && ff.IsFeatureFlagEnabled(featureflag.ManagedWorkerIdentity)
+}
+
+// managedWorkerIdentityOn reports whether this agent runs a managed cluster with delegated worker identity enabled.
+func (a *Agent) managedWorkerIdentityOn() bool {
+	return managedWorkerIdentityEnabled(a.FeatureFlagFetcher) && workerIdentityEnabled(a.FeatureFlagFetcher,
+		a.AgentOptions.Config.Authz.ClusterIssuedTokenSource, a.AgentOptions.TokenFetcherOptions.PSATTokenFilePath)
 }
 
 // utilsHAModeFrom returns the utils HA mode from the NVCA config, which the operator writes from its Helm value or the

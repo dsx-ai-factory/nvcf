@@ -591,6 +591,7 @@ The NVIDIA Cluster Agent supports various feature flags that can be enabled or d
 | LogPosting          | Post instance logs to SIS directly. This is enabled by default for NVIDIA managed clusters.                                                                                                                                                                                                       |
 | MultiNodeWorkloads  | Instruct NVCA to report multi-node instance types to SIS during registration.                                                                                                                                                                                                                     |
 | SelfHosted          | Enables local vault-based authentication for self-hosted deployments. Required when `ngcConfig.clusterSource` is `self-managed`.                                                                                                                                                                  |
+| ManagedWorkerIdentity | On NVIDIA-managed clusters, mount a delegated worker token in Helm function utils pods and push the cluster's signing keys to ICMS. Utils HA needs it on these clusters. Has no effect when `SelfHosted` is set. See [Utils high availability for Helm functions](#utils-high-availability-for-helm-functions). |
 | HelmAllowCPUNodes   | Allow CPU-only pods (e.g. etcd, redis, envoy) from Helm-based functions to be scheduled on non-GPU nodes; GPU pods keep required instance-type affinity. Reduces cost and improves GPU utilization. Mutually exclusive with HelmResourceConstraints. See [helm-allow-cpu-nodes](./configuration.md).             |
 
 ### Setting Feature Flags at Install Time
@@ -762,6 +763,9 @@ A new instance gets utils replicas only when all of these hold:
   `nkey`. The self-managed NVCF API accepts delegated worker tokens by default, so
   `security.delegatedWorkerTokens.enabled` is optional; setting it makes the render refuse a worker gRPC endpoint
   that is not `https`. In the compute-plane stack, set the mode with `global.nvcaOperator.agent.utilsHAMode`.
+  On NVIDIA-managed clusters, NVCA mounts one only when the `ManagedWorkerIdentity` feature flag is set, for example
+  through the NVCFBackend feature gate values. NVCA then pushes the cluster's signing keys to ICMS. The flag is off
+  by default and is independent of the utils HA mode.
 - The instance is a function, not a Helm task.
 - The function is not an LLM function. LLM functions run a router client instead of the utils container, so they keep
   one pod.
@@ -815,6 +819,11 @@ To roll NVCA back to a release without utils HA:
 5. Roll NVCA back.
 
 Keep the `https` worker gRPC endpoint and `nats.workerAuth: nkey` while HA instances exist.
+
+On NVIDIA-managed clusters, turning the `ManagedWorkerIdentity` feature flag off stops NVCA from pushing the signing
+keys. Instances that still hold a delegated worker token fail to authenticate after the next signing key rotation.
+Turn the flag off first, so new instances get no delegated token, then redeploy the instances that hold one before the
+next rotation.
 
 ## CPU-only pod scheduling (HelmAllowCPUNodes)
 
