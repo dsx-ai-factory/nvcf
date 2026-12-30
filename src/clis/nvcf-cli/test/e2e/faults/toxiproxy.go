@@ -34,7 +34,12 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"nvcf-cli/internal/httpsafe"
 )
+
+// adminClient talks to the toxiproxy admin API with the CLI's redirect guard.
+var adminClient = httpsafe.NewClient(30 * time.Second)
 
 // Toxiproxy wraps a toxiproxy-server subprocess and its HTTP admin API. Create
 // one per test so injected failures don't leak between tests.
@@ -77,7 +82,7 @@ func Start(ctx context.Context, listenPort int) (*Toxiproxy, error) {
 			_ = cmd.Process.Kill()
 			return nil, fmt.Errorf("toxiproxy-server admin API not reachable within 5s on port %d", listenPort)
 		}
-		resp, err := http.Get(apiURL + "/version") //nolint:noctx
+		resp, err := adminClient.Get(apiURL + "/version") //nolint:noctx
 		if err == nil {
 			resp.Body.Close()
 			break
@@ -99,7 +104,7 @@ func (t *Toxiproxy) AddProxy(name, listen, upstream string) error {
 	if err != nil {
 		return fmt.Errorf("marshal proxy body: %w", err)
 	}
-	resp, err := http.Post(t.apiURL+"/proxies", "application/json", strings.NewReader(string(body))) //nolint:noctx
+	resp, err := adminClient.Post(t.apiURL+"/proxies", "application/json", strings.NewReader(string(body))) //nolint:noctx
 	if err != nil {
 		return fmt.Errorf("POST /proxies: %w", err)
 	}
@@ -135,7 +140,7 @@ func (t *Toxiproxy) AddToxic(proxyName, toxicName, toxicType string, attrs map[s
 		return fmt.Errorf("marshal toxic body: %w", err)
 	}
 	u := t.apiURL + "/proxies/" + url.PathEscape(proxyName) + "/toxics"
-	resp, err := http.Post(u, "application/json", strings.NewReader(string(body))) //nolint:noctx
+	resp, err := adminClient.Post(u, "application/json", strings.NewReader(string(body))) //nolint:noctx
 	if err != nil {
 		return fmt.Errorf("POST %s: %w", u, err)
 	}
@@ -155,7 +160,7 @@ func (t *Toxiproxy) RemoveToxic(proxyName, toxicName string) error {
 	if err != nil {
 		return fmt.Errorf("build DELETE request: %w", err)
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := adminClient.Do(req)
 	if err != nil {
 		return fmt.Errorf("DELETE %s: %w", u, err)
 	}

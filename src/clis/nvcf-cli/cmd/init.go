@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"nvcf-cli/internal/client"
+	"nvcf-cli/internal/httpsafe"
 	"nvcf-cli/internal/logging"
 	"nvcf-cli/internal/state"
 
@@ -216,9 +217,7 @@ func generateAdminTokenViaAPI(config *client.Config) (string, time.Time, error) 
 	}
 
 	// Make the request
-	httpClient := &http.Client{
-		Timeout: 30 * time.Second,
-	}
+	httpClient := httpsafe.NewClient(30 * time.Second)
 
 	if config.Debug {
 		logging.Debug("Sending POST request to generate admin token...")

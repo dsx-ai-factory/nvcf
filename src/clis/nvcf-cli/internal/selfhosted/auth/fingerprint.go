@@ -33,6 +33,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"nvcf-cli/internal/httpsafe"
 )
 
 // Fingerprint identifies a control-plane installation. The CLI persists this
@@ -73,7 +75,7 @@ func (f *Fingerprint) Hash() string {
 // if the server returns malformed metadata or a 5xx; Category="network" for
 // connection failures.
 func Probe(ctx context.Context, baseURL string) (*Fingerprint, error) {
-	return ProbeWithClient(ctx, baseURL, http.DefaultClient)
+	return ProbeWithClient(ctx, baseURL, httpsafe.NewClient(0))
 }
 
 // ProbeWithClient is the test seam — accepts an injected HTTP client (e.g.

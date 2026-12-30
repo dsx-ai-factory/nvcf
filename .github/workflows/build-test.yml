@@ -350,6 +350,25 @@ jobs:
       - name: Build, vet, and test the Go modules under tools/
         run: tools/ci/check-go-tools
 
+  nvcf-cli-http-guard:
+    name: nvcf-cli HTTP client guard
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: src/clis/nvcf-cli/go.mod
+          cache: false
+
+      # The scan reads the CLI's Go sources, which bazel test cannot place in
+      # the test's runfiles across the CLI's packages, so it skips there.
+      - name: Check every nvcf-cli HTTP client uses the redirect guard
+        run: go test -C src/clis/nvcf-cli -run '^TestEveryHTTPClientIsGuarded$' -count=1 ./internal/httpsafe/
+
   stack-upgrade-policy:
     name: stack upgrade policy
     # Pull requests only. The check weighs the migrations a candidate
