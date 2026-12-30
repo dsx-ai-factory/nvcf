@@ -446,6 +446,10 @@ func (g BackendGPU) toDynamicRegistration(allowMultiNodeWorkloads bool, infraOve
 	// instance type. This doesn't fix the cross-cluster instance type compatibility issue
 	// (what if "GPU.NCP.A100-6_1x" looks different between two target-able clusters), but does fix the problem
 	// on individual clusters with intentionally different machine sizes for the same GPU.
+	//
+	// The order of entries with equal GPU counts decides which of them registers an instance
+	// type and its shape. Changing this sort changes what an upgraded NVCA registers, and ICMS
+	// rejects a registration that removes an instance type with active instances.
 	sort.Slice(g.InstanceTypes, func(i, j int) bool {
 		return g.InstanceTypes[i].GPUCount >= g.InstanceTypes[j].GPUCount
 	})
@@ -507,6 +511,8 @@ func (g BackendGPU) toDynamicRegistration(allowMultiNodeWorkloads bool, infraOve
 		}
 	}
 
+	rg.InstanceTypes = firstInstanceTypePerName(rg.InstanceTypes)
+
 	sort.Slice(rg.InstanceTypes, func(i, j int) bool {
 		return rg.InstanceTypes[i].Name < rg.InstanceTypes[j].Name
 	})
@@ -517,6 +523,60 @@ func (g BackendGPU) toDynamicRegistration(allowMultiNodeWorkloads bool, infraOve
 	}
 
 	return rg
+}
+
+// firstInstanceTypePerName keeps the first instance type registered under each name.
+//
+// Single-node subdivisions are deduplicated on the full GPU product name, but published under
+// the normalized GPU name. Products that normalize to the same name, such as SXM and PCIe boards
+// of one GPU model or a time-sliced "-SHARED" product, would otherwise register the same
+// instance type name more than once. ICMS addresses instance types by name only and creates
+// one instance per registered entry, so a duplicate name multiplies every requested instance.
+// Entries are appended largest node first, so the kept entry comes from the largest node whose
+// entry fits after the infrastructure resource overhead.
+func firstInstanceTypePerName(its []RegistrationInstanceType) []RegistrationInstanceType {
+	seen := make(map[string]struct{}, len(its))
+	out := its[:0]
+	for _, it := range its {
+		if _, ok := seen[it.Name]; ok {
+			continue
+		}
+		seen[it.Name] = struct{}{}
+		out = append(out, it)
+	}
+	return out
+}
+
+// SharedInstanceTypeNames returns, for each dynamic instance type name that more than one
+// GPU product publishes, the sorted product names. Only one shape is registered for each
+// name, so nodes of the other products may not fit workloads sized to it.
+func (bs BackendGPUs) SharedInstanceTypeNames() map[InstanceName][]string {
+	shared := map[InstanceName][]string{}
+	for _, b := range bs {
+		if b.Static {
+			continue
+		}
+		products := map[InstanceName]map[string]struct{}{}
+		for _, it := range b.InstanceTypes {
+			if it.GPUCount == 0 {
+				continue
+			}
+			if products[it.Name] == nil {
+				products[it.Name] = map[string]struct{}{}
+			}
+			products[it.Name][it.FullName] = struct{}{}
+		}
+		for name, set := range products {
+			if len(set) < 2 {
+				continue
+			}
+			for p := range set {
+				shared[name] = append(shared[name], p)
+			}
+			sort.Strings(shared[name])
+		}
+	}
+	return shared
 }
 
 func calcDynamicInstanceType(baseIT InstanceType, subGPUCount uint64, infraOverhead corev1.ResourceList) (RegistrationInstanceType, bool) {
