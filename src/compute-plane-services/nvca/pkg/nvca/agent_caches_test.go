@@ -22,7 +22,6 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -57,10 +56,7 @@ import (
 // Uses a plain envtest.Environment without NVCA CRDs: the ICMSRequest and
 // StorageRequest informers run against a fake clientset.
 func TestAgentCachesStripManagedFields_Envtest(t *testing.T) {
-	binAssetsDir := os.Getenv("KUBEBUILDER_ASSETS")
-	if binAssetsDir == "" {
-		t.Skip("KUBEBUILDER_ASSETS not set")
-	}
+	binAssetsDir := nvcaenvtest.RequireAssets(t)
 	env := &envtest.Environment{BinaryAssetsDirectory: binAssetsDir}
 	cfg, err := env.Start()
 	require.NoError(t, err)

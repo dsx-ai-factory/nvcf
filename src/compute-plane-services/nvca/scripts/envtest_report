@@ -1,0 +1,123 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: Copyright (c) NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Summarize one envtest matrix leg from Bazel test.xml files.
+
+Reports, per target, the tests executed, failed, and skipped, then the NVCA
+test targets the leg excluded. Exits non-zero when a target produced no
+test.xml or no test cases, when any test failed, when a required target
+did not run or skipped any test, or when the preflight log does not name
+the expected server version.
+
+Usage:
+  envtest_report --testlogs DIR --version 1.30 \
+      --targets-file ran.txt --all-targets-file all.txt \
+      --required //pkg:a_test [--required ...] \
+      --preflight //src/compute-plane-services/nvca/internal/envtest:envtest_test
+"""
+
+import argparse
+import os
+import re
+import sys
+import xml.etree.ElementTree as ET
+
+
+def label_dir(testlogs, label):
+    pkg, _, name = label.lstrip("/").partition(":")
+    return os.path.join(testlogs, pkg, name)
+
+
+def read_cases(xml_path):
+    cases = []
+    root = ET.parse(xml_path).getroot()
+    for case in root.iter("testcase"):
+        status = "passed"
+        if case.find("failure") is not None or case.find("error") is not None:
+            status = "failed"
+        elif case.find("skipped") is not None:
+            status = "skipped"
+        cases.append((case.get("name", "?"), status))
+    return cases
+
+
+def read_lines(path):
+    with open(path, encoding="utf-8") as f:
+        return [line.strip() for line in f if line.strip()]
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--testlogs", required=True)
+    ap.add_argument("--version", required=True)
+    ap.add_argument("--targets-file", required=True)
+    ap.add_argument("--all-targets-file", required=True)
+    ap.add_argument("--required", action="append", default=[])
+    ap.add_argument("--preflight", required=True)
+    args = ap.parse_args()
+
+    ran = read_lines(args.targets_file)
+    everything = read_lines(args.all_targets_file)
+    problems = []
+
+    print(f"envtest leg: Kubernetes {args.version}")
+    print(f"{'target':<75} {'run':>5} {'fail':>5} {'skip':>5}")
+    for label in ran:
+        xml_path = os.path.join(label_dir(args.testlogs, label), "test.xml")
+        if not os.path.exists(xml_path):
+            problems.append(f"{label}: no test.xml (target did not run)")
+            print(f"{label:<75} {'-':>5} {'-':>5} {'-':>5}")
+            continue
+        cases = read_cases(xml_path)
+        failed = [n for n, s in cases if s == "failed"]
+        skipped = [n for n, s in cases if s == "skipped"]
+        run = len(cases) - len(skipped)
+        print(f"{label:<75} {run:>5} {len(failed):>5} {len(skipped):>5}")
+        if not cases:
+            problems.append(f"{label}: no test cases recorded")
+        for name in failed:
+            problems.append(f"{label}: {name} failed")
+        for name in skipped:
+            if label in args.required:
+                problems.append(f"{label}: {name} skipped in a required target")
+            else:
+                print(f"  skipped (not required): {name}")
+
+    excluded = sorted(set(everything) - set(ran))
+    print(f"excluded NVCA test targets: {len(excluded)} (covered by the bazel (nvca) row)")
+    for label in excluded:
+        print(f"  {label}")
+
+    # A required target that is renamed, loses its requires-kubebuilder tag,
+    # or is marked manual drops out of the executed set; that must fail the
+    # leg, not show up only as excluded.
+    for label in args.required:
+        if label not in ran:
+            problems.append(f"{label}: required target was not run")
+
+    log_path = os.path.join(label_dir(args.testlogs, args.preflight), "test.log")
+    want = re.escape(args.version)
+    try:
+        with open(log_path, encoding="utf-8", errors="replace") as f:
+            log = f.read()
+        m = re.search(r"envtest API server version (\S+)", log)
+        if not m:
+            problems.append("preflight log does not report the server version")
+        elif not re.match(rf"v?{want}(\.|$)", m.group(1)):
+            problems.append(f"preflight ran against {m.group(1)}, want {args.version}")
+        else:
+            print(f"preflight server version: {m.group(1)}")
+    except OSError as e:
+        problems.append(f"preflight log unreadable: {e}")
+
+    if problems:
+        print("FAILED:")
+        for p in problems:
+            print(f"  {p}")
+        return 1
+    print("OK")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

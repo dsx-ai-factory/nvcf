@@ -19,7 +19,6 @@ package operator
 
 import (
 	"context"
-	"os"
 	"testing"
 	"time"
 
@@ -895,9 +894,7 @@ func TestBackendConfigMapMatchesClusterSource(t *testing.T) {
 }
 
 func TestConfigMapInformerEnvtest_DispatchesOnlyActiveSelfHostedSource(t *testing.T) {
-	if os.Getenv("KUBEBUILDER_ASSETS") == "" {
-		t.Skip("KUBEBUILDER_ASSETS is required for envtest")
-	}
+	nvcaenvtest.RequireAssets(t)
 
 	cfg, k8sClient, cleanupEnvtest, err := nvcaenvtest.SetupEnvtest()
 	require.NoError(t, err)
