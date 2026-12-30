@@ -45,6 +45,7 @@ test: $(HELM_DIR)/helm $(HELMFILE_DIR)/helmfile
 	@tests/state-metrics-published-network-policy-wiring.sh
 	@tests/vanity-request-size.sh
 	@tests/custom-observability-environment.sh
+	@tests/observability-pull-secrets.sh
 	@tests/llm-gateway-auth-transport.sh
 	@tests/llm-router-worker-address.sh
 	@tests/llm-router-split-cluster.sh
@@ -91,6 +92,7 @@ test: $(HELM_DIR)/helm $(HELMFILE_DIR)/helmfile
 	@tests/nats-container-resources.sh
 	@tests/nats-tls-wiring.sh
 	@tests/nats-auth-callout-wiring.sh
+	@tests/nats-auth-callout-metrics-service-name.sh
 	@tests/nats-worker-auth-wiring.sh
 	@tests/notary-image-repository.sh
 	@tests/nvcf-ui-migrations-image-tag.sh

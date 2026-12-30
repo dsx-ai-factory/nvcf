@@ -34,7 +34,8 @@ global:
   # =============================================================================
   # Image Pull Secrets Configuration
   # =============================================================================
-  # Kubernetes imagePullSecrets applied to all NVCF workloads.
+  # Kubernetes imagePullSecrets applied to the NVCF workloads. The observability
+  # releases inherit them unless observability.imagePullSecrets is set.
   # These must reference pre-existing Kubernetes secrets in each namespace
   # where NVCF components are deployed.
   #
@@ -176,6 +177,16 @@ global:
 # the forwarded keys (collector, opentelemetryOperator, victoriaMetrics).
 observability:
   profile: control
+  # Kubernetes imagePullSecrets for the observability releases. Unset, they
+  # inherit global.imagePullSecrets. Set a list, or [] for anonymous pulls, to
+  # stop referencing the control plane's registry secret from the observability
+  # namespaces. Create each listed secret in every namespace where those
+  # workloads run: the namespace of opentelemetryOperator, collector (also the
+  # Target Allocator) and victoriaMetrics. Each defaults to
+  # observability.namespace (monitoring).
+  #
+  # Example: [{name: "my-registry-secret"}]
+  # imagePullSecrets: []
 
 # Defaults consumed only for the control and all observability profiles.
 functionAutoscaler:

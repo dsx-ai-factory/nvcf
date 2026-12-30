@@ -96,6 +96,29 @@ metricsBackend:
 Invalid dependency combinations fail during Helmfile rendering. A disabled
 profile cannot install individual components.
 
+## Chart sources
+
+The stack installs three third-party charts from chart repositories. Each
+`chartRepository` block in `environments/base.yaml` sets the repository URL,
+OCI mode and optional credentials. To install a chart from a local archive or
+directory instead, set `chartPath`:
+
+| Release | Values key |
+| --- | --- |
+| Prometheus Operator CRDs | `prometheusOperatorCrds.chartPath` |
+| OpenTelemetry Operator | `opentelemetryOperator.chartPath` |
+| VictoriaMetrics | `victoriaMetrics.chartPath` |
+
+```yaml
+opentelemetryOperator:
+  chartPath: ../../vendor-charts/opentelemetry-operator-0.122.0.tgz
+```
+
+A relative path resolves from `helmfile.d`. When `chartPath` is set, the
+release installs that chart, the stack adds no repository for it and the
+release ignores `version`. Pin the chart you supply. The default, an empty
+`chartPath`, installs from `chartRepository` as before.
+
 ## Image settings
 
 `environments/base.yaml` declares the source of every image the stack
