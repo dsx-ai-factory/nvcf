@@ -376,6 +376,96 @@ func TestRenderTextPlaneOptionalSections(t *testing.T) {
 	assert.LessOrEqual(t, len(eventLine), 80)
 }
 
+func TestRenderDirectoryKeepsHostileNamesInsideDumpRoot(t *testing.T) {
+	d := Dump{
+		CollectedAt: time.Date(2026, 6, 17, 0, 0, 0, 0, time.UTC),
+		ControlPlane: &PlaneSnapshot{
+			Role: RoleControlPlane,
+			Resources: []CapturedResource{
+				{Kind: "ConfigMap", Resource: "configmaps", Namespace: "nvcf", Name: "../../../../escape", YAML: []byte("escaped: true\n")},
+				{Kind: "ConfigMap", Resource: "..", Namespace: "..", Name: "..", YAML: []byte("dots: true\n")},
+			},
+			PodLogs: []PodLog{
+				{Namespace: "../ns", Pod: "../../pod", Container: "../../../c", Body: []byte("log\n")},
+			},
+			StuckNamespaces: []StuckNamespace{{Name: "../../stuck"}},
+			HelmDetails:     []HelmReleaseDetail{{Namespace: "..", Name: "../../rel", Manifest: "kind: List\n"}},
+		},
+	}
+
+	parent := t.TempDir()
+	dir := filepath.Join(parent, "a", "b", "bundle")
+	require.NoError(t, RenderDirectory(dir, d))
+
+	require.NoError(t, filepath.Walk(parent, func(p string, info os.FileInfo, err error) error {
+		if err != nil || info.IsDir() {
+			return err
+		}
+		rel, err := filepath.Rel(dir, p)
+		require.NoError(t, err)
+		assert.True(t, filepath.IsLocal(rel), "file written outside the dump root: %s", p)
+		return nil
+	}))
+
+	var buf bytes.Buffer
+	require.NoError(t, RenderArchive(&buf, d))
+	gzr, err := gzip.NewReader(&buf)
+	require.NoError(t, err)
+	tr := tar.NewReader(gzr)
+	for {
+		h, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		require.NoError(t, err)
+		assert.True(t, filepath.IsLocal(filepath.FromSlash(h.Name)), "archive entry leaves the root: %s", h.Name)
+	}
+}
+
+func TestRenderDirectoryDoesNotFollowSymlinkOutOfRoot(t *testing.T) {
+	outside := t.TempDir()
+	dir := t.TempDir()
+	require.NoError(t, os.Symlink(outside, filepath.Join(dir, "control-plane")))
+
+	err := RenderDirectory(dir, sampleDeepDump())
+	require.Error(t, err)
+	entries, readErr := os.ReadDir(outside)
+	require.NoError(t, readErr)
+	assert.Empty(t, entries)
+}
+
+func TestPathSegment(t *testing.T) {
+	for in, want := range map[string]string{
+		"ok":        "ok",
+		"":          "_",
+		".":         "_",
+		"..":        "__",
+		"a/b":       "a_b",
+		`a\b`:       "a_b",
+		"../x":      ".._x",
+		"a\x00b":    "a_b",
+		"..yaml.":   "..yaml.",
+		"con":       "con_",
+		"NUL":       "NUL_",
+		"aux.yaml":  "aux_yaml",
+		"com1":      "com1_",
+		"LPT9":      "LPT9_",
+		"com\u00b9": "com\u00b9_",
+		"prn .x":    "prn _x",
+		"console":   "console",
+		"com10":     "com10",
+		"nullable":  "nullable",
+	} {
+		assert.Equal(t, want, pathSegment(in), in)
+	}
+
+	// A 250-byte name plus ".yaml" is the 255-byte filename limit; the
+	// reserved-name encoding must not push it over.
+	long := "con." + strings.Repeat("a", 246)
+	assert.Len(t, pathSegment(long), len(long))
+	assert.Equal(t, "con_"+strings.Repeat("a", 246), pathSegment(long))
+}
+
 func TestDumpTreeOptionalSectionsAndSinkFailures(t *testing.T) {
 	compute := &PlaneSnapshot{
 		Role:            RoleComputePlane,
