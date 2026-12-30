@@ -27,11 +27,14 @@ import (
 	"net/http"
 	"time"
 
+	"nvcf-cli/internal/apikeys"
 	"nvcf-cli/internal/client"
 	"nvcf-cli/internal/logging"
 	"nvcf-cli/internal/state"
 
 	"github.com/spf13/cobra"
+
+	"nvcf-cli/internal/httpsafe"
 )
 
 // initCmd represents the init command
@@ -80,7 +83,7 @@ func runInit(cmd *cobra.Command, args []string) error {
 	}
 
 	// Load configuration without requiring existing authentication
-	config, err := client.LoadConfigWithoutAuth()
+	config, err := client.LoadConfigToReplaceAdminToken()
 	if err != nil {
 		return fmt.Errorf("failed to load configuration: %w", err)
 	}
@@ -147,6 +150,7 @@ func runInit(cmd *cobra.Command, args []string) error {
 	// Set endpoints - use configured account or default
 	account := getConfigValueWithDefault("client_id", "nvcf-default")
 	sm.SetEndpoints(config.BaseHTTPURL, config.BaseInvokeURL, account)
+	sm.SetTokenBinding(client.AdminTokenBinding(config))
 
 	if err := SaveStateForCurrentCommand(); err != nil {
 		return fmt.Errorf("failed to save state: %w", err)
@@ -216,9 +220,7 @@ func generateAdminTokenViaAPI(config *client.Config) (string, time.Time, error) 
 	}
 
 	// Make the request
-	httpClient := &http.Client{
-		Timeout: 30 * time.Second,
-	}
+	httpClient := httpsafe.NewClient(30 * time.Second)
 
 	if config.Debug {
 		logging.Debug("Sending POST request to generate admin token...")
@@ -238,7 +240,7 @@ func generateAdminTokenViaAPI(config *client.Config) (string, time.Time, error) 
 
 	if config.Debug {
 		logging.Debug("Response status: %d", resp.StatusCode)
-		logging.Debug("Response body: %s", string(body))
+		logging.Debug("Response body: %s", apikeys.RedactKeyValues(body))
 	}
 
 	// Check status code

@@ -29,6 +29,7 @@ import (
 	"strings"
 	"time"
 
+	"nvcf-cli/internal/httpsafe"
 	"nvcf-cli/internal/k8s"
 	"nvcf-cli/internal/logging"
 )
@@ -107,7 +108,7 @@ type pkiCertificateHTTPResponse struct {
 // NewClient creates a new OpenBao client
 func NewClient(config *Config, k8sClient *k8s.Client) *Client {
 	return &Client{
-		httpClient: &http.Client{Timeout: 30 * time.Second},
+		httpClient: httpsafe.NewClient(30 * time.Second),
 		config:     config,
 		k8sClient:  k8sClient,
 	}

@@ -628,6 +628,37 @@ Each configuration context automatically maintains its own state file:
 ./nvcf-cli --config prod.yaml status
 ```
 
+A `.nvcf-cli.yaml` outside the home directory uses its own state file,
+`~/.nvcf-cli.local-<id>.state`, where `<id>` identifies its directory. This
+applies whether the CLI finds it in the working directory or you pass it with
+`--config`, by a relative or an absolute path. It does not reuse tokens saved
+for `~/.nvcf-cli.yaml`.
+
+Saved API keys and admin tokens are bound to the endpoints they were generated
+for. If you change the account, the API, invoke, task, ICMS, or API Keys
+service URLs, or their Host overrides, the CLI ignores the saved credentials.
+Run `nvcf-cli init` and `nvcf-cli api-key generate` again for the new
+endpoints.
+
+Credentials saved by older CLI versions, or rewritten by one, have no recorded
+binding, so the CLI cannot tell which endpoint they were issued for and does
+not reuse them. Run `nvcf-cli init` and `nvcf-cli api-key generate` once after
+upgrading. Credentials provided through environment variables or the config
+file are not affected.
+
+When the CLI ignores a saved credential, it prints a warning to stderr that
+names the credential, the reason, and the command that replaces it, for
+example:
+
+```text
+[WARNING] Saved function API key for account nvcf-default is not used: it was saved by an older nvcf-cli without the endpoints it was issued for. Run 'nvcf-cli api-key generate --for function' to save one for the current endpoints.
+```
+
+ICMS cluster-management commands (`cluster register`, `rotate`, `delete`
+and `list-registered`) send only the admin token. A saved admin token is sent
+only to the configured ICMS endpoint; to use another one with `--icms-url`,
+set `icms_url` and run `nvcf-cli init` again, or set `NVCF_TOKEN`.
+
 #### Example Configuration Setup
 
 1. Create environment-specific config files:

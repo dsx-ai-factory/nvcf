@@ -237,6 +237,10 @@ func enrichStatusFromICMS(cmd *cobra.Command, ctx context.Context, ncaID string,
 		return &clusteragent.ICMSInfo{Available: false, Note: "ICMS enrichment skipped: requires NVCF_TOKEN with cluster-management scope"}
 	}
 
+	if err := checkICMSURLTokenBinding(cmd, cfg); err != nil {
+		return &clusteragent.ICMSInfo{Available: false, Note: fmt.Sprintf("ICMS enrichment skipped: %v", err)}
+	}
+
 	c, err := client.NewClient(cfg)
 	if err != nil {
 		return &clusteragent.ICMSInfo{Available: false, Note: fmt.Sprintf("ICMS enrichment skipped: %v", err)}

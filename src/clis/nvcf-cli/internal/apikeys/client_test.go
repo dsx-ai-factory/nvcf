@@ -311,6 +311,47 @@ func TestDeleteAPIKey_ErrorResponses(t *testing.T) {
 	}
 }
 
+func TestRedactKeyValues_MasksCredentialFieldsWithoutCase(t *testing.T) {
+	body := []byte(`{"id":"k1","Token":"tok-marker","data":{"SECRET":"sec-marker","apiKey":"key-marker","api_key":"key2-marker"},"Value":"val-marker"}`)
+	out := RedactKeyValues(body)
+	for _, marker := range []string{"tok-marker", "sec-marker", "key-marker", "key2-marker", "val-marker"} {
+		assert.NotContains(t, out, marker)
+	}
+	assert.Contains(t, out, "k1")
+}
+
+func TestRedactKeyValues_NonJSONBodyIsNotEchoed(t *testing.T) {
+	out := RedactKeyValues([]byte("value=nvapi-secret"))
+	assert.NotContains(t, out, "nvapi-secret")
+}
+
+// Go keeps Authorization on a redirect to the same host on another port, so
+// the client must strip it itself.
+func TestListAPIKeys_DoesNotSendTokenOnCrossOriginRedirect(t *testing.T) {
+	// The handler runs on a server goroutine; the channel hands its
+	// observation to the test goroutine.
+	gotAuth := make(chan string, 1)
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth <- r.Header.Get("Authorization")
+		_, _ = w.Write([]byte(`{"keys":[]}`))
+	}))
+	defer target.Close()
+	src := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+r.URL.Path, http.StatusFound)
+	}))
+	defer src.Close()
+
+	c := NewClient(&Config{ServiceURL: src.URL, JWTToken: "admin-jwt"})
+	_, err := c.ListAPIKeys(context.Background())
+	require.NoError(t, err)
+	select {
+	case auth := <-gotAuth:
+		assert.Empty(t, auth, "admin token was forwarded to another origin")
+	default:
+		t.Fatal("redirect target was not reached")
+	}
+}
+
 // Only the "issuer not registered" rejection marks a stack that predates an
 // issuer. Other failures must stay distinguishable so callers do not treat
 // them as an empty key list.

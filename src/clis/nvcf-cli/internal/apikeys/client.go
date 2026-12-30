@@ -28,6 +28,7 @@ import (
 	"strings"
 	"time"
 
+	"nvcf-cli/internal/httpsafe"
 	"nvcf-cli/internal/logging"
 )
 
@@ -125,7 +126,7 @@ func DefaultICMSScopes() []string {
 // NewClient creates a new API Keys service client
 func NewClient(cfg *Config) *Client {
 	// Build transport chain with host header override if configured
-	var transport http.RoundTripper = http.DefaultTransport
+	var transport = httpsafe.NewTransport(http.DefaultTransport)
 	if cfg.HostHeader != "" {
 		transport = &hostHeaderTransport{
 			hostHeader: cfg.HostHeader,
@@ -306,6 +307,52 @@ func trimAttachWarnings(body []byte) []byte {
 	}
 }
 
+// RedactKeyValues returns a loggable form of an API Keys service response with
+// every field that can carry a credential masked: "value", which holds the
+// plaintext key, and any "token", "secret", or "apiKey" field, matched without
+// regard to case. Bodies that are not JSON are summarized by length only.
+func RedactKeyValues(body []byte) string {
+	var decoded any
+	if err := json.Unmarshal(trimAttachWarnings(body), &decoded); err != nil {
+		return fmt.Sprintf("[%d bytes, not shown]", len(body))
+	}
+	redacted, err := json.Marshal(maskValueFields(decoded))
+	if err != nil {
+		return fmt.Sprintf("[%d bytes, not shown]", len(body))
+	}
+	return string(redacted)
+}
+
+func maskValueFields(v any) any {
+	switch t := v.(type) {
+	case map[string]any:
+		for k, child := range t {
+			if isCredentialField(k) {
+				t[k] = "[REDACTED]"
+				continue
+			}
+			t[k] = maskValueFields(child)
+		}
+	case []any:
+		for i, child := range t {
+			t[i] = maskValueFields(child)
+		}
+	}
+	return v
+}
+
+// credentialFields are response field names that carry credentials.
+var credentialFields = []string{"value", "token", "secret", "apiKey", "api_key"}
+
+func isCredentialField(name string) bool {
+	for _, f := range credentialFields {
+		if strings.EqualFold(name, f) {
+			return true
+		}
+	}
+	return false
+}
+
 func redactBearerToken(value string) string {
 	const prefix = "Bearer "
 	if !strings.HasPrefix(value, prefix) {
@@ -366,7 +413,7 @@ func (c *Client) ListAPIKeys(ctx context.Context) ([]APIKey, error) {
 
 	if c.config.Debug {
 		logging.Debug("List API keys response status: %d", resp.StatusCode)
-		logging.Debug("List API keys response: %s", string(body))
+		logging.Debug("List API keys response: %s", RedactKeyValues(body))
 	}
 
 	// Check status code
@@ -436,7 +483,7 @@ func (c *Client) DeleteAPIKey(ctx context.Context, keyID string) error {
 
 	if c.config.Debug {
 		logging.Debug("Delete API key response status: %d", resp.StatusCode)
-		logging.Debug("Delete API key response: %s", string(body))
+		logging.Debug("Delete API key response: %s", RedactKeyValues(body))
 	}
 
 	// Check status code
@@ -509,7 +556,7 @@ func (c *Client) ValidateAPIKey(ctx context.Context, apiKey string) (bool, error
 
 	if c.config.Debug {
 		logging.Debug("API key validation response status: %d", resp.StatusCode)
-		logging.Debug("API key validation response: %s", string(body))
+		logging.Debug("API key validation response: %s", RedactKeyValues(body))
 	}
 
 	// Check if the key is valid based on status code
