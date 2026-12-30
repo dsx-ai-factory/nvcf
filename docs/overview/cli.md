@@ -500,6 +500,7 @@ Use these commands to install and inspect self-hosted NVCF deployments. For the 
 
 | Command | Description |
 | --- | --- |
+| `self-hosted upgrade preflight` | [Check a prepared upgrade](#check-a-prepared-upgrade) without applying changes. |
 | `self-hosted check --pre` | Check local tools and Kubernetes access before installation. |
 | `self-hosted check --all` | Run all currently available self-hosted checks. Use this with pod, route, and function smoke validation. |
 | `self-hosted up --cluster-name <cluster-name> --nca-id <nca-id> --region <region>` | Run the local k3d fresh-install flow. |
@@ -536,6 +537,207 @@ Bundle sources:
 `--env local`, a current `k3d-*` kube context, and no split-context flags. For
 separate control-plane and GPU clusters, use the explicit control-plane and
 compute-plane install primitives with [Self-Managed Clusters](../compute-plane/cluster-management/self-managed.md).
+
+### Check a prepared upgrade
+
+Run `self-hosted upgrade preflight` on the operator workstation after you
+verify and extract the target [umbrella release](umbrella-releases.md).
+Keep the three stack directories under `deploy/stacks`. Carry the environment
+and secrets into the new stacks first. Prepare the registration values for
+each GPU cluster before the first check.
+
+The published 1.1.1 archive predates the preflight rules. For a single
+upgrade, download the file for your installed release. Use the same file with `--rules` in both
+phases. A missing upgrade receipt gives `unknown`. A receipt from the
+other starting release fails the check and identifies the matching guide.
+
+| Upgrade guide | Installed Self-Managed | Installed NVCA |
+| --- | --- | --- |
+| [1.0.4 to 1.1.1](release-notes/1.0.4-to-1.1.1-upgrade.md#set-up-the-session) | 1.0.10 | 3.10.3 |
+| [1.1.0 to 1.1.1](release-notes/1.1.0-to-1.1.1-upgrade.md#1-set-deployment-values) | 1.1.5 | 3.18.6 |
+
+<Download src="../../fern/assets/upgrade-checks/upgrade-preflight-1.0.4-to-1.1.1.yaml" filename="upgrade-preflight-1.0.4-to-1.1.1.yaml">Preflight rules for 1.0.4 to 1.1.1</Download>
+<Download src="../../fern/assets/upgrade-checks/upgrade-preflight-1.1.0-to-1.1.1.yaml" filename="upgrade-preflight-1.1.0-to-1.1.1.yaml">Preflight rules for 1.1.0 to 1.1.1</Download>
+
+For each private image registry, run `docker login registry.example.com`
+as the operator on the workstation. Substitute the registry or mirror
+host. Preflight reads Docker credentials. Configure chart credentials
+in the stack values and secrets file. The render uses a private Helm
+repository configuration.
+
+Use the session variables and backup names in the selected guide. This
+example uses one GPU cluster and the rules for a 1.0.4 installation.
+Run the default phase, `prepare`, before the maintenance window.
+
+```bash
+export WORKDIR=/secure/upgrade
+export PREFLIGHT_RULES="$WORKDIR/upgrade-preflight-1.0.4-to-1.1.1.yaml"
+export CONTROL_KUBECONFIG="$WORKDIR/control.kubeconfig"
+export REGISTRATION_VALUES_DIR=/secure/registrations
+export CLUSTER_NAME=gpu-1
+export COMPUTE_KUBECONFIG="$WORKDIR/compute-gpu-1.kubeconfig"
+export HELMFILE_ENV=prd
+export OLD_CONTROL_STACK=/opt/previous/self-managed
+export BACKUP_DIR="$WORKDIR/backup"
+
+nvcf-cli self-hosted upgrade preflight \
+  --release-dir ./nvcf-1.1.1 --rules "$PREFLIGHT_RULES" \
+  --report "$WORKDIR/prepare.json"
+```
+
+After you take the backups and drain work, run the second check before the
+first apply. It repeats the preparation checks, checks for the named backup
+files and Cassandra snapshots, and reads the NATS memory streams.
+
+```bash
+nvcf-cli self-hosted upgrade preflight \
+  --release-dir ./nvcf-1.1.1 --rules "$PREFLIGHT_RULES" \
+  --phase window --report "$WORKDIR/window.json"
+```
+
+The command reads the target version from `manifest.json`. When a release
+includes `upgrade-preflight.yaml` next to that manifest, omit `--rules`.
+This file can contain one set of rules or an
+[index of upgrade paths](#select-rules-from-the-upgrade-receipt).
+An explicit `--rules FILE` takes precedence. A single file still checks
+the installed version against its supported sources.
+
+| Input | Behavior |
+| --- | --- |
+| `--env` | Overrides `HELMFILE_ENV`. Supply one of them. |
+| `--control-plane-stack`, `--compute-plane-stack` | Local directories only. Default to the extracted stacks. |
+| `--old-control-plane-stack` | Overrides `OLD_CONTROL_STACK` for the settings comparison. |
+| `--control-plane-context` | Selects a context in `CONTROL_KUBECONFIG` or the active kubeconfig. |
+| `--compute-cluster NAME=FILE[:CONTEXT]` | Repeat once per GPU cluster. Overrides the single-cluster inputs. |
+| `--compute-plane-context` | Uses a context in the control-plane kubeconfig. Set `CLUSTER_NAME` if the registration name differs. |
+| `--registration-dir` | Overrides `REGISTRATION_VALUES_DIR`. Supply one `<name>-register-values.yaml` per cluster. |
+| `--backup-dir` | Overrides `BACKUP_DIR` for the window phase. |
+| `--keep-render` | Keeps private render files that can include secrets. Protect and remove them after use. |
+
+Enter the Cassandra administrator password at the hidden prompt.
+For a kubeconfig with multiple contexts, use `--control-plane-context NAME`
+and `--compute-cluster NAME=FILE:CONTEXT`. On Windows, a drive letter
+can start the file path. Interactive prompts use the controlling terminal
+on Unix and the console on Windows.
+
+For automation, pipe the password to `--cassandra-password-stdin`.
+Use `--non-interactive` to disable prompts. Without a password, the migration
+ledger result is `unknown`. Without compute inputs, the two compute checks are
+`unknown`. Other checks continue.
+
+The operator needs read access to nodes, pods, workloads, ConfigMaps, PVCs,
+StorageClasses and NVCFBackends. The command lists Helm release metadata
+across namespaces. This requires permission to list Secrets and ConfigMaps.
+Grant `create` on `pods/exec` for Cassandra and OpenBao only to trusted
+operators. This permission permits arbitrary commands. The preflight runs
+only fixed read commands. Grant `get` on `pods/proxy` for NATS monitoring.
+
+Use `--json` for JSONL events on stderr and `--report FILE` for a private
+JSON report. Review the observations, guide sections, remedies, settings
+changes, skipped checks and remaining manual steps. Create the report
+directory before you run the command. If the final write fails, the
+command still prints the checks and returns `1`.
+
+In JSONL, read `status` for the outcome. Only `satisfied` sets `passed`
+to true and `severity` to `info`. Both `failed` and `unknown` block the
+upgrade and set `severity` to `error`. Use `hintURL` to open the guide
+section. Check the final `success` field and the exit code before continuing.
+
+The `pods-ready` check includes control-plane nodes in every HA mode.
+A node with `Ready=False` fails the check. Missing or unknown readiness
+leaves the check unknown unless another observation confirms a failure.
+If the upgrade receipt is missing, stop and contact NVCF support to
+recover it. Repeat the check before continuing.
+
+For both upgrades to 1.1.1, `compute-ready` checks the exact NVCA agent
+version and operator chart version. Releases can share a chart. An unlisted
+agent hotfix fails the check and returns `2`. Stop and ask NVCF support
+for approved rules that cover the hotfix. A missing version leaves the
+check unknown unless another observation confirms a failure.
+
+The settings review compares the original values before it hides them.
+It shows replica counts, numeric version pins and selected profile and HA
+settings. Other values appear as `[hidden]`. Keep the reports private.
+
+The preflight uses `helmfile template` with Helm's `--is-upgrade` flag.
+This lets it render the OpenBao bridge for an existing installation
+without applying the chart. It checks each rendered Pod image against the
+release inventory. It excludes hooks that run only under `helm test`.
+The command accepts repeated YAML fields with identical values. Conflicting
+fields leave the render incomplete. The command still checks images from
+other valid documents and stacks. A known failure takes priority over
+missing evidence.
+
+Use `--keep-render` for manual review. On Unix, set `TMPDIR` to a private
+directory. A failed render leaves a filtered `render-diagnostics.txt`
+beside the render directory when you use this flag. The report can name
+a required Helm values key. The diagnostic file also gives the template
+location when available. For the full chart error, follow the troubleshooting
+steps in the upgrade guide. The manifests can contain credentials. Remove
+each private directory after review.
+
+An image with no inventory version gives `unknown` unless the rules list its
+exact reference in `external_images`. The registry check still runs for
+these external images. Incomplete Cassandra or NATS results also give
+`unknown`. A confirmed failure takes priority over missing evidence, even
+within one check.
+
+| Exit | Result |
+| --- | --- |
+| 0 | Every applicable check is satisfied. |
+| 1 | The command could not run or write the report. |
+| 2 | At least one check failed. |
+| 4 | At least one check is unknown and none failed. |
+| 130 | The run was cancelled. |
+
+Resolve failures and missing evidence before you continue. The command
+does not apply changes, qualify the upgrade path or replace the guide.
+Registry checks run from the workstation. Test node pulls separately.
+Confirm backups are restorable, stop callers and run the guide's canary
+checks yourself.
+
+#### Select rules from the upgrade receipt
+
+If you manage installations at different starting releases, you can use
+one index for the same target. For 1.1.1, download the two rules files
+above and this index into `$WORKDIR`.
+
+<Download src="../../fern/assets/upgrade-checks/upgrade-preflight-index-1.1.1.yaml" filename="upgrade-preflight-index-1.1.1.yaml">Rules index for 1.1.1</Download>
+
+Use a fresh local copy of the extracted archive. Set `TARGET_BUNDLE` to
+the directory that contains `manifest.json`. Keep the target settings
+and cluster inputs specific to each installation.
+
+```bash
+mkdir "$TARGET_BUNDLE/upgrade-preflight"
+cp "$WORKDIR/upgrade-preflight-index-1.1.1.yaml" "$TARGET_BUNDLE/upgrade-preflight.yaml"
+for source in 1.0.4 1.1.0; do
+  cp "$WORKDIR/upgrade-preflight-$source-to-1.1.1.yaml" \
+    "$TARGET_BUNDLE/upgrade-preflight/from-$source.yaml"
+done
+```
+
+Omit `--rules` in both phases. Keep all other flags from the selected
+guide. For example, with the session variables above, run the first check.
+
+```bash
+nvcf-cli self-hosted upgrade preflight --release-dir "$TARGET_BUNDLE" \
+  --phase prepare --report "$WORKDIR/prepare.json"
+```
+
+Each run reads `installed_stack_version` from the control-plane ConfigMap
+`nvcf/nvcf-upgrade-receipt`. The CLI matches this Self-Managed version
+against `sources[].control_plane` in the indexed files. For example,
+`1.0.10` selects `from-1.0.4.yaml` and `1.1.5` selects `from-1.1.0.yaml`.
+Only the selected file supplies the tool, OpenBao and backup requirements.
+The JSON report records the index and selected file paths and their
+SHA-256 digests.
+
+If the receipt is missing or unreadable, `installed-version` is `unknown`
+and the command returns `4`. If the version has no matching path, the
+check fails and the command returns `2`. In both cases the CLI skips
+the remaining checks without prompting for a password. An invalid index
+or an ambiguous match returns `1` before any check runs.
 
 ### Cluster Registration
 

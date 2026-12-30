@@ -1,0 +1,24 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "kube",
+    srcs = ["reader.go"],
+    importpath = "nvcf-cli/internal/selfhosted/upgradepreflight/kube",
+    visibility = ["//src/clis/nvcf-cli:__subpackages__"],
+    deps = [
+        "@io_k8s_api//core/v1:core",
+        "@io_k8s_apimachinery//pkg/api/errors",
+        "@io_k8s_apimachinery//pkg/util/validation",
+        "@io_k8s_client_go//kubernetes/scheme",
+        "@io_k8s_client_go//kubernetes/typed/core/v1:core",
+        "@io_k8s_client_go//rest",
+        "@io_k8s_client_go//tools/clientcmd",
+        "@io_k8s_client_go//tools/remotecommand",
+    ],
+)
+
+go_test(
+    name = "kube_test",
+    srcs = ["reader_test.go"],
+    embed = [":kube"],
+)

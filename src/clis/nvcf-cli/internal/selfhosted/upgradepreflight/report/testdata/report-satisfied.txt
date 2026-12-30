@@ -1,0 +1,9 @@
+Preflight for NVCF 1.1.1, rules 2026-12-03.1, phase window
+Rules: upgrade-preflight.yaml (override: false, sha256:sample)
+Run: 2026-12-03T10:00:00Z to 2026-12-03T10:00:14Z
+Guide: docs/overview/release-notes/1.0.4-to-1.1.1-upgrade.md
+
+INPUTS
+  SATISFIED  tools  helm 3.21.4, helmfile 1.1.9, helm-diff plugin 3.11.0
+
+Result: 1 satisfied, 0 failed, 0 unknown. Every check is satisfied.

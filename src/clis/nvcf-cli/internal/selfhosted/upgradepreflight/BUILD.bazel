@@ -1,0 +1,39 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "upgradepreflight",
+    srcs = [
+        "compute.go",
+        "env.go",
+        "inputs.go",
+        "local.go",
+        "render.go",
+        "state.go",
+        "window.go",
+    ],
+    importpath = "nvcf-cli/internal/selfhosted/upgradepreflight",
+    visibility = ["//src/clis/nvcf-cli:__subpackages__"],
+    deps = [
+        "//src/clis/nvcf-cli/internal/selfhosted",
+        "//src/clis/nvcf-cli/internal/selfhosted/upgradepreflight/kube",
+        "//src/clis/nvcf-cli/internal/selfhosted/upgradepreflight/release",
+        "//src/clis/nvcf-cli/internal/selfhosted/upgradepreflight/report",
+        "//src/clis/nvcf-cli/internal/selfhosted/upgradepreflight/values",
+        "//src/libraries/go/preflightrules",
+        "@in_gopkg_yaml_v3//:yaml_v3",
+    ],
+)
+
+go_test(
+    name = "upgradepreflight_test",
+    srcs = ["checks_test.go"],
+    data = ["//:nvcf-preflight-rules"],
+    embed = [":upgradepreflight"],
+    deps = [
+        "//src/clis/nvcf-cli/internal/selfhosted",
+        "//src/clis/nvcf-cli/internal/selfhosted/upgradepreflight/kube",
+        "//src/clis/nvcf-cli/internal/selfhosted/upgradepreflight/release",
+        "//src/clis/nvcf-cli/internal/selfhosted/upgradepreflight/report",
+        "//src/libraries/go/preflightrules",
+    ],
+)

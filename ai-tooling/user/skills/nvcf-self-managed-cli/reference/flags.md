@@ -26,6 +26,26 @@
 | `--icms-url URL` | Public ICMS URL; required when contexts differ. `check` probes SIS only at a URL set here, in `NVCF_ICMS_URL` or `NVCF_SIS_URL`, or in the config as `icms_url` or `base_http_url`, and not at one derived from a `base_http_url` on NVIDIA's hosted `nvcf.nvidia.com`, as the config template's is; with none, its `sis-reachability` row is a warning | derived from `base_http_url` |
 | `--local-only` | `check` only; run the local-host checks and skip all cluster and registry contact, whatever scope flag is passed. The registry credential check and each selected role's cluster checks are reported as rows that pass at info and say `skipped (--local-only)`. Env: `NVCF_CLI_SELFHOSTED_LOCAL_ONLY`, on with `true`, `1`, `yes`, `y` or `on` and off with `false`, `0`, `no`, `n` or `off`, in any case. Any other value is an error | `false` |
 
+## `upgrade preflight` flags
+
+| Flag | Purpose | Default |
+|---|---|---|
+| `--release-dir DIR` | Extracted umbrella bundle | Required |
+| `--rules FILE` | Supply a single rules file or a rules index. An index selects a file from the installed Self-Managed version in the upgrade receipt. | `upgrade-preflight.yaml` in the bundle |
+| `--phase prepare\|window` | Add backup and NATS checks in the window | `prepare` |
+| `--old-control-plane-stack DIR` | Compare operator overrides | `OLD_CONTROL_STACK` |
+| `--compute-cluster NAME=FILE[:CONTEXT]` | Repeat for multiple compute clusters | `CLUSTER_NAME` and `COMPUTE_KUBECONFIG` |
+| `--registration-dir DIR` | Existing registration files | `REGISTRATION_VALUES_DIR` |
+| `--backup-dir DIR` | Directory for window checks | `BACKUP_DIR` |
+| `--cassandra-password-stdin` | Pipe one password line from a secret provider | Hidden prompt if interactive |
+| `--report FILE` | Write a private JSON report | Off |
+| `--keep-render` | Retain sensitive manifests and filtered render diagnostics in a private directory | Off |
+
+Use local stack paths only. Set `--env` or `HELMFILE_ENV`. The control context
+uses `CONTROL_KUBECONFIG` or the active kubeconfig. Without `--compute-cluster`,
+`--compute-plane-context` selects a compute context in that same file.
+No compute input or password makes the affected checks unknown.
+
 ## `check`-specific
 
 At least one of `--pre`, `--control-plane`, `--compute-plane`, or `--all` is

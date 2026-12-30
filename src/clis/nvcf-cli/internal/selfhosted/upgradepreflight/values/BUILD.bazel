@@ -1,0 +1,16 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "values",
+    srcs = ["values.go"],
+    importpath = "nvcf-cli/internal/selfhosted/upgradepreflight/values",
+    visibility = ["//src/clis/nvcf-cli:__subpackages__"],
+    deps = ["@in_gopkg_yaml_v3//:yaml_v3"],
+)
+
+go_test(
+    name = "values_test",
+    srcs = ["values_test.go"],
+    embed = [":values"],
+    deps = ["@in_gopkg_yaml_v3//:yaml_v3"],
+)

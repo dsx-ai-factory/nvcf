@@ -177,6 +177,8 @@ type PlannedPhase struct {
 
 // Final summarizes the orchestrator outcome and surfaces backpressure telemetry.
 type Final struct {
+	Status                string
+	UnknownCount          int
 	Success               bool
 	Cancelled             bool // true if reached via SIGINT/SIGTERM
 	PlanOnly              bool // true when reached via --plan-only short-circuit
@@ -186,10 +188,10 @@ type Final struct {
 	Duration              time.Duration
 	DroppedProgressEvents int // count of phase_progress events dropped under load
 
-	// Check-mode terminal fields (M+8.11, REQ-19): set by `nvcf self-hosted check`
-	// to surface the verdict + tally. Zero values for other modes (omit on wire).
-	// FailedCount counts blocking failures only; WarningCount the other misses.
-	Verdict      string // "ok" | "warnings" | "failed" | "timeout"
+	// Self-hosted check and upgrade preflight report a verdict and counts.
+	// Only upgrade preflight emits "unknown" when evidence is incomplete
+	// and no check failed. FailedCount counts blocking failures only.
+	Verdict      string // "ok" | "warnings" | "failed" | "timeout" | "unknown"
 	TotalChecks  int
 	PassedCount  int
 	FailedCount  int
@@ -281,6 +283,9 @@ func (CheckStarted) kind() eventKind { return "check_started" }
 // CheckCompleted carries the result of a single check. Severity is graded by
 // severity.Of. HintURL points to remediation docs when set.
 type CheckCompleted struct {
+	Status   string // Three-state upgrade result. Empty on installation checks.
+	Cluster  string
+	Remedy   string
 	Category string
 	ID       string
 	Passed   bool

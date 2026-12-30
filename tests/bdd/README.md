@@ -39,6 +39,22 @@ AGENTS.md   Rules for working in this directory.
 
 ## Running
 
+`TestUpgradePreflight` checks the CLI against a running source installation
+with a prepared target bundle. Set the session variables from the
+[CLI reference](../../docs/overview/cli.md). Set `PREFLIGHT_RELEASE_DIR` and
+`PREFLIGHT_RULES` to the absolute paths of the extracted target and its rules.
+The suite checks index selection without a readable receipt, invalid report
+paths, incomplete evidence and missing backups. It stages the index in a
+temporary directory. It never asks for a real password. `TestUpgradePreflightPrompt`
+uses a pseudo-terminal and a local fixture to test echo suppression and
+cancellation.
+
+```sh
+unset BDD_CLEANUP_MODE
+cd tests/bdd
+go test -count=1 -run '^TestUpgradePreflight(Prompt)?$' -timeout 15m -v .
+```
+
 `TestUpgradeReadOnlyChecks` exercises the downloadable upgrade scripts against
 an existing installation. Export the dedicated kubeconfig/context variables and
 the selected control-plane stack version from the

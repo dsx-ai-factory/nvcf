@@ -1,0 +1,101 @@
+# Preflight rules for the NVCF 1.1.0 to 1.1.1 upgrade.
+schema_version: 1
+rule_version: "2026-12-18.1"
+target: "1.1.1"
+guide: docs/overview/release-notes/1.1.0-to-1.1.1-upgrade.md
+sources:
+  - umbrella: "1.1.0"
+    control_plane: "1.1.5"
+    nvca_operator_chart: "1.37.1"
+    # The target ships the same chart with a different agent.
+    nvca_version: "3.18.6"
+elsewhere:
+  - control_plane: "1.0.10"
+    advice: This installation runs NVCF 1.0.4. Use the 1.0.4 to 1.1.1 guide and its upgrade-preflight-1.0.4-to-1.1.1.yaml rules.
+  - control_plane: "1.1.9"
+    advice: This installation already records Self-Managed 1.1.9, the target of this upgrade.
+default_advice: >-
+  These rules require NVCF 1.1.0 (Self-Managed 1.1.5).
+  For a 1.0.x release, follow the upgrade path through NVCF 1.0.4.
+
+tools:
+  helm: {min: "3.21.4", below: "4.0.0"}
+  helmfile: {min: "1.1.9", below: "1.2.0"}
+  helm_diff: {min: "3.11.0"}
+observability_versions: ["1.1.0"]
+ha:
+  min_nodes: 3
+  min_zones: 3
+openbao:
+  min_members: 3
+namespaces: [cassandra-system, nats-system, vault-system, nvcf, api-keys, ess]
+optional_namespaces:
+  - {namespace: sis, release: sis}
+backup:
+  cassandra_snapshot_tag: pre-1-1-9
+  files: [openbao-pre-1-1-9.snap]
+
+checks:
+  tools:
+    guide: prerequisites
+    remedy: Use Helm 3.21.4, Helmfile 1.1.9 and helm-diff 3.11 or later.
+  package-versions:
+    guide: prerequisites
+    remedy: Obtain the matching Self-Managed, Compute Plane and Observability packages from the NVCF 1.1.1 release.
+  environment-files:
+    guide: before-starting
+    remedy: Transfer your environment and secrets to the target stacks. Keep the target chart and image versions.
+  render:
+    guide: 1-set-deployment-values
+    remedy: Correct the values or restore chart access. Rerun with --keep-render for private diagnostics.
+  images-reachable:
+    guide: prerequisites
+    remedy: Mirror the required images and confirm registry access from the workstation.
+  images-match-release:
+    guide: before-starting
+    remedy: Remove unintended chart and image pins from the target settings.
+  no-image-moves-back:
+    guide: before-starting
+    remedy: Review each override against the target versions and remove pins that would downgrade a running image.
+  ha-sizing-overrides:
+    guide: 1-set-deployment-values
+    remedy: Remove replica overrides that conflict with the existing HA mode.
+  ha-capacity:
+    guide: 1-set-deployment-values
+    remedy: Restore the node, zone and storage capacity for the existing HA mode before continuing.
+  installed-version:
+    guide: choose-your-upgrade-path
+    remedy: Stop. Restore read access to the upgrade receipt. If it is missing, contact NVCF support to recover the evidence and rerun preflight.
+  releases-deployed:
+    guide: 1-set-deployment-values
+    remedy: Resolve failed or pending Helm releases before the maintenance window.
+  pods-ready:
+    guide: 1-set-deployment-values
+    remedy: Restore control-plane node and workload readiness. Rerun preflight before maintenance.
+  cassandra-members-up:
+    guide: 1-set-deployment-values
+    remedy: Restore every Cassandra member to the UN state before taking snapshots.
+  migration-ledger-clean:
+    guide: 1-set-deployment-values
+    remedy: Verify Cassandra access and resolve any dirty migration ledger before continuing.
+  openbao-healthy:
+    guide: openbao-bridge-before-dependency-migrations
+    remedy: Require three healthy, unsealed members with the same Raft cluster ID and exactly one active member.
+  compute-ready:
+    guide: 1-set-deployment-values
+    remedy: Verify node and backend health and NVCA 3.18.6 with chart 1.37.1. For an unlisted hotfix, stop and request approved rules from NVCF support.
+  registration-file:
+    guide: 1-set-deployment-values
+    remedy: Restore the original registration for each GPU cluster. Do not run register-cluster again.
+  backups-present:
+    guide: 1-set-deployment-values
+    remedy: Verify the Cassandra snapshots and the OpenBao Raft snapshot in the backup directory.
+  nats-drained:
+    guide: 2-drain-pending-work
+    remedy: Keep submissions paused and wait for each memory stream to drain. Do not discard messages.
+
+not_checked:
+  - "Registry access from cluster nodes and cert-manager mirror settings (#cert-manager-images-come-from-upstream)."
+  - "Recovery of backups, unseal material and volumes (#before-starting)."
+  - "Paused callers, function queues and running tasks (#2-drain-pending-work)."
+  - "OpenBao bridge transition, JWT mounts and canaries (#openbao-bridge-before-dependency-migrations)."
