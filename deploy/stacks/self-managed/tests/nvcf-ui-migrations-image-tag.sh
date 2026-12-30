@@ -157,12 +157,13 @@ grep -qF 'must be a valid OCI image tag' "$work_dir/invalid.log" || {
 }
 
 # The stack default reaches both OpenBao and the UI hook as one tag.
+default_tag="$(yq '.global.openbaoMigrations.image.tag' "$stack_dir/environments/base.yaml")"
 write_shared_env ""
 render_values "$work_dir/default-ui.yaml" >/dev/null
 render_openbao_values "$work_dir/default-openbao.yaml" >/dev/null
-assert_tag "$work_dir/default-ui.yaml" "0.23.1"
-yq -e '.openbao.migrations.image.tag == "0.23.1"' "$work_dir/default-openbao.yaml" >/dev/null 2>&1 ||
-  fail "OpenBao migrations tag is not the stack default 0.23.1"
+assert_tag "$work_dir/default-ui.yaml" "$default_tag"
+yq -e ".openbao.migrations.image.tag == \"$default_tag\"" "$work_dir/default-openbao.yaml" >/dev/null 2>&1 ||
+  fail "OpenBao migrations tag is not the stack default $default_tag"
 
 # Changing the shared tag moves both together.
 write_shared_env "0.23.4"
@@ -175,7 +176,7 @@ yq -e '.openbao.migrations.image.tag == "0.23.4"' "$work_dir/shared-openbao.yaml
 # The LLS HMAC rotation job gets the shared tag unless it sets its own.
 write_lls_env "" ""
 render_values "$work_dir/default-lls.yaml" sis >/dev/null
-assert_lls_tag "$work_dir/default-lls.yaml" "0.23.1"
+assert_lls_tag "$work_dir/default-lls.yaml" "$default_tag"
 
 write_lls_env "0.23.4" ""
 render_values "$work_dir/shared-lls.yaml" sis >/dev/null
