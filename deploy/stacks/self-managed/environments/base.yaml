@@ -361,6 +361,15 @@ nats:
       spec:
         minAvailable: 2
 
+# With the ServiceMonitor CRD installed, enable auth callout metrics and
+# add this label for discovery by the default observability Target Allocator.
+# natsAuthCalloutService:
+#   metrics:
+#     enabled: true
+#     serviceMonitor:
+#       labels:
+#         nvcf.nvidia.com/observability-target: "true"
+
 cassandra:
   enabled: true
   # Bitnami Cassandra resourcesPreset reference (request -> limit):
