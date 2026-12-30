@@ -22,6 +22,14 @@ type Brain struct {
 	// receivedData is an internal tracker of which dependencies have stored data
 	// in the brain.
 	receivedData map[string]struct{}
+
+	// forced tracks keys whose current value was set by ForceSet from shared
+	// de-duplication data rather than fetched by this process.
+	forced map[string]struct{}
+
+	// private tracks keys this process fetched for dependencies that cannot
+	// be shared. ForceSet never overwrites them.
+	private map[string]struct{}
 }
 
 // NewBrain creates a new Brain with empty values for each
@@ -30,6 +38,8 @@ func NewBrain() *Brain {
 	return &Brain{
 		data:         make(map[string]interface{}),
 		receivedData: make(map[string]struct{}),
+		forced:       make(map[string]struct{}),
+		private:      make(map[string]struct{}),
 	}
 }
 
@@ -40,8 +50,13 @@ func (b *Brain) Remember(d dep.Dependency, data interface{}) {
 	b.Lock()
 	defer b.Unlock()
 
-	b.data[d.String()] = data
-	b.receivedData[d.String()] = struct{}{}
+	key := d.String()
+	b.data[key] = data
+	b.receivedData[key] = struct{}{}
+	delete(b.forced, key)
+	if !d.CanShare() {
+		b.private[key] = struct{}{}
+	}
 }
 
 // Recall gets the current value for the given dependency in the Brain.
@@ -54,17 +69,28 @@ func (b *Brain) Recall(d dep.Dependency) (interface{}, bool) {
 		return nil, false
 	}
 
+	// Shared data only ever carries shareable dependencies, so a forced
+	// value for any other dependency is not trusted.
+	if _, ok := b.forced[d.String()]; ok && !d.CanShare() {
+		return nil, false
+	}
+
 	return b.data[d.String()], true
 }
 
 // ForceSet is used to force set the value of a dependency
-// for a given hash code
+// for a given hash code. It does not overwrite values this process fetched
+// for dependencies that cannot be shared.
 func (b *Brain) ForceSet(hashCode string, data interface{}) {
 	b.Lock()
 	defer b.Unlock()
 
+	if _, ok := b.private[hashCode]; ok {
+		return
+	}
 	b.data[hashCode] = data
 	b.receivedData[hashCode] = struct{}{}
+	b.forced[hashCode] = struct{}{}
 }
 
 // Forget accepts a dependency and removes all associated data with this
@@ -75,4 +101,6 @@ func (b *Brain) Forget(d dep.Dependency) {
 
 	delete(b.data, d.String())
 	delete(b.receivedData, d.String())
+	delete(b.forced, d.String())
+	delete(b.private, d.String())
 }

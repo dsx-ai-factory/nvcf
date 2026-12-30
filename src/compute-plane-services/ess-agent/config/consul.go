@@ -27,7 +27,7 @@ type ConsulConfig struct {
 	SSL *SSLConfig `mapstructure:"ssl"`
 
 	// Token is the token to communicate with Consul securely.
-	Token *string
+	Token *string `json:"-"`
 
 	// TokenFile is the path to a token to communicate with Consul securely.
 	TokenFile *string `mapstructure:"token_file"`

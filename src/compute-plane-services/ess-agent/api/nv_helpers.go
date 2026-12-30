@@ -20,10 +20,12 @@ package api
 import (
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 
 	"github.com/hashicorp/go-hclog"
+	"github.com/hashicorp/vault/sdk/helper/consts"
 )
 
 const HttpHeaderNameEssAgentID = "X-ESS-Agent-ID"
@@ -72,5 +74,84 @@ func LogRequestId(ns string, resp *Response, logger hclog.Logger) {
 			resp.StatusCode,
 			resp.Header.Get(HttpHeaderNameEssRequestId)),
 		)
+	}
+}
+
+// credentialHeaders are request headers that carry caller credentials and
+// must not be forwarded to a different host on redirect.
+var credentialHeaders = []string{
+	consts.AuthHeaderName,
+	HttpHeaderVaultToken,
+	"X-ESS-MFA",
+	"Authorization",
+	"Proxy-Authorization",
+	"Cookie",
+}
+
+// sameRedirectHost reports whether a redirect target has the same origin
+// (scheme, host and port) as the original request. Credentials are only
+// forwarded in that case. Host names are compared with ASCII-only case
+// folding; non-ASCII host names must match byte for byte.
+func sameRedirectHost(from, to *url.URL) bool {
+	if from == nil || to == nil {
+		return false
+	}
+	fromScheme, toScheme := asciiLower(from.Scheme), asciiLower(to.Scheme)
+	if fromScheme != toScheme {
+		return false
+	}
+	if asciiLower(from.Hostname()) != asciiLower(to.Hostname()) {
+		return false
+	}
+	return effectivePort(fromScheme, from.Port()) == effectivePort(toScheme, to.Port())
+}
+
+// asciiLower lowercases ASCII letters only, so that distinct Unicode
+// characters are never folded together.
+func asciiLower(s string) string {
+	b := []byte(s)
+	for i, c := range b {
+		if 'A' <= c && c <= 'Z' {
+			b[i] = c + ('a' - 'A')
+		}
+	}
+	return string(b)
+}
+
+// effectivePort returns the explicit port, or the default port for scheme.
+func effectivePort(scheme, port string) string {
+	if port != "" {
+		return port
+	}
+	switch scheme {
+	case "http":
+		return "80"
+	case "https":
+		return "443"
+	}
+	return ""
+}
+
+// stripCredentialHeaders removes credential headers from h. Keys are matched
+// without regard to case, because callers can write Request.Headers directly
+// with keys that are not canonical.
+func stripCredentialHeaders(h http.Header) {
+	for key := range h {
+		for _, name := range credentialHeaders {
+			if asciiLower(key) == asciiLower(name) {
+				delete(h, key)
+				break
+			}
+		}
+	}
+}
+
+// stripCredentials clears the credentials a Request would attach when it is
+// converted to an HTTP request.
+func (r *Request) stripCredentials() {
+	r.ClientToken = ""
+	r.MFAHeaderVals = nil
+	if r.Headers != nil {
+		stripCredentialHeaders(r.Headers)
 	}
 }

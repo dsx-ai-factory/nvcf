@@ -79,6 +79,54 @@ func TestForceSet(t *testing.T) {
 	}
 }
 
+func TestForceSetIgnoredForUnshareableDependency(t *testing.T) {
+	d, err := dep.NewVaultReadQuery("secret/foo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.CanShare() {
+		t.Fatal("test requires a dependency that cannot be shared")
+	}
+
+	t.Run("forced_before_fetch", func(t *testing.T) {
+		b := NewBrain()
+		b.ForceSet(d.String(), "forged")
+		if data, ok := b.Recall(d); ok {
+			t.Fatalf("expected no data for unshareable dependency, got %#v", data)
+		}
+
+		b.Remember(d, "fetched")
+		data, ok := b.Recall(d)
+		if !ok || data != "fetched" {
+			t.Fatalf("expected fetched value, got %#v (ok=%v)", data, ok)
+		}
+	})
+
+	t.Run("forced_after_fetch", func(t *testing.T) {
+		b := NewBrain()
+		b.Remember(d, "fetched")
+		b.ForceSet(d.String(), "forged")
+		data, ok := b.Recall(d)
+		if !ok || data != "fetched" {
+			t.Fatalf("expected fetched value, got %#v (ok=%v)", data, ok)
+		}
+	})
+}
+
+func TestForceSetOverridesShareableDependency(t *testing.T) {
+	d, err := dep.NewCatalogNodesQuery("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := NewBrain()
+	b.Remember(d, "local")
+	b.ForceSet(d.String(), "shared")
+	data, ok := b.Recall(d)
+	if !ok || data != "shared" {
+		t.Fatalf("expected shared value, got %#v (ok=%v)", data, ok)
+	}
+}
+
 func TestForget(t *testing.T) {
 	b := NewBrain()
 
