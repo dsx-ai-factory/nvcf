@@ -239,3 +239,33 @@ func TestDoCleanup_UtilsPodErrorsAndTasks(t *testing.T) {
 		})
 	}
 }
+
+// Secrets and ConfigMaps are not watched, so a pending object's removal may
+// send no event. Cleanup must come back by itself at the grace deadline, and
+// then remove what is left.
+func TestDoCleanup_PendingObjectsRequeueAtGraceDeadline(t *testing.T) {
+	start := time.Now()
+	r, ms := setupCleanupTest(t, start, cleanupTestOptions{task: true})
+	ctx := newTestContext()
+	chart := &appsv1.Deployment{}
+	require.NoError(t, r.Client.Get(ctx, cleanupTestChartKey, chart))
+	chart.Finalizers = []string{"test.nvcf.nvidia.io/held"}
+	require.NoError(t, r.Client.Update(ctx, chart))
+	require.NoError(t, r.Client.Delete(ctx, chart), "a finalizer holds the chart while it terminates")
+
+	res, err := r.doCleanup(ctx, ms)
+	require.NoError(t, err)
+	assert.Equal(t, 120*time.Second, res.RequeueAfter, "first wait lasts the utils pod's grace period")
+	assert.Contains(t, ms.Finalizers, finalizer)
+
+	r.now = func() time.Time { return start.Add(100 * time.Second) }
+	ms.Status.Conditions[0].LastTransitionTime = metav1.Time{Time: start}
+	res, err = r.doCleanup(ctx, ms)
+	require.NoError(t, err)
+	assert.Equal(t, 20*time.Second, res.RequeueAfter, "later waits come back at the deadline")
+
+	r.now = func() time.Time { return start.Add(120 * time.Second) }
+	_, err = r.doCleanup(ctx, ms)
+	require.NoError(t, err)
+	assert.NotContains(t, ms.Finalizers, finalizer, "past the deadline, cleanup finishes")
+}

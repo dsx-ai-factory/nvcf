@@ -127,10 +127,11 @@ func BuildController(
 		b = b.Watches(&nvcav2beta1.StorageRequest{}, enqueueV2Beta1, builder.WithPredicates(storageReqPredicate))
 	}
 	return b.
-		// Controller owner references will be set on these objects.
+		// Controller owner references will be set on these objects. Owned
+		// Secrets are not watched: a watch is cluster-wide, and the agent must
+		// not need cluster-wide list or watch on Secrets.
 		Owns(&batchv1.Job{}).
 		Owns(&corev1.Pod{}).
-		Owns(&corev1.Secret{}).
 		Owns(&corev1.PersistentVolumeClaim{}).
 		Owns(&corev1.ResourceQuota{}).
 		// Leases are namespaced but are created in one namespace, so use CW predicate to scope events.

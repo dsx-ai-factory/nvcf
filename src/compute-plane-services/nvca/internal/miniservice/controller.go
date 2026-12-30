@@ -267,13 +267,14 @@ func BuildController(ctx context.Context,
 		For(&nvcav1alpha1.MiniService{}).
 		// Labels will be set on these objects and their children
 		// in order to capture events by un-owned objects by the same type.
+		// Secrets and ConfigMaps are not watched: a watch is cluster-wide, and
+		// the agent must not need cluster-wide list or watch on them. Running
+		// MiniServices are rechecked every RunningStatusRequeueInterval instead.
 		Watches(&nvcav1.StorageRequest{}, miniserviceLabelEventHandler).
 		Watches(&batchv1.Job{}, miniserviceLabelEventHandler).
 		Watches(&batchv1.CronJob{}, miniserviceLabelEventHandler).
 		Watches(&corev1.Namespace{}, miniserviceLabelEventHandler).
 		Watches(&corev1.Pod{}, miniserviceLabelEventHandler).
-		Watches(&corev1.Secret{}, miniserviceLabelEventHandler).
-		Watches(&corev1.ConfigMap{}, miniserviceLabelEventHandler).
 		Watches(&corev1.Service{}, miniserviceLabelEventHandler).
 		Watches(&corev1.PersistentVolumeClaim{}, miniserviceLabelEventHandler).
 		Watches(&appsv1.Deployment{}, miniserviceLabelEventHandler).
