@@ -32,6 +32,7 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.commons.lang3.StringUtils;
 import org.springframework.stereotype.Service;
 
 @Slf4j
@@ -57,7 +58,7 @@ public class FunctionDeploymentStagesService {
                     instanceEntity.getRequestId());
 
             FndsMessageV2Model fndsMessageModel = toFndsMessageModel(instanceEntity, null, null,
-                                                                   event, null, null);
+                                                                   event, null, null, null);
             functionDeploymentStagesClient.sendStageTelemetryEvent(fndsMessageModel, null, message, true);
 
             log.warn("InstanceId {}: {}",
@@ -81,14 +82,15 @@ public class FunctionDeploymentStagesService {
                                                                        launchSpecification.getVersionId(),
                                                                        event,
                                                                        instanceRequest.getDeploymentId(),
-                                                                       instanceRequest.getGpuSpecificationId());
+                                                                       instanceRequest.getGpuSpecificationId(),
+                                                                       taskIdOf(launchSpecification, instanceRequest));
                 functionDeploymentStagesClient.sendFunctionDeploymentStage(fndsMessageModel);
             }
         } catch (Exception e) {
             String message = String.format("Deployment stage cannot be sent, Error: %s",
                                            e.getMessage());
 
-            FndsMessageV2Model fndsMessageModel = toFndsMessageModel(instanceEntity, null, null, event, null, null);
+            FndsMessageV2Model fndsMessageModel = toFndsMessageModel(instanceEntity, null, null, event, null, null, null);
             functionDeploymentStagesClient.sendStageTelemetryEvent(fndsMessageModel, null, message, true);
 
             log.error("InstanceId {}: {}",
@@ -98,14 +100,24 @@ public class FunctionDeploymentStagesService {
         }
     }
 
+    private static String taskIdOf(ClientRequestDataModel.LaunchSpecification launchSpecification,
+                                   InstanceRequestV2Entity instanceRequest) {
+        if (StringUtils.isNotBlank(launchSpecification.getTaskId())) {
+            return launchSpecification.getTaskId();
+        }
+        return instanceRequest.getTaskId() != null ? instanceRequest.getTaskId().toString() : null;
+    }
+
     public FndsMessageV2Model toFndsMessageModel(
             InstanceV2Entity instanceEntity, String functionId, String functionVersionId,
-            String event, UUID deploymentId, UUID gpuSpecificationId) {
+            String event, UUID deploymentId, UUID gpuSpecificationId,
+            String taskId) {
 
         return FndsMessageV2Model.builder()
                 .ncaId(instanceEntity.getNcaId())
                 .functionId(functionId)
                 .functionVersionId(functionVersionId)
+                .taskId(taskId)
                 .deploymentId(deploymentId)
                 .gpuSpecificationId(gpuSpecificationId)
                 .instanceId(instanceEntity.getInstanceId())
