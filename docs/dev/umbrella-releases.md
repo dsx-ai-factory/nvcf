@@ -190,6 +190,7 @@ flowchart LR
     C["Upgrade catalog"] --> P["Go planner"]
     M["Release manifests"] --> P
     P --> G["Documentation generator"]
+    T["Reviewed procedure summaries"] --> G
     G --> D["Upgrade Paths chapter"]
     G --> J["All release pairs in JSON"]
 ```
@@ -215,7 +216,13 @@ flowchart LR
    until QA records results. Use `validated` for successful tests within the
    scope of the linked evidence. Only release qualification can authorize
    `qualified` for a transition. A qualified product manifest alone cannot.
-6. Regenerate both files and run the checks from the repository root.
+6. Review `tools/upgrade-paths/chapter.md.tmpl` against the guides and test
+   evidence. Summarize the upgrade order, checks and limitations for each
+   starting version. Use `Direct` for each direct procedure and `Stop`
+   for each required stop. The generator rejects a
+   mismatch in the route, qualification or stop range. Keep the procedure
+   links and stack versions in the catalog and manifests.
+7. Regenerate both files and run the checks from the repository root.
 
 ```bash
 go run -C tools/upgrade-paths . --repo ../..

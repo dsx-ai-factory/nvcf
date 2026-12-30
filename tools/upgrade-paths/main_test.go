@@ -20,6 +20,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -77,14 +78,43 @@ func TestGeneratedReference(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{cat.Version, cat.Digest, "## Release versions", "## Required upgrade stops",
-		"### 1.0.4 to 1.1.0", "`no-path`", "### 1.1.0 to 1.1.1", "not marked as qualified", "&lt;1.0.4"} {
+	remaining := string(md)
+	for _, heading := range []string{
+		"## Choose your path to NVCF 1.1.1", "## Required stop at 1.0.4", "## Plan the upgrade to 1.1.1",
+		"### From 1.0.4", "### From 1.1.0", "## Test coverage and limitations",
+		"## Release versions", "## Upgrades from the previous release", "## Upgrade catalog reference",
+	} {
+		var found bool
+		_, remaining, found = strings.Cut(remaining, "\n"+heading+"\n")
+		if !found {
+			t.Fatalf("missing or out-of-order heading %q", heading)
+		}
+	}
+	for _, want := range []string{cat.Version, cat.Digest, "All checks remain pending", "1.0.3 documentation edition",
+		"before the control plane", "control plane before the compute plane", "OpenBao bridge",
+		"single-cluster and multi-cluster AWS", "does not list either path as qualified",
+		"| 1.0.4 | This is the first release", "| 1.1.0 | No guide covers an upgrade from 1.0.4 to 1.1.0.",
+		"| 1.1.1 | From 1.1.0, follow the [direct upgrade procedure]"} {
 		if !bytes.Contains(md, []byte(want)) {
 			t.Errorf("chapter lacks %q", want)
 		}
 	}
-	if bytes.Contains(md, []byte("### 1.0.4 to 1.1.1")) || bytes.Contains(md, []byte("<1.0.4")) {
-		t.Fatal("unexpected plan or unescaped range")
+	for _, r := range cat.Releases {
+		row := fmt.Sprintf("| %s | %s | %s | %s |", r.Version, r.Stacks.Control, r.Stacks.Compute, r.Stacks.Observability)
+		if !bytes.Contains(md, []byte(row)) {
+			t.Errorf("missing release row %q", row)
+		}
+	}
+	for _, leg := range cat.Transitions {
+		if !bytes.Contains(md, []byte("]("+leg.Procedure+")")) || bytes.Contains(md, []byte(leg.Evidence)) {
+			t.Errorf("expected the guide link only for %s", leg.ID)
+		}
+	}
+	for _, raw := range []string{"Status:", "The planner", "no-path", "Qualification status", "not marked as qualified",
+		"validated", "Support:", "<1.0.4", "&lt;1.0.4"} {
+		if bytes.Contains(md, []byte(raw)) {
+			t.Errorf("unexpected planner detail %q", raw)
+		}
 	}
 	var records []json.RawMessage
 	if err := json.Unmarshal(js, &records); err != nil {
@@ -110,9 +140,71 @@ func TestGeneratedReference(t *testing.T) {
 	}
 }
 
+func TestGuidanceMatchesCatalog(t *testing.T) {
+	for name, change := range map[string]func(*advisor.Catalog){
+		"missing procedure":     func(c *advisor.Catalog) { c.Transitions = c.Transitions[1:] },
+		"changed qualification": func(c *advisor.Catalog) { c.Transitions[0].Qualification = "not-assessed" },
+		"changed stop":          func(c *advisor.Catalog) { c.Stops[0].From = ">=1.0.2 <1.0.4" },
+		"uncovered rule": func(c *advisor.Catalog) {
+			rule := c.Stops[0]
+			rule.ID, rule.Version = "new-stop", "1.1.0"
+			c.Stops = append(c.Stops, rule)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c, err := advisor.Load(os.DirFS(repo))
+			if err != nil {
+				t.Fatal(err)
+			}
+			change(c)
+			if _, _, err := generate(c); err == nil || !strings.Contains(err.Error(), "chapter.md.tmpl") {
+				t.Fatalf("expected a template review error, got %v", err)
+			}
+		})
+	}
+}
+
+func TestChapterUsesCatalogInputs(t *testing.T) {
+	c, err := advisor.Load(os.DirFS(repo))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Version = "test<rev>{x}|`"
+	c.Transitions[0].Procedure = "./new-guide.md#start"
+	target := c.Releases["1.1.1"]
+	target.Previous = "1.0.4"
+	c.Releases[target.Version] = target
+	md, _, err := generate(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"test&lt;rev&gt;&#123;x&#125;&#124;&#96;", "(./new-guide.md#rollback-boundary)",
+		"| 1.1.1 | From 1.0.4, follow the [direct upgrade procedure](./new-guide.md#start)",
+	} {
+		if !bytes.Contains(md, []byte(want)) {
+			t.Errorf("chapter lacks %q", want)
+		}
+	}
+}
+
+func TestPreviousGuidance(t *testing.T) {
+	release := advisor.Release{Previous: "1.0.0", Version: "1.2.0"}
+	plan := advisor.Result{Status: advisor.Planned, Legs: []advisor.Transition{
+		{From: "1.0.0", To: "1.1.0", Procedure: "./first.md"},
+		{From: "1.1.0", To: "1.2.0", Procedure: "./second.md"},
+	}}
+	if got := previousGuidance(release, plan, advisor.Transition{}); !strings.Contains(got, "[1.0.0 to 1.1.0](./first.md), then [1.1.0 to 1.2.0](./second.md)") {
+		t.Errorf("missing ordered procedures: %s", got)
+	}
+	if got := previousGuidance(release, advisor.Result{}, advisor.Transition{}); !strings.Contains(got, "1.0.0 is outside this catalog") {
+		t.Errorf("missing previous release: %s", got)
+	}
+}
+
 func TestCheckDoesNotRewriteStaleFiles(t *testing.T) {
 	root := t.TempDir()
-	for _, pattern := range []string{advisor.CatalogPath, "deploy/releases/*/manifest.json", notes + "/*-upgrade.md"} {
+	for _, pattern := range []string{advisor.CatalogPath, "deploy/releases/*/manifest.json", notes + "/*-upgrade.md", "docs/overview/compatibility-matrix.md"} {
 		paths, err := fs.Glob(os.DirFS(repo), pattern)
 		if err != nil {
 			t.Fatal(err)
@@ -158,7 +250,7 @@ func TestProcedureAnchors(t *testing.T) {
 		valid bool
 	}{
 		{"./guide.md", true}, {"./guide.md#1-check-versions", true}, {"./guide.md#fake-heading", false},
-		{"./guide.md#removed", false}, {"./missing.md", false},
+		{"./guide.md#removed", false}, {"./missing.md", false}, {"../missing.md", false},
 	} {
 		err := checkLinks(files, []byte("[Procedure]("+tc.link+")"))
 		if (err == nil) != tc.valid {
