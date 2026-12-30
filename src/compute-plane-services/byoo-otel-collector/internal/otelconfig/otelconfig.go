@@ -51,6 +51,7 @@ type envConfig struct {
 	ByooWorkloadMetricsDropLabels string `split_words:"true"`
 	ByooOtelCollectorConfigB64    string `split_words:"true"`
 	OtelExporterOtlpEndpoint      string `envconfig:"OTEL_EXPORTER_OTLP_ENDPOINT"`
+	OtelTracingAccessTokenFile    string `envconfig:"OTEL_TRACING_ACCESS_TOKEN_FILE"`
 }
 
 func processEnvConfig(env *envConfig) error {
@@ -94,6 +95,7 @@ func getTemplateConfig() (TemplateConfig, error) {
 	tcgf.OTelCollector = otelCollectorConfig
 	tcgf.DebugMode = env.ByooDebugMode
 	tcgf.CollectorTracesEnabled = strings.TrimSpace(env.OtelExporterOtlpEndpoint) != ""
+	tcgf.TracingAccessTokenFile = strings.TrimSpace(env.OtelTracingAccessTokenFile)
 	metricSubsetFilterConfig, err := resolvedMetricSubsetFilterConfig(env.ByooMetricSubsetFilterConfig)
 	if err != nil {
 		return TemplateConfig{}, fmt.Errorf("BYOO_METRIC_SUBSET_FILTER_CONFIG: %w", err)

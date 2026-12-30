@@ -1064,6 +1064,10 @@ func generateExportersAndService(config TelemetryConfig, otelConfig *OpenTelemet
 		},
 	}
 	if tmplConfig.CollectorTracesEnabled {
+		tracingAccessToken := "${env:OTEL_TRACING_ACCESS_TOKEN}"
+		if tmplConfig.TracingAccessTokenFile != "" {
+			tracingAccessToken = fmt.Sprintf("${file:%s}", tmplConfig.TracingAccessTokenFile)
+		}
 		otelConfig.Service.Telemetry["traces"] = map[string]interface{}{
 			"processors": []map[string]interface{}{
 				{
@@ -1075,7 +1079,7 @@ func generateExportersAndService(config TelemetryConfig, otelConfig *OpenTelemet
 								"headers": []map[string]interface{}{
 									{
 										"name":  "lightstep-access-token",
-										"value": "${env:OTEL_TRACING_ACCESS_TOKEN}",
+										"value": tracingAccessToken,
 									},
 								},
 							},

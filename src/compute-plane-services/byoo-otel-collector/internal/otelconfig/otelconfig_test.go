@@ -19,6 +19,7 @@ package otelconfig
 
 import (
 	"encoding/base64"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
@@ -576,4 +577,42 @@ func TestApplyOTelCollectorConfigRejectsInvalidSampling(t *testing.T) {
 	assert.NotContains(t, otelConfig.Processors, "probabilistic_sampler/traces")
 	assert.Equal(t, []string{"batch/logs"}, otelConfig.Service.Pipelines["logs"].Processors)
 	assert.Equal(t, []string{"batch"}, otelConfig.Service.Pipelines["traces"].Processors)
+}
+
+// TestGenerateConfigTracingAccessTokenFile checks that the collector reads the
+// access token for its own trace export from the file named by
+// OTEL_TRACING_ACCESS_TOKEN_FILE when it is set, and from the environment
+// otherwise.
+func TestGenerateConfigTracingAccessTokenFile(t *testing.T) {
+	const tokenFile = "/var/run/nvcf/credentials/TRACING_ACCESS_TOKEN"
+	for _, fromFile := range []bool{false, true} {
+		t.Run(fmt.Sprintf("from file=%t", fromFile), func(t *testing.T) {
+			t.Setenv("NVCF_BACKEND_TYPE", "non-gfn")
+			t.Setenv("NVCF_INSTANCE_ID", "fake-instance-id")
+			t.Setenv("NVCF_NAMESPACE", "sr-fake-namespace")
+			t.Setenv("NVCF_WORKLOAD_TYPE", "container")
+			t.Setenv("NVCT_TASK_ID", "fake-task-id")
+			t.Setenv("ESS_SECRETS_PATH", "../../examples/secrets")
+			t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "https://otlp.example.com:443")
+			t.Setenv("OTEL_TRACING_ACCESS_TOKEN_FILE", "")
+			if fromFile {
+				t.Setenv("OTEL_TRACING_ACCESS_TOKEN_FILE", tokenFile)
+			}
+
+			telemetries, err := os.ReadFile(filepath.Join("../../testdata", "otelcollector_stg.json"))
+			require.NoError(t, err)
+			outputFile := filepath.Join(t.TempDir(), "config.yaml")
+			require.NoError(t, GenerateConfig(outputFile, base64.StdEncoding.EncodeToString(telemetries)))
+			content, err := os.ReadFile(outputFile)
+			require.NoError(t, err)
+
+			if fromFile {
+				assert.Contains(t, string(content), "value: ${file:"+tokenFile+"}")
+				assert.NotContains(t, string(content), "${env:OTEL_TRACING_ACCESS_TOKEN}")
+				return
+			}
+			assert.Contains(t, string(content), "value: ${env:OTEL_TRACING_ACCESS_TOKEN}")
+			assert.NotContains(t, string(content), "${file:"+tokenFile+"}")
+		})
+	}
 }
