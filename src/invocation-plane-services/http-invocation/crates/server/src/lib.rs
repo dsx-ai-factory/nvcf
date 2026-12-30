@@ -64,6 +64,7 @@ pub static malloc_conf: &[u8] = b"prof:true,prof_active:true,lg_prof_sample:19\0
 pub static malloc_conf: &[u8] = b"prof:false\0";
 
 pub mod app;
+pub mod lingering_close;
 pub mod metrics;
 pub mod middleware;
 pub mod nats;

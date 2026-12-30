@@ -150,6 +150,8 @@ async fn test_deleted_function_not_found() -> anyhow::Result<()> {
         .body(Body::from("a function"))?;
     let response = app.call(request).await?;
     assert_eq!(response.status(), StatusCode::OK);
+    // The body was read, so the connection stays open for reuse.
+    assert!(response.headers().get(header::CONNECTION).is_none());
 
     // Delete the function
     mock_nvcf_api.delete_function(FUNCTION_ID).await;
@@ -165,6 +167,12 @@ async fn test_deleted_function_not_found() -> anyhow::Result<()> {
     let response = app.call(request).await?;
     // Verify that a 404 status is returned
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    // The rejection came before the body was read, so pooled clients must not
+    // reuse the connection.
+    assert_eq!(
+        response.headers().get(header::CONNECTION),
+        Some(&HeaderValue::from_static("close"))
+    );
 
     Ok(())
 }
