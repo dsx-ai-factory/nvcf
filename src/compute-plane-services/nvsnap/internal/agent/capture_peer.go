@@ -70,7 +70,7 @@ func (a *Agent) captureManifestHandler(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusServiceUnavailable, codeUnavailable, report.Msg("capture cache not configured on this agent"))
 		return
 	}
-	if _, err := os.Stat(captureDir); os.IsNotExist(err) {
+	if !peerCaptureReadable(hash, captureDir) {
 		fail(w, http.StatusNotFound, codeNotFound, report.Msg("capture not found"))
 		return
 	}
@@ -159,7 +159,7 @@ func (a *Agent) captureFileHandler(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusServiceUnavailable, codeUnavailable, report.Msg("capture cache not configured on this agent"))
 		return
 	}
-	if _, err := os.Stat(captureDir); os.IsNotExist(err) {
+	if !peerCaptureReadable(hash, captureDir) {
 		fail(w, http.StatusNotFound, codeNotFound, report.Msg("capture not found"))
 		return
 	}
@@ -204,6 +204,23 @@ func (a *Agent) captureFileHandler(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Content-Length", fmt.Sprintf("%d", info.Size()))
 	http.ServeContent(w, r, info.Name(), info.ModTime(), f)
+}
+
+// Never serve hidden staging directories or an alias to one. Older
+// capture IDs need not be full hashes.
+func peerCaptureReadable(hash, dir string) bool {
+	if hash == "" || strings.HasPrefix(hash, ".") || filepath.Base(hash) != hash {
+		return false
+	}
+	info, err := os.Lstat(dir)
+	return err == nil && info.IsDir() && !unsettledReplica(dir)
+}
+
+// A nonempty pending marker belongs to a provisional automatic import.
+// A regular empty marker keeps its existing manual retry semantics.
+func unsettledReplica(dir string) bool {
+	info, err := os.Lstat(filepath.Join(dir, checkpointstore.PendingPublicationFile)) //nolint:gosec // The serving path accepts one checked directory, never a user-supplied file name.
+	return !os.IsNotExist(err) && (err != nil || !info.Mode().IsRegular() || info.Size() != 0)
 }
 
 // captureDirFor returns <CacheDir>/<hash> when the rootfs-capture cache
@@ -299,16 +316,25 @@ func (a *Agent) retireOfflineCopy(ctx context.Context, hash string, capturedAt t
 	if statErr != nil && !os.IsNotExist(statErr) {
 		return statErr
 	}
-	current, err := a.readPeerCapture(ctx, hash)
-	if err != nil && !apierrors.IsNotFound(err) {
-		return err
-	}
-	if err == nil && current.manifest.CapturedAt.Equal(capturedAt) {
-		// The replica may now be registered on other nodes only.
-		holders := checkpointstore.CaptureHolders(current.cm, current.manifest)
-		if len(holders) == 0 || slices.Contains(holders, a.config.NodeName) {
-			return errCaptureBusy
+	unregistered := func() error {
+		current, err := a.readPeerCapture(ctx, hash)
+		if apierrors.IsNotFound(err) || errors.Is(err, errReplicaReservation) || errors.Is(err, errReplicaRequest) {
+			return nil
 		}
+		if err != nil {
+			return err
+		}
+		if current.manifest.CapturedAt.Equal(capturedAt) {
+			// The replica may now be registered on other nodes only.
+			holders := checkpointstore.CaptureHolders(current.cm, current.manifest)
+			if len(holders) == 0 || slices.Contains(holders, a.config.NodeName) {
+				return errCaptureBusy
+			}
+		}
+		return nil
+	}
+	if err := unregistered(); err != nil {
+		return err
 	}
 	if os.IsNotExist(statErr) {
 		return nil
@@ -317,7 +343,9 @@ func (a *Agent) retireOfflineCopy(ctx context.Context, hash string, capturedAt t
 		return nil
 	}
 	return a.withUnusedCapture(ctx, hash, func() error {
-		return a.localCaptures.RetireGeneration(ctx, hash, capturedAt)
+		// Our list of deferred retirements may have outlived the ticket.
+		// A publisher can register this same timestamp during the pod list.
+		return a.localCaptures.RetireGenerationIf(ctx, hash, capturedAt, unregistered)
 	})
 }
 
@@ -329,6 +357,9 @@ var (
 // The caller holds captureFetchMu exclusively. Keep overlay preparation
 // excluded until the old directory has been retired or exchanged.
 func (a *Agent) withUnusedCapture(ctx context.Context, hash string, apply func() error) error {
+	if _, busy := a.pollPromotions.Load(hash); busy {
+		return errCaptureBusy
+	}
 	pods, err := a.kubeClient.CoreV1().Pods("").List(ctx, metav1.ListOptions{FieldSelector: fields.OneTermEqualSelector("spec.nodeName", a.config.NodeName).String()})
 	if err != nil {
 		return errCaptureUsers

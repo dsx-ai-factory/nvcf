@@ -30,6 +30,7 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -316,10 +317,80 @@ func mustGetRow(t *testing.T, s *Server, id string) *db.Checkpoint {
 	return row
 }
 
+// Retirement fences the manifest first. A promotion which already checked
+// that manifest can still be writing, even after its node goes offline.
+func TestDeleteCascade_WaitsForPromotion(t *testing.T) {
+	const ns, hash = "fn", "ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12"
+	for _, mode := range []string{"backend", "legacy", "unreadable"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := t.Context()
+			s := newCascadeTestServer(t, hash, ns, []string{"row"})
+			s.config.L2Namespace = "backend"
+			row := mustGetRow(t, s, "row")
+			cms := s.kubeClient.CoreV1().ConfigMaps(captureManifestNamespace)
+			cm, err := cms.Get(ctx, checkpointstore.CMNameFor(hash), metav1.GetOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			data, err := json.Marshal(checkpointstore.Manifest{Hash: hash, CapturedAt: row.CreatedAt, CaptureMethod: "cachedir"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			cm.Data, cm.UID, cm.ResourceVersion = map[string]string{checkpointstore.CMDataKey: string(data)}, "manifest", "1"
+			if _, err = cms.Update(ctx, cm, metav1.UpdateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			leases := s.kubeClient.CoordinationV1().Leases(ns)
+			l, err := leases.Get(ctx, "nvsnap-promote-"+short(hash), metav1.GetOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			l.Spec.RenewTime = &metav1.MicroTime{Time: time.Now()}
+			block := true
+			switch mode {
+			case "backend":
+				l.Namespace = s.config.L2Namespace
+				l.Annotations = map[string]string{"nvsnap.io/capture-hash": hash}
+				_, err = s.kubeClient.CoordinationV1().Leases(l.Namespace).Create(ctx, l, metav1.CreateOptions{})
+			case "legacy":
+				_, err = leases.Update(ctx, l, metav1.UpdateOptions{})
+			case "unreadable":
+				s.kubeClient.(*kubefake.Clientset).PrependReactor("get", "leases", func(a k8stesting.Action) (bool, runtime.Object, error) {
+					if block && a.GetNamespace() == s.config.L2Namespace {
+						return true, nil, apierrors.NewServiceUnavailable("cannot read promotion lease")
+					}
+					return false, nil, nil
+				})
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			res := s.cascadeDeleteCheckpoint(ctx, "row", "capture", row)
+			if !res.CatalogRetained || len(res.Errors) == 0 || res.L2PVCs != 0 || res.L2Snapshots != 0 || res.L2Leases != 0 {
+				t.Fatalf("touched storage or dropped the retry pointer: %+v", res)
+			}
+			cm, err = cms.Get(ctx, cm.Name, metav1.GetOptions{})
+			if err != nil || cm.Annotations[checkpointstore.CMRetiring] != "true" {
+				t.Fatalf("registration not fenced: %v", err)
+			}
+			block = false
+			if mode != "unreadable" {
+				if err = s.kubeClient.CoordinationV1().Leases(l.Namespace).Delete(ctx, l.Name, metav1.DeleteOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			res = s.cascadeDeleteCheckpoint(ctx, "row", "capture", row)
+			if len(res.Errors) != 0 || res.L2PVCs != 2 || res.L2Snapshots != 1 || res.CatalogRows != 1 {
+				t.Fatalf("cleanup did not resume: %+v", res)
+			}
+		})
+	}
+}
+
 func TestRetireKeepsUnrelatedSnapshotsAndLeases(t *testing.T) {
 	const ns, hash = "fn", "ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12"
 	short := checkpointstore.ShortHash(hash)
-	for _, mode := range []string{"foreign snapshot", "other hash", "other writer", "foreign lease", "live lease", "preconditions"} {
+	for _, mode := range []string{"foreign snapshot", "other hash", "other writer", "foreign lease", "other hash lease", "live lease", "preconditions"} {
 		t.Run(mode, func(t *testing.T) {
 			s := newCascadeTestServer(t, hash, ns, []string{"row"})
 			ctx := t.Context()
@@ -344,6 +415,10 @@ func TestRetireKeepsUnrelatedSnapshotsAndLeases(t *testing.T) {
 				}
 			case "foreign lease":
 				lease.Labels = nil
+				lease.Spec.RenewTime = &metav1.MicroTime{Time: time.Now()}
+			case "other hash lease":
+				lease.Annotations = map[string]string{"nvsnap.io/capture-hash": hash[:63] + "0"}
+				lease.Spec.RenewTime = &metav1.MicroTime{Time: time.Now()}
 			case "live lease":
 				lease.Spec.RenewTime = &metav1.MicroTime{Time: time.Now()}
 			case "preconditions":
@@ -374,7 +449,10 @@ func TestRetireKeepsUnrelatedSnapshotsAndLeases(t *testing.T) {
 				if len(res.Errors) > 0 || res.L2Leases != 1 || res.L2Snapshots != 1 {
 					t.Fatalf("valid cleanup %+v", res)
 				}
-			case "foreign lease", "live lease":
+			case "foreign lease", "other hash lease", "live lease":
+				if mode != "live lease" && (len(res.Errors) > 0 || res.L2Snapshots != 1) {
+					t.Errorf("unrelated lease blocked cleanup: %+v", res)
+				}
 				if _, err = leases.Get(ctx, lease.Name, metav1.GetOptions{}); err != nil {
 					t.Errorf("lease removed: %v", err)
 				}

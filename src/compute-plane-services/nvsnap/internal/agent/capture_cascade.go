@@ -49,12 +49,21 @@ type peerCaptureGeneration struct {
 	previous *checkpointstore.Manifest // local copy observed before downloading a replacement
 }
 
+var errReplicaReservation = errors.New("replica import has no published generation yet")
+var errReplicaRequest = errors.New("replica request has no published generation yet")
+
 func (a *Agent) readPeerCapture(ctx context.Context, hash string) (peerCaptureGeneration, error) {
 	var g peerCaptureGeneration
 	ns := a.criuFailedNamespace()
 	cm, err := a.kubeClient.CoreV1().ConfigMaps(ns).Get(ctx, checkpointstore.CMNameFor(hash), metav1.GetOptions{})
 	if err != nil {
 		return g, fmt.Errorf("read capture registration: %w", err)
+	}
+	if checkpointstore.IsReplicaReservation(cm, hash) {
+		return peerCaptureGeneration{cm: cm}, errReplicaReservation
+	}
+	if checkpointstore.IsReplicaRequest(cm) && cm.Annotations[checkpointstore.CMAnnotationHash] == hash {
+		return peerCaptureGeneration{cm: cm}, errReplicaRequest
 	}
 	if cm.UID == "" || cm.ResourceVersion == "" || cm.DeletionTimestamp != nil || cm.Annotations[checkpointstore.CMRetiring] != "" ||
 		cm.Annotations[checkpointstore.CMAnnotationHash] != hash || json.Unmarshal([]byte(cm.Data[checkpointstore.CMDataKey]), &g.manifest) != nil ||
@@ -69,6 +78,9 @@ func (a *Agent) readPeerCapture(ctx context.Context, hash string) (peerCaptureGe
 // same directory name must never satisfy a request for the new capture.
 func readPeerTree(dir string) (checkpointstore.Manifest, error) {
 	var m checkpointstore.Manifest
+	if unsettledReplica(dir) {
+		return m, errCaptureBusy
+	}
 	for _, p := range []string{dir, filepath.Join(dir, "tree")} {
 		if fi, err := os.Lstat(p); err != nil || !fi.IsDir() {
 			return m, errors.New("missing capture tree")
@@ -114,6 +126,14 @@ func (a *Agent) registerPeerCopy(ctx context.Context, g peerCaptureGeneration) e
 		node := a.config.NodeName
 		if slices.Contains(checkpointstore.CaptureHolders(current.cm, current.manifest), node) {
 			return nil
+		}
+		// A fresh manual publication can still lose its conditional
+		// update. Never adopt its provisional directory as a new peer.
+		if a.localCaptures != nil {
+			marker := filepath.Join(a.localCaptures.Root(), current.manifest.Hash, checkpointstore.PendingPublicationFile)
+			if _, statErr := os.Lstat(marker); !os.IsNotExist(statErr) {
+				return errCaptureBusy
+			}
 		}
 		n, err := a.kubeClient.CoreV1().Nodes().Get(ctx, node, metav1.GetOptions{})
 		if err != nil {
@@ -347,6 +367,9 @@ func (a *Agent) fetchCaptureFromPeer(ctx context.Context, peerURL string, g peer
 	}
 	a.captureFetchMu.RLock()
 	defer a.captureFetchMu.RUnlock()
+	if unsettledReplica(destDir) {
+		return errCaptureBusy
+	}
 	if err := a.registerPeerCopy(ctx, g); err != nil {
 		return err
 	}

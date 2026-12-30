@@ -4,8 +4,8 @@
 (`internal/objectstore`; `s3` returns "not yet implemented"), the push of a
 committed cachedir capture to the home bucket (`internal/agent/replication.go`
 `postCaptureCommit`), the pull into a local L2 volume (`POST
-/v1/replicate/{hash}`, `internal/agent/replication_pull.go`) and an elected
-auto-pull poller (`replication_poll.go`). Not built: S3, replication of CRIU
+/v1/replicate/{hash}`, `internal/agent/replication_pull.go`) and requested
+L1 imports (`replication_poll.go`). Not built: S3, replication of CRIU
 checkpoints, and a pull from the restore fetch order (`EnsureLocal` tries L1
 to L3 only).
 
@@ -32,6 +32,128 @@ listing only when object store replication is configured.
 The importer keeps the source
 identity for audit and re-export, binds the local copy to the live namespace
 UID, and registers the importing node for cleanup.
+
+**Automatic pulls are off by default.** Use manual pulls for production
+and for all L2 imports. The poller refuses L2 because a ConfigMap update
+cannot fence a separate volume promotion. Disable polling on all older
+agents before upgrading or rolling back. Older agents scan the bucket.
+
+For an isolated test, set `agent.replication.objectStore.autoPull=true`
+with a provider and home bucket. The nested `pollInterval` then defaults
+to 30 seconds. A prior release's nested interval alone never enables polling.
+The legacy `agent.replication.pollInterval` takes precedence over both
+settings. Set that legacy key to zero to stop an existing poller.
+Use a Go duration of at least one second, such as `30s` or `1m30s`.
+Helm treats a null interval as disabled. The chart, explicit CLI flag
+and tagged environment setting reject malformed or subsecond intervals.
+For positive values, Helm prefixes the environment value with `request-v1:`.
+An older image treats this as disabled. Use a plain duration in chart
+values and flags. Plain legacy environment values get a migration warning.
+A malformed or subsecond legacy value leaves the agent running with polling
+disabled. A positive interval of at least one second processes requests only.
+With an older image, the same plain duration can start the old bucket scan.
+See `deploy/helm/nvsnap/templates/agent-daemonset.yaml` and
+`internal/agent/replication_poll.go` (`replicationPollTick`).
+
+**Request one generation.** Only allow trusted operators and agents to
+write ConfigMaps in the agent namespace. Use this namespace for the
+capture registry. Copy the hash and generation from the home bucket's
+`<hash>/replica-v1.json` and the namespace UID from the destination cluster.
+Use `kubectl create` once, without owner references or finalizers. The
+same object may later hold a live registration. A controller that continually
+recreates the request would authorize another import after every deletion.
+
+```yaml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  namespace: nvsnap-system
+  name: nvsnap-capture-<first 32 hex digits of hash>
+  labels:
+    nvsnap.io/kind: replica-request
+  annotations:
+    nvsnap.io/capture-hash: "<64 hex digits>"
+data:
+  generation: "<generation>"
+  namespace: "<destination namespace>"
+  namespaceUID: "<destination namespace UID>"
+```
+
+Keep at most eight active requests. The agent labels exhausted requests
+with `nvsnap.io/replica-exhausted: "true"` to exclude them from the queue.
+An active fifth attempt still occupies a slot. If old exhausted requests
+fill the queue, the agent labels one per tick until polling can resume.
+Each enabled agent considers at most one transfer per tick. Size the
+interval for the node count and API capacity. It checks the destination's live UID and the same
+tenant or function rules as a manual import. It reserves the files before
+downloading their contents and verifies every digest. It requires 20%
+disk headroom and a filesystem that supports preallocation. Staging and
+the final tree share one filesystem and one copy.
+
+**A native capture can replace a request.** An ordinary capture of the
+same hash uses a conditional update even if polling is off, the destination
+namespace changed or an import is running. The first successful publication
+turns the request into a capture registration. A worker holding an earlier
+version cannot overwrite it. Retiring the registration leaves no request,
+even if the bucket still holds the data.
+
+**Retries.** The request has a shared budget of five automatic attempts.
+Each claim records `nvsnap.io/replica-attempts` before bucket access.
+Malformed inventories, failed downloads, lost claims and crashes count.
+The agent renews
+`nvsnap.io/replica-owner` every 20 seconds. Renewal and publication check
+the exact resource version. Failed renewal cancels the transfer and costs
+an attempt because the worker may already have downloaded data. An attempt
+times out after two hours, even if renewals succeed.
+
+After failure, `nvsnap.io/replica-failure` records the failed phase. Before
+retrying, each agent must observe the same request version for at least
+30 seconds, one minute, two minutes or four minutes, in that order. Taking
+over a claim also requires at least a minute without renewal. Restarting
+an agent restarts its observation period.
+
+A node that cannot place the capture locally, for example because of a
+driver mismatch or insufficient space, can return its attempt before it
+reads any data files. It must still own the exact claim. The release
+records `placement` and restores the prior count. An unused budget has
+no count annotation. Peers can try immediately. The refusing node waits
+at least a minute and skips two eligible ticks before trying again.
+If no node fits, the agents keep checking the manifest until the request
+is cancelled or a native capture takes its place.
+
+Five attempts with no active owner means automatic retries have stopped.
+Inspect the failure and correct the cause. To cancel or replace a request,
+read it again, verify the `replica-request` label and delete with both UID
+and resource version preconditions. A blind delete by name can remove a
+new registration. Create a fresh request only if the name is free again.
+An L1 manual pull of the same home generation into the same namespace
+can satisfy the request. Cancel the request before publishing a different
+generation or importing from a peer or into L2.
+
+Manual imports check the registry before downloading files. A conflicting
+or retiring generation causes an error. A matching registration can gain
+a holder only while that generation remains live. The importer commits L1
+before promoting to L2, and checks the registration under the promotion
+lease. A failed promotion keeps the existing holders registered. A manual
+retry can complete the missing tier.
+
+On restart the agent reclaims abandoned downloads under the host lock,
+even with polling disabled. If the API is unavailable after publication,
+the agent keeps one pending copy and blocks new automatic transfers on
+the node until it can confirm or fence the update. Keep polling enabled
+in the original registry namespace during recovery. An older receipt
+without a registry name requires an exact match on the original request
+UID and full hash. If identity cannot be verified, or the named registry
+has changed, inspect the original registry before resuming imports.
+
+If an interrupted manual import left a pending copy, a newer import in the same
+scope can retire it after checking for users. When the registration is
+missing, the agent first reserves its ConfigMap name against delayed
+writes. This record has no manifest and cannot serve restores. A manual
+retry can finish the import. After two hours a fresh authorized import
+can take over an abandoned reservation by updating its exact version.
+See `RetireStalePendingReplica` and `ReplicaReservationAllows` in
+`internal/checkpointstore/cmregistry.go`.
 
 The rest of this note is the proposal as written.
 **Supersedes:** the custom `nvsnap-blobstore` CAS service (L4) as the durability/reach tier.

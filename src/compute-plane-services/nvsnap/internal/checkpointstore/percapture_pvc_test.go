@@ -342,6 +342,37 @@ func TestPerCapturePVCBackend_Delete_RemovesAllArtifacts(t *testing.T) {
 	}
 }
 
+// The poll could have checked the registry before retirement set its
+// fence. Check it again under the lease, before even a pending state write.
+func TestPerCapturePVCBackend_PutIfCurrent(t *testing.T) {
+	b := newTestBackend(t)
+	ctx := t.Context()
+	const hash = "test"
+	leases := b.KubeClient.CoordinationV1().Leases(b.Namespace)
+	stale := errors.New("capture retired")
+	current := func(ctx context.Context) error {
+		l, err := leases.Get(ctx, "nvsnap-promote-test", metav1.GetOptions{})
+		if err != nil || l.Spec.HolderIdentity == nil || *l.Spec.HolderIdentity != b.HolderID {
+			t.Fatalf("checked without the promotion lease: %v", err)
+		}
+		return stale
+	}
+	if _, err := b.PutIfCurrent(ctx, hash, nil, Manifest{}, current); !errors.Is(err, stale) {
+		t.Errorf("retired generation was not refused: %v", err)
+	}
+	if calls := b.Catalog.(*stubCatalog).snapshot(); len(calls) != 0 {
+		t.Errorf("published state after retirement: %v", calls)
+	}
+	for _, a := range b.KubeClient.(*kubefake.Clientset).Actions() {
+		if a.GetResource().Resource != "leases" {
+			t.Errorf("touched %s before checking the registration", a.GetResource().Resource)
+		}
+	}
+	if _, err := leases.Get(ctx, "nvsnap-promote-test", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Errorf("promotion lease not released: %v", err)
+	}
+}
+
 func TestPerCapturePVCBackend_AcquireLease_FreshCreate(t *testing.T) {
 	b := newTestBackend(t)
 	lease, err := b.acquireLease(context.Background(), "test")

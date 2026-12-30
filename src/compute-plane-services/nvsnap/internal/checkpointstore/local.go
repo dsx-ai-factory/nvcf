@@ -655,6 +655,13 @@ func (l *Local) WithStaleCapture(ctx context.Context, old, next Manifest, stage 
 // RetireGeneration withdraws one registered copy under the same lock as
 // Put. A retry for an old generation cannot retire a new one.
 func (l *Local) RetireGeneration(ctx context.Context, hash string, capturedAt time.Time) error {
+	return l.RetireGenerationIf(ctx, hash, capturedAt, nil)
+}
+
+// RetireGenerationIf checks the live retirement decision under the same
+// hash lock that protects local publication and registry updates. The
+// callback must not acquire the publication lock itself.
+func (l *Local) RetireGenerationIf(ctx context.Context, hash string, capturedAt time.Time, check func() error) error {
 	if !IsHash(hash) || capturedAt.IsZero() {
 		return errors.New("missing capture identity")
 	}
@@ -663,6 +670,11 @@ func (l *Local) RetireGeneration(ctx context.Context, hash string, capturedAt ti
 		return errors.New("capture in progress")
 	}
 	defer mu.Unlock()
+	if check != nil {
+		if err := check(); err != nil {
+			return err
+		}
+	}
 	return l.retireLocked(ctx, hash, capturedAt)
 }
 

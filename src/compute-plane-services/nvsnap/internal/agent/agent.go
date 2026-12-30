@@ -471,6 +471,8 @@ type Agent struct {
 	captureBackend checkpointstore.Backend
 	localCaptures  *checkpointstore.Local
 	captureFetchMu sync.RWMutex // exclude retirement while a peer fetch publishes
+	replicaPoll    replicaPollState
+	pollPromotions sync.Map // capture hashes being promoted by automatic replication
 
 	// l2Backend is the per-capture PVC backend (PerCapturePVCBackend,
 	// nvsnap#63) that the CRIU path promotes its hostPath dump into.
