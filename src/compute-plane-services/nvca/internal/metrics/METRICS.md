@@ -379,6 +379,7 @@ condition in NVCA raises it, and where to look first.
 | Category | Description | Mapped from ICMSInstanceState |
 |----------|-------------|-------------------------------|
 | `image_pull` | Container image pull failures | `ICMSInstanceFailedImagePullIssues` |
+| `worker_image_pull` | Image pull failure of only containers NVCF adds to the workload (requires the `WorkerImagePullCategory` feature flag) | `ICMSInstanceFailedImagePullIssues` |
 | `init_stuck` | Init container stuck | `ICMSInstanceFailedInitContainerStuck` |
 | `init_restart_loop` | Init container restart loop | `ICMSInstanceFailedInitContainerRestartLoop` |
 | `container_restart_loop` | Application container restart loop | `ICMSInstanceFailedContainerRestartLoop` |
@@ -403,6 +404,7 @@ look / recommended action" is the first debugging step for a cluster manager.
 | Category | When it fires | Owner | Where to look / recommended action |
 |----------|---------------|-------|-------------------------------------|
 | `image_pull` | Pod scheduled but the kubelet cannot pull the container image past `MaxImagePullErrorThreshold` (ImagePull/ErrImagePull/ImagePullBackOff). | Function owner / registry | Check image tag exists and the pull secret is valid. `nvca_image_pull_issue_total{image_registry=...}` shows the registry. Verify registry reachability and rate limits from the node. |
+| `worker_image_pull` | Same condition as `image_pull`, but every container that cannot pull is one NVCF adds to the workload (`utils`, `init`, `ess`, `ess-init`, `llm-worker`, `llm-credential-manager`, `byoo-otel-collector`, `fluentbit-logs`, `nvcf-trust-bundle-install`, `model-cache-init`). Only reported when the `WorkerImagePullCategory` feature flag is enabled; the instance state is still `image-pull-issues`. | Platform | Check NVCF-owned image availability and the cluster's registry credentials for the registry in `nvca_image_pull_issue_total{image_registry=...}`. |
 | `init_stuck` | An init container has not completed within `PodLaunchThresholdMinutesOnInitFailure` (or `IsPodStuckInitializing` trips). | Function owner | Inspect init container logs and events. Common causes: model/asset download hanging, a dependency service unreachable, or an init command that never exits. |
 | `init_restart_loop` | An init container keeps restarting (crash on start, repeated non-zero exit). | Function owner | Read init container logs from the last few restarts. Usually a bad entrypoint, missing config, or a failing readiness precondition inside the init step. |
 | `container_restart_loop` | The application container keeps restarting after start (CrashLoopBackOff). | Function owner | Read application logs across restarts. Look for OOMKilled (raise memory request/limit), missing env/secret, or an application-level panic on startup. |
