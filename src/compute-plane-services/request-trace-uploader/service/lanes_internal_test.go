@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -127,59 +128,13 @@ func laneFixture(t *testing.T, concurrency, lanes, segments int) (*Uploader, *ga
 }
 
 func TestDestinationRoundExcludesMaintenance(t *testing.T) {
-	for _, operation := range []string{"eviction", "give-up", "reprepare", "close"} {
+	for _, operation := range []string{"reprepare", "close"} {
 		t.Run(operation, func(t *testing.T) {
-			lanes := 2
-			if operation == "give-up" {
-				lanes = 3
-			}
-			u, b := laneFixture(t, 2, lanes, 1)
+			u, b := laneFixture(t, 2, 2, 1)
 			seg := u.store.Segments()[0]
-			volume := &fullVolume{dir: u.cfg.SourceDir}
-			volume.total = volume.segmentBytes()
-			guardConfig, _ := spoolGuardConfig(u.cfg.Spool).Resolve(1)
-			var err error
-			u.guard, err = diskguard.New(guardConfig, volume, u.quarantine, spoolSegments{u: u}, diskguard.Options{})
-			if err != nil {
-				t.Fatal(err)
-			}
-			if operation == "give-up" {
-				for lane, dest := range seg.Destinations {
-					id := "resume-" + lane
-					if err := u.store.CreateBatch(journal.Batch{ID: id, Backend: u.name, Destination: lane, Members: []journal.Member{{SegmentID: seg.ID, Path: dest.Transport.Path}}}); err != nil {
-						t.Fatal(err)
-					}
-					if lane == "lane2" {
-						if err := u.store.SetReceipt(id, journal.Receipt{Backend: u.name, ID: "confirmed", Exported: true}); err != nil {
-							t.Fatal(err)
-						}
-						if err := u.store.ConfirmBatch(id); err != nil {
-							t.Fatal(err)
-						}
-						continue
-					}
-					if err := u.store.RetryBatch(id, time.Now().Add(-time.Second), "retryable"); err != nil {
-						t.Fatal(err)
-					}
-					for _, key := range []string{"a", "b", "c"} {
-						u.policy.Failed(time.Now().Add(-time.Hour), u.caps, retry.Failure{Key: key, Lane: lane, Stage: retry.StageSubmit, Fault: backend.Fault{Class: backend.ClassRetryable, Scope: backend.ScopeUnknown, Reason: backend.ReasonUnavailable}})
-					}
-				}
-				current, _ := u.store.Segment(seg.ID)
-				if _, _, eligible := u.giveUpPlan(current, time.Now()); !eligible {
-					t.Fatal("fixture is not eligible for give-up before the retry resumes")
-				}
-			}
 			ctx, cancel := context.WithCancel(context.Background())
 			done := make(chan error, 1)
-			go func() {
-				done <- u.locked(&u.submitMu, func() error {
-					if operation == "give-up" {
-						return u.resend(ctx)
-					}
-					return u.submitPrepared(ctx)
-				})
-			}()
+			go func() { done <- u.locked(&u.submitMu, func() error { return u.submitPrepared(ctx) }) }()
 			t.Cleanup(func() { cancel(); <-done })
 			first, second := nextLaneCall(t, b), nextLaneCall(t, b)
 			maintenance := make(chan error, 1)
@@ -191,13 +146,7 @@ func TestDestinationRoundExcludesMaintenance(t *testing.T) {
 					return
 				}
 				maintenance <- u.locked(&u.intakeMu, func() error {
-					return u.locked(&u.submitMu, func() error {
-						if operation == "reprepare" {
-							return u.reprepareStale(ctx)
-						}
-						u.enforceDiskBounds()
-						return nil
-					})
+					return u.locked(&u.submitMu, func() error { return u.reprepareStale(ctx) })
 				})
 			}()
 			<-started
@@ -226,6 +175,170 @@ func TestDestinationRoundExcludesMaintenance(t *testing.T) {
 				if batch.Receipt == nil {
 					t.Fatal("maintenance lost a receipt")
 				}
+			}
+		})
+	}
+}
+
+// fullSpoolFixture is laneFixture with three segments, sent one at a time,
+// and a disk guard whose volume stays full whatever is deleted, so it takes
+// all it may. For a give-up, lane2 has every segment and the other two lanes
+// are down, with each segment waiting to be sent again. send is the round
+// that sends what waits.
+func fullSpoolFixture(t *testing.T, operation string) (u *Uploader, b *gatedLanes, send func(context.Context) error) {
+	t.Helper()
+	lanes := 2
+	if operation == "give-up" {
+		lanes = 3
+	}
+	u, b = laneFixture(t, 1, lanes, 3)
+	volume := &fullVolume{dir: u.cfg.SourceDir, extra: 1 << 40}
+	volume.total = volume.segmentBytes() + volume.extra
+	guardConfig, _ := spoolGuardConfig(u.cfg.Spool).Resolve(1)
+	var err error
+	u.guard, err = diskguard.New(guardConfig, volume, u.quarantine, spoolSegments{u: u}, diskguard.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if operation != "give-up" {
+		return u, b, u.submitPrepared
+	}
+	for i, seg := range u.store.Segments() {
+		for lane, dest := range seg.Destinations {
+			id := fmt.Sprintf("b%d-%s", i, lane)
+			if err := u.store.CreateBatch(journal.Batch{ID: id, Backend: u.name, Destination: lane, Members: []journal.Member{{SegmentID: seg.ID, Path: dest.Transport.Path}}}); err != nil {
+				t.Fatal(err)
+			}
+			if lane != "lane2" {
+				err = u.store.RetryBatch(id, time.Now().Add(-time.Second), "retryable")
+			} else if err = u.store.SetReceipt(id, journal.Receipt{Backend: u.name, ID: id, Exported: true}); err == nil {
+				err = u.store.ConfirmBatch(id)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	for _, lane := range []string{"lane0", "lane1"} {
+		for _, key := range []string{"a", "b", "c"} {
+			u.policy.Failed(time.Now().Add(-time.Hour), u.caps, retry.Failure{Key: key, Lane: lane, Stage: retry.StageSubmit, Fault: backend.Fault{Class: backend.ClassRetryable, Scope: backend.ScopeUnknown, Reason: backend.ReasonUnavailable}})
+		}
+	}
+	return u, b, u.resend
+}
+
+// segmentFiles lists the source and the transports of seg.
+func segmentFiles(u *Uploader, seg journal.Segment) []string {
+	files := []string{filepath.Join(u.cfg.SourceDir, seg.Name)}
+	for _, dest := range seg.Destinations {
+		files = append(files, dest.Transport.Path)
+	}
+	return files
+}
+
+// The disk guard does not wait for a round, whose uploads can last for hours
+// or never end. While one segment is being sent it takes every other one and
+// leaves that one alone, and the round then skips what the guard took
+// instead of sending it or failing on it.
+func TestTheDiskGuardTakesOnlyWorkThatIsNotBeingSent(t *testing.T) {
+	for _, operation := range []string{"eviction", "give-up"} {
+		t.Run(operation, func(t *testing.T) {
+			u, b, send := fullSpoolFixture(t, operation)
+			segments := u.store.Segments()
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			done := make(chan error, 1)
+			go func() { done <- u.locked(&u.submitMu, func() error { return send(ctx) }) }()
+			call := nextLaneCall(t, b)
+			sending := ""
+			for _, b := range u.store.Batches() {
+				if b.State == journal.StateSubmitting {
+					sending = b.Members[0].SegmentID
+				}
+			}
+
+			checked := make(chan struct{})
+			go func() { defer close(checked); _ = u.checkSpool(ctx) }()
+			select {
+			case <-checked:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the disk guard waited for the upload")
+			}
+			for _, seg := range segments {
+				for _, file := range segmentFiles(u, seg) {
+					_, err := os.Stat(file)
+					if kept := err == nil; kept != (seg.ID == sending) {
+						t.Errorf("%s kept = %v while its segment is being sent = %v", filepath.Base(file), kept, seg.ID == sending)
+					}
+				}
+			}
+
+			// The segment that was being sent goes on to its other lane, and
+			// nothing else is sent.
+			close(call.release)
+			close(nextLaneCall(t, b).release)
+			if err := <-done; err != nil {
+				t.Errorf("the round failed on what the guard took: %v", err)
+			}
+			if n := len(b.calls); n != 0 {
+				t.Errorf("%d more creates, want none for what the guard took", n)
+			}
+			jobs := 0
+			for _, b := range u.store.Batches() {
+				if b.State == journal.StateSubmitted && b.Members[0].SegmentID == sending {
+					jobs++
+				}
+			}
+			if jobs != 2 {
+				t.Errorf("%d jobs recorded for the segment that was being sent, want one per lane", jobs)
+			}
+		})
+	}
+}
+
+// A create is recorded before any of its files is read, and the disk guard
+// and that record take turns. So no batch is recorded while the guard deletes,
+// and the guard never deletes what a create has begun to send.
+func TestNoBatchIsRecordedWhileTheDiskGuardDeletes(t *testing.T) {
+	for operation, point := range map[string]string{"eviction": PointEvicted, "give-up": PointGivenUp} {
+		t.Run(operation, func(t *testing.T) {
+			u, b, send := fullSpoolFixture(t, operation)
+			// The guard stops after it recorded its first loss, with the other
+			// segments still to go.
+			deleting, resume := make(chan struct{}), make(chan struct{})
+			var once sync.Once
+			u.point = func(name string) {
+				if name == point {
+					once.Do(func() { close(deleting); <-resume })
+				}
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			checked, done := make(chan struct{}), make(chan error, 1)
+			go func() { defer close(checked); _ = u.checkSpool(ctx) }()
+			select {
+			case <-deleting:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the disk guard deleted nothing")
+			}
+			go func() { done <- u.locked(&u.submitMu, func() error { return send(ctx) }) }()
+			select {
+			case call := <-b.calls:
+				t.Errorf("a create to %s started while the disk guard was deleting", call.lane)
+				close(call.release)
+			case <-time.After(100 * time.Millisecond):
+			}
+			close(resume)
+			<-checked
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Errorf("round error = %v, want what the guard took skipped", err)
+				}
+			case call := <-b.calls:
+				t.Errorf("a create to %s started for work the disk guard took", call.lane)
+			case <-time.After(5 * time.Second):
+				t.Error("the round did not end once the disk guard had")
 			}
 		})
 	}

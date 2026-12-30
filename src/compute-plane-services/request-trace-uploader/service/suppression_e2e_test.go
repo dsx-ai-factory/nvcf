@@ -597,10 +597,23 @@ func TestAFailedStaleReleaseAtStartupSendsNothing(t *testing.T) {
 // lostPrimaryBackend is a two-destination fake whose primary submit lands
 // and then loses its response, so it may have landed, while every secondary
 // submit is refused, so nothing of it was sent.
-type lostPrimaryBackend struct{ dualBackend }
+type lostPrimaryBackend struct {
+	dualBackend
+	refused *atomic.Int32
+}
+
+func newLostPrimaryBackend() lostPrimaryBackend {
+	return lostPrimaryBackend{newDualBackend(false, ""), &atomic.Int32{}}
+}
+
+// secondaryRefused reports that the secondary was tried. The lost response
+// holds the whole backend, so when the primary goes first, that takes a
+// later pass.
+func (b lostPrimaryBackend) secondaryRefused() bool { return b.refused.Load() > 0 }
 
 func (b lostPrimaryBackend) Submit(ctx context.Context, request backend.SubmitRequest) (string, error) {
 	if request.Destination == "secondary" {
+		b.refused.Add(1)
 		return refusingBackend{}.Submit(ctx, request)
 	}
 	if _, err := b.dualBackend.Submit(ctx, request); err != nil {
@@ -616,8 +629,9 @@ func (b lostPrimaryBackend) Submit(ctx context.Context, request backend.SubmitRe
 // secondary is sent under the policy now configured.
 func TestAnUnsentDestinationBesideASubmitThatMayHaveLandedWaitsForTheNewPolicy(t *testing.T) {
 	spool, closed := spoolWith(t, []string{suppressedLine})
-	first := newUploader(t, spool, lostPrimaryBackend{newDualBackend(false, "")}, service.Options{}, nil)
-	_ = first.Pass(context.Background())
+	lost := newLostPrimaryBackend()
+	first := newUploader(t, spool, lost, service.Options{}, nil)
+	passUntil(t, first, lost.secondaryRefused)
 	if err := first.Close(); err != nil {
 		t.Fatal(err)
 	}

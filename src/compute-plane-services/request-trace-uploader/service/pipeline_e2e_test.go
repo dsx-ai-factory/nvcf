@@ -765,6 +765,9 @@ func TestRecordsUploadedCountsAmbiguousResendOnce(t *testing.T) {
 	if got, _ := metrics.Value(telemetry.SubmitsAmbiguous, nil); got != 1 {
 		t.Fatalf("submits_ambiguous = %v, want 1", got)
 	}
+	// The failed job holds the backend, so the resend goes in the first pass
+	// after the hold.
+	passUntil(t, uploader, func() bool { return fake.SubmitCalls() > 1 })
 	for range 3 {
 		if err := uploader.Pass(context.Background()); err != nil {
 			t.Fatal(err)

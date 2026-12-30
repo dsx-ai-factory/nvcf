@@ -132,7 +132,9 @@ func (u *Uploader) submitBatches(ctx context.Context, batcher *batch.Batcher, fl
 			}
 			closed, err := u.batchMember(batcher, seg, member, now)
 			if errors.Is(err, batch.ErrMemberTooLarge) {
-				errs = append(errs, u.quarantineSegment(seg.ID, seg.Index, reasonTooLarge, filepath.Join(u.cfg.SourceDir, seg.Name), dest.Transport.Path))
+				errs = append(errs, u.locked(&u.batchMu, func() error {
+					return u.quarantineSegment(seg.ID, seg.Index, reasonTooLarge, filepath.Join(u.cfg.SourceDir, seg.Name), dest.Transport.Path)
+				}))
 				continue
 			}
 			if err != nil {
@@ -200,8 +202,9 @@ func (u *Uploader) resend(ctx context.Context) error {
 }
 
 // forLanes runs a round with one serial queue per destination. The caller
-// holds submitMu until every worker has joined, so rounds never overlap and
-// maintenance cannot touch files or release batches that are still sending.
+// holds submitMu until every worker has joined, so rounds never overlap, and
+// a reprepare or Close waits for what is still sending. The disk guard does
+// not wait: see batchMu.
 func (u *Uploader) forLanes(ctx context.Context, lanes []string, run func(int) error) error {
 	errs := make([]error, len(lanes))
 	if u.cfg.LaneConcurrency <= 1 {
@@ -299,12 +302,12 @@ func toBatch(b journal.Batch) batch.Batch {
 	return out
 }
 
-// submit waits for the create budget and any hold, records the batch (a new
-// one) or moves it back to Submitting (a resend), sends it, and saves the job
-// id before it looks at the error. ambiguous counts a resend of a submit
-// that may have landed. When the batch's destination becomes held during
-// the wait, nothing is recorded or counted: a new batch's members stay
-// prepared and a resend stays waiting, for a later round.
+// submit waits for the create budget, records the batch (a new one) or moves
+// it back to Submitting (a resend), sends it, and saves the job id before it
+// looks at the error. ambiguous counts a resend of a submit that may have
+// landed. When the batch's destination is held before or after the wait, or
+// work of the batch is gone after it, nothing is recorded or counted: what is
+// left of the batch goes in a later round.
 func (u *Uploader) submit(ctx context.Context, b batch.Batch, resend, ambiguous bool) error {
 	if err := u.policy.WaitSubmit(ctx, b.Destination); err != nil {
 		if errors.Is(err, retry.ErrLaneHeld) {
@@ -312,28 +315,9 @@ func (u *Uploader) submit(ctx context.Context, b batch.Batch, resend, ambiguous 
 		}
 		return err
 	}
-	if ambiguous {
-		u.metrics.Add(telemetry.SubmitsAmbiguous, 1, nil)
-	}
 	j := batchJournal{store: u.store, point: u.point, exports: u.caps.Exports}
-	if resend {
-		if err := u.store.ResumeBatch(b.ID); err != nil {
-			if !errors.Is(err, journalfs.ErrNotSynced) {
-				return err
-			}
-			// The batch is Submitting on disk and in memory; only the
-			// directory sync failed. It is sent now, because later rounds
-			// pick up only waiting and ambiguous batches.
-			slog.Warn("resume a batch", "batch", b.ID, "error", safeError(err))
-		}
-	} else if err := j.OpenBatch(b, u.name); err != nil {
-		// A batch recorded with only some members pointing at it must
-		// never be sent: a member that does not point at it would be
-		// batched and sent again. Release it; nothing was sent.
-		if _, recorded := u.store.Batch(b.ID); recorded {
-			err = errors.Join(err, u.releaseUnsent(b.ID))
-		}
-		return fmt.Errorf("record batch before submit: %w", err)
+	if recorded, err := u.record(j, b, resend, ambiguous); err != nil || !recorded {
+		return err
 	}
 	if backlog := u.backlog.Load(); backlog != nil {
 		backlog.batched()
@@ -358,7 +342,64 @@ func (u *Uploader) submit(ctx context.Context, b batch.Batch, resend, ambiguous 
 	if err == nil {
 		err = errors.New("backend returned no job id")
 	}
-	return u.submitFailed(b, err)
+	return u.locked(&u.batchMu, func() error { return u.submitFailed(b, err) })
+}
+
+// record records b before it is sent: a new batch, or a waiting one as being
+// sent again. It reports false, with nothing recorded or counted, when work
+// of b is gone; what is left goes in a later round. The disk guard never
+// touches a recorded batch until its submit has failed, so the upload that
+// follows needs no lock.
+func (u *Uploader) record(j batchJournal, b batch.Batch, resend, ambiguous bool) (bool, error) {
+	u.batchMu.Lock()
+	defer u.batchMu.Unlock()
+	if u.workGone(b, resend) {
+		return false, nil
+	}
+	if ambiguous {
+		u.metrics.Add(telemetry.SubmitsAmbiguous, 1, nil)
+	}
+	if resend {
+		if err := u.store.ResumeBatch(b.ID); err != nil {
+			if !errors.Is(err, journalfs.ErrNotSynced) {
+				return false, err
+			}
+			// The batch is Submitting on disk and in memory; only the
+			// directory sync failed. It is sent now, because later rounds
+			// pick up only waiting and ambiguous batches.
+			slog.Warn("resume a batch", "batch", b.ID, "error", safeError(err))
+		}
+		return true, nil
+	}
+	if err := j.OpenBatch(b, u.name); err != nil {
+		// A batch recorded with only some members pointing at it must
+		// never be sent: a member that does not point at it would be
+		// batched and sent again. Release it; nothing was sent.
+		if _, recorded := u.store.Batch(b.ID); recorded {
+			err = errors.Join(err, u.releaseUnsent(b.ID))
+		}
+		return false, fmt.Errorf("record batch before submit: %w", err)
+	}
+	return true, nil
+}
+
+// workGone reports whether some of b's work was taken while b waited for its
+// turn in the round: the disk guard evicted a member, or gave up a
+// destination and released the waiting batch, or a fault in another
+// destination quarantined a member.
+func (u *Uploader) workGone(b batch.Batch, resend bool) bool {
+	if resend {
+		stored, ok := u.store.Batch(b.ID)
+		return !ok || stored.State == journal.StateReleased
+	}
+	return slices.ContainsFunc(b.Members, func(m batch.Member) bool {
+		seg, ok := u.store.Segment(m.SegmentID)
+		if !ok || seg.State != journal.StatePrepared && seg.State != journal.StateSubmitting {
+			return true
+		}
+		dest := seg.Destinations[b.Destination]
+		return dest == nil || dest.State != journal.StatePrepared
+	})
 }
 
 func (u *Uploader) send(ctx context.Context, b batch.Batch) (string, error) {
@@ -484,11 +525,11 @@ func (u *Uploader) decideFailure(b journal.Batch, f retry.Failure, now time.Time
 	return decision, u.store.CountFaults(ids)
 }
 
-// laneHeld reports whether lane is under a hold of its own at now: its
-// destination failed alike on several items while the others may still
-// work. A hold on the whole backend is waited out in WaitSubmit instead.
+// laneHeld reports whether submits to lane are held at now, by a hold of its
+// own or one of the whole backend. A round skips held work, so a hold never
+// keeps a pass busy. Waiting out a hold for each batch would take hours.
 func (u *Uploader) laneHeld(now time.Time, lane string) bool {
-	return u.policy.LaneHold(now, lane).Active(now)
+	return u.policy.Held(now, lane).Active(now)
 }
 
 func (u *Uploader) retryDelay(attempts int) time.Duration {

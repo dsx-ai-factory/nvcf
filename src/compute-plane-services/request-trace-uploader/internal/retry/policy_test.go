@@ -7,10 +7,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 	"strconv"
-	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/backend"
@@ -423,62 +422,55 @@ func TestPolicySuccessClearsAuth(t *testing.T) {
 }
 
 // TestPolicyWaitSubmitSpacesCreatesAfterHold runs several submitters against
-// a hold that starts while they wait for the create budget. No create may
-// start during the hold, and creates after it must keep the budget spacing
-// instead of starting together.
+// a hold on the whole backend that starts while they wait for the create
+// budget. They give up instead of sending into the hold or waiting it out,
+// and creates after it keep the budget spacing instead of starting together.
 func TestPolicyWaitSubmitSpacesCreatesAfterHold(t *testing.T) {
-	const interval = 100 * time.Millisecond
-	cfg := noJitterConfig()
-	cfg.CreatesPerMinute = int(time.Minute / interval)
-	cfg.Transient = Backoff{Base: 300 * time.Millisecond, Max: 300 * time.Millisecond}
-	policy, err := NewPolicy(cfg, fixed(0))
-	if err != nil {
-		t.Fatalf("NewPolicy() = %v", err)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		const interval = 100 * time.Millisecond
+		cfg := noJitterConfig()
+		cfg.CreatesPerMinute = int(time.Minute / interval)
+		cfg.Transient = Backoff{Base: time.Hour, Max: time.Hour}
+		policy, err := NewPolicy(cfg, fixed(0))
+		if err != nil {
+			t.Fatalf("NewPolicy() = %v", err)
+		}
 
-	if err := policy.WaitSubmit(context.Background(), ""); err != nil {
-		t.Fatalf("first WaitSubmit() = %v", err)
-	}
+		if err := policy.WaitSubmit(context.Background(), ""); err != nil {
+			t.Fatalf("first WaitSubmit() = %v", err)
+		}
 
-	// The workers pass the open gate and queue on the budget; the hold
-	// starts while they wait, as when the first probe fails.
-	const workers = 4
-	starts := make(chan time.Time, workers)
-	var wg sync.WaitGroup
-	for i := 0; i < workers; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			if err := policy.WaitSubmit(context.Background(), ""); err != nil {
-				t.Errorf("WaitSubmit() = %v", err)
-				return
+		// The workers pass the open gate and queue on the budget; the hold
+		// starts while they wait, as when the first probe fails.
+		const workers = 4
+		results := make(chan error, workers)
+		for range workers {
+			go func() { results <- policy.WaitSubmit(context.Background(), "") }()
+		}
+		synctest.Wait()
+		hold := policy.Gate().Report(time.Now(), outage)
+		for range workers {
+			if err := <-results; !errors.Is(err, ErrLaneHeld) {
+				t.Fatalf("WaitSubmit() during a hold on the backend = %v, want ErrLaneHeld", err)
 			}
-			starts <- time.Now()
-		}()
-	}
-	// Every worker has taken its budget slot before the hold starts.
-	waitForReservations(t, policy.limiter, workers+1)
-	reported := time.Now()
-	holdUntil := policy.Gate().Report(reported, outage).Until
-	wg.Wait()
-	close(starts)
+		}
+		if !hold.Active(time.Now()) {
+			t.Fatal("the queued creates waited the hold out, want them to give up during it")
+		}
 
-	var got []time.Time
-	for start := range starts {
-		if !start.Before(reported) && start.Before(holdUntil) {
-			t.Fatalf("a create started at %v, during the hold from %v to %v", start, reported, holdUntil)
+		time.Sleep(time.Until(hold.Until))
+		var last time.Time
+		for i := range workers {
+			if err := policy.WaitSubmit(context.Background(), ""); err != nil {
+				t.Fatalf("WaitSubmit() after the hold = %v", err)
+			}
+			now := time.Now()
+			if gap := now.Sub(last); i > 0 && gap < interval/2 {
+				t.Fatalf("creates %d and %d started %v apart after the hold, want about %v", i, i+1, gap, interval)
+			}
+			last = now
 		}
-		got = append(got, start)
-	}
-	slices.SortFunc(got, func(a, b time.Time) int { return a.Compare(b) })
-	if len(got) == 0 || got[len(got)-1].Before(holdUntil) {
-		t.Fatalf("no create started after the hold that ends at %v, want the queued ones to resume after it", holdUntil)
-	}
-	for i := 1; i < len(got); i++ {
-		if gap := got[i].Sub(got[i-1]); gap < interval/2 {
-			t.Fatalf("creates %d and %d started %v apart after the hold, want about %v", i, i+1, gap, interval)
-		}
-	}
+	})
 }
 
 // A create that waits for the budget while its lane becomes held gives up

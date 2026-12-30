@@ -153,8 +153,7 @@ func NewPolicy(cfg Config, rand func() float64) (*Policy, error) {
 	}, nil
 }
 
-// Gate returns the hold on every submit. Submitters call WaitSubmit instead
-// of waiting on it directly.
+// Gate returns the hold on every submit. Submitters use Held and WaitSubmit.
 func (p *Policy) Gate() *Gate { return p.gate }
 
 // Limiter returns the per-pod create budget that WaitSubmit draws from.
@@ -318,21 +317,20 @@ func (p *Policy) IsolateLanes(names []string) {
 }
 
 // Held returns the hold on submits to lane at now: the later of the
-// backend's hold and the lane's own, or the zero Hold.
+// backend's hold and the lane's own, or the zero Hold. A submitter skips
+// held work and keeps it for a later round. It never waits a hold out: one
+// can last about half an hour by default, and a round can carry many batches.
 func (p *Policy) Held(now time.Time, name string) Hold {
 	hold := p.gate.Hold(now)
-	if l := p.lanes[name]; l != nil {
-		if own := l.gate.Hold(now); own.Until.After(hold.Until) {
-			hold = own
-		}
+	if own := p.LaneHold(now, name); own.Until.After(hold.Until) {
+		hold = own
 	}
 	return hold
 }
 
 // LaneHold returns the hold lane keeps for itself at now, apart from the
 // backend's hold, or the zero Hold. It is always the zero Hold without
-// IsolateLanes. A submitter skips a lane under its own hold instead of
-// waiting in WaitSubmit, so the other lanes keep sending.
+// IsolateLanes.
 func (p *Policy) LaneHold(now time.Time, name string) Hold {
 	if l := p.lanes[name]; l != nil {
 		return l.gate.Hold(now)
@@ -360,41 +358,31 @@ func (p *Policy) everyLaneHeld(now time.Time) bool {
 	return len(p.lanes) > 0
 }
 
-// ErrLaneHeld is returned by WaitSubmit when the create's lane is under a
-// hold of its own. The caller keeps the work for a later round instead of
-// waiting, so the other lanes keep sending.
+// ErrLaneHeld is returned by WaitSubmit when the create's lane is held, by a
+// hold of its own or one of the whole backend. The caller keeps the work for
+// a later round instead of waiting.
 var ErrLaneHeld = errors.New("destination held")
 
-// WaitSubmit blocks until one create to lane may start: the create budget
-// allows it and no hold on the backend is in effect. A hold on the backend
-// that begins during the budget wait sends the caller back to wait it out
-// and spends that budget slot, so creates queued behind a hold resume at
-// the budget's pace instead of together. A hold on the lane alone, before
-// or during the budget wait, returns ErrLaneHeld; a slot already taken is
-// spent.
+// WaitSubmit blocks until the create budget allows one create to lane. A
+// hold on the lane or on the whole backend that is active before or after
+// that wait returns ErrLaneHeld; a hold does not end the wait early. A slot
+// already taken is spent, so creates that queued behind a hold resume at the
+// budget's pace instead of together.
 func (p *Policy) WaitSubmit(ctx context.Context, lane string) error {
-	for {
-		// A done context gets its error before any create is spent, so a
-		// request that is never sent is never counted as one that may have
-		// landed.
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if p.LaneHold(p.gate.now(), lane).Active(p.gate.now()) {
-			return ErrLaneHeld
-		}
-		if err := p.gate.Wait(ctx); err != nil {
-			return err
-		}
-		if err := p.limiter.Wait(ctx); err != nil {
-			return err
-		}
-		now := p.gate.now()
-		if p.LaneHold(now, lane).Active(now) {
-			return ErrLaneHeld
-		}
-		if !p.gate.Hold(now).Active(now) {
-			return nil
-		}
+	// A done context gets its error before any create is spent, so a
+	// request that is never sent is never counted as one that may have
+	// landed.
+	if err := ctx.Err(); err != nil {
+		return err
 	}
+	if now := p.gate.now(); p.Held(now, lane).Active(now) {
+		return ErrLaneHeld
+	}
+	if err := p.limiter.Wait(ctx); err != nil {
+		return err
+	}
+	if now := p.gate.now(); p.Held(now, lane).Active(now) {
+		return ErrLaneHeld
+	}
+	return nil
 }

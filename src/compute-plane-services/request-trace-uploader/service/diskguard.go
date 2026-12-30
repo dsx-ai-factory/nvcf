@@ -42,12 +42,17 @@ var errPreparePaused = errors.New("preparing paused to protect the spool")
 // of the spool, then, above the high watermark, deletes quarantine and then
 // the oldest closed segments down to the low watermark. Every deletion is
 // counted as loss. Nothing in a batch that may have been sent is ever
-// deleted. It runs at the start of every pass and, when the spool check asks,
-// at intake's next segment boundary; the caller holds the intake and submit
-// locks, so no segment is being prepared or batched. The segments it gives
-// up share one cleanup round, as a cleanup pass does, so the spool is read
-// once for its highest index while intake and submits wait.
+// deleted. It runs at the start of every pass and, when the spool is too
+// full, on the spool check or at intake's next segment boundary.
+//
+// The caller holds the intake lock, so no segment is being prepared. Uploads
+// may be in flight: their batches are recorded, which keeps their files out
+// of reach, and the batch lock keeps a batch from being recorded meanwhile.
+// The segments it gives up share one cleanup round, as a cleanup pass does,
+// so the spool is read once for its highest index.
 func (u *Uploader) enforceDiskBounds() {
+	u.batchMu.Lock()
+	defer u.batchMu.Unlock()
 	u.evictDue.Store(false)
 	u.guardRound = u.cleaner.Round()
 	defer func() { u.guardRound = nil }()
@@ -56,11 +61,11 @@ func (u *Uploader) enforceDiskBounds() {
 	}
 }
 
-// checkSpool runs on the spool check interval, apart from passes, so a long
-// prepare or submit never delays it. It bounds quarantine and refreshes the
-// spool gauges, but never deletes a segment: when the spool is still above
-// the high watermark, it marks an eviction due for intake's next segment
-// boundary.
+// checkSpool runs on the spool check interval, apart from passes, so nothing
+// a pass waits for delays it, such as a long prepare, a hold or an upload
+// that never ends. It bounds quarantine, evicts when the spool is still above
+// the high watermark, and refreshes the spool gauges. While intake runs it
+// only marks the eviction due, for intake's next segment boundary.
 func (u *Uploader) checkSpool(context.Context) error {
 	report, err := u.guard.Check(u.now())
 	if err != nil {
@@ -68,6 +73,10 @@ func (u *Uploader) checkSpool(context.Context) error {
 	}
 	if report.AboveWatermark {
 		u.evictDue.Store(true)
+		if u.intakeMu.TryLock() {
+			u.enforceDiskBounds()
+			u.intakeMu.Unlock()
+		}
 	}
 	u.updateSpoolGauges(pendingCandidates(u.store.Segments()))
 	return nil
@@ -82,7 +91,7 @@ func (u *Uploader) evictIfDue(pool *preparePool) {
 		return
 	}
 	pool.makeRoom(0)
-	_ = u.locked(&u.submitMu, func() error { u.enforceDiskBounds(); return nil })
+	u.enforceDiskBounds()
 }
 
 // allowPrepare decides whether preparing one more segment of size bytes
