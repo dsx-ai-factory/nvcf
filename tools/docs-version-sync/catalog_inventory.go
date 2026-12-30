@@ -381,18 +381,27 @@ func migrateManifestArtifactIDs(catalog, base *Catalog) {
 		identity := artifactNameAndTypeKey(artifact)
 		previousByIdentity[identity] = append(previousByIdentity[identity], artifact.catalogKey())
 	}
-	referenced := make(map[string]struct{}, len(catalog.Manifest.Entries))
+	referenced := make(map[string]ManifestRequirement, len(catalog.Manifest.Entries))
 	for _, entry := range catalog.Manifest.Entries {
-		referenced[entry.ArtifactID] = struct{}{}
+		referenced[entry.ArtifactID] = entry.Requirement
 	}
 
-	renamed := make(map[string][]string)
+	replacements := make(map[string][]string)
 	for identity, keys := range previousByIdentity {
 		var removed, added []string
 		for _, key := range keys {
 			if _, retained := currentKeys[key]; !retained {
 				removed = append(removed, key)
 			}
+		}
+		// An older release may omit an optional artifact already classified on main.
+		if len(currentByIdentity[identity]) == 0 {
+			for _, key := range removed {
+				if referenced[key] == ManifestOptional {
+					replacements[key] = nil
+				}
+			}
+			continue
 		}
 		for _, key := range currentByIdentity[identity] {
 			_, existed := previousKeys[key]
@@ -405,14 +414,14 @@ func migrateManifestArtifactIDs(catalog, base *Catalog) {
 			continue
 		}
 		sort.Strings(added)
-		renamed[removed[0]] = added
+		replacements[removed[0]] = added
 	}
-	if len(renamed) == 0 {
+	if len(replacements) == 0 {
 		return
 	}
 	entries := make([]ManifestEntry, 0, len(catalog.Manifest.Entries))
 	for _, entry := range catalog.Manifest.Entries {
-		next, ok := renamed[entry.ArtifactID]
+		next, ok := replacements[entry.ArtifactID]
 		if !ok {
 			entries = append(entries, entry)
 			continue

@@ -216,6 +216,11 @@ If the command reports an unclassified artifact, add its metadata under
 `manifest.entries` as described below and rerun the command. Do not edit a
 generated documentation block by hand.
 
+If the selected release omits an optional artifact already listed on main,
+the refresh drops its manifest entry when no version of that artifact remains.
+If you save that catalog and a later release includes the artifact again,
+restore its `manifest.entries` record and rerun the sync.
+
 Artifacts that share a name get distinct catalog IDs: `<name>-<type>` for a
 chart and an image with the same name, and `<name>-<type>-<version>` for two
 versions of one artifact. When an update replaces an ID that a manifest entry
