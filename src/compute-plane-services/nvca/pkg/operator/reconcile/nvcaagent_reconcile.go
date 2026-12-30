@@ -2104,16 +2104,26 @@ func applyServiceOAuthDefaults(config *nvidiaiov1.AgentConfig, defaults nvidiaio
 	}
 }
 
-// getEffectiveK8sNetworkCIDRs returns the effective K8s network CIDRs to use.
+// linkLocalCIDR covers the cloud instance metadata endpoint, 169.254.169.254,
+// which hands out the node's cloud credentials to any pod that can reach it.
+const linkLocalCIDR = "169.254.0.0/16"
+
+// getEffectiveK8sNetworkCIDRs returns the CIDRs workload pods must not reach.
 // It prefers values from the NVCFBackend spec (fetched from NGC API) over static Helm values.
 // This ensures that network policy changes from NGC are properly detected and trigger rollouts.
+//
+// Either list replaces the defaults, so link-local is added here and not to a
+// default list. The result is also what the NVCFBackend status records, so
+// clusters whose status predates link-local get the new policy on upgrade.
 func (bc *BackendK8sCache) getEffectiveK8sNetworkCIDRs(nb *nvidiaiov1.NVCFBackend) []string {
-	// Use spec values from NGC if available (these are dynamically fetched)
+	cidrs := bc.k8sClusterNetworkCIDRs
 	if len(nb.Spec.ClusterConfig.K8sClusterNetworkCIDRs) > 0 {
-		return nb.Spec.ClusterConfig.K8sClusterNetworkCIDRs
+		cidrs = nb.Spec.ClusterConfig.K8sClusterNetworkCIDRs
 	}
-	// Fall back to Helm-configured values if spec is empty
-	return bc.k8sClusterNetworkCIDRs
+	if slices.Contains(cidrs, linkLocalCIDR) {
+		return cidrs
+	}
+	return append(slices.Clone(cidrs), linkLocalCIDR)
 }
 
 func (bc *BackendK8sCache) setupNVCADeployment(

@@ -23,7 +23,9 @@ import (
 	"embed"
 	"fmt"
 	"io"
+	"net/netip"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -2675,29 +2677,40 @@ func TestGetEffectiveK8sNetworkCIDRs(t *testing.T) {
 			name:          "Spec has values - should use spec values",
 			helmCIDRs:     []string{"10.0.0.0/8", "172.16.0.0/12"},
 			specCIDRs:     []string{"192.168.0.0/16", "100.64.0.0/12"},
-			expectedCIDRs: []string{"192.168.0.0/16", "100.64.0.0/12"},
+			expectedCIDRs: []string{"192.168.0.0/16", "100.64.0.0/12", "169.254.0.0/16"},
 			description:   "When spec has network CIDRs (from NGC), those should be used",
 		},
 		{
 			name:          "Spec is empty - should fall back to Helm values",
 			helmCIDRs:     []string{"10.0.0.0/8", "172.16.0.0/12"},
 			specCIDRs:     []string{},
-			expectedCIDRs: []string{"10.0.0.0/8", "172.16.0.0/12"},
+			expectedCIDRs: []string{"10.0.0.0/8", "172.16.0.0/12", "169.254.0.0/16"},
 			description:   "When spec is empty, should fall back to Helm-configured values",
 		},
 		{
 			name:          "Spec is nil - should fall back to Helm values",
 			helmCIDRs:     []string{"10.0.0.0/8"},
 			specCIDRs:     nil,
-			expectedCIDRs: []string{"10.0.0.0/8"},
+			expectedCIDRs: []string{"10.0.0.0/8", "169.254.0.0/16"},
 			description:   "When spec is nil, should fall back to Helm-configured values",
 		},
 		{
 			name:          "Spec has single value - should use spec value",
 			helmCIDRs:     []string{"10.0.0.0/8", "172.16.0.0/12"},
 			specCIDRs:     []string{"100.64.0.0/10"},
-			expectedCIDRs: []string{"100.64.0.0/10"},
+			expectedCIDRs: []string{"100.64.0.0/10", "169.254.0.0/16"},
 			description:   "Spec values from NGC API take precedence",
+		},
+		{
+			name:          "Both are empty - should still block link-local",
+			expectedCIDRs: []string{"169.254.0.0/16"},
+			description:   "Link-local does not depend on any configured list",
+		},
+		{
+			name:          "Link-local is already configured - should keep the list as is",
+			helmCIDRs:     []string{"169.254.0.0/16", "10.0.0.0/8"},
+			expectedCIDRs: []string{"169.254.0.0/16", "10.0.0.0/8"},
+			description:   "A changed list would roll the agent for no reason",
 		},
 	}
 
@@ -2718,6 +2731,76 @@ func TestGetEffectiveK8sNetworkCIDRs(t *testing.T) {
 
 			result := bc.getEffectiveK8sNetworkCIDRs(nb)
 			assert.Equal(t, tt.expectedCIDRs, result, tt.description)
+		})
+	}
+}
+
+// The effective list must not be built in the configured slice's spare
+// capacity, because every backend shares that slice.
+func TestGetEffectiveK8sNetworkCIDRsLeavesConfiguredListAlone(t *testing.T) {
+	configured := append(make([]string, 0, 4), "10.0.0.0/8")
+	bc := &BackendK8sCache{k8sClusterNetworkCIDRs: configured}
+
+	bc.getEffectiveK8sNetworkCIDRs(&nvidiaiov1.NVCFBackend{})
+
+	assert.Equal(t, []string{"10.0.0.0/8", ""}, configured[:2])
+}
+
+// egressAllows reports whether any ipBlock rule of the policy allows traffic
+// to ip and port, the way a CNI evaluates it: rules are additive, and a rule
+// matches when the CIDR contains the address and no except entry does.
+func egressAllows(t *testing.T, policyYAML, ip string, protocol corev1.Protocol, port int32) bool {
+	t.Helper()
+	var policy netv1.NetworkPolicy
+	require.NoError(t, yaml.Unmarshal([]byte(policyYAML), &policy))
+	require.Contains(t, policy.Spec.PolicyTypes, netv1.PolicyTypeEgress)
+
+	addr := netip.MustParseAddr(ip)
+	for _, rule := range policy.Spec.Egress {
+		portMatches := len(rule.Ports) == 0 || slices.ContainsFunc(rule.Ports, func(p netv1.NetworkPolicyPort) bool {
+			return *p.Protocol == protocol && p.Port.IntVal == port
+		})
+		if !portMatches {
+			continue
+		}
+		for _, peer := range rule.To {
+			if peer.IPBlock == nil || !netip.MustParsePrefix(peer.IPBlock.CIDR).Contains(addr) {
+				continue
+			}
+			if !slices.ContainsFunc(peer.IPBlock.Except, func(e string) bool {
+				return netip.MustParsePrefix(e).Contains(addr)
+			}) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// TestEgressPolicyBlocksInstanceMetadata verifies that pods cannot reach the
+// cloud metadata endpoint whichever CIDR list is in effect.
+func TestEgressPolicyBlocksInstanceMetadata(t *testing.T) {
+	for name, tt := range map[string]struct{ helmCIDRs, specCIDRs []string }{
+		"default Helm list":       {helmCIDRs: DefaultClusterNetworkCIDRs},
+		"list from NGC":           {helmCIDRs: DefaultClusterNetworkCIDRs, specCIDRs: []string{"10.0.0.0/8"}},
+		"no list":                 {},
+		"link-local in Helm list": {helmCIDRs: []string{"10.0.0.0/8", "169.254.0.0/16"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			bc := &BackendK8sCache{k8sClusterNetworkCIDRs: tt.helmCIDRs}
+			nb := &nvidiaiov1.NVCFBackend{}
+			nb.Spec.ClusterConfig.K8sClusterNetworkCIDRs = tt.specCIDRs
+			got, err := bc.getNetworkPoliciesData(newTestContext(), nb)
+			require.NoError(t, err)
+			policy := got[EgressNetworkPolicyNameKey]
+
+			for _, port := range []int32{53, 80, 443} {
+				assert.False(t, egressAllows(t, policy, "169.254.169.254", corev1.ProtocolTCP, port), "metadata port %d", port)
+			}
+			assert.False(t, egressAllows(t, policy, "169.254.20.10", corev1.ProtocolTCP, 80), "node-local DNS address, other port")
+			assert.True(t, egressAllows(t, policy, "169.254.20.10", corev1.ProtocolUDP, 53), "node-local DNS over UDP")
+			assert.True(t, egressAllows(t, policy, "169.254.20.10", corev1.ProtocolTCP, 53), "node-local DNS over TCP")
+			assert.True(t, egressAllows(t, policy, "203.0.113.10", corev1.ProtocolTCP, 443), "internet")
 		})
 	}
 }

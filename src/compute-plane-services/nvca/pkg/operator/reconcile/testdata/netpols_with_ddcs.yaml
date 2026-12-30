@@ -30,6 +30,16 @@ spec:
         - 172.16.0.0/12
         - 192.168.0.0/16
         - 100.64.0.0/12
+        - 169.254.0.0/16
+  # NodeLocal DNSCache listens on this link-local address, which the rule above blocks.
+  - to:
+    - ipBlock:
+        cidr: 169.254.20.10/32
+    ports:
+    - port: 53
+      protocol: UDP
+    - port: 53
+      protocol: TCP
   - to:
     - namespaceSelector: {}
       podSelector:
