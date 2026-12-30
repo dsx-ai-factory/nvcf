@@ -195,6 +195,58 @@ The worker and DCGM PodMonitors set the `job` label to `nvcf-worker` and
 selects series by these names, so keep them aligned with the collector
 templates.
 
+Target Allocator Secret access is controlled by
+`collector.targetAllocatorRbac.secretAccess`:
+
+| Value | Secret access |
+| --- | --- |
+| `cluster` (default) | `get`, `list` and `watch` on Secrets through the ClusterRole, as in earlier releases. |
+| `namespace` | `get`, `list` and `watch` on Secrets only in the collector namespace, through a Role and RoleBinding. The ClusterRole has no Secret rule. |
+
+An absent or null setting means `cluster`. Any other supplied value fails the
+render with an error that names the setting: an empty string, a different
+spelling such as `Namespace`, a boolean, a number, a list or a map. The check
+runs only while the stack manages the Target Allocator RBAC and the Target
+Allocator is enabled.
+
+On upgrade, both modes drop ConfigMap `list` and `watch` and the
+`/metrics/cadvisor` non-resource URL from the ClusterRole. ConfigMap `get`,
+`/metrics` and `nodes/metrics` remain. The default keeps Secret access unchanged.
+
+Before switching to `namespace`, check both cases below. In each external
+namespace where the Target Allocator needs Secret access, create a Role and
+RoleBinding for the `<collectorName>-targetallocator` ServiceAccount from
+the collector namespace.
+
+- **Monitor references.** Grant Secret `get` in the namespace of each monitor
+  that references a Secret. Use the monitor's `metadata.namespace`. A scrape
+  target in another namespace does not by itself require a grant there.
+  The bundled monitors reference no Secrets.
+- **Secret watches.** Grant Secret `get`, `list` and `watch` in every namespace
+  in `collector.targetAllocator.prometheusCR.secretNamespaces`, even if it
+  contains no monitors. An omitted or empty list defaults to the collector
+  namespace. Listing a namespace does not grant access to it.
+
+Without `get`, the Target Allocator skips monitors that reference the
+inaccessible Secret. If the Secret informer cannot sync within 15 seconds
+in any one watched namespace, the Target Allocator skips the informer for
+all of them and stops reacting to Secret changes. Check the Target Allocator
+logs for skipped monitors or informers.
+
+To switch, set the following in the environment values:
+
+```yaml
+collector:
+  targetAllocatorRbac:
+    secretAccess: namespace
+```
+
+With the default values, this chart does not configure Target Allocator mTLS.
+The Target Allocator serves Secret values to the collector only over TLS, or
+when `allowInsecureAuthSecrets` is set. So with the default values, monitors
+that authenticate with a Secret, for example `basicAuth` or a `tlsConfig`
+client certificate, need one of those settings to work.
+
 The default observability namespace is `monitoring`. A different namespace
 also requires NetworkPolicy reachability to the collector.
 

@@ -361,6 +361,7 @@ releases:
         {{- end }}
         targetAllocatorRbac:
           create: {{ $discoveryRbacEnabled }}
+          secretAccess: {{ dig "collector" "targetAllocatorRbac" "secretAccess" "cluster" .Values | quote }}
         targetAllocator:
           {{- $targetAllocator := deepCopy (dig "collector" "targetAllocator" dict .Values) }}
           {{- $_ := set $targetAllocator "enabled" $targetAllocatorEnabled }}

@@ -17,7 +17,7 @@
 apiVersion: v1
 kind: Service
 metadata:
-  name: {{ include "app.fullname" . }}-metrics
+  name: {{ include "app.metricsServiceName" . }}
   labels:
     {{- include "app.labels" . | nindent 4 }}
     app.kubernetes.io/component: metrics

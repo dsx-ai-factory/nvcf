@@ -103,6 +103,11 @@ collector:
     repository: open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib
     tag: "0.160.0"
   replicas: 1
+  # Secret access for the Target Allocator. cluster (default) grants Secret get,
+  # list and watch cluster-wide through the ClusterRole, as earlier releases did.
+  # namespace limits it to the collector namespace; see README.md before use.
+  # targetAllocatorRbac:
+  #   secretAccess: namespace
   targetAllocator:
     allocationStrategy: consistent-hashing
     prometheusCR:
