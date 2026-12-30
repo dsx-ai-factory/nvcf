@@ -24,6 +24,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -235,5 +236,36 @@ func TestRun_GracefulShutdown(t *testing.T) {
 	case <-done:
 	case <-time.After(10 * time.Second):
 		t.Fatal("Run did not return after SIGTERM within deadline")
+	}
+}
+
+// TestPersistentPreRunE_ReadsCredentialFiles checks that the worker reads
+// settings named by NAME_FILE: a credential set both directly and through a
+// file, or through a file that cannot be read, stops startup with an error
+// that names the variable and never the value.
+func TestPersistentPreRunE_ReadsCredentialFiles(t *testing.T) {
+	const secret = "secret-value-0123456789"
+	path := filepath.Join(t.TempDir(), "NVCF_WORKER_TOKEN")
+	if err := os.WriteFile(path, []byte(secret), 0o400); err != nil {
+		t.Fatalf("write credential file: %v", err)
+	}
+
+	t.Setenv("NVCF_WORKER_TOKEN", secret)
+	t.Setenv("NVCF_WORKER_TOKEN_FILE", path)
+	cmd := NewRootCommand(context.Background())
+	err := cmd.PersistentPreRunE(cmd, nil)
+	if err == nil || !strings.Contains(err.Error(), "NVCF_WORKER_TOKEN and NVCF_WORKER_TOKEN_FILE are both set") {
+		t.Fatalf("expected a both-set error, got %v", err)
+	}
+	if strings.Contains(err.Error(), secret) {
+		t.Fatal("the error must not contain the value")
+	}
+
+	os.Unsetenv("NVCF_WORKER_TOKEN")
+	t.Setenv("NVCF_WORKER_TOKEN_FILE", filepath.Join(t.TempDir(), "missing"))
+	cmd = NewRootCommand(context.Background())
+	err = cmd.PersistentPreRunE(cmd, nil)
+	if err == nil || !strings.Contains(err.Error(), "NVCF_WORKER_TOKEN_FILE") {
+		t.Fatalf("expected an error naming NVCF_WORKER_TOKEN_FILE, got %v", err)
 	}
 }

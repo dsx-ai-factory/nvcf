@@ -20,6 +20,7 @@ go_library(
     srcs = [
         "config.go",
         "example.go",
+        "filesetting.go",
     ],
     importpath = "github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/nvkit/config",
     visibility = ["//visibility:public"],
@@ -36,11 +37,13 @@ go_test(
     srcs = [
         "config_extra_test.go",
         "config_test.go",
+        "filesetting_test.go",
     ],
     data = ["example-config.yaml"],
     embed = [":config"],
     deps = [
         "@com_github_spf13_cobra//:cobra",
+        "@com_github_spf13_pflag//:pflag",
         "@com_github_stretchr_testify//assert",
         "@com_github_stretchr_testify//require",
     ],
