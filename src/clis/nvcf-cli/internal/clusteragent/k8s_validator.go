@@ -32,6 +32,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 )
@@ -429,16 +430,16 @@ const utilsPodName = "utils"
 
 // checkPodReadiness reads each instance's real Pod (PodReady condition,
 // container state) instead of the ICMSRequest CR's mirrored status string,
-// which can lag or omit a crash NVCA hasn't reconciled forward yet. A
-// container function's Pod is named after the instance ID; a MiniService
-// (Helm) instance resolves to the "utils" Pod in its own namespace. An
-// instance NVCA has reported terminated is not checked for readiness: it stays
-// listed while the rest of its request runs, and its Pod is expected to be gone.
-// A Pod of such an instance that is still there, and not being deleted, is
-// reported whatever the readiness of the other instances: NVCA reports an
-// instance terminated even when deleting its Pod failed, and deletes it again on
-// a later pass. It is a warning when the other instances are healthy, and is
-// added to the message otherwise.
+// which can lag or omit a crash NVCA hasn't reconciled forward yet. A container
+// function's Pod is named after the instance ID; a MiniService (Helm) instance
+// resolves to the "utils" Pod in its own namespace, or to its utils replicas
+// when it runs in HA mode. An instance NVCA has reported terminated is not
+// checked for readiness: it stays listed while the rest of its request runs,
+// and its Pod is expected to be gone. A Pod of such an instance that is still
+// there, and not being deleted, is reported whatever the readiness of the other
+// instances: NVCA reports an instance terminated even when deleting its Pod
+// failed, and deletes it again on a later pass. It is a warning when the other
+// instances are healthy, and is added to the message otherwise.
 func checkPodReadiness(ctx context.Context, cs kubernetes.Interface, dc dynamic.Interface, namespace string, instances []Instance) CheckResult {
 	var live, ended []Instance
 	for _, in := range instances {
@@ -471,13 +472,18 @@ func liveInstancesReadiness(ctx context.Context, cs kubernetes.Interface, dc dyn
 	}
 	var warnMsg string
 	for _, in := range live {
-		var pod *corev1.Pod
+		var reason string
+		var severity podReadinessSeverityLevel
 		var err error
 		switch {
 		case isPodBackedInstance(in):
+			var pod *corev1.Pod
 			pod, err = cs.CoreV1().Pods(namespace).Get(ctx, in.ID, metav1.GetOptions{})
+			if err == nil {
+				reason, severity = podReadinessSeverity(pod)
+			}
 		case in.Type == "MiniService":
-			pod, err = getMiniServiceUtilsPod(ctx, dc, cs, in.ID)
+			reason, severity, err = miniServiceUtilsReadiness(ctx, dc, cs, in.ID)
 		default:
 			// Unrecognized type: don't guess the resource kind, fall back
 			// to the CR-reported status instead of silently skipping.
@@ -497,7 +503,6 @@ func liveInstancesReadiness(ctx context.Context, cs kubernetes.Interface, dc dyn
 			}
 			return res
 		}
-		reason, severity := podReadinessSeverity(pod)
 		switch severity {
 		case podSeverityFailed:
 			res.Status = CheckFailed
@@ -553,23 +558,201 @@ func isPodBackedInstance(in Instance) bool {
 	}
 }
 
-// getMiniServiceUtilsPod resolves a MiniService instance to its utils Pod:
-// the MiniService CR (cluster-scoped, same lookup evictInstances uses to
-// delete it) names the release's dedicated namespace, where the utils Pod
-// lives under the fixed name NVCA itself relies on.
-func getMiniServiceUtilsPod(ctx context.Context, dc dynamic.Interface, cs kubernetes.Interface, instanceID string) (*corev1.Pod, error) {
+// Labels and owner kinds NVCA uses for the utils replicas of an HA
+// MiniService instance. Copied from NVCA (pkg/types: PodRoleLabelKey,
+// PodRoleValueUtils, MiniserviceNameLabel; internal/miniservice:
+// utilsSelectorLabels, OwnedHAUtilsPods) so the CLI does not import NVCA.
+const (
+	utilsPodRoleLabelKey      = "nvca.nvcf.nvidia.io/pod-role"
+	utilsPodRoleValueUtils    = "utils"
+	utilsMiniServiceNameLabel = "nvca.nvcf.nvidia.io/miniservice-name"
+	miniServiceAPIGroup       = "nvca.nvcf.nvidia.io"
+	appsAPIGroup              = "apps"
+)
+
+// miniServiceUtilsReadiness resolves a MiniService instance to its utils
+// readiness: the MiniService CR (cluster-scoped, same lookup evictInstances
+// uses to delete it) names the release's dedicated namespace, where the bare
+// utils Pod lives under the fixed name NVCA itself relies on. An HA instance
+// has no such Pod; its utils replicas are judged together (haUtilsReadiness).
+// A missing bare Pod with no HA replica set returns the Pod's NotFound error.
+func miniServiceUtilsReadiness(ctx context.Context, dc dynamic.Interface, cs kubernetes.Interface, instanceID string) (string, podReadinessSeverityLevel, error) {
 	ms, err := dc.Resource(miniServiceGVR).Get(ctx, instanceID, metav1.GetOptions{})
 	if err != nil {
-		return nil, fmt.Errorf("reading MiniService %s: %w", instanceID, err)
+		return "", podSeverityHealthy, fmt.Errorf("reading MiniService %s: %w", instanceID, err)
 	}
 	msNamespace, found, err := unstructured.NestedString(ms.Object, "spec", "namespace")
 	if err != nil {
-		return nil, fmt.Errorf("MiniService %s spec.namespace: %w", instanceID, err)
+		return "", podSeverityHealthy, fmt.Errorf("MiniService %s spec.namespace: %w", instanceID, err)
 	}
 	if !found || msNamespace == "" {
-		return nil, fmt.Errorf("MiniService %s has no spec.namespace", instanceID)
+		return "", podSeverityHealthy, fmt.Errorf("MiniService %s has no spec.namespace", instanceID)
 	}
-	return cs.CoreV1().Pods(msNamespace).Get(ctx, utilsPodName, metav1.GetOptions{})
+	// The HA Deployment is resolved first: an HA instance's chart may render its own Pod named utils, which must not
+	// stand in for the utils replicas (NVCA reads the replicas of an HA instance the same way).
+	replicas, desired, isHA, err := listHAUtilsReplicas(ctx, cs, ms, msNamespace)
+	if err != nil {
+		return "", podSeverityHealthy, err
+	}
+	if isHA {
+		reason, severity := haUtilsReadiness(replicas, desired)
+		return reason, severity, nil
+	}
+	if recordedHAUtils(ms) {
+		// NVCA never lets a Pod named utils stand in for the replicas of an instance it recorded as HA.
+		return "", podSeverityHealthy, fmt.Errorf("MiniService %s is recorded as utils HA and its utils Deployment is missing",
+			instanceID)
+	}
+	pod, err := cs.CoreV1().Pods(msNamespace).Get(ctx, utilsPodName, metav1.GetOptions{})
+	if err != nil {
+		return "", podSeverityHealthy, err
+	}
+	reason, severity := podReadinessSeverity(pod)
+	return reason, severity, nil
+}
+
+// utilsHAConditionType is the MiniService status condition NVCA sets to True
+// when it created the instance with utils replicas (ConditionUtilsHA in
+// src/compute-plane-services/nvca/internal/miniservice/utils_replicas.go).
+const utilsHAConditionType = "UtilsHA"
+
+// recordedHAUtils reports whether NVCA recorded the MiniService as an HA utils
+// instance (UtilsHA condition with status True).
+func recordedHAUtils(ms *unstructured.Unstructured) bool {
+	conds, _, _ := unstructured.NestedSlice(ms.Object, "status", "conditions")
+	for _, c := range conds {
+		m, ok := c.(map[string]interface{})
+		if ok && m["type"] == utilsHAConditionType && m["status"] == string(metav1.ConditionTrue) {
+			return true
+		}
+	}
+	return false
+}
+
+// listHAUtilsReplicas returns the utils replicas of an HA MiniService the way
+// NVCA finds them (OwnedHAUtilsPods): the Deployment named utils must be
+// controlled by the MiniService, the ReplicaSets by that Deployment, and the
+// Pods by those ReplicaSets, all matched by UID. A Pod that only carries the
+// labels is not a replica. isHA is false when no such Deployment exists.
+func listHAUtilsReplicas(ctx context.Context, cs kubernetes.Interface, ms *unstructured.Unstructured, namespace string) ([]corev1.Pod, int32, bool, error) {
+	dep, err := cs.AppsV1().Deployments(namespace).Get(ctx, utilsPodName, metav1.GetOptions{})
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, 0, false, nil
+		}
+		return nil, 0, false, fmt.Errorf("reading utils Deployment of MiniService %s: %w", ms.GetName(), err)
+	}
+	if ms.GetUID() == "" || !hasControllerRef(dep.OwnerReferences, miniServiceAPIGroup, "MiniService", string(ms.GetUID())) {
+		return nil, 0, false, nil
+	}
+	selector := fmt.Sprintf("%s=%s,%s=%s", utilsPodRoleLabelKey, utilsPodRoleValueUtils, utilsMiniServiceNameLabel, ms.GetName())
+	// Pods are listed before ReplicaSets, as NVCA does: a ReplicaSet exists
+	// before its Pods, so every listed Pod's ReplicaSet is in the second list.
+	pods, err := cs.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{LabelSelector: selector})
+	if err != nil {
+		return nil, 0, true, fmt.Errorf("listing utils replicas of MiniService %s: %w", ms.GetName(), err)
+	}
+	rss, err := cs.AppsV1().ReplicaSets(namespace).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return nil, 0, true, fmt.Errorf("listing utils ReplicaSets of MiniService %s: %w", ms.GetName(), err)
+	}
+	rsUIDs := map[string]bool{}
+	for i := range rss.Items {
+		if hasControllerRef(rss.Items[i].OwnerReferences, appsAPIGroup, "Deployment", string(dep.UID)) {
+			rsUIDs[string(rss.Items[i].UID)] = true
+		}
+	}
+	var out []corev1.Pod
+	for _, p := range pods.Items {
+		for _, o := range p.OwnerReferences {
+			if isControllerRefOf(o, appsAPIGroup, "ReplicaSet") && rsUIDs[string(o.UID)] {
+				out = append(out, p)
+				break
+			}
+		}
+	}
+	desired := int32(1)
+	if dep.Spec.Replicas != nil {
+		desired = *dep.Spec.Replicas
+	}
+	return out, desired, true, nil
+}
+
+// hasControllerRef reports whether refs hold a controller reference to the
+// object of the given API group and kind with uid.
+func hasControllerRef(refs []metav1.OwnerReference, group, kind, uid string) bool {
+	for _, o := range refs {
+		if isControllerRefOf(o, group, kind) && string(o.UID) == uid {
+			return true
+		}
+	}
+	return false
+}
+
+// isControllerRefOf checks the API group too: a chart can set an owner
+// reference of the same kind name from another group.
+func isControllerRefOf(o metav1.OwnerReference, group, kind string) bool {
+	if o.Kind != kind || o.Controller == nil || !*o.Controller {
+		return false
+	}
+	gv, err := schema.ParseGroupVersion(o.APIVersion)
+	return err == nil && gv.Group == group
+}
+
+// haUtilsReadiness combines the utils replicas of an HA instance the way NVCA
+// does: the instance is ready while at least one replica that is not
+// terminating is ready, failed when every such replica has positively failed
+// and there are at least desired of them, and otherwise still starting (a
+// warning), including while no replica exists or a replacement is missing.
+func haUtilsReadiness(replicas []corev1.Pod, desired int32) (string, podReadinessSeverityLevel) {
+	var live, failed int
+	var firstFailure, firstWaiting string
+	for i := range replicas {
+		p := &replicas[i]
+		if p.DeletionTimestamp != nil {
+			continue
+		}
+		live++
+		reason, severity := utilsReplicaSeverity(p)
+		switch severity {
+		case podSeverityHealthy:
+			return "", podSeverityHealthy
+		case podSeverityFailed:
+			failed++
+			if firstFailure == "" {
+				firstFailure = fmt.Sprintf("utils replica %s: %s", p.Name, reason)
+			}
+		default:
+			if firstWaiting == "" {
+				firstWaiting = fmt.Sprintf("utils replica %s: %s", p.Name, reason)
+			}
+		}
+	}
+	switch {
+	case live == 0:
+		return "no utils replica running yet", podSeverityWarning
+	case failed == live && int32(live) >= desired:
+		// Fewer live replicas than desired: a replacement may still come up, as NVCA waits for it.
+		return fmt.Sprintf("all %d utils replicas failed, first %s", failed, firstFailure), podSeverityFailed
+	case failed == live:
+		return fmt.Sprintf("%d of %d utils replicas failed, a replacement may still start, first %s", failed, desired,
+			firstFailure), podSeverityWarning
+	default:
+		return fmt.Sprintf("no utils replica ready (%d of %d failed), %s", failed, live, firstWaiting), podSeverityWarning
+	}
+}
+
+// utilsReplicaSeverity is podReadinessSeverity for a utils replica. A replica in the Failed phase has failed for good,
+// as NVCA counts it (getPodStatus), even when it has no container status, for example after an admission rejection.
+func utilsReplicaSeverity(p *corev1.Pod) (string, podReadinessSeverityLevel) {
+	if p.Status.Phase != corev1.PodFailed {
+		return podReadinessSeverity(p)
+	}
+	reason := "pod failed: " + orUnknown(p.Status.Reason)
+	if p.Status.Message != "" {
+		reason += " (" + p.Status.Message + ")"
+	}
+	return reason, podSeverityFailed
 }
 
 // podReadinessSeverityLevel classifies a not-ready Pod: ordinary startup is

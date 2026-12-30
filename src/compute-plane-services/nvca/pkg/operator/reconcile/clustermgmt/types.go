@@ -73,6 +73,10 @@ const (
 	// to drop by 1
 	NVCAWorkerContainerRestartScoreDecayPeriodMinutesConfig ClusterConfigurationKeyType = "NVCAWorkerContainerRestartScoreDecayPeriodMinutes"
 
+	// NVCAUtilsHAModeConfig specifies the utils HA mode for MiniService (Helm) functions ("none", "preferred" or
+	// "enforced")
+	NVCAUtilsHAModeConfig ClusterConfigurationKeyType = "NVCAUtilsHAMode"
+
 	// NVCASecretMirrorSourceNamespaceConfig specifies the source namespace from which secrets should be mirrored to function namespaces
 	NVCASecretMirrorSourceNamespaceConfig ClusterConfigurationKeyType = "NVCASecretMirrorSourceNamespace"
 
@@ -107,6 +111,7 @@ func (m *CaseInsensitiveClusterConfigMap) UnmarshalJSON(data []byte) error {
 		strings.ToLower(string(NVCASecretMirrorLabelSelectorConfig)):                     NVCASecretMirrorLabelSelectorConfig,
 		strings.ToLower(string(NVCAWorkerContainerRestartCountToFailInstanceConfig)):     NVCAWorkerContainerRestartCountToFailInstanceConfig,
 		strings.ToLower(string(NVCAWorkerContainerRestartScoreDecayPeriodMinutesConfig)): NVCAWorkerContainerRestartScoreDecayPeriodMinutesConfig,
+		strings.ToLower(string(NVCAUtilsHAModeConfig)):                                   NVCAUtilsHAModeConfig,
 	}
 
 	// Normalize keys by matching them case-insensitively to known keys. Keys are visited in sorted order and the

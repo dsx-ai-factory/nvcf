@@ -59,6 +59,7 @@ func TestNewInitializerSelectsNvcfAndDefaults(t *testing.T) {
 	require.Equal(t, configs.DefaultResourcesRepo, nvcf.config.ResourceRepo)
 	require.Equal(t, configs.DefaultConcurrentDownloads, nvcf.config.ConcurrentDownloads)
 	require.Equal(t, configs.DefaultSharedConfigDir, nvcf.config.SharedConfigDir)
+	require.Equal(t, configs.DefaultSharedConfigDir, nvcf.meteringConfg.StateDir, "the metering marker dir, shared")
 }
 
 func TestNewInitializerSelectsNvctAndAppliesOverrides(t *testing.T) {
