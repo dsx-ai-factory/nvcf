@@ -124,6 +124,11 @@ public class MultiTenantApiKeysMigrationDao {
                 .map(row -> toRowWithWriteTimes(row, KeyModel.class));
     }
 
+    public Optional<KeyByOwnerAndServiceModel> findLegacyKey(KeyByOwnerAndServiceModel legacyKey) {
+        return traced("read-row", () -> legacyKeyRepository.findByOwnerTypeAndOwnerIdAndIssuerServiceIdAndKeyId(
+                legacyKey.getOwnerType(), legacyKey.getOwnerId(), legacyKey.getIssuerServiceId(), legacyKey.getKeyId()));
+    }
+
     public Optional<RowWithWriteTimes<KeyByOwnerAndAccountAndServiceModel>> findAccountKey(
             KeyByOwnerAndAccountAndServiceModel accountKey) {
         return Optional.ofNullable(traced("read-row", () -> accountKeyRepository.findMigrationRow(
@@ -188,6 +193,11 @@ public class MultiTenantApiKeysMigrationDao {
 
     public void setCredentialNcaId(String hash, String ncaId, long rowWriteTimeMicros) {
         traced("assign-nca", () -> credentialRepository.setNcaIdAtTimestamp(hash, ncaId, rowWriteTimeMicros));
+    }
+
+    public void setLegacyKeyNcaId(KeyByOwnerAndServiceModel legacyKey, String ncaId, long rowWriteTimeMicros) {
+        traced("assign-legacy-nca", () -> legacyKeyRepository.setNcaIdAtTimestamp(legacyKey.getOwnerType(),
+                legacyKey.getOwnerId(), legacyKey.getIssuerServiceId(), legacyKey.getKeyId(), ncaId, rowWriteTimeMicros));
     }
 
     public Optional<RowWithWriteTimes<OwnerStatusByAccountModel>> findAccountStatus(OwnerStatusByAccountModel accountStatus) {

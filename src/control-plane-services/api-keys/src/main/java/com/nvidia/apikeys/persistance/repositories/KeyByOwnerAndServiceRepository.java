@@ -17,11 +17,15 @@
 
 package com.nvidia.apikeys.persistance.repositories;
 
+import static com.nvidia.apikeys.persistance.models.KeyByOwnerAndServiceModel.COLUMN_ISSUER_SERVICE_ID;
+import static com.nvidia.apikeys.persistance.models.KeyByOwnerAndServiceModel.COLUMN_KEY_ID;
+import static com.nvidia.apikeys.persistance.models.KeyByOwnerAndServiceModel.COLUMN_NCA_ID;
 import static com.nvidia.apikeys.persistance.models.KeyByOwnerAndServiceModel.COLUMN_OWNER_ID;
 import static com.nvidia.apikeys.persistance.models.KeyByOwnerAndServiceModel.COLUMN_OWNER_STATUS;
 import static com.nvidia.apikeys.persistance.models.KeyByOwnerAndServiceModel.COLUMN_OWNER_STATUS_UPDATED_AT;
 import static com.nvidia.apikeys.persistance.models.KeyByOwnerAndServiceModel.COLUMN_OWNER_TYPE;
 
+import com.datastax.oss.driver.api.core.DefaultConsistencyLevel;
 import com.datastax.oss.driver.api.core.cql.ResultSet;
 import com.nvidia.apikeys.persistance.models.KeyByOwnerAndServiceModel;
 import com.nvidia.apikeys.vo.KeyOwnerStatus;
@@ -29,6 +33,7 @@ import com.nvidia.apikeys.vo.KeyOwnerType;
 import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
+import org.springframework.data.cassandra.repository.Consistency;
 import org.springframework.data.cassandra.repository.MapIdCassandraRepository;
 import org.springframework.data.cassandra.repository.Query;
 import org.springframework.data.repository.query.Param;
@@ -66,4 +71,15 @@ public interface KeyByOwnerAndServiceRepository extends
             @Param(COLUMN_OWNER_STATUS) KeyOwnerStatus ownerStatus,
             @Param(COLUMN_OWNER_STATUS_UPDATED_AT) Instant ownerStatusUpdatedAt);
 
+    @Consistency(DefaultConsistencyLevel.LOCAL_QUORUM)
+    @Query(value = "UPDATE " + KeyByOwnerAndServiceModel.TABLE_NAME
+            + " USING TIMESTAMP :timestamp SET " + COLUMN_NCA_ID + "=:ncaId"
+            + " WHERE " + COLUMN_OWNER_TYPE + "=:ownerType"
+            + " AND " + COLUMN_OWNER_ID + "=:ownerId"
+            + " AND " + COLUMN_ISSUER_SERVICE_ID + "=:issuerServiceId"
+            + " AND " + COLUMN_KEY_ID + "=:keyId",
+            idempotent = Query.Idempotency.IDEMPOTENT)
+    ResultSet setNcaIdAtTimestamp(@Param("ownerType") KeyOwnerType ownerType, @Param("ownerId") String ownerId,
+            @Param("issuerServiceId") String issuerServiceId, @Param("keyId") String keyId,
+            @Param("ncaId") String ncaId, @Param("timestamp") long timestamp);
 }

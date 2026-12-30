@@ -247,6 +247,15 @@ public class MultiTenantApiKeysMigrationTask {
                 return;
             }
         }
+        if (StringUtils.isBlank(legacyRow.model().getNcaId())) {
+            dao.setLegacyKeyNcaId(legacyRow.model(), keyAccountId, legacyRow.rowWriteTimeMicros());
+            changed = true;
+            var writtenLegacyKey = dao.findLegacyKey(legacyRow.model());
+            if (writtenLegacyKey.isEmpty() || !keyAccountId.equals(writtenLegacyKey.get().getNcaId())) {
+                recordKeyRetry(accountKeyModel, "Owner-index NCA ID backfill verification failed", scanResult);
+                return;
+            }
+        }
         if (credentialRow.isPresent() && StringUtils.isBlank(credentialRow.get().model().getNcaId())) {
             var storedCredentialRow = credentialRow.get();
             dao.setCredentialNcaId(legacyKey.getKeyHash(), keyAccountId, storedCredentialRow.rowWriteTimeMicros());

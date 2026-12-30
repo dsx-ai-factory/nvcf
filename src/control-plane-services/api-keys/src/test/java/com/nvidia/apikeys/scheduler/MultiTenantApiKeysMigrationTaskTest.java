@@ -226,10 +226,47 @@ class MultiTenantApiKeysMigrationTaskTest {
 
         verify(dao, never()).copyAccountKeyPerColumn(any(), any(RowWithWriteTimes.class));
         verify(dao, never()).setCredentialNcaId(anyString(), anyString(), anyLong());
+        verify(dao, never()).setLegacyKeyNcaId(any(), anyString(), anyLong());
         verify(rowUpdateLockDao, never()).markCompleted(anyString(), anyString(), any());
         assertThat(result("conflict")).isEqualTo(1);
         assertThat(meterRegistry.get("nvcf_api_keys_multi_tenant_migration_runs_total")
                 .tag("outcome", "failed").counter().count()).isEqualTo(1);
+    }
+
+    @Test
+    void blankLegacyNcaIdIsBackfilledAtTheRowWriteTimeAndVerified() {
+        var source = legacyKeyPage(null);
+        when(dao.findLegacyKey(source)).thenReturn(Optional.of(source.toBuilder().ncaId("configured-nca").build()));
+
+        task.runMigration(() -> { });
+
+        verify(dao).setLegacyKeyNcaId(source, "configured-nca", 123);
+        assertThat(result("copied")).isEqualTo(1);
+        assertThat(result("retry")).isZero();
+    }
+
+    @Test
+    void unverifiedLegacyNcaIdBackfillIsRetried() {
+        var source = legacyKeyPage(null);
+        when(dao.findLegacyKey(source)).thenReturn(Optional.of(source));
+
+        task.runMigration(() -> { });
+
+        verify(dao).setLegacyKeyNcaId(source, "configured-nca", 123);
+        assertThat(result("retry")).isEqualTo(1);
+        assertThat(result("copied")).isZero();
+    }
+
+    @Test
+    void legacyNcaIdAlreadySetIsNotWritten() {
+        markerPresent.set(true);
+        legacyKeyPage("configured-nca");
+
+        task.runMigration(() -> { });
+
+        verify(dao, never()).setLegacyKeyNcaId(any(), anyString(), anyLong());
+        verify(dao, never()).findLegacyKey(any());
+        assertThat(result("already_copied")).isEqualTo(1);
     }
 
     @Test
@@ -494,7 +531,8 @@ class MultiTenantApiKeysMigrationTaskTest {
             var key = KEY_BY_OWNER_AND_SERVICE_VO_1.toBuilder().ownerId("owner").keyId(keyId)
                     .ncaId("configured-nca").ncaIdInDetails("configured-nca")
                     .issuerServiceId("service").audienceServiceIds(Set.of()).createdAt(null).build();
-            var source = statusRow("owner", KeyOwnerStatus.ACTIVE, 123).model().toBuilder().keyId(keyId).build();
+            var source = statusRow("owner", KeyOwnerStatus.ACTIVE, 123).model().toBuilder().keyId(keyId)
+                    .ncaId("configured-nca").build();
             var target = new KeyByOwnerAndAccountAndServiceVo(key, "configured-nca");
             var destination = accountModel().toBuilder().keyId(keyId).build();
             when(legacyKeyConverter.modelToVo(source)).thenReturn(key);
@@ -591,6 +629,25 @@ class MultiTenantApiKeysMigrationTaskTest {
     private double statusResult(String result) {
         return meterRegistry.get("nvcf_api_keys_multi_tenant_migration_owner_status_total")
                 .tag("result", result).counter().count();
+    }
+
+    private KeyByOwnerAndServiceModel legacyKeyPage(String legacyNcaId) {
+        when(servicesService.toCanonicalId("service")).thenReturn("service");
+        var source = KeyByOwnerAndServiceModel.builder().ownerType(KeyOwnerType.USER).ownerId("owner")
+                .issuerServiceId("service").keyId("key").ncaId(legacyNcaId).build();
+        var key = KEY_BY_OWNER_AND_SERVICE_VO_1.toBuilder().ownerId("owner").keyId("key")
+                .ncaId(legacyNcaId).ncaIdInDetails("configured-nca")
+                .issuerServiceId("service").audienceServiceIds(Set.of()).createdAt(null).build();
+        var target = new KeyByOwnerAndAccountAndServiceVo(key, "configured-nca");
+        var destination = accountModel();
+        when(legacyKeyConverter.modelToVo(source)).thenReturn(key);
+        when(accountKeyConverter.voToModel(target)).thenReturn(destination);
+        when(accountKeyConverter.modelToVo(destination)).thenReturn(target);
+        when(dao.findAccountKey(destination)).thenReturn(Optional.of(new RowWithWriteTimes<>(destination, 123)));
+        when(dao.findCredential(anyString())).thenReturn(Optional.empty());
+        when(dao.legacyKeyPage(null, 500)).thenReturn(new Page<>(List.of(new RowWithWriteTimes<>(source, 123)), null));
+        when(dao.accountKeyPage(null, 500)).thenReturn(new Page<>(List.of(), null));
+        return source;
     }
 
     private void emptyPages() {

@@ -580,6 +580,58 @@ class MultiTenantApiKeysMigrationIntegrationTest {
     }
 
     @Test
+    void legacyNcaIdIsBackfilledAtTheRowWriteTime() {
+        var source = source();
+        seed(source, true);
+
+        task(dao).runMigration(() -> { });
+
+        var legacy = dao.legacyKeyPage(null, 10).rows().getFirst();
+        assertThat(legacy.model().getNcaId()).isEqualTo(savedNcaId);
+        assertThat(legacy.columnWriteTimes().get("nca_id")).isEqualTo(timestamp);
+        assertThat(legacy.rowWriteTimeMicros()).isEqualTo(timestamp);
+        task(dao).runMigration(() -> { });
+        assertThat(result("already_copied")).isEqualTo(2);
+        assertThat(markerPresent()).isTrue();
+    }
+
+    @Test
+    void newerLiveLegacyNcaIdWinsOverBackfill() {
+        var source = source();
+        seed(source, true);
+        var racing = spy(dao);
+        doAnswer(call -> {
+            setOwnerNcaId(source, "live", timestamp + 10);
+            return call.callRealMethod();
+        }).when(racing).setLegacyKeyNcaId(any(), anyString(), anyLong());
+
+        task(racing).runMigration(() -> { });
+
+        var legacy = dao.legacyKeyPage(null, 10).rows().getFirst();
+        assertThat(legacy.model().getNcaId()).isEqualTo("live");
+        assertThat(legacy.columnWriteTimes().get("nca_id")).isEqualTo(timestamp + 10);
+        assertThat(result("retry")).isEqualTo(1);
+        assertThat(markerPresent()).isFalse();
+    }
+
+    @Test
+    void legacyDeleteAfterReadIsNotResurrectedByNcaIdBackfill() {
+        var source = source();
+        seed(source, true);
+        var racing = spy(dao);
+        doAnswer(call -> {
+            template.delete(legacyKeyConverter.voToModel(source), deleteAt(timestamp + 10));
+            return call.callRealMethod();
+        }).when(racing).setLegacyKeyNcaId(any(), anyString(), anyLong());
+
+        task(racing).runMigration(() -> { });
+
+        assertThat(dao.findLegacyKey(legacyKeyConverter.voToModel(source))).isEmpty();
+        assertThat(result("retry")).isEqualTo(1);
+        assertThat(markerPresent()).isFalse();
+    }
+
+    @Test
     void agedOrphanDeleteBeatsCopyButLosesToLaterRealWrite() {
         var source = source();
         var model = accountModel(source);
