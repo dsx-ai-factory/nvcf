@@ -17,8 +17,8 @@ Image build helpers.
   only when `PUSH` is `1` (the default). The Dockerfiles are in [`docker/`](../docker/).
 
 `build-image.sh` is the Dockerfile path. The Bazel images in
-[`BUILD.bazel`](../BUILD.bazel) are built and pushed separately, by the
-`image-push-manual` GitHub workflow; see [`docker/README.md`](../docker/README.md).
+[`BUILD.bazel`](../BUILD.bazel) are not pushed by any workflow; see
+[`docker/README.md`](../docker/README.md).
 
 ## Used by
 
