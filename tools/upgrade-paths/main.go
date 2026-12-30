@@ -116,8 +116,9 @@ func (d chapterData) Direct(from, to, qualification string) (procedure, error) {
 		return procedure{}, fmt.Errorf("review the procedure and test coverage for %s to %s", from, to)
 	}
 	d.covered[leg.ID] = true
-	guide, _, _ := strings.Cut(leg.Procedure, "#")
-	return procedure{leg.Procedure, guide, d.catalog.Releases[from].Stacks, d.catalog.Releases[to].Stacks}, nil
+	link := advisor.EscapeMarkdownURL(leg.Procedure)
+	guide, _, _ := strings.Cut(link, "#")
+	return procedure{link, guide, d.catalog.Releases[from].Stacks, d.catalog.Releases[to].Stacks}, nil
 }
 
 // Earlier documentation editions have no manifests or planner results.
@@ -129,6 +130,14 @@ func (d chapterData) Stop(version, from, to string) (advisor.StopRule, error) {
 		}
 	}
 	return advisor.StopRule{}, fmt.Errorf("review the required stop at %s for %s to %s", version, from, to)
+}
+
+// Code spans display character references literally. Use plain text for escaped labels.
+func catalogLabel(version string) string {
+	if escaped := advisor.EscapeMarkdown(version); escaped != version {
+		return escaped
+	}
+	return "`" + version + "`"
 }
 
 func generate(c *advisor.Catalog) ([]byte, []byte, error) {
@@ -154,7 +163,7 @@ func generate(c *advisor.Catalog) ([]byte, []byte, error) {
 		return nil, nil, err
 	}
 	data := chapterData{
-		Version: advisor.EscapeMarkdown(c.Version), Digest: c.Digest,
+		Version: catalogLabel(c.Version), Digest: c.Digest,
 		catalog: c, direct: direct, covered: make(map[string]bool),
 	}
 	for _, v := range versions {
@@ -183,16 +192,16 @@ func previousGuidance(r advisor.Release, plan advisor.Result, alternative adviso
 	case plan.Status == advisor.NoPath:
 		text := fmt.Sprintf("No guide covers an upgrade from %s to %s.", r.Previous, r.Version)
 		if alternative.Procedure != "" {
-			text += fmt.Sprintf(" If you run %s, follow the [guide to %s](%s).", r.Previous, alternative.To, alternative.Procedure)
+			text += fmt.Sprintf(" If you run %s, follow the [guide to %s](%s).", r.Previous, alternative.To, advisor.EscapeMarkdownURL(alternative.Procedure))
 		}
 		return text
 	case plan.Status == advisor.Planned:
 		if len(plan.Legs) == 1 {
-			return fmt.Sprintf("From %s, follow the [direct upgrade procedure](%s).", r.Previous, plan.Legs[0].Procedure)
+			return fmt.Sprintf("From %s, follow the [direct upgrade procedure](%s).", r.Previous, advisor.EscapeMarkdownURL(plan.Legs[0].Procedure))
 		}
 		var steps []string
 		for _, leg := range plan.Legs {
-			steps = append(steps, fmt.Sprintf("[%s to %s](%s)", leg.From, leg.To, leg.Procedure))
+			steps = append(steps, fmt.Sprintf("[%s to %s](%s)", leg.From, leg.To, advisor.EscapeMarkdownURL(leg.Procedure)))
 		}
 		return "Follow these guides in order. " + strings.Join(steps, ", then ") + "."
 	default:
@@ -202,6 +211,7 @@ func previousGuidance(r advisor.Release, plan advisor.Result, alternative adviso
 
 var (
 	localLink          = regexp.MustCompile(`\]\((\.\.?/[^)]+)\)`)
+	codeFence          = regexp.MustCompile("^ {0,3}(`{3,}|~{3,})(.*)$")
 	headingPunctuation = regexp.MustCompile(`[^a-z0-9_ -]`)
 )
 
@@ -221,13 +231,20 @@ func checkLinks(files fs.FS, markdown []byte) error {
 }
 
 func hasHeading(body, anchor string) bool {
-	inCode := false
+	var fence string
 	for line := range strings.SplitSeq(body, "\n") {
-		if strings.HasPrefix(strings.TrimSpace(line), "```") {
-			inCode = !inCode
+		if match := codeFence.FindStringSubmatch(line); match != nil {
+			marker, rest := match[1], match[2]
+			if fence == "" {
+				if marker[0] == '~' || !strings.Contains(rest, "`") {
+					fence = marker
+				}
+			} else if strings.HasPrefix(marker, fence) && strings.TrimSpace(rest) == "" {
+				fence = ""
+			}
 			continue
 		}
-		if inCode || !strings.HasPrefix(line, "#") {
+		if fence != "" || !strings.HasPrefix(line, "#") {
 			continue
 		}
 		text := strings.TrimLeft(line, "#")

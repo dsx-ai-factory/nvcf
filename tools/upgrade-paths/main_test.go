@@ -90,7 +90,7 @@ func TestGeneratedReference(t *testing.T) {
 			t.Fatalf("missing or out-of-order heading %q", heading)
 		}
 	}
-	for _, want := range []string{cat.Version, cat.Digest, "All checks remain pending", "1.0.3 documentation edition",
+	for _, want := range []string{"Catalog version " + catalogLabel(cat.Version), cat.Digest, "All checks remain pending", "1.0.3 documentation edition",
 		"before the control plane", "control plane before the compute plane", "OpenBao bridge",
 		"single-cluster and multi-cluster AWS", "does not list either path as qualified",
 		"| 1.0.4 | This is the first release", "| 1.1.0 | No guide covers an upgrade from 1.0.4 to 1.1.0.",
@@ -106,7 +106,7 @@ func TestGeneratedReference(t *testing.T) {
 		}
 	}
 	for _, leg := range cat.Transitions {
-		if !bytes.Contains(md, []byte("]("+leg.Procedure+")")) || bytes.Contains(md, []byte(leg.Evidence)) {
+		if !bytes.Contains(md, []byte("]("+advisor.EscapeMarkdownURL(leg.Procedure)+")")) || bytes.Contains(md, []byte(advisor.EscapeMarkdownURL(leg.Evidence))) {
 			t.Errorf("expected the guide link only for %s", leg.ID)
 		}
 	}
@@ -170,7 +170,7 @@ func TestChapterUsesCatalogInputs(t *testing.T) {
 		t.Fatal(err)
 	}
 	c.Version = "test<rev>{x}|`"
-	c.Transitions[0].Procedure = "./new-guide.md#start"
+	c.Transitions[0].Procedure = "https://example.org/guide?value=&copy;#start"
 	target := c.Releases["1.1.1"]
 	target.Previous = "1.0.4"
 	c.Releases[target.Version] = target
@@ -179,8 +179,9 @@ func TestChapterUsesCatalogInputs(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, want := range []string{
-		"test&lt;rev&gt;&#123;x&#125;&#124;&#96;", "(./new-guide.md#rollback-boundary)",
-		"| 1.1.1 | From 1.0.4, follow the [direct upgrade procedure](./new-guide.md#start)",
+		"Catalog version test&lt;rev&gt;&#123;x&#125;&#124;&#96;",
+		"(https://example.org/guide?value=&amp;copy;#rollback-boundary)",
+		"| 1.1.1 | From 1.0.4, follow the [direct upgrade procedure](https://example.org/guide?value=&amp;copy;#start)",
 	} {
 		if !bytes.Contains(md, []byte(want)) {
 			t.Errorf("chapter lacks %q", want)
@@ -244,12 +245,17 @@ func TestCheckDoesNotRewriteStaleFiles(t *testing.T) {
 }
 
 func TestProcedureAnchors(t *testing.T) {
-	files := fstest.MapFS{notes + "/guide.md": &fstest.MapFile{Data: []byte("## 1. Check versions\n```bash\n# Fake heading\n```\n")}}
+	body := "## 1. Check versions\n```bash\n# Fake heading\n```\n" +
+		"~~~md\n## Tilde example\n```\n## Mixed fences\n~~~~\n" +
+		"````md\n```\n## Short fence\n````text\n## Trailing text\n````\n## Next step\n"
+	files := fstest.MapFS{notes + "/guide.md": &fstest.MapFile{Data: []byte(body)}}
 	for _, tc := range []struct {
 		link  string
 		valid bool
 	}{
 		{"./guide.md", true}, {"./guide.md#1-check-versions", true}, {"./guide.md#fake-heading", false},
+		{"./guide.md#tilde-example", false}, {"./guide.md#mixed-fences", false},
+		{"./guide.md#short-fence", false}, {"./guide.md#trailing-text", false}, {"./guide.md#next-step", true},
 		{"./guide.md#removed", false}, {"./missing.md", false}, {"../missing.md", false},
 	} {
 		err := checkLinks(files, []byte("[Procedure]("+tc.link+")"))

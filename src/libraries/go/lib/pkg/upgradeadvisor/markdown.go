@@ -28,6 +28,11 @@ func EscapeMarkdown(text string) string {
 	return markdownEscapes.Replace(strings.Join(strings.Fields(text), " "))
 }
 
+// EscapeMarkdownURL keeps character references in a validated URL literal.
+func EscapeMarkdownURL(link string) string {
+	return strings.ReplaceAll(link, "&", "&amp;")
+}
+
 var markdownEscapes = strings.NewReplacer(
 	"&", "&amp;", "<", "&lt;", ">", "&gt;", "|", "&#124;", "{", "&#123;", "}", "&#125;",
 	"[", "&#91;", "]", "&#93;", "`", "&#96;", "\\", "&#92;", "*", "&#42;", "_", "&#95;",
@@ -42,7 +47,7 @@ func Markdown(r Result) string {
 	return fmt.Sprintf("# Upgrade plan\n\nCatalog %s (`%s`)\n\n%s", EscapeMarkdown(r.CatalogVersion), r.Digest, MarkdownBody(r))
 }
 
-// MarkdownBody is also used under each release heading in the generated chapter.
+// MarkdownBody renders the planner result without the title and catalog reference.
 func MarkdownBody(r Result) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Status: `%s`. %s\n", r.Status, EscapeMarkdown(r.Message))
@@ -79,8 +84,8 @@ func writeChecks(b *strings.Builder, checks []Check) {
 }
 
 func writeLeg(b *strings.Builder, t Transition) {
-	fmt.Fprintf(b, "\n[Upgrade %s to %s](%s). %s\n", t.From, t.To, t.Procedure, EscapeMarkdown(t.Reason))
-	fmt.Fprintf(b, "\nSupport: %s. Qualification: %s. [Evidence](%s).\n", EscapeMarkdown(t.Support), EscapeMarkdown(t.Qualification), t.Evidence)
+	fmt.Fprintf(b, "\n[Upgrade %s to %s](%s). %s\n", t.From, t.To, EscapeMarkdownURL(t.Procedure), EscapeMarkdown(t.Reason))
+	fmt.Fprintf(b, "\nSupport: %s. Qualification: %s. [Evidence](%s).\n", EscapeMarkdown(t.Support), EscapeMarkdown(t.Qualification), EscapeMarkdownURL(t.Evidence))
 	if t.Qualification != "qualified" {
 		b.WriteString("This transition is not marked as qualified.\n")
 	}

@@ -213,8 +213,14 @@ func TestIdentity(t *testing.T) {
 func TestMarkdownEscapesCatalogText(t *testing.T) {
 	s := fixture()
 	s.Transitions[0].Reason = "Use <2 | {x} & [a](b) `ticks`\n# heading"
+	s.Transitions[0].Procedure = "https://example.org/guide?x=1&y=2"
+	s.Transitions[0].Evidence = "https://example.org/results?value=&copy;"
 	out := Markdown(Plan(loadFixture(t, s), Request{a, b}))
 	if !strings.Contains(out, "&lt;2 &#124; &#123;x&#125; &amp; &#91;a&#93;(b) &#96;ticks&#96; # heading") {
+		t.Fatal(out)
+	}
+	if !strings.Contains(out, "](https://example.org/guide?x=1&amp;y=2)") ||
+		!strings.Contains(out, "](https://example.org/results?value=&amp;copy;)") {
 		t.Fatal(out)
 	}
 }
