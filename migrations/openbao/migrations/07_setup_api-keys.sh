@@ -99,11 +99,3 @@ write_secrets_kv "${VAULT_SECRET_BASE_PATH}/kv" "cassandra/creds" "username=api_
 # Generate 136 bytes and Base64URLEncode
 DATA_DOMAIN_KEY=$(generate_rand_key 136 base64)
 write_secrets_kv "${VAULT_SECRET_BASE_PATH}/kv" "keys/data-domain-key" "key=$DATA_DOMAIN_KEY"
-
-SVC_VALUE=$(base64_encode '[
-  {"serviceId":"cloud-functions","legacyServiceIds":["'"${NVCF_SERVICE_ID}"'"],"serviceName":"nvcf-api","audienceServiceIds":["cloud-functions","'"${ICMS_SERVICE_ID}"'"],"maxApiKeysPerUser":8,"maxApiKeyTtlDays":365,"maxAuthzSizeChars":2048,"minAuthzUpdateIntervalSeconds":3},
-  {"serviceId":"cloud-tasks","legacyServiceIds":["'"${NVCT_SERVICE_ID}"'"],"serviceName":"nvct-api","audienceServiceIds":["cloud-tasks"],"maxApiKeysPerUser":8,"maxApiKeyTtlDays":365,"maxAuthzSizeChars":2048,"minAuthzUpdateIntervalSeconds":3},
-  {"serviceId":"event-ledger","legacyServiceIds":["'"${EVENT_LEDGER_SERVICE_ID}"'"],"serviceName":"event-ledger","audienceServiceIds":["event-ledger"],"maxApiKeysPerUser":8,"maxApiKeyTtlDays":365,"maxAuthzSizeChars":2048,"minAuthzUpdateIntervalSeconds":3},
-  {"serviceId":"'"${ICMS_SERVICE_ID}"'","serviceName":"icms-api","audienceServiceIds":["'"${ICMS_SERVICE_ID}"'"],"maxApiKeysPerUser":8,"maxApiKeyTtlDays":365,"maxAuthzSizeChars":2048,"minAuthzUpdateIntervalSeconds":3}
-]')
-write_secrets_kv "${VAULT_SECRET_BASE_PATH}/kv" "registrations/services" "services=$SVC_VALUE" true

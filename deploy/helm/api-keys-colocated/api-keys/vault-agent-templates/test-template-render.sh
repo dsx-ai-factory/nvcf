@@ -30,8 +30,8 @@ echo "======================"
 cat > expected-output.json << 'EOF'
 {
   "kv": {
-    "registrations": {
-      "services": "[{\"serviceId\":\"nvidia-cloud-functions-ncp-service-id-aketm\",\"serviceName\":\"test-service\",\"audienceServiceIds\":[\"nvidia-cloud-functions-ncp-service-id-aketm\"],\"maxApiKeysPerUser\":8,\"maxApiKeyTtlDays\":365,\"maxAuthzSizeChars\":2048,\"minAuthzUpdateIntervalSeconds\":3}]"
+    "private-key-jwks": {
+      "keys": "{\"keys\":[]}"
     }
   }
 }
@@ -82,8 +82,8 @@ if diff -u expected-sorted.json actual-sorted.json; then
     echo "4. Detailed output validation..."
     echo "================================"
     
-    echo "Registrations value:"
-    jq -r '.kv.registrations' actual-output.json | jq .
+    echo "Private key JWKS value:"
+    jq -r '.kv."private-key-jwks"' actual-output.json | jq .
     echo ""
 else
     echo ""
