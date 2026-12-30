@@ -17,13 +17,14 @@
 
 package com.nvidia.apikeys.config;
 
+import com.nvidia.apikeys.vo.ServiceVo;
 import com.nvidia.boot.jwt.configuration.EncryptedModelConverterProperties;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotEmpty;
 import jakarta.validation.constraints.NotNull;
 import java.time.Duration;
-import java.util.Map;
+import java.util.List;
 import lombok.AllArgsConstructor;
 import lombok.Builder;
 import lombok.Data;
@@ -45,15 +46,12 @@ public class NakProperties {
     // service metadata
     @NotBlank
     private String ncaId;
-    @NotBlank
-    private String registrations;
-    // Resolves an apikey.allow request's URL namespace (e.g. "nvcf", "nvct") to
-    // the service id that policies must carry in their `aud` claim.
-    @NotEmpty
-    private Map<String, String> serviceIdMap;
-
-    // Canonical service id to its legacy id. Merged into the matching registration as an alias.
-    private Map<String, String> legacyServiceIds;
+    // Registered services. Each service's namespace is the URL namespace of an apikey.allow request
+    // and resolves to the service id that policies must carry in their `aud` claim.
+    @NotNull
+    @Valid
+    @NestedConfigurationProperty
+    private ServiceRegistry serviceRegistry;
 
     // Must equal the rule in nvcf-core's default nvcf.api-keys.account-rate-limit-evaluation-uri.
     @Builder.Default
@@ -84,5 +82,13 @@ public class NakProperties {
     @Data
     public static class SchedulerProperties {
         private boolean enabled = true;
+    }
+
+    @Data
+    @NoArgsConstructor
+    @AllArgsConstructor
+    public static class ServiceRegistry {
+        @NotEmpty
+        private List<ServiceVo> services;
     }
 }

@@ -42,10 +42,5 @@ management:
 
 apikeys:
   nca-id: ${NVCF_NCA_ID:nvcf-default}  # Hardcoded till we support multitenancy in self-hosted env
-  service-id-map:
-    icms: icms-api
-    nvcf: cloud-functions
-    nvct: cloud-tasks
-    event-ledger: event-ledger
   key-prefix: nvapi-nvcf-stg-
   keep-after-expired-duration: P2D

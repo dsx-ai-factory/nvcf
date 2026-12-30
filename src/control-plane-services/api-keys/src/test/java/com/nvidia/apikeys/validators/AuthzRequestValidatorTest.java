@@ -19,9 +19,10 @@ package com.nvidia.apikeys.validators;
 
 import static com.nvidia.apikeys.TestData.API_KEY_1;
 import static com.nvidia.apikeys.TestData.SERVICE_ID_1;
+import static com.nvidia.apikeys.TestData.SERVICE_VO_1;
+import static com.nvidia.apikeys.TestData.servicesService;
 import static com.nvidia.apikeys.utils.TestUtils.assertThrowsExceptionWithDetails;
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.when;
 
 import com.nvidia.boot.exceptions.BadRequestException;
@@ -29,9 +30,8 @@ import com.nvidia.apikeys.config.NakProperties;
 import com.nvidia.apikeys.dto.authz.ApiKeyInput;
 import com.nvidia.apikeys.dto.authz.AuthzRequest;
 import com.nvidia.apikeys.dto.introspection.IntrospectionRequest;
+import com.nvidia.apikeys.services.ServicesService;
 import com.nvidia.apikeys.vo.PolicyEvaluationRequestVo;
-import java.util.Map;
-import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -40,6 +40,7 @@ import org.junit.jupiter.params.provider.NullSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
+import org.mockito.Spy;
 import org.mockito.junit.jupiter.MockitoExtension;
 
 @ExtendWith(MockitoExtension.class)
@@ -50,14 +51,12 @@ class AuthzRequestValidatorTest {
     @Mock
     private NakProperties nakProperties;
 
+    @Spy
+    private ServicesService servicesService = servicesService(
+            SERVICE_VO_1.toBuilder().namespace(NAMESPACE).build());
+
     @InjectMocks
     private AuthzRequestValidator validator;
-
-    @BeforeEach
-    void setUp() {
-        lenient().when(nakProperties.getServiceIdMap())
-                .thenReturn(Map.of(NAMESPACE, SERVICE_ID_1));
-    }
 
     @ParameterizedTest
     @ValueSource(strings = {"apikey.allow", "anything.allow", "apikey.llm_allow", "anything.llm_allow"})

@@ -25,10 +25,12 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import com.nvidia.boot.jwt.configuration.EncryptedModelConverterProperties;
 import com.nvidia.apikeys.config.JwksProperties;
 import com.nvidia.apikeys.config.NakProperties;
+import com.nvidia.apikeys.vo.ServiceVo;
 import jakarta.validation.ConstraintViolation;
 import jakarta.validation.Validation;
 import jakarta.validation.Validator;
 import java.time.Duration;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import org.junit.jupiter.api.Test;
@@ -44,8 +46,8 @@ import org.mockito.junit.jupiter.MockitoExtension;
 class NakPropertiesValidatorTest {
 
     private static final String VALID_NCA_ID = "test-nca-id";
-    private static final String VALID_REGISTRATIONS = "[]";
-    private static final Map<String, String> VALID_SERVICE_ID_MAP = Map.of("nvcf", "service-1");
+    private static final NakProperties.ServiceRegistry VALID_SERVICE_REGISTRY = new NakProperties.ServiceRegistry(
+            List.of(ServiceVo.builder().serviceId("service-1").namespace("nvcf").build()));
 
     @InjectMocks
     private NakPropertiesValidator validator;
@@ -63,8 +65,7 @@ class NakPropertiesValidatorTest {
                 .dataDomainKey(DATA_DOMAIN_KEY)
                 .keepAfterExpiredDuration(Duration.ofDays(2))
                 .ncaId(VALID_NCA_ID)
-                .registrations(VALID_REGISTRATIONS)
-                .serviceIdMap(VALID_SERVICE_ID_MAP)
+                .serviceRegistry(VALID_SERVICE_REGISTRY)
                 .jwks(validJwks())
                 .encryptedModelConverter(new EncryptedModelConverterProperties());
     }
@@ -184,33 +185,31 @@ class NakPropertiesValidatorTest {
         assertThat(firstViolatedProperty(violations)).isEqualTo("ncaId");
     }
 
-    @ParameterizedTest
-    @NullSource
-    @ValueSource(strings = {"", "   "})
-    void beanValidation_shouldRejectBlankRegistrations(String registrations) {
+    @Test
+    void beanValidation_shouldRejectNullServiceRegistry() {
         Set<ConstraintViolation<NakProperties>> violations =
-                beanValidator.validate(validBuilder().registrations(registrations).build());
+                beanValidator.validate(validBuilder().serviceRegistry(null).build());
 
         assertThat(violations).hasSize(1);
-        assertThat(firstViolatedProperty(violations)).isEqualTo("registrations");
+        assertThat(firstViolatedProperty(violations)).isEqualTo("serviceRegistry");
     }
 
     @Test
-    void beanValidation_shouldRejectNullServiceIdMap() {
-        Set<ConstraintViolation<NakProperties>> violations =
-                beanValidator.validate(validBuilder().serviceIdMap(null).build());
+    void beanValidation_shouldRejectNullServices() {
+        Set<ConstraintViolation<NakProperties>> violations = beanValidator.validate(
+                validBuilder().serviceRegistry(new NakProperties.ServiceRegistry(null)).build());
 
         assertThat(violations).hasSize(1);
-        assertThat(firstViolatedProperty(violations)).isEqualTo("serviceIdMap");
+        assertThat(firstViolatedProperty(violations)).isEqualTo("serviceRegistry.services");
     }
 
     @Test
-    void beanValidation_shouldRejectEmptyServiceIdMap() {
-        Set<ConstraintViolation<NakProperties>> violations =
-                beanValidator.validate(validBuilder().serviceIdMap(Map.of()).build());
+    void beanValidation_shouldRejectEmptyServices() {
+        Set<ConstraintViolation<NakProperties>> violations = beanValidator.validate(
+                validBuilder().serviceRegistry(new NakProperties.ServiceRegistry(List.of())).build());
 
         assertThat(violations).hasSize(1);
-        assertThat(firstViolatedProperty(violations)).isEqualTo("serviceIdMap");
+        assertThat(firstViolatedProperty(violations)).isEqualTo("serviceRegistry.services");
     }
 
     @Test

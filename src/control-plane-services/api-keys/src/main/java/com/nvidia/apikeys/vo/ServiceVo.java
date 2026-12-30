@@ -31,6 +31,8 @@ import lombok.NoArgsConstructor;
 public class ServiceVo {
 
     private String serviceId;
+    // URL namespace that callers use to evaluate keys for this service, e.g. "nvcf".
+    private String namespace;
     private String serviceName;
     private Set<String> audienceServiceIds;
     private Set<String> legacyServiceIds;

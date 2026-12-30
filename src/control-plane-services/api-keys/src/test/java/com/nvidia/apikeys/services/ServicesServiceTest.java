@@ -17,7 +17,6 @@
 
 package com.nvidia.apikeys.services;
 
-import java.util.Map;
 import java.util.Set;
 import com.nvidia.apikeys.vo.ServiceVo;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -41,15 +40,7 @@ class ServicesServiceTest {
 
     @Spy
     private NakProperties nakProperties = NakProperties.builder()
-            .registrations(
-                    """
-                    [{"serviceId":"nvidia-cloud-functions-ncp-service-id-aketm",\
-                    "serviceName":"test-service",\
-                    "audienceServiceIds":["nvidia-cloud-functions-ncp-service-id-aketm"],\
-                    "maxApiKeysPerUser":10,\
-                    "maxApiKeyTtlDays":1,\
-                    "maxAuthzSizeChars": 1024,\
-                    "minAuthzUpdateIntervalSeconds":10}]""")
+            .serviceRegistry(new NakProperties.ServiceRegistry(List.of(SERVICE_VO_1)))
             .build();
 
     @InjectMocks
@@ -156,60 +147,25 @@ class ServicesServiceTest {
     }
 
     @Test
-    void configuredLegacyId_becomesAliasOfRegistrationWithoutAliases() {
-        ServicesService configured = servicesService(
-                Map.of(CANONICAL_ID, SERVICE_ID_1),
-                SERVICE_VO_1.toBuilder().serviceId(CANONICAL_ID).build());
+    void getServiceByNamespace_findsServiceByItsNamespace() {
+        var withNamespace = SERVICE_VO_1.toBuilder().namespace("nvcf").build();
+        var namespaced = servicesService(withNamespace);
 
-        assertThat(configured.loadById(SERVICE_ID_1).getServiceId()).isEqualTo(CANONICAL_ID);
-        assertThat(configured.storedServiceIds(CANONICAL_ID))
-                .containsExactly(CANONICAL_ID, SERVICE_ID_1);
+        assertThat(namespaced.getServiceByNamespace("nvcf")).contains(withNamespace);
+        assertThat(namespaced.getServiceByNamespace("unknown")).isEmpty();
     }
 
     @Test
-    void configuredLegacyId_overridesDefaultWhenOperatorSetsIt() {
-        ServicesService configured = servicesService(
-                Map.of(CANONICAL_ID, "operator-chosen-id"),
-                SERVICE_VO_1.toBuilder().serviceId(CANONICAL_ID).build());
-
-        assertThat(configured.loadById("operator-chosen-id").getServiceId())
-                .isEqualTo(CANONICAL_ID);
-        assertThat(configured.getServiceById(SERVICE_ID_1)).isEmpty();
+    void getServiceByNamespace_ignoresServicesWithoutNamespace() {
+        assertThat(service.getServiceByNamespace(null)).isEmpty();
+        assertThat(service.getServiceByNamespace("")).isEmpty();
     }
 
     @Test
-    void configuredLegacyId_isMergedWithAliasFromRegistration() {
-        ServicesService configured = servicesService(
-                Map.of(CANONICAL_ID, "operator-chosen-id"),
-                SERVICE_VO_1.toBuilder()
-                        .serviceId(CANONICAL_ID)
-                        .legacyServiceIds(Set.of(SERVICE_ID_1))
-                        .build());
+    void constructor_rejectsNamespaceUsedByTwoServices() {
+        var first = SERVICE_VO_1.toBuilder().serviceId(CANONICAL_ID).namespace("nvcf").build();
+        var second = SERVICE_VO_1.toBuilder().serviceId(OTHER_CANONICAL_ID).namespace("nvcf").build();
 
-        assertThat(configured.storedServiceIds(CANONICAL_ID))
-                .containsExactlyInAnyOrder(CANONICAL_ID, SERVICE_ID_1, "operator-chosen-id");
-    }
-
-    @Test
-    void configuredLegacyId_sameAsRegistrationAliasIsNotDuplicated() {
-        ServicesService configured = servicesService(
-                Map.of(CANONICAL_ID, SERVICE_ID_1),
-                SERVICE_VO_1.toBuilder()
-                        .serviceId(CANONICAL_ID)
-                        .legacyServiceIds(Set.of(SERVICE_ID_1))
-                        .build());
-
-        assertThat(configured.storedServiceIds(CANONICAL_ID))
-                .containsExactly(CANONICAL_ID, SERVICE_ID_1);
-    }
-
-    @Test
-    void configuredLegacyId_forUnregisteredServiceIsIgnored() {
-        ServicesService configured = servicesService(
-                Map.of(OTHER_CANONICAL_ID, OTHER_LEGACY_ID),
-                SERVICE_VO_1);
-
-        assertThat(configured.getServiceById(OTHER_LEGACY_ID)).isEmpty();
-        assertThat(configured.storedServiceIds(SERVICE_ID_1)).containsExactly(SERVICE_ID_1);
+        assertThrows(IllegalStateException.class, () -> servicesService(first, second));
     }
 }

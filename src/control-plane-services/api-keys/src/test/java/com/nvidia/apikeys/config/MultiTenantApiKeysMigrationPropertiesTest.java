@@ -191,7 +191,8 @@ class MultiTenantApiKeysMigrationPropertiesTest {
 
     private ApplicationContextRunner serviceContext() {
         return contextRunner.withUserConfiguration(NakProperties.class).withPropertyValues(
-                "apikeys.nca-id=test-account", "apikeys.registrations=[]", "apikeys.service-id-map.nvcf=cloud-functions",
+                "apikeys.nca-id=test-account", "apikeys.service-registry.services[0].service-id=cloud-functions",
+                "apikeys.service-registry.services[0].namespace=nvcf",
                 "apikeys.key-prefix=test-", "apikeys.data-domain-key=test", "apikeys.keep-after-expired-duration=P2D",
                 "apikeys.jwks.private-jwks=test", "apikeys.jwks.jwe-key-mapping.payload_jwe_kid=test",
                 "apikeys.encrypted-model-converter.base-package=com.nvidia.apikeys");
