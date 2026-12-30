@@ -25,6 +25,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -218,6 +219,130 @@ func TestDefaultToolsWithPreferredDirUsesPinnedBinary(t *testing.T) {
 	path, err := helm.LookPath("helm")
 	require.NoError(t, err)
 	assert.Equal(t, pinnedHelm, path)
+}
+
+func TestDefaultToolsWithPreferredDirSelection(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows files carry no Unix execute bit, so a pinned tool is never used there")
+	}
+	// A helm on PATH, which a candidate that is not the pinned tool selects.
+	fallbackDir := t.TempDir()
+	fallbackHelm := filepath.Join(fallbackDir, "helm")
+	require.NoError(t, os.WriteFile(fallbackHelm, []byte("#!/bin/sh\n"), 0o755))
+	t.Setenv("PATH", fallbackDir)
+
+	helmLookPath := func(t *testing.T, binDir string) (string, error) {
+		t.Helper()
+		for _, tool := range DefaultToolsWithPreferredDir(binDir) {
+			if tool.Name == "helm" {
+				return tool.LookPath("helm")
+			}
+		}
+		t.Fatal("helm tool spec not found")
+		return "", nil
+	}
+	newBin := func(t *testing.T, mode os.FileMode) (string, string) {
+		t.Helper()
+		binDir := t.TempDir()
+		helm := filepath.Join(binDir, "helm")
+		require.NoError(t, os.WriteFile(helm, []byte("#!/bin/sh\n"), 0o755))
+		require.NoError(t, os.Chmod(helm, mode))
+		return binDir, helm
+	}
+
+	t.Run("world_writable_binary_is_an_error", func(t *testing.T) {
+		binDir, helm := newBin(t, 0o777)
+		_, err := helmLookPath(t, binDir)
+		require.ErrorIs(t, err, errWritablePinnedTool)
+		assert.Contains(t, err.Error(), "chmod o-w "+helm)
+	})
+
+	t.Run("world_writable_directory_is_an_error", func(t *testing.T) {
+		binDir, _ := newBin(t, 0o755)
+		require.NoError(t, os.Chmod(binDir, 0o777))
+		_, err := helmLookPath(t, binDir)
+		require.ErrorIs(t, err, errWritablePinnedTool)
+		assert.Contains(t, err.Error(), "chmod o-w "+binDir)
+	})
+
+	t.Run("fix_command_quotes_the_path", func(t *testing.T) {
+		binDir := filepath.Join(t.TempDir(), "my stack", "bin")
+		require.NoError(t, os.MkdirAll(binDir, 0o755))
+		helm := filepath.Join(binDir, "helm")
+		require.NoError(t, os.WriteFile(helm, []byte("#!/bin/sh\n"), 0o755))
+		require.NoError(t, os.Chmod(helm, 0o777))
+		_, err := helmLookPath(t, binDir)
+		require.ErrorIs(t, err, errWritablePinnedTool)
+		assert.Contains(t, err.Error(), "chmod o-w '"+helm+"'")
+	})
+
+	t.Run("group_writable_binary_is_used", func(t *testing.T) {
+		binDir, helm := newBin(t, 0o775)
+		require.NoError(t, os.Chmod(binDir, 0o775))
+		path, err := helmLookPath(t, binDir)
+		require.NoError(t, err)
+		assert.Equal(t, helm, path)
+	})
+
+	t.Run("not_executable_uses_path", func(t *testing.T) {
+		binDir, _ := newBin(t, 0o644)
+		path, err := helmLookPath(t, binDir)
+		require.NoError(t, err)
+		assert.Equal(t, fallbackHelm, path)
+	})
+
+	t.Run("missing_uses_path", func(t *testing.T) {
+		path, err := helmLookPath(t, t.TempDir())
+		require.NoError(t, err)
+		assert.Equal(t, fallbackHelm, path)
+	})
+
+	t.Run("symlink_outside_directory_uses_path", func(t *testing.T) {
+		outside := filepath.Join(t.TempDir(), "helm")
+		require.NoError(t, os.WriteFile(outside, []byte("#!/bin/sh\n"), 0o755))
+		binDir := t.TempDir()
+		require.NoError(t, os.Symlink(outside, filepath.Join(binDir, "helm")))
+		path, err := helmLookPath(t, binDir)
+		require.NoError(t, err)
+		assert.Equal(t, fallbackHelm, path)
+	})
+
+	t.Run("symlink_inside_directory_is_used", func(t *testing.T) {
+		binDir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(binDir, "helm-3.16.0"), []byte("#!/bin/sh\n"), 0o755))
+		helm := filepath.Join(binDir, "helm")
+		require.NoError(t, os.Symlink("helm-3.16.0", helm))
+		path, err := helmLookPath(t, binDir)
+		require.NoError(t, err)
+		assert.Equal(t, helm, path)
+	})
+}
+
+func TestCheckBinaryReportsWritablePinnedTool(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows files carry no Unix execute bit, so a pinned tool is never used there")
+	}
+	binDir := t.TempDir()
+	helm := filepath.Join(binDir, "helm")
+	require.NoError(t, os.WriteFile(helm, []byte("#!/bin/sh\n"), 0o755))
+	require.NoError(t, os.Chmod(helm, 0o777))
+	var spec BinarySpec
+	for _, tool := range DefaultToolsWithPreferredDir(binDir) {
+		if tool.Name == "helm" {
+			spec = tool
+		}
+	}
+	probed := false
+	spec.Version = func(context.Context, string) (*semver.Version, error) {
+		probed = true
+		return semver.MustParse("3.16.0"), nil
+	}
+
+	r := checkBinary(context.Background(), spec)
+	assert.False(t, r.Passed)
+	assert.False(t, probed, "the writable tool is not run")
+	require.ErrorIs(t, r.Err, errWritablePinnedTool)
+	assert.Contains(t, r.Message, "chmod o-w "+helm)
 }
 
 // captureSink records all emitted events for assertion in tests.
