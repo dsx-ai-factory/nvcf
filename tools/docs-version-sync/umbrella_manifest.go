@@ -305,14 +305,22 @@ func validateUmbrellaCompatibilitySource(catalog *Catalog, name string, stack um
 	return fmt.Errorf("umbrella %s has no matching reviewed compatibility declaration", name)
 }
 
-func validatePublishedUmbrella(root string, manifest *umbrellaManifest, data []byte) error {
-	ref := "refs/tags/" + umbrellaTag(manifest.Version)
+func publishedUmbrellaRef(root, version string) (string, error) {
+	ref := "refs/tags/" + umbrellaTag(version)
 	refs, err := gitOutput(root, "for-each-ref", "--format=%(refname)", ref)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if !strings.Contains("\n"+string(refs), "\n"+ref+"\n") {
-		return nil
+		return "", nil
+	}
+	return ref, nil
+}
+
+func validatePublishedUmbrella(root string, manifest *umbrellaManifest, data []byte) error {
+	ref, err := publishedUmbrellaRef(root, manifest.Version)
+	if err != nil || ref == "" {
+		return err
 	}
 	released, err := gitOutput(root, "show", ref+":"+umbrellaManifestPath(manifest.Version))
 	if err != nil {

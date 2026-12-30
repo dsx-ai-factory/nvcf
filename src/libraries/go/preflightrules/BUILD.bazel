@@ -1,0 +1,26 @@
+# SPDX-FileCopyrightText: Copyright (c) NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# gazelle:prefix github.com/dsx-ai-factory/nvcf/src/libraries/go/preflightrules
+
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "preflightrules",
+    srcs = [
+        "locations.go",
+        "rules.go",
+    ],
+    importpath = "github.com/dsx-ai-factory/nvcf/src/libraries/go/preflightrules",
+    visibility = ["//visibility:public"],
+    deps = [
+        "@com_github_masterminds_semver_v3//:semver",
+        "@in_gopkg_yaml_v3//:yaml_v3",
+    ],
+)
+
+go_test(
+    name = "preflightrules_test",
+    srcs = ["rules_test.go"],
+    embed = [":preflightrules"],
+)

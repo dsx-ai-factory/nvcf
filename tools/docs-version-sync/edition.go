@@ -147,10 +147,11 @@ func validateEditionBump(previous, version, change string) error {
 		}
 		return nil
 	}
-	if !validStableStackVersion(previous) {
+	prev, ok := parseStableStackVersion(previous)
+	if !ok {
 		return fmt.Errorf("previous docs edition must use stable X.Y.Z SemVer")
 	}
-	parts := strings.Split(previous, ".")
+	parts := []string{prev.major, prev.minor, prev.patch}
 	index := -1
 	switch change {
 	case "major":

@@ -198,10 +198,11 @@ func testUmbrellaDocsProductAssetReadback(t *testing.T, schema int) {
 	if err := assembleUmbrellaBundle(fixture.root, fixture.inventories, directory, manifest, data, nil); err != nil {
 		t.Fatal(err)
 	}
-	_, assets, err := readUmbrellaReleaseAssets(directory)
+	loaded, err := readUmbrellaReleaseAssets(directory)
 	if err != nil {
 		t.Fatal(err)
 	}
+	assets := loaded.assets
 	writeFile(t, filepath.Join(fixture.root, umbrellaManifestPath(manifest.Version)), string(data))
 	editionGit(t, fixture.root, "add", ".")
 	editionGit(t, fixture.root, "commit", "-m", "product")

@@ -360,79 +360,83 @@ func (p umbrellaPublisher) publish(manifest *umbrellaManifest, target, notes str
 	return p.verifyAssets(*release, assets, false)
 }
 
-func readUmbrellaReleaseAssets(directory string) (*umbrellaManifest, map[string][]byte, error) {
+type umbrellaReleaseAssets struct {
+	manifest *umbrellaManifest
+	assets   map[string][]byte
+	files    map[string]umbrellaFile
+}
+
+func readUmbrellaReleaseAssets(directory string) (*umbrellaReleaseAssets, error) {
 	manifest, manifestData, err := loadUmbrellaManifest(filepath.Join(directory, "manifest.json"))
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	data, err := os.ReadFile(filepath.Join(directory, "release-assets.json"))
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	var index umbrellaAssetIndex
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&index); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	if err := requireJSONEOF(decoder); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	required := map[string]bool{"manifest.json": true, "inventory.json": true, umbrellaBundleName(manifest.Version): true}
 	for _, stack := range manifest.Stacks {
 		required[stack.InventoryAsset] = true
 	}
 	if index.SchemaVersion != 1 || index.Version != manifest.Version || len(index.Assets) != len(required) {
-		return nil, nil, fmt.Errorf("release asset index identity or count mismatch")
+		return nil, fmt.Errorf("release asset index identity or count mismatch")
 	}
 	assets := map[string][]byte{"release-assets.json": data}
 	for name, digest := range index.Assets {
 		if !required[name] || !lowercaseSHA256DigestRe.MatchString(digest) {
-			return nil, nil, fmt.Errorf("unexpected indexed release asset %s", name)
+			return nil, fmt.Errorf("unexpected indexed release asset %s", name)
 		}
 		info, err := os.Lstat(filepath.Join(directory, name))
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 		if !info.Mode().IsRegular() || info.Size() > umbrellaBundleMaxBytes {
-			return nil, nil, fmt.Errorf("invalid release asset %s", name)
+			return nil, fmt.Errorf("invalid release asset %s", name)
 		}
 		content, err := os.ReadFile(filepath.Join(directory, name))
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 		if umbrellaDigest(content) != digest {
-			return nil, nil, fmt.Errorf("release asset checksum mismatch: %s", name)
+			return nil, fmt.Errorf("release asset checksum mismatch: %s", name)
 		}
 		assets[name] = content
 	}
 	if !bytes.Equal(assets["manifest.json"], manifestData) {
-		return nil, nil, fmt.Errorf("manifest changed while loading")
+		return nil, fmt.Errorf("manifest changed while loading")
 	}
-	if err := verifyUmbrellaArchive(assets[umbrellaBundleName(manifest.Version)], manifestData, index.Assets[umbrellaBundleName(manifest.Version)]); err != nil {
-		return nil, nil, err
-	}
-	files, err := readUmbrellaArchive(assets[umbrellaBundleName(manifest.Version)])
+	bundle := umbrellaBundleName(manifest.Version)
+	files, err := readVerifiedUmbrellaArchive(assets[bundle], manifestData, index.Assets[bundle])
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	for name, content := range assets {
 		embedded := name
-		if required[name] && name != "manifest.json" && name != "inventory.json" && name != umbrellaBundleName(manifest.Version) {
+		if required[name] && name != "manifest.json" && name != "inventory.json" && name != bundle {
 			embedded = "inventories/" + name
 		}
 		if file, ok := files[embedded]; ok && !bytes.Equal(file.data, content) {
-			return nil, nil, fmt.Errorf("asset differs from bundle: %s", name)
+			return nil, fmt.Errorf("asset differs from bundle: %s", name)
 		}
 	}
-	return manifest, assets, nil
+	return &umbrellaReleaseAssets{manifest: manifest, assets: assets, files: files}, nil
 }
 
 func runUmbrellaPublish(args []string) error {
 	flags := flag.NewFlagSet("umbrella publish", flag.ContinueOnError)
 	root := flags.String("repo", ".", "local reviewed repository")
 	directory := flags.String("assets", "", "assembled release assets directory")
-	target := flags.String("target", "", "full commit containing the reviewed manifest and release notes")
+	target := flags.String("target", "", "full commit containing the reviewed manifest, preflight rules and release notes")
 	write := flags.Bool("write", false, "create or resume a draft release; default is local validation only")
 	promote := flags.Bool("promote", false, "promote a fully verified qualified draft to stable (requires --write)")
 	if err := flags.Parse(args); err != nil {
@@ -441,16 +445,26 @@ func runUmbrellaPublish(args []string) error {
 	if flags.NArg() != 0 || *directory == "" || !fullLowercaseCommitSHARe.MatchString(*target) || (*promote && !*write) {
 		return fmt.Errorf("publish requires --assets and full --target; --promote also requires --write")
 	}
-	manifest, assets, err := readUmbrellaReleaseAssets(*directory)
+	release, err := readUmbrellaReleaseAssets(*directory)
 	if err != nil {
 		return err
 	}
+	manifest, assets := release.manifest, release.assets
 	committed, err := gitOutput(*root, "show", *target+":"+umbrellaManifestPath(manifest.Version))
 	if err != nil {
 		return err
 	}
 	if !bytes.Equal(committed, assets["manifest.json"]) {
 		return fmt.Errorf("release target must contain the exact reviewed manifest")
+	}
+	rules, err := committedUmbrellaPreflight(*root, manifest.Version, *target)
+	if err != nil {
+		return err
+	}
+	for name, rule := range rules {
+		if !bytes.Equal(rule.data, release.files[name].data) {
+			return fmt.Errorf("bundled %s differs from the reviewed release target", name)
+		}
 	}
 	if _, err := gitOutput(*root, "merge-base", "--is-ancestor", manifest.SourceCommit, *target); err != nil {
 		return fmt.Errorf("release target must descend from reviewed source: %w", err)

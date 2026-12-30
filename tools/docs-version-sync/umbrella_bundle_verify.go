@@ -60,21 +60,36 @@ func readUmbrellaArchive(data []byte) (map[string]umbrellaFile, error) {
 }
 
 func verifyUmbrellaArchive(archive, manifestData []byte, expectedDigest string) error {
+	_, err := readVerifiedUmbrellaArchive(archive, manifestData, expectedDigest)
+	return err
+}
+
+func readVerifiedUmbrellaArchive(archive, manifestData []byte, expectedDigest string) (map[string]umbrellaFile, error) {
 	if !lowercaseSHA256DigestRe.MatchString(expectedDigest) || umbrellaDigest(archive) != expectedDigest {
-		return fmt.Errorf("umbrella bundle checksum mismatch")
+		return nil, fmt.Errorf("umbrella bundle checksum mismatch")
 	}
 	manifest, err := parseUmbrellaManifest(manifestData)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	files, err := readUmbrellaArchive(archive)
 	if err != nil {
-		return err
+		return nil, err
 	}
+	if err := verifyUmbrellaContents(files, manifest, manifestData); err != nil {
+		return nil, err
+	}
+	return files, nil
+}
+
+func verifyUmbrellaContents(files map[string]umbrellaFile, manifest *umbrellaManifest, manifestData []byte) error {
 	if !bytes.Equal(files["manifest.json"].data, manifestData) {
 		return fmt.Errorf("bundled manifest differs from the selected product manifest")
 	}
 	if err := verifyUmbrellaFileIndex(files, manifest, manifestData); err != nil {
+		return err
+	}
+	if err := verifyUmbrellaPreflight(manifest.Version, files); err != nil {
 		return err
 	}
 	if !bytes.Equal(files["VERSION"].data, []byte(manifest.Version+"\n")) {

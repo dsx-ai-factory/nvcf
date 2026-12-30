@@ -8,6 +8,7 @@ on:
     paths:
       - 'deploy/releases/**'
       - 'tools/docs-version-sync/**'
+      - 'src/libraries/go/preflightrules/**'
       - 'tools/ci/assemble-umbrella-candidate'
       - 'tools/scripts/test/test-umbrella-candidate'
       - '.github/workflows/umbrella-candidate.yml'

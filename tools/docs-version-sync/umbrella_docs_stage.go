@@ -119,8 +119,11 @@ func readPublishedDocsProduct(root string, release editionRelease, publisher umb
 			return nil, err
 		}
 	}
-	_, contents, err := readUmbrellaReleaseAssets(temporary)
-	return contents, err
+	loaded, err := readUmbrellaReleaseAssets(temporary)
+	if err != nil {
+		return nil, err
+	}
+	return loaded.assets, nil
 }
 
 func runDocsMode(args []string) error {
