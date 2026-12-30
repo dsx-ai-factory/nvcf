@@ -51,7 +51,7 @@ func releaseDeployment(ns, release string, podLabels map[string]string, replicas
 // namedDeployment is releaseDeployment for a Deployment called name.
 func namedDeployment(ns, name, release string, podLabels map[string]string, replicas, ready int32) []runtime.Object {
 	d := &appsv1.Deployment{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns, Generation: 1,
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns, Generation: 1, UID: types.UID("deploy-" + name),
 			Annotations: map[string]string{helmReleaseAnnotation: release},
 			Labels:      map[string]string{haInstanceLabel: release}},
 		Spec: appsv1.DeploymentSpec{Replicas: &replicas,
@@ -60,8 +60,12 @@ func namedDeployment(ns, name, release string, podLabels map[string]string, repl
 		Status: appsv1.DeploymentStatus{ObservedGeneration: 1, Replicas: replicas, UpdatedReplicas: replicas,
 			ReadyReplicas: ready, AvailableReplicas: ready},
 	}
-	objs := []runtime.Object{d}
 	controller := true
+	// The ReplicaSet the Deployment controls, which its pods name.
+	rs := &appsv1.ReplicaSet{ObjectMeta: metav1.ObjectMeta{Name: name + "-abc12", Namespace: ns,
+		UID: types.UID("rs-" + name), OwnerReferences: []metav1.OwnerReference{{APIVersion: "apps/v1",
+			Kind: "Deployment", Name: name, UID: d.UID, Controller: &controller}}}}
+	objs := []runtime.Object{d, rs}
 	for i := range replicas {
 		labels := maps.Clone(podLabels)
 		labels[appsv1.DefaultDeploymentUniqueLabelKey] = "abc12"
@@ -162,7 +166,8 @@ func TestCheckTier1Deployments_ServiceOfPodsNotReadyIsNoSecondFinding(t *testing
 // right. A finished pod, such as the api chart's account-bootstrap hook pod,
 // which carries its release's labels and stays Completed, and a terminating
 // pod serve nothing: one of them matching the Service still leaves the gap. A
-// pod that is down but may yet serve is left to the readiness findings.
+// pod that is down but may yet serve is left to the readiness findings when
+// they judge it, as a ReplicaSet's; a Job's Pending pod is judged by nothing.
 func TestCheckTier1Deployments_FinishedOrTerminatingPodsDoNotHideAGap(t *testing.T) {
 	old := releaseLabels("reval", "reval")
 	renamed := releaseLabels("reval", "helm-reval")
@@ -181,17 +186,68 @@ func TestCheckTier1Deployments_FinishedOrTerminatingPodsDoNotHideAGap(t *testing
 		}
 		return p
 	}
+	// rolling puts reval mid-rollout, which its pending replica belongs to;
+	// paused holds it on its old pods, which the readiness findings pass.
+	rolling := func(d *appsv1.Deployment) {
+		deadline := int32(600)
+		d.Spec.ProgressDeadlineSeconds = &deadline
+		d.Status.UpdatedReplicas = 0
+		d.Status.Conditions = []appsv1.DeploymentCondition{{Type: appsv1.DeploymentProgressing,
+			Status: corev1.ConditionTrue, Reason: "ReplicaSetUpdated"}}
+	}
+	paused := func(d *appsv1.Deployment) { d.Spec.Paused = true }
 	for name, tc := range map[string]struct {
-		pod *corev1.Pod
-		gap bool
+		pod    *corev1.Pod
+		gap    bool
+		mutate func(*appsv1.Deployment)
 	}{
-		"Completed hook pod": {pod("reval-hook-a", corev1.PodStatus{Phase: corev1.PodSucceeded}, false), true},
-		"Failed pod":         {pod("reval-hook-b", corev1.PodStatus{Phase: corev1.PodFailed}, false), true},
-		"terminating pod":    {pod("reval-hook-c", readyPodStatus(true), true), true},
-		"Pending pod":        {pod("reval-hook-d", corev1.PodStatus{Phase: corev1.PodPending}, false), false},
+		"Completed hook pod": {pod("reval-hook-a", corev1.PodStatus{Phase: corev1.PodSucceeded}, false), true, nil},
+		"Failed pod":         {pod("reval-hook-b", corev1.PodStatus{Phase: corev1.PodFailed}, false), true, nil},
+		"terminating pod":    {pod("reval-hook-c", readyPodStatus(true), true), true, nil},
+		"Pending hook pod":   {pod("reval-hook-d", corev1.PodStatus{Phase: corev1.PodPending}, false), true, nil},
+		"Pending replica": {func() *corev1.Pod {
+			// A replica of a rollout of reval, whose ReplicaSet reval controls.
+			p := pod("reval-new12-a", corev1.PodStatus{Phase: corev1.PodPending}, false)
+			p.OwnerReferences = []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "ReplicaSet",
+				Name: "reval-new12", UID: types.UID("rs-new"), Controller: &controller}}
+			return p
+		}(), false, rolling},
+		"Pending replica of a paused rollout": {func() *corev1.Pod {
+			p := pod("reval-new12-a", corev1.PodStatus{Phase: corev1.PodPending}, false)
+			p.OwnerReferences = []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "ReplicaSet",
+				Name: "reval-new12", UID: types.UID("rs-new"), Controller: &controller}}
+			return p
+		}(), true, paused},
+		"published not-ready replica of a paused rollout": {func() *corev1.Pod {
+			// The Service publishes not-ready addresses, so this pod serves.
+			p := pod("reval-new12-b", corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "10.0.0.9"}, false)
+			p.OwnerReferences = []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "ReplicaSet",
+				Name: "reval-new12", UID: types.UID("rs-new"), Controller: &controller}}
+			return p
+		}(), false, paused},
+		"Pending pod of a missing ReplicaSet": {func() *corev1.Pod {
+			p := pod("reval-gone12-a", corev1.PodStatus{Phase: corev1.PodPending}, false)
+			p.OwnerReferences = []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "ReplicaSet",
+				Name: "reval-gone12", UID: types.UID("rs-gone"), Controller: &controller}}
+			return p
+		}(), true, nil},
+		"Pending pod of an unread StatefulSet": {func() *corev1.Pod {
+			p := pod("reval-sts-0", corev1.PodStatus{Phase: corev1.PodPending}, false)
+			p.OwnerReferences = []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "StatefulSet",
+				Name: "reval-sts", UID: types.UID("sts-gone"), Controller: &controller}}
+			return p
+		}(), true, nil},
 	} {
-		objs := append(releaseDeployment("nvcf", "reval", old, 1, 1), releaseService("nvcf", "reval", "reval", renamed),
-			tc.pod)
+		deploy := releaseDeployment("nvcf", "reval", old, 1, 1)
+		if tc.mutate != nil {
+			tc.mutate(deploy[0].(*appsv1.Deployment))
+		}
+		svc := releaseService("nvcf", "reval", "reval", renamed)
+		svc.Spec.PublishNotReadyAddresses = strings.HasPrefix(name, "published")
+		objs := append(deploy, svc,
+			tc.pod, &appsv1.ReplicaSet{ObjectMeta: metav1.ObjectMeta{Name: "reval-new12", Namespace: "nvcf",
+				UID: types.UID("rs-new"), OwnerReferences: []metav1.OwnerReference{{APIVersion: "apps/v1",
+					Kind: "Deployment", Name: "reval", UID: types.UID("deploy-reval"), Controller: &controller}}}})
 		state, log, _ := runTier1Services(t, true, nil, objs...)
 		require.NotNil(t, state.Tier1DeploymentsOK, name)
 		assert.Equal(t, !tc.gap, *state.Tier1DeploymentsOK, name)
@@ -414,10 +470,13 @@ func TestSelectorGap_AsksOnlyWhetherItsOwnSettledCandidateRollsOut(t *testing.T)
 	var deploys []appsv1.Deployment
 	var pods []corev1.Pod
 	var svc *corev1.Service
+	var replicaSets []appsv1.ReplicaSet
 	for _, o := range objs {
 		switch v := o.(type) {
 		case *appsv1.Deployment:
 			deploys = append(deploys, *v)
+		case *appsv1.ReplicaSet:
+			replicaSets = append(replicaSets, *v)
 		case *corev1.Pod:
 			pods = append(pods, *v)
 		case *corev1.Service:
@@ -439,10 +498,10 @@ func TestSelectorGap_AsksOnlyWhetherItsOwnSettledCandidateRollsOut(t *testing.T)
 	} {
 		for _, rolls := range []bool{true, false} {
 			var asked []string
-			gap := selectorGap(svc, tc.deploys, nil, pods, func(d *appsv1.Deployment) bool {
+			gap := selectorGap(svc, tc.deploys, nil, replicaSets, pods, func(d *appsv1.Deployment) bool {
 				asked = append(asked, d.Name)
 				return rolls
-			})
+			}, func(podWorkload) bool { return true })
 			assert.Equal(t, tc.asked, asked, "%s, rolling %t", name, rolls)
 			if rolls || !tc.settled {
 				assert.Empty(t, gap, "%s, rolling %t", name, rolls)
@@ -594,4 +653,112 @@ func TestCheckTier1Deployments_RelabelReportsThePodsValues(t *testing.T) {
 	assert.False(t, *state.Tier1DeploymentsOK)
 	assert.Contains(t, log, "tier=old", "the pods' value")
 	assert.NotContains(t, log, "are labelled app.kubernetes.io/instance=reval,app.kubernetes.io/name=reval,tier=new")
+}
+
+// A workload's Ready pods are its own by their controller: a Ready hook pod
+// its selector matches is no Ready replica of it, so a workload with none
+// down is left to the readiness findings.
+func TestCheckTier1Deployments_LookAlikePodIsNoReadyReplica(t *testing.T) {
+	labels := releaseLabels("reval", "reval")
+	objs := releaseDeployment("nvcf", "reval", labels, 1, 0)
+	controller := true
+	objs = append(objs, &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "reval-hook-a", Namespace: "nvcf", Labels: maps.Clone(labels),
+			OwnerReferences: []metav1.OwnerReference{{APIVersion: "batch/v1", Kind: "Job", Name: "reval-hook",
+				UID: types.UID("job"), Controller: &controller}}},
+		Spec: corev1.PodSpec{NodeName: "node-1"}, Status: readyPodStatus(true),
+	})
+	selector := maps.Clone(labels)
+	selector["app.kubernetes.io/component"] = "server"
+	objs = append(objs, releaseService("nvcf", "reval", "reval", selector))
+	_, log, _ := runTier1Services(t, true, nil, objs...)
+	assert.NotContains(t, log, "matches no pod, while the 1 Ready pod(s) of Deployment nvcf/reval")
+}
+
+// The workload a Service names is ranked before its Ready pods are looked at:
+// with the OpenBao server down, the injector it shares a release with is not
+// named in its place.
+func TestCheckTier1Deployments_DownTargetIsNotSwappedForALookAlike(t *testing.T) {
+	server := releaseLabels("openbao-server", "openbao")
+	server["component"] = "server"
+	injector := releaseLabels("openbao-server", "openbao-agent-injector")
+	injector["component"] = "webhook"
+	standby := maps.Clone(server)
+	standby["app.kubernetes.io/name"] = "openbao-server"
+	objs := namedDeployment("vault-system", "openbao-server", "openbao-server", server, 1, 0)
+	objs = append(objs, namedDeployment("vault-system", "agent-injector", "openbao-server", injector, 2, 2)...)
+	objs = append(objs, releaseService("vault-system", "openbao-server-standby", "openbao-server", standby))
+	_, log, _ := runTier1Services(t, true, nil, objs...)
+	assert.NotContains(t, log, "Deployment vault-system/agent-injector of release")
+}
+
+// A Deployment's pods are those of the ReplicaSets it controls, by UID: one
+// it adopted keeps its own name, and its Ready pods still count.
+func TestCheckTier1Deployments_AdoptedReplicaSetCounts(t *testing.T) {
+	old := releaseLabels("reval", "reval")
+	added := maps.Clone(old)
+	added["app.kubernetes.io/component"] = "server"
+	objs := releaseDeployment("nvcf", "reval", old, 1, 1)
+	for _, o := range objs {
+		switch v := o.(type) {
+		case *appsv1.ReplicaSet:
+			v.Name = "legacy-abc12"
+		case *corev1.Pod:
+			v.OwnerReferences[0].Name = "legacy-abc12"
+		}
+	}
+	_, log, _ := runTier1Services(t, true, nil, append(objs, releaseService("nvcf", "reval", "reval", added))...)
+	assert.Contains(t, log, "while the 1 Ready pod(s) of Deployment nvcf/reval of release reval are labelled")
+}
+
+// A down workload the Service's selector names best keeps its rank over a
+// Ready sibling with an extra key the template lacks: the readiness findings
+// report it, and the sibling is not named as the Service's target.
+func TestCheckTier1Deployments_DownTargetKeepsItsRank(t *testing.T) {
+	server := map[string]string{haInstanceLabel: "openbao-server", "app.kubernetes.io/name": "openbao"}
+	agent := map[string]string{haInstanceLabel: "openbao-server", "component": "webhook"}
+	selector := map[string]string{haInstanceLabel: "openbao-server", "app.kubernetes.io/name": "openbao",
+		"component": "server"}
+	objs := namedDeployment("vault-system", "openbao-server", "openbao-server", server, 1, 0)
+	objs = append(objs, namedDeployment("vault-system", "agent-injector", "openbao-server", agent, 1, 1)...)
+	objs = append(objs, releaseService("vault-system", "openbao-server-active", "openbao-server", selector))
+	_, log, _ := runTier1Services(t, true, nil, objs...)
+	assert.NotContains(t, log, "Deployment vault-system/agent-injector of release")
+}
+
+// Envoy proxies and their controller are judged apart from Tier-1's
+// Deployments, so neither stands for a stack Service's backend.
+func TestTier1Scan_AssessesNoEnvoyProxy(t *testing.T) {
+	s := &tier1Scan{shared: map[string]bool{}, proxyOnly: map[string]bool{}}
+	proxy := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "envoy-nvcf-gw", Namespace: "nvcf",
+		Labels: map[string]string{owningGatewayNameLabel: "nvcf-gw"}}}
+	plain := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "reval", Namespace: "nvcf"}}
+	assert.False(t, s.assesses("nvcf", proxy))
+	assert.True(t, s.assesses("nvcf", plain))
+}
+
+// A Service whose template-matching Deployment has no serving pod is left to
+// readiness only when readiness reports it down. When the Deployment's
+// status still counts a replica whose pod has just started terminating, it
+// reports nothing, so the Service gap is reported here.
+func TestCheckTier1Deployments_NoServingPodReadinessDoesNotReport(t *testing.T) {
+	labels := releaseLabels("reval", "reval")
+	for _, statusReady := range []int32{1, 0} {
+		objs := releaseDeployment("nvcf", "reval", labels, 1, statusReady)
+		for _, o := range objs {
+			if p, ok := o.(*corev1.Pod); ok {
+				deleting := metav1.Now()
+				p.DeletionTimestamp, p.Finalizers = &deleting, []string{"example.com/hold"}
+			}
+		}
+		objs = append(objs, releaseService("nvcf", "reval", "reval", labels))
+		_, log, _ := runTier1Services(t, true, nil, objs...)
+		if statusReady == 1 {
+			assert.Contains(t, log, "Service nvcf/reval selects app.kubernetes.io/instance=reval,"+
+				"app.kubernetes.io/name=reval, which matches no pod, and Deployment nvcf/reval of release reval, "+
+				"whose template it matches, has no Ready pod, which the readiness checks do not report")
+		} else {
+			assert.NotContains(t, log, "matches no pod", "readiness reports it down")
+		}
+	}
 }

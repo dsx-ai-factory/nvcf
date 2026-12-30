@@ -43,6 +43,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/selection"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/rand"
 	"k8s.io/apimachinery/pkg/version"
@@ -5581,12 +5582,14 @@ func (s *tier1Scan) verdict(proxiesUnobserved, coverageUndecided bool) {
 // Tier-2 stateful components (NATS JetStream, OpenBao Raft, Cassandra).
 // Any StatefulSet with an odd spec.replicas of 3 or more is treated as a quorum
 // component and checked for:
-//  1. every member Ready, counted from its pods: a terminating pod is not
-//     Ready, though the status still counts it
-//  2. all pods on distinct nodes, when the StatefulSet spreads its pods
+//  1. every member Ready, counted from its pods as the HA Guarantee row counts
+//     them: a terminating pod is not Ready, though the status still counts it
+//  2. all pods on distinct nodes, when the StatefulSet spreads its pods, as
+//     tier2PlacementFor decides for the HA mode: under preferred or enforced
+//     the HA Guarantee row judges the stack's own quorum members instead
 //
-// Whether a component is meant to be highly available is read from what was
-// rendered rather than passed in: the stack gives its quorum StatefulSets pod
+// Whether a component is meant to be highly available for its quorum is read
+// from what was rendered: the stack gives its quorum StatefulSets pod
 // anti-affinity under highAvailability.mode preferred or enforced, and none
 // under mode none. A spread component below three replicas has lost its
 // quorum. One that is not spread is checked for readiness only, since one
@@ -5667,7 +5670,13 @@ type tier2Scan struct {
 	notAssessed []string
 	// unspread holds assessed StatefulSets whose placement is not judged:
 	// nothing asks for their pods on distinct nodes.
-	unspread     []string
+	unspread []string
+	// sharing holds the StatefulSets whose peers share a node, a failover
+	// risk only warned about (tier2PlacementWarns).
+	sharing []string
+	// delegated holds the StatefulSets whose placement the HA Guarantee row
+	// judges (tier2PlacementDelegated).
+	delegated    []string
 	checkedCount int
 	// unread holds each namespace whose StatefulSets could not be read, with
 	// the cause, and unreadErrs the errors themselves.
@@ -5731,6 +5740,19 @@ func (s *tier2Scan) scanNamespace(ctx context.Context, client kubernetes.Interfa
 	}
 }
 
+// tier2Assesses reports whether Tier-2 judges sts's readiness, as assess
+// decides it: a known quorum component, or one the stack owns where ns is
+// shared, sized as a quorum (an odd count of at least three). shared says ns
+// is shared with workloads the stack does not install.
+func tier2Assesses(ns string, sts *appsv1.StatefulSet, shared bool) bool {
+	_, known := knownQuorumComponent(ns, sts.Name)
+	if !known && shared && !stackOwned(ns, sts) || sts.Spec.Replicas == nil {
+		return false
+	}
+	want := *sts.Spec.Replicas
+	return known || (want >= minQuorumSize && want%2 == 1)
+}
+
 func (s *tier2Scan) assess(ctx context.Context, client kubernetes.Interface, ns string, sts *appsv1.StatefulSet) {
 	component, known := knownQuorumComponent(ns, sts.Name)
 	if known {
@@ -5744,6 +5766,7 @@ func (s *tier2Scan) assess(ctx context.Context, client kubernetes.Interface, ns 
 	}
 	want := *sts.Spec.Replicas
 	spread := spreadsAcrossNodes(sts)
+	placement := tier2PlacementFor(s.state.HAMode, sts)
 	switch {
 	case known && want == 0:
 		// Scaled to zero is the component down, however it was installed.
@@ -5766,12 +5789,15 @@ func (s *tier2Scan) assess(ctx context.Context, client kubernetes.Interface, ns 
 		s.skippedParity = append(s.skippedParity, fmt.Sprintf("%s/%s (replicas=%d)", ns, sts.Name, want))
 		return
 	}
-	if !spread {
+	switch placement {
+	case tier2PlacementUnjudged:
 		s.unspread = append(s.unspread, fmt.Sprintf("%s/%s (replicas=%d)", ns, sts.Name, want))
+	case tier2PlacementDelegated:
+		s.delegated = append(s.delegated, ns+"/"+sts.Name)
 	}
 
 	failures, unobserved := len(s.failures), len(s.unobserved)
-	if rolling, ready := s.assessMembers(ctx, client, ns, sts, want, spread); rolling &&
+	if rolling, ready := s.assessMembers(ctx, client, ns, sts, want, placement.judged()); rolling &&
 		len(s.failures) == failures && len(s.unobserved) == unobserved {
 		// Only a rollout this run tolerated is reported as in progress. One
 		// it failed or could not judge is not something to wait for.
@@ -5797,7 +5823,7 @@ func (s *tier2Scan) namespacePods(ctx context.Context, client kubernetes.Interfa
 }
 
 // readyMember reports whether p counts as a Ready member: Ready and not
-// terminating.
+// terminating. The HA Guarantee row counts its members this way too.
 func readyMember(p *corev1.Pod) bool { return p.DeletionTimestamp == nil && isPodReady(p) }
 
 // readyMembers counts the pods of sts that are Ready members. Its status
@@ -5825,7 +5851,7 @@ func (s *tier2Scan) assessMembers(
 	if podsErr == nil {
 		ready = readyMembers(sts, pods)
 	}
-	rolling, oneDownRolling, decided := s.assessRollout(ns, sts, want, ready)
+	rolling, oneDownRolling, decided := s.assessRollout(ns, sts, want, ready, pods)
 	if decided {
 		return rolling, ready
 	}
@@ -5911,14 +5937,15 @@ func spreadsAcrossNodes(sts *appsv1.StatefulSet) bool {
 			terms = append(terms, w.PodAffinityTerm)
 		}
 		for i := range terms {
-			if separatesPeers(sts.Namespace, own, &terms[i]) {
+			if separatesPeers(sts.Namespace, own, &terms[i], ownerStatefulSet) {
 				return true
 			}
 		}
 	}
 	for i := range spec.TopologySpreadConstraints {
 		c := &spec.TopologySpreadConstraints[i]
-		if c.TopologyKey == corev1.LabelHostname && selectsLabels(c.LabelSelector, own) {
+		if c.TopologyKey == corev1.LabelHostname && selectsOwnPods(c.LabelSelector, own, ownerStatefulSet) &&
+			peersAcrossRevisions(c.MatchLabelKeys, nil, own, ownerStatefulSet) {
 			return true
 		}
 	}
@@ -5929,15 +5956,146 @@ func spreadsAcrossNodes(sts *appsv1.StatefulSet) bool {
 // in namespace ns off each other's nodes. A term covers its pod's own
 // namespace when it names none; a namespace selector is matched against the
 // name label every namespace carries, the only one known without reading it.
-func separatesPeers(ns string, own labels.Set, t *corev1.PodAffinityTerm) bool {
-	if t.TopologyKey != corev1.LabelHostname || !selectsLabels(t.LabelSelector, own) {
+func separatesPeers(ns string, own labels.Set, t *corev1.PodAffinityTerm, kind podOwnerKind) bool {
+	if t.TopologyKey != corev1.LabelHostname || !selectsOwnPods(t.LabelSelector, own, kind) ||
+		!peersAcrossRevisions(t.MatchLabelKeys, t.MismatchLabelKeys, own, kind) {
 		return false
 	}
+	return termCoversNamespace(ns, t)
+}
+
+// termCoversNamespace reports whether t's namespaces include ns: none named is
+// the pod's own. Only the namespace's name label is known here, so a selector
+// on any other label cannot show it covers ns.
+func termCoversNamespace(ns string, t *corev1.PodAffinityTerm) bool {
 	if len(t.Namespaces) == 0 && t.NamespaceSelector == nil {
 		return true
 	}
-	return slices.Contains(t.Namespaces, ns) ||
+	if slices.Contains(t.Namespaces, ns) {
+		return true
+	}
+	return namespaceNameOnly(t.NamespaceSelector) &&
 		selectsLabels(t.NamespaceSelector, labels.Set{corev1.LabelMetadataName: ns})
+}
+
+// podOwnerKind is the kind of controller that creates a workload's pods,
+// which decides the labels it sets on each of them.
+type podOwnerKind string
+
+const (
+	ownerDeployment  podOwnerKind = "Deployment"
+	ownerStatefulSet podOwnerKind = "StatefulSet"
+)
+
+// revisionLabels and memberLabels are the labels kind's controller sets on
+// each pod it creates: per revision (pod-template-hash on a Deployment's
+// pods, controller-revision-hash on a StatefulSet's) and per member (a
+// StatefulSet's pod index and name).
+func (k podOwnerKind) revisionLabels() []string {
+	if k == ownerStatefulSet {
+		return []string{appsv1.ControllerRevisionHashLabelKey}
+	}
+	return []string{appsv1.DefaultDeploymentUniqueLabelKey}
+}
+
+func (k podOwnerKind) memberLabels() []string {
+	if k == ownerStatefulSet {
+		return []string{appsv1.PodIndexLabel, appsv1.StatefulSetPodNameLabel}
+	}
+	return nil
+}
+
+// peersAcrossRevisions reports whether a term's matchLabelKeys and
+// mismatchLabelKeys still leave it every replica of a workload of kind whose
+// template carries own, as the scheduler reads them on the pods kind's
+// controller creates. A match key the controller sets per revision or per
+// member leaves out the peers on another revision, or every other member; a
+// mismatch key on a template label, or one the controller sets per revision,
+// leaves out the peers that share its value. A mismatch key the controller
+// sets per member leaves every other member in, and a key no pod carries is
+// ignored, as the scheduler ignores it.
+func peersAcrossRevisions(matchKeys, mismatchKeys []string, own labels.Set, kind podOwnerKind) bool {
+	revision, member := kind.revisionLabels(), kind.memberLabels()
+	for _, k := range matchKeys {
+		if slices.Contains(revision, k) || slices.Contains(member, k) {
+			return false
+		}
+	}
+	for _, k := range mismatchKeys {
+		if slices.Contains(member, k) {
+			// Each member has its own value, so every other member stays in,
+			// whether or not the labels read here carry it.
+			continue
+		}
+		if slices.Contains(revision, k) || own.Has(k) {
+			return false
+		}
+	}
+	return true
+}
+
+// selectsOwnPods reports whether sel selects every pod kind's controller
+// creates from a template labelled own. A requirement on a label the
+// controller sets on each pod, whose value it decides whatever the template
+// says, holds for Exists, fails for DoesNotExist, and cannot be shown for a
+// value, which differs per revision or member. Any other requirement is read
+// against own, as the template sets it. A nil selector selects nothing.
+func selectsOwnPods(sel *metav1.LabelSelector, own labels.Set, kind podOwnerKind) bool {
+	if sel == nil {
+		return false
+	}
+	s, err := metav1.LabelSelectorAsSelector(sel)
+	if err != nil {
+		return false
+	}
+	set := append(kind.revisionLabels(), kind.memberLabels()...)
+	reqs, _ := s.Requirements()
+	// excluded are the member identities NotIn requirements name, by key: a
+	// pod index and a pod name may name one member, which is the pod's own.
+	excluded := map[string]string{}
+	for _, r := range reqs {
+		if slices.Contains(set, r.Key()) {
+			switch {
+			case r.Operator() == selection.Exists:
+			case r.Operator() == selection.NotIn && own.Has(r.Key()) && slices.Contains(kind.memberLabels(), r.Key()) &&
+				r.Values().Len() == 1 && r.Values().Has(own.Get(r.Key())):
+				// A live member's term carries the NotIn on its own index that
+				// the scheduler adds for a mismatchLabelKeys entry: it still
+				// selects every other member.
+				excluded[r.Key()] = own.Get(r.Key())
+			default:
+				return false
+			}
+			continue
+		}
+		if !r.Matches(own) {
+			return false
+		}
+	}
+	// A pod index and a pod name exclude one member only when the name ends
+	// in that index, as a StatefulSet names its pods.
+	index, byIndex := excluded[appsv1.PodIndexLabel]
+	name, byName := excluded[appsv1.StatefulSetPodNameLabel]
+	return !byIndex || !byName || strings.HasSuffix(name, "-"+index)
+}
+
+// namespaceNameOnly reports whether sel selects namespaces by their name
+// label alone, or selects every namespace, so the name decides it.
+func namespaceNameOnly(sel *metav1.LabelSelector) bool {
+	if sel == nil {
+		return false
+	}
+	for k := range sel.MatchLabels {
+		if k != corev1.LabelMetadataName {
+			return false
+		}
+	}
+	for _, r := range sel.MatchExpressions {
+		if r.Key != corev1.LabelMetadataName {
+			return false
+		}
+	}
+	return true
 }
 
 // selectsLabels reports whether sel matches set. A nil selector matches
@@ -5955,13 +6113,13 @@ func selectsLabels(sel *metav1.LabelSelector, set labels.Set) bool {
 // controller never advances CurrentRevision on its own, so a revision mismatch
 // says nothing and readiness is assessed directly.
 func (s *tier2Scan) assessRollout(
-	ns string, sts *appsv1.StatefulSet, want, ready int32,
+	ns string, sts *appsv1.StatefulSet, want, ready int32, pods []corev1.Pod,
 ) (rolling, oneDownRolling, decided bool) {
 	if sts.Spec.UpdateStrategy.Type == appsv1.OnDeleteStatefulSetStrategyType ||
 		sts.Status.UpdateRevision == "" || sts.Status.CurrentRevision == sts.Status.UpdateRevision {
 		return false, false, false
 	}
-	if partition, held := heldAtPartition(sts, want, ready); held {
+	if partition, held := heldAtPartition(sts, want, ready, pods); held {
 		// A rollout staged with a partition has updated every pod it will
 		// until the partition is lowered, and CurrentRevision does not move
 		// until then. With every pod Ready nothing is in progress, so this is
@@ -5996,8 +6154,7 @@ func (s *tier2Scan) assessPlacement(ns string, sts *appsv1.StatefulSet, pods []c
 			continue
 		}
 		if first, dup := nodeOwner[p.Spec.NodeName]; dup {
-			s.fail(tier2CoLocatedAdvice, "%s/%s: pods %s and %s are co-located on node %s",
-				ns, sts.Name, first, p.Name, p.Spec.NodeName)
+			s.coLocated(ns, sts, first, p.Name, p.Spec.NodeName)
 		} else {
 			nodeOwner[p.Spec.NodeName] = p.Name
 		}
@@ -6007,7 +6164,8 @@ func (s *tier2Scan) assessPlacement(ns string, sts *appsv1.StatefulSet, pods []c
 func (s *tier2Scan) setOK(ok bool) {
 	s.state.Tier2StatefulSetsOK = &ok
 	if ok {
-		s.state.Tier2PlacementNotAssessed = len(s.unspread)
+		s.state.Tier2PlacementNotAssessed, s.state.Tier2PeersSharingANode = len(s.unspread), len(s.sharing)
+		s.state.Tier2PlacementDelegated = len(s.delegated)
 	}
 }
 
@@ -6102,12 +6260,7 @@ func (s *tier2Scan) verdict() {
 				"%d quorum StatefulSet(s) healthy, %d %s but at their replica target",
 				s.checkedCount, s.rollingCount, MidRolloutMarker))
 		}
-		if len(s.unspread) == 0 {
-			printSuccess(s.log, fmt.Sprintf("All %d quorum StatefulSet(s) Ready on distinct nodes", s.checkedCount))
-		} else {
-			printSuccess(s.log, fmt.Sprintf("All %d quorum StatefulSet(s) Ready (%d on distinct nodes, %d placement "+
-				"not assessed)", s.checkedCount, s.checkedCount-len(s.unspread), len(s.unspread)))
-		}
+		printSuccess(s.log, s.readyMessage())
 		s.setOK(true)
 	}
 }
@@ -6398,7 +6551,7 @@ func stalledPodReason(sts *appsv1.StatefulSet, p *corev1.Pod) string {
 	// will not replace one that is down there, so it stays down.
 	if rev := p.Labels[appsv1.ControllerRevisionHashLabelKey]; rev != "" && rev != sts.Status.UpdateRevision {
 		if partition := rollingUpdatePartition(sts); partition > 0 {
-			if ordinal := podOrdinal(sts, p); ordinal >= 0 && ordinal < partition {
+			if index := replicaIndex(sts, p); index >= 0 && index < partition {
 				return fmt.Sprintf("pod %s is down below the rollout partition %d, so the rollout will not replace it",
 					p.Name, partition)
 			}
@@ -6419,8 +6572,8 @@ func stalledPodReason(sts *appsv1.StatefulSet, p *corev1.Pod) string {
 	return ""
 }
 
-// rollingUpdatePartition is the ordinal below which a RollingUpdate leaves
-// pods on their old revision, 0 when there is none.
+// rollingUpdatePartition is the replica index below which a RollingUpdate
+// leaves pods on their old revision, 0 when there is none.
 func rollingUpdatePartition(sts *appsv1.StatefulSet) int {
 	if ru := sts.Spec.UpdateStrategy.RollingUpdate; ru != nil && ru.Partition != nil {
 		return int(*ru.Partition)
@@ -6431,10 +6584,27 @@ func rollingUpdatePartition(sts *appsv1.StatefulSet) int {
 // heldAtPartition reports whether sts's RollingUpdate is held at its
 // partition, which it returns: it has updated every pod the partition lets
 // it, and ready of its want members are all Ready, so nothing is in progress
-// until the partition is lowered.
-func heldAtPartition(sts *appsv1.StatefulSet, want, ready int32) (int, bool) {
+// until the partition is lowered. Its count of updated pods can be met by an
+// updated member below the partition while one at or above it is still on
+// the old revision, so each wanted member pods shows is judged too; with no
+// pods, the count decides.
+func heldAtPartition(sts *appsv1.StatefulSet, want, ready int32, pods []corev1.Pod) (int, bool) {
 	partition := rollingUpdatePartition(sts)
-	return partition, partition > 0 && int(sts.Status.UpdatedReplicas) >= int(want)-partition && ready >= want
+	if partition <= 0 || int(sts.Status.UpdatedReplicas) < int(want)-partition || ready < want {
+		return partition, false
+	}
+	for i := range pods {
+		p := &pods[i]
+		if p.DeletionTimestamp != nil || !metav1.IsControlledBy(p, sts) || !desiredMember(sts, p) ||
+			replicaIndex(sts, p) < partition {
+			continue
+		}
+		// A pod with no revision label is not on the update revision either.
+		if p.Labels[appsv1.ControllerRevisionHashLabelKey] != sts.Status.UpdateRevision {
+			return partition, false
+		}
+	}
+	return partition, true
 }
 
 // desiredMember reports whether p is a member sts wants: its replica index is
