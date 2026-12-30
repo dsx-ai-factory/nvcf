@@ -59,7 +59,7 @@ CREATE CUSTOM INDEX IF NOT EXISTS idx_requests_by_nca_id
 CREATE CUSTOM INDEX IF NOT EXISTS  idx_requests_by_creation_day
     ON test.requests  (creation_bucket) USING 'StorageAttachedIndex';
 
-
+// Deprecated
 CREATE TABLE IF NOT exists test.requests_by_day (
 truncated_ts_by_day timestamp,
 request_id text,
@@ -129,6 +129,7 @@ CREATE CUSTOM INDEX IF NOT EXISTS  idx_instances_by_creation_day
     ON test.instances (creation_bucket) USING 'StorageAttachedIndex';
 
 
+// Deprecated
 CREATE TABLE IF NOT exists test.instances_by_day (
 truncated_ts_by_day timestamp,
 instance_id text,

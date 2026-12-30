@@ -16,8 +16,6 @@
  */
 package com.nvidia.icms.outbound.cassandra.instance;
 
-import com.nvidia.icms.outbound.cassandra.instance.entity.InstanceByDayEntity;
-import com.nvidia.icms.outbound.cassandra.instance.entity.InstanceByDayKey;
 import com.nvidia.icms.outbound.cassandra.instance.entity.InstanceByZoneEntity;
 import com.nvidia.icms.outbound.cassandra.instance.entity.InstanceByZoneKey;
 import com.nvidia.icms.outbound.cassandra.instance.entity.InstanceV2Entity;
@@ -62,20 +60,6 @@ public class InstanceConverter {
                 .instanceType(entity.getInstanceType())
                 .instanceIps(entity.getInstanceIps())
                 .request(entity.getRequestRawData())
-                .build();
-    }
-
-    public static InstanceByDayEntity toInstanceByDayEntity(
-            @NotNull InstanceV2Entity entity) {
-        Instant entityDay = TimeUtils.getDateFromInstant(
-                TimeUtils.getInstantFromUuid(entity.getCreateTimeuuid()));
-        return InstanceByDayEntity.builder()
-                .key(InstanceByDayKey.builder()
-                             .truncatedTsByDay(entityDay)
-                             .instanceId(entity.getInstanceId())
-                             .build())
-                .requestId(entity.getRequestId())
-                .createTimeuuid(entity.getCreateTimeuuid())
                 .build();
     }
 

@@ -119,7 +119,6 @@ class InstanceRequestBatchwiseFlagRepositoryTest extends InstanceRequestTestBase
         var observedRequests = Mockito.mock(InstanceRequestV2Repo.class,
                 AdditionalAnswers.delegatesTo(requests));
         var observedRepository = new InstanceRequestV2Repository(observedRequests,
-                Mockito.mock(InstanceRequestV2ByDayRepo.class),
                 Mockito.mock(TelemetryEventClient.class),
                 Mockito.mock(IcmsConfigurationProperties.class));
         Mockito.doAnswer(invocation -> {
@@ -160,7 +159,6 @@ class InstanceRequestBatchwiseFlagRepositoryTest extends InstanceRequestTestBase
         var observedRequests = Mockito.mock(InstanceRequestV2Repo.class,
                 AdditionalAnswers.delegatesTo(requests));
         var observedRepository = new InstanceRequestV2Repository(observedRequests,
-                Mockito.mock(InstanceRequestV2ByDayRepo.class),
                 Mockito.mock(TelemetryEventClient.class),
                 Mockito.mock(IcmsConfigurationProperties.class));
         var cause = new IllegalStateException("Batch accounting update unavailable");
