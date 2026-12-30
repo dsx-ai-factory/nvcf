@@ -23,6 +23,7 @@ import (
 	"encoding/base64"
 	"math"
 	"sort"
+	"strings"
 	"testing"
 	"time"
 
@@ -344,15 +345,18 @@ func Test_applyContainerTaskCreationMessage(t *testing.T) {
 		err = runtime.DefaultUnstructuredConverter.FromUnstructured(u.Object, &secretList.Items[i])
 		require.NoError(t, err)
 	}
-	if assert.Len(t, secretList.Items, 2) {
-		assert.Equal(t, "worker-"+req.Name+"-regcred-0", secretList.Items[0].Name)
-		assert.Equal(t, expOwnerRefsForReq, secretList.Items[0].OwnerReferences)
-		assert.Equal(t, expLabels, secretList.Items[0].Labels)
-		assert.Equal(t, expAnnos, secretList.Items[0].Annotations)
-		assert.Equal(t, "workload-"+req.Name+"-regcred-0", secretList.Items[1].Name)
-		assert.Equal(t, expOwnerRefsForReq, secretList.Items[1].OwnerReferences)
-		assert.Equal(t, expLabels, secretList.Items[1].Labels)
-		assert.Equal(t, expAnnos, secretList.Items[1].Annotations)
+	if assert.Len(t, secretList.Items, 3) {
+		// The list is sorted by name.
+		assert.True(t, strings.HasPrefix(secretList.Items[0].Name, common.WorkerCredentialsSecretPrefix), secretList.Items[0].Name)
+		assert.True(t, strings.HasSuffix(secretList.Items[0].Name, "-"+req.Name), secretList.Items[0].Name)
+		assert.Equal(t, corev1.SecretTypeOpaque, secretList.Items[0].Type)
+		assert.Equal(t, "worker-"+req.Name+"-regcred-0", secretList.Items[1].Name)
+		assert.Equal(t, "workload-"+req.Name+"-regcred-0", secretList.Items[2].Name)
+		for _, s := range secretList.Items {
+			assert.Equal(t, expOwnerRefsForReq, s.OwnerReferences, s.Name)
+			assert.Equal(t, expLabels, s.Labels, s.Name)
+			assert.Equal(t, expAnnos, s.Annotations, s.Name)
+		}
 	}
 
 	req, err = k8sClients.BART.NvcaV2beta1().ICMSRequests(bc.requestsNamespace).Get(ctx, srName, metav1.GetOptions{})

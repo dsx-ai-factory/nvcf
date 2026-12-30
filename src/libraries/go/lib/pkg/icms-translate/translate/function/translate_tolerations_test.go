@@ -240,7 +240,7 @@ func TestTranslateHelmChartLLM_AddsRouterAndCredentialContainers(t *testing.T) {
 	credentialManager := findContainerByName(t, utilsPod.Spec.Containers, "llm-credential-manager")
 	assert.Equal(t, "nvcr.io/nvidia/credential-manager:latest", credentialManager.Image)
 	credentialEnv := envSliceToMap(credentialManager.Env)
-	assert.Equal(t, "worker-token", credentialEnv["NVCF_WORKER_TOKEN"])
+	assertEnvFromWorkerSecret(t, objs, credentialManager.Env, "NVCF_WORKER_TOKEN", "worker-token")
 	assert.Equal(t, "grpc.example.com", credentialEnv["NVCF_FQDN_GRPC"])
 	assert.Equal(t, ConfigDirPath, credentialEnv["SHARED_CONFIG_DIR"])
 	assert.Equal(t, "/var/run/llm/worker-token", credentialEnv["WORKER_TOKEN_PATH"])
@@ -305,7 +305,7 @@ func TestTranslateContainerLLM_AddsRouterAndCredentialContainers(t *testing.T) {
 	credentialManager := findContainerByName(t, pod.Spec.Containers, "llm-credential-manager")
 	assert.Equal(t, "nvcr.io/nvidia/credential-manager:latest", credentialManager.Image)
 	credentialEnv := envSliceToMap(credentialManager.Env)
-	assert.Equal(t, "worker-token", credentialEnv["NVCF_WORKER_TOKEN"])
+	assertEnvFromWorkerSecret(t, objs, credentialManager.Env, "NVCF_WORKER_TOKEN", "worker-token")
 	assert.NotContains(t, credentialEnv, "ESS_ASSERTION_TOKEN_PATH")
 	for _, mount := range credentialManager.VolumeMounts {
 		assert.NotEqual(t, common.EssDataVolumeName, mount.Name)

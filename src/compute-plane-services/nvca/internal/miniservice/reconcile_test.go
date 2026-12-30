@@ -915,7 +915,8 @@ rules:
 	gotSecrets := &corev1.SecretList{}
 	err = r.Client.List(ctx, gotSecrets, client.InNamespace(ms.Spec.Namespace))
 	require.NoError(t, err)
-	require.Len(t, gotSecrets.Items, 4)
+	// The worker credentials Secret sorts between the chart download and image creds Secrets.
+	require.Len(t, gotSecrets.Items, 5)
 	sort.Slice(gotSecrets.Items, func(i, j int) bool {
 		return gotSecrets.Items[i].Name < gotSecrets.Items[j].Name
 	})
@@ -932,6 +933,16 @@ rules:
 			"password": "6f634d85-931e-41f6-a2ec-67b8750f127e",
 		},
 	}, gotSecrets.Items[0])
+	workerCreds := gotSecrets.Items[1]
+	assert.True(t, strings.HasPrefix(workerCreds.Name, common.WorkerCredentialsSecretPrefix), workerCreds.Name)
+	assert.True(t, strings.HasSuffix(workerCreds.Name, "-sr-foo"), workerCreds.Name)
+	assert.Equal(t, corev1.SecretTypeOpaque, workerCreds.Type)
+	assert.Equal(t, translatedLabels, workerCreds.Labels)
+	assert.Equal(t, translatedInfraAnnotations, workerCreds.Annotations)
+	assert.NotEmpty(t, workerCreds.StringData)
+	for k := range workerCreds.StringData {
+		assert.True(t, common.IsWorkerSecretEnv(k), "%s is not a worker credential", k)
+	}
 	assert.Equal(t, corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "sr-foo-image-creds", Namespace: ms.Spec.Namespace,
@@ -944,7 +955,7 @@ rules:
 			common.ContainerRegistriesCredentialsEnv: []byte("eyJrOHNTZWNyZXRzIjpbeyJhdXRocyI6eyJyZWdpc3RyeS5leGFtcGxlLnRlc3QiOnsiYXV0aCI6ImRHVnpkQzExYzJWeU9uUmxjM1F0Y0dGemN3PT0ifX19XX0="),
 			common.SidecarRegistryCredentialEnv:      []byte("eyJhdXRocyI6eyJyZWdpc3RyeS5leGFtcGxlLnRlc3QiOnsiYXV0aCI6ImRHVnpkQzExYzJWeU9uUmxjM1F0Y0dGemN3PT0ifX19"),
 		},
-	}, gotSecrets.Items[1])
+	}, gotSecrets.Items[2])
 	assert.Equal(t, corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "worker-sr-foo-regcred-0", Namespace: ms.Spec.Namespace,
@@ -956,7 +967,7 @@ rules:
 			corev1.DockerConfigJsonKey: `{"auths":{"registry.example.test":{"auth":"dGVzdC11c2VyOnRlc3QtcGFzcw=="}}}`,
 		},
 		Type: corev1.SecretTypeDockerConfigJson,
-	}, gotSecrets.Items[2])
+	}, gotSecrets.Items[3])
 	assert.Equal(t, corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "workload-sr-foo-regcred-0", Namespace: ms.Spec.Namespace,
@@ -968,7 +979,7 @@ rules:
 			corev1.DockerConfigJsonKey: `{"auths":{"registry.example.test":{"auth":"dGVzdC11c2VyOnRlc3QtcGFzcw=="}}}`,
 		},
 		Type: corev1.SecretTypeDockerConfigJson,
-	}, gotSecrets.Items[3])
+	}, gotSecrets.Items[4])
 
 	err = r.Client.Get(ctx, client.ObjectKeyFromObject(ms), ms)
 	require.NoError(t, err)
@@ -2879,7 +2890,8 @@ rules:
 	gotSecrets := &corev1.SecretList{}
 	err = r.Client.List(ctx, gotSecrets, client.InNamespace(ms.Spec.Namespace))
 	require.NoError(t, err)
-	require.Len(t, gotSecrets.Items, 4)
+	// The worker credentials Secret sorts between the chart download and image creds Secrets.
+	require.Len(t, gotSecrets.Items, 5)
 	sort.Slice(gotSecrets.Items, func(i, j int) bool {
 		return gotSecrets.Items[i].Name < gotSecrets.Items[j].Name
 	})
@@ -2896,6 +2908,16 @@ rules:
 			"password": "6f634d85-931e-41f6-a2ec-67b8750f127e",
 		},
 	}, gotSecrets.Items[0])
+	workerCreds := gotSecrets.Items[1]
+	assert.True(t, strings.HasPrefix(workerCreds.Name, common.WorkerCredentialsSecretPrefix), workerCreds.Name)
+	assert.True(t, strings.HasSuffix(workerCreds.Name, "-sr-bar"), workerCreds.Name)
+	assert.Equal(t, corev1.SecretTypeOpaque, workerCreds.Type)
+	assert.Equal(t, translatedLabels, workerCreds.Labels)
+	assert.Equal(t, translatedInfraAnnotations, workerCreds.Annotations)
+	assert.NotEmpty(t, workerCreds.StringData)
+	for k := range workerCreds.StringData {
+		assert.True(t, common.IsWorkerSecretEnv(k), "%s is not a worker credential", k)
+	}
 	assert.Equal(t, corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "sr-bar-image-creds", Namespace: ms.Spec.Namespace,
@@ -2908,7 +2930,7 @@ rules:
 			common.ContainerRegistriesCredentialsEnv: []byte("eyJrOHNTZWNyZXRzIjpbeyJhdXRocyI6eyJyZWdpc3RyeS5leGFtcGxlLnRlc3QiOnsiYXV0aCI6ImRHVnpkQzExYzJWeU9uUmxjM1F0Y0dGemN3PT0ifX19XX0="),
 			common.SidecarRegistryCredentialEnv:      []byte("eyJhdXRocyI6eyJyZWdpc3RyeS5leGFtcGxlLnRlc3QiOnsiYXV0aCI6ImRHVnpkQzExYzJWeU9uUmxjM1F0Y0dGemN3PT0ifX19"),
 		},
-	}, gotSecrets.Items[1])
+	}, gotSecrets.Items[2])
 	assert.Equal(t, corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "worker-sr-bar-regcred-0", Namespace: ms.Spec.Namespace,
@@ -2920,7 +2942,7 @@ rules:
 			corev1.DockerConfigJsonKey: `{"auths":{"registry.example.test":{"auth":"dGVzdC11c2VyOnRlc3QtcGFzcw=="}}}`,
 		},
 		Type: corev1.SecretTypeDockerConfigJson,
-	}, gotSecrets.Items[2])
+	}, gotSecrets.Items[3])
 	assert.Equal(t, corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "workload-sr-bar-regcred-0", Namespace: ms.Spec.Namespace,
@@ -2932,7 +2954,7 @@ rules:
 			corev1.DockerConfigJsonKey: `{"auths":{"registry.example.test":{"auth":"dGVzdC11c2VyOnRlc3QtcGFzcw=="}}}`,
 		},
 		Type: corev1.SecretTypeDockerConfigJson,
-	}, gotSecrets.Items[3])
+	}, gotSecrets.Items[4])
 
 	err = r.Client.Get(ctx, client.ObjectKeyFromObject(ms), ms)
 	require.NoError(t, err)

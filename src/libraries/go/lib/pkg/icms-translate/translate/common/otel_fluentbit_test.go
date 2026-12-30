@@ -168,6 +168,7 @@ func TestSetupPodTelemetry_WithFluentbit(t *testing.T) {
 		"test-otel-config",
 		"",
 		corev1.ResourceRequirements{}, // Use default OTEL resources
+		NewWorkerEnv("test", allEnvSet),
 	)
 	require.NoError(t, err)
 
@@ -271,6 +272,7 @@ func TestSetupPodTelemetry_WithoutFluentbit(t *testing.T) {
 		"test-otel-config",
 		"",
 		corev1.ResourceRequirements{}, // Use default OTEL resources
+		NewWorkerEnv("test", allEnvSet),
 	)
 	require.NoError(t, err)
 
@@ -346,6 +348,7 @@ func TestSetupPodTelemetry_FeatureFlagDisabled(t *testing.T) {
 		"test-otel-config",
 		"",
 		corev1.ResourceRequirements{}, // Use default OTEL resources
+		NewWorkerEnv("test", allEnvSet),
 	)
 	require.NoError(t, err)
 
@@ -449,6 +452,7 @@ func TestSetupPodTelemetry_WithCustomResources(t *testing.T) {
 		"test-otel-config",
 		"",
 		corev1.ResourceRequirements{}, // Use default OTEL resources
+		NewWorkerEnv("test", allEnvSet),
 	)
 	require.NoError(t, err)
 

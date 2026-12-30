@@ -184,6 +184,11 @@ func translateContainer(t CreationQueueMessage, tcfg TranslateConfig) (objs []me
 		imagePullSecrets = append(imagePullSecrets, corev1.LocalObjectReference{Name: pullSecret.Name})
 	}
 
+	workerEnv := common.NewWorkerEnv(tcfg.ObjectNameBase, allEnvSet)
+	if s := workerEnv.Secret(); s != nil {
+		objs = append(objs, s)
+	}
+
 	if cls := t.LaunchSpecification.CacheLaunchSpecification; cls != nil {
 		cacheObjs, err := cache.Translate(cls, allEnvSet, workerImagePullSecrets, t.Details.TaskID)
 		if err != nil {
@@ -331,9 +336,15 @@ func translateContainer(t CreationQueueMessage, tcfg TranslateConfig) (objs []me
 			Name:  "INSTANCE_ID",
 			Value: instanceID,
 		}
-		initEnvs := common.MapToEnv(allEnvSet)
+		initEnvs, err := workerEnv.EnvVars(common.WorkerInitContainer, allEnvSet)
+		if err != nil {
+			return nil, err
+		}
 		initEnvs = append(initEnvs, instanceIDEnv)
-		utilsEnvs := common.MapToEnv(allEnvSet)
+		utilsEnvs, err := workerEnv.EnvVars(common.WorkerUtilsContainer, allEnvSet)
+		if err != nil {
+			return nil, err
+		}
 		utilsEnvs = append(utilsEnvs, extraUtilsEnvs...)
 		utilsEnvs = append(utilsEnvs, instanceIDEnv)
 
@@ -447,7 +458,7 @@ func translateContainer(t CreationQueueMessage, tcfg TranslateConfig) (objs []me
 			if err := common.SetupPodTelemetry(
 				pod, telLaunchSpec, allEnvSet, common.WorkloadTypeContainer,
 				tcfg.ClusterRegion, instanceID, tcfg.Namespace, common.TaskEnvVars(),
-				appName, otelCMName, common.OTelCollectorBindAllAddresses, tcfg.OTelResources,
+				appName, otelCMName, common.OTelCollectorBindAllAddresses, tcfg.OTelResources, workerEnv,
 			); err != nil {
 				return nil, err
 			}

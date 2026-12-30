@@ -56,6 +56,7 @@ go_test(
         "lls_test.go",
         "translate_tolerations_test.go",
         "types_test.go",
+        "worker_env_test.go",
     ],
     embed = [":function"],
     deps = [
@@ -63,6 +64,7 @@ go_test(
         "@com_github_stretchr_testify//assert",
         "@com_github_stretchr_testify//require",
         "@io_k8s_api//apps/v1:apps",
+        "@io_k8s_api//batch/v1:batch",
         "@io_k8s_api//core/v1:core",
         "@io_k8s_apimachinery//pkg/api/resource",
         "@io_k8s_apimachinery//pkg/apis/meta/v1:meta",
