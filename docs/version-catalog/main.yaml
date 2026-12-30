@@ -597,6 +597,12 @@ manifest:
       requirement: required
       description: Provides messaging for function deployment and invocation.
       upstream_url: https://github.com/nats-io/nats-server
+    - artifact_id: prometheus-nats-exporter
+      plane: control
+      kind: service-image
+      requirement: optional
+      description: Exposes NATS server metrics for Prometheus when the optional exporter is enabled.
+      upstream_url: https://github.com/nats-io/prometheus-nats-exporter
     - artifact_id: nats-server-config-reloader
       plane: shared
       kind: service-image
@@ -1120,6 +1126,14 @@ artifacts:
     stacks:
       - self-managed
     requirement: required
+  - name: prometheus-nats-exporter
+    type: image
+    registry: public-images
+    upstream_repository: docker.io/natsio/prometheus-nats-exporter
+    version: 0.17.3
+    stacks:
+      - self-managed
+    requirement: optional
   - name: nats-server-config-reloader
     type: image
     registry: public-images

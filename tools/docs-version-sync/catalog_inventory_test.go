@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -424,6 +426,116 @@ func TestCatalogRefreshPromotesSupplementalImageReportedByInventory(t *testing.T
 		if artifact.Name == "byoo-otel-collector" {
 			t.Fatalf("supplemental artifact %#v was retained after the inventory reported it", artifact)
 		}
+	}
+}
+
+func TestCatalogRefreshSelectsOptionalExporterFromInventory(t *testing.T) {
+	inputs := natsOptionalImageInputs(t, natsExporterRepository+":0.17.3")
+	inputs[0].OptionalImages = []resolvedInventoryOptionalImage{{Release: "nats", Repository: natsExporterRepository}}
+	inventory, err := generateResolvedStackInventory(resolvedInventoryTestSource(), inputs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot := stackSourceSnapshot{Release: inventory.Source, Files: testCatalogPinSourceBytes()}
+	base := testCatalog()
+	const exporter = "prometheus-nats-exporter"
+	entry := ManifestEntry{
+		ArtifactID: exporter, Plane: ManifestPlaneControl, Kind: ManifestKindServiceImage,
+		Requirement: ManifestOptional, Description: "NATS metrics.",
+	}
+	base.Artifacts = append(base.Artifacts, Artifact{
+		Name: exporter, Type: ArtifactTypeImage, Registry: defaultImageRegistry,
+		Version: "0.17.3", Stacks: []string{selfManagedStackKey}, Requirement: ManifestOptional,
+	})
+	base.Manifest.Entries = append(base.Manifest.Entries,
+		ManifestEntry{ArtifactID: "helm-nvcf-llm-request-router", Plane: ManifestPlaneControl, Kind: ManifestKindChart, Description: "Request router."},
+		ManifestEntry{ArtifactID: "nvcf-gateway-routes", Plane: ManifestPlaneControl, Kind: ManifestKindChart, Description: "Gateway routes."},
+		ManifestEntry{ArtifactID: "pylon", Plane: ManifestPlaneControl, Kind: ManifestKindServiceImage, Description: "Pylon."},
+		ManifestEntry{ArtifactID: "helm-nvcf-nats", Plane: ManifestPlaneControl, Kind: ManifestKindChart, Description: "NATS chart."},
+		ManifestEntry{ArtifactID: "nats-server", Plane: ManifestPlaneControl, Kind: ManifestKindServiceImage, Description: "NATS server."},
+		entry,
+	)
+
+	without := inventory
+	without.Artifacts = slices.DeleteFunc(slices.Clone(inventory.Artifacts), func(a resolvedInventoryArtifact) bool {
+		return a.Name == exporter
+	})
+	refresh := func(selected resolvedStackInventory, previous *Catalog) *Catalog {
+		t.Helper()
+		catalog, err := buildCatalogFromResolvedStackInventory(selected, snapshot, previous)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return catalog
+	}
+	check := func(catalog *Catalog, present bool) {
+		t.Helper()
+		rendered, err := Render("manifest-artifact-registry-paths", catalog)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, found := catalog.findArtifact(exporter); found != present {
+			t.Fatalf("exporter artifact present = %t, want %t", found, present)
+		}
+		if !strings.Contains(rendered, "| `llm-api-gateway` |") {
+			t.Fatal("independent image lost during refresh")
+		}
+		if !present {
+			if strings.Contains(rendered, exporter) {
+				t.Fatal("exporter present without an inventory source")
+			}
+			return
+		}
+		if strings.Count(rendered, "| `prometheus-nats-exporter` |") != 1 ||
+			!strings.Contains(rendered, "| `prometheus-nats-exporter` | `0.17.3` | `self-managed` | Optional |") {
+			t.Fatal("expected one optional exporter row")
+		}
+	}
+
+	older := refresh(without, base)
+	check(older, false)
+	check(refresh(inventory, base), true)
+
+	path := filepath.Join(t.TempDir(), "main.yaml")
+	if err := WriteCatalog(path, older); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := LoadCatalog(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := refresh(inventory, saved)
+	if _, err := Render("manifest-artifact-registry-paths", next); err == nil || !strings.Contains(err.Error(), "unclassified artifacts: "+exporter) {
+		t.Fatalf("new artifact without metadata: got %v, want an unclassified exporter", err)
+	}
+	next.Manifest.Entries = append(next.Manifest.Entries, entry)
+	check(refresh(inventory, next), true)
+
+	const required = "required-sidecar"
+	conflict := *base
+	conflict.Artifacts = append(slices.Clone(base.Artifacts), Artifact{
+		Name: required, Type: ArtifactTypeImage, Registry: defaultImageRegistry,
+		Version: "1.2.3", Stacks: []string{selfManagedStackKey}, Requirement: ManifestRequired,
+	})
+	conflict.Manifest.Entries = append(slices.Clone(base.Manifest.Entries), ManifestEntry{
+		ArtifactID: required, Plane: ManifestPlaneControl, Kind: ManifestKindServiceImage,
+		Requirement: ManifestOptional, Description: "Required by the inventory.",
+	})
+	for _, selected := range []resolvedStackInventory{without, inventory} {
+		updated := refresh(selected, &conflict)
+		_, err := Render("manifest-artifact-registry-paths", updated)
+		if err == nil || !strings.Contains(err.Error(), "unknown artifact "+required) {
+			_, present := updated.findArtifact(exporter)
+			t.Errorf("exporter present = %t: got %v, want an unknown artifact error for %s", present, err, required)
+		}
+	}
+	conflict.Artifacts[len(conflict.Artifacts)-1].Requirement = ""
+	check(refresh(without, &conflict), false)
+
+	entry.Requirement = ManifestRequired
+	base.Manifest.Entries[len(base.Manifest.Entries)-1] = entry
+	if _, err := resolveManifestEntries(refresh(without, base)); err == nil || !strings.Contains(err.Error(), "unknown artifact "+exporter) {
+		t.Fatalf("missing required exporter: got %v, want an unknown artifact error", err)
 	}
 }
 

@@ -45,15 +45,25 @@ metrics:
 ```
 
 **ServiceMonitor Validation:**
-ServiceMonitor can only be enabled when metrics are enabled:
+With `metrics.enabled=true` the chart renders a ServiceMonitor, as in earlier
+chart versions. `metrics.serviceMonitor.enabled` is kept for compatibility: it
+does not control rendering, and it must not be true while metrics are disabled.
+`metrics.serviceMonitor.create` is the opt-out: the boolean `false` keeps the
+metrics port and Service without a ServiceMonitor, for clusters without the
+Prometheus Operator CRDs. Any other value keeps the ServiceMonitor:
 
 ```yaml
-# Valid: Both metrics and ServiceMonitor enabled
+# Valid: metrics on (a ServiceMonitor renders)
+metrics:
+  enabled: true
+  port: "9090"
+
+# Valid: metrics on, ServiceMonitor opted out (no ServiceMonitor)
 metrics:
   enabled: true
   port: "9090"
   serviceMonitor:
-    enabled: true
+    create: false
 
 # Valid: Both metrics and ServiceMonitor disabled
 metrics:
@@ -182,24 +192,17 @@ tracing:
 
 ## Testing Validation
 
-You can test the validation rules using the provided test script:
-
-```bash
-./scripts/test-helm-validation.sh
-```
-
-Or manually test specific configurations:
+You can test the validation rules with `helm template`. Run the commands in this README from
+the chart directory, `deploy/helm/nats-auth-callout`, where `.` is the chart:
 
 ```bash
 # Test valid configuration
-helm template test-release ./deploy --set serviceConfig.database.provider=sqlite
+helm template test-release . --set serviceConfig.database.provider=sqlite
 
 # Test invalid configuration (should fail)
-helm template test-release ./deploy \
-  --set serviceConfig.database.provider=postgres \
-  --set postgres.username="" \
-  --set postgres.password="" \
-  --set postgres.existingSecret=""
+helm template test-release . \
+  --set metrics.enabled=false \
+  --set metrics.serviceMonitor.enabled=true
 ```
 
 ## Installation Examples
@@ -207,13 +210,13 @@ helm template test-release ./deploy \
 ### SQLite (Default)
 
 ```bash
-helm install my-release ./deploy
+helm install my-release .
 ```
 
 ### PostgreSQL with credentials
 
 ```bash
-helm install my-release ./deploy \
+helm install my-release . \
   --set serviceConfig.database.provider=postgres \
   --set postgres.username=myuser \
   --set postgres.password=mypass
@@ -228,32 +231,55 @@ kubectl create secret generic my-postgres-secret \
   --from-literal=postgres_password=mypass
 
 # Install with existing secret
-helm install my-release ./deploy \
+helm install my-release . \
   --set serviceConfig.database.provider=postgres \
   --set postgres.existingSecret=my-postgres-secret
 ```
 
 ### With metrics enabled
 
+This renders a ServiceMonitor, so it needs the Prometheus Operator CRDs unless
+`metrics.serviceMonitor.create` is false.
+
 ```bash
-helm install my-release ./deploy \
+helm install my-release . \
   --set metrics.enabled=true \
   --set metrics.port=9090
 ```
 
-### With metrics and Grafana dashboard enabled
+### With metrics, a ServiceMonitor and a Grafana dashboard enabled
+
+The ServiceMonitor needs the Prometheus Operator CRDs. It renders whenever
+`metrics.enabled` is true, as in earlier chart versions, unless
+`metrics.serviceMonitor.create` is false, which keeps the metrics Service and
+drops the ServiceMonitor. The dashboard queries use `job="<metrics Service name>"`, the
+value Prometheus assigns to the targets of the chart's ServiceMonitor. Without
+that monitor, panels stay empty unless the scrape config sets the same `job`
+name.
 
 ```bash
-helm install my-release ./deploy \
+helm install my-release . \
   --set metrics.enabled=true \
   --set metrics.port=9090 \
   --set dashboard.enabled=true
 ```
 
+### Discovery by the bundled observability Target Allocator
+
+The bundled Target Allocator selects only ServiceMonitors labelled
+`nvcf.nvidia.com/observability-target: "true"`. The chart does not add this
+label, so set it through `metrics.serviceMonitor.labels`:
+
+```bash
+helm install my-release . \
+  --set metrics.enabled=true \
+  --set-string 'metrics.serviceMonitor.labels.nvcf\.nvidia\.com/observability-target=true'
+```
+
 ### With custom health check configuration
 
 ```bash
-helm install my-release ./deploy \
+helm install my-release . \
   --set healthChecks.livenessProbe.initialDelaySeconds=15 \
   --set healthChecks.readinessProbe.periodSeconds=10 \
   --set healthChecks.startupProbe.enabled=true
@@ -262,7 +288,7 @@ helm install my-release ./deploy \
 ### With health checks disabled
 
 ```bash
-helm install my-release ./deploy \
+helm install my-release . \
   --set healthChecks.livenessProbe.enabled=false \
   --set healthChecks.readinessProbe.enabled=false
 ```

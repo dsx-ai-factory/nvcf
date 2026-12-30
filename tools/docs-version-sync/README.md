@@ -216,6 +216,11 @@ If the command reports an unclassified artifact, add its metadata under
 `manifest.entries` as described below and rerun the command. Do not edit a
 generated documentation block by hand.
 
+If the selected release omits an optional artifact already listed on main,
+the refresh drops its manifest entry when no version of that artifact remains.
+If you save that catalog and a later release includes the artifact again,
+restore its `manifest.entries` record and rerun the sync.
+
 Artifacts that share a name get distinct catalog IDs: `<name>-<type>` for a
 chart and an image with the same name, and `<name>-<type>-<version>` for two
 versions of one artifact. When an update replaces an ID that a manifest entry
@@ -288,6 +293,8 @@ For a chart or image deployed by any stack:
    - For a release behind a new optional setting, add that setting to the
      matching `fullOverrides` entry in
      owning `release-inventory.yaml`.
+   - For an optional image that a setting adds to a required release, also list
+     it under `optionalImages` (release and repository) in the same state.
    - For a new Helmfile state, add a `states` entry in that file.
    - If an independently released chart must be rendered from its immutable
      GitHub tag, add it to

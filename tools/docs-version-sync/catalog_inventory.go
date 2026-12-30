@@ -374,19 +374,19 @@ func migrateManifestArtifactIDs(catalog, base *Catalog) {
 		identity := artifactNameAndTypeKey(artifact)
 		currentByIdentity[identity] = append(currentByIdentity[identity], artifact.catalogKey())
 	}
-	previousKeys := make(map[string]struct{})
+	previousRequirements := make(map[string]ManifestRequirement)
 	previousByIdentity := make(map[string][]string)
 	for _, artifact := range append(append([]Artifact{}, base.Artifacts...), base.SupplementalArtifacts...) {
-		previousKeys[artifact.catalogKey()] = struct{}{}
+		previousRequirements[artifact.catalogKey()] = artifact.Requirement
 		identity := artifactNameAndTypeKey(artifact)
 		previousByIdentity[identity] = append(previousByIdentity[identity], artifact.catalogKey())
 	}
-	referenced := make(map[string]struct{}, len(catalog.Manifest.Entries))
+	referenced := make(map[string]ManifestRequirement, len(catalog.Manifest.Entries))
 	for _, entry := range catalog.Manifest.Entries {
-		referenced[entry.ArtifactID] = struct{}{}
+		referenced[entry.ArtifactID] = entry.Requirement
 	}
 
-	renamed := make(map[string][]string)
+	replacements := make(map[string][]string)
 	for identity, keys := range previousByIdentity {
 		var removed, added []string
 		for _, key := range keys {
@@ -394,8 +394,18 @@ func migrateManifestArtifactIDs(catalog, base *Catalog) {
 				removed = append(removed, key)
 			}
 		}
+		// An older release may omit an optional artifact already classified on main.
+		if len(currentByIdentity[identity]) == 0 {
+			for _, key := range removed {
+				requirement := previousRequirements[key]
+				if referenced[key] == ManifestOptional && (requirement == "" || requirement == ManifestOptional) {
+					replacements[key] = nil
+				}
+			}
+			continue
+		}
 		for _, key := range currentByIdentity[identity] {
-			_, existed := previousKeys[key]
+			_, existed := previousRequirements[key]
 			_, classified := referenced[key]
 			if !existed && !classified {
 				added = append(added, key)
@@ -405,14 +415,14 @@ func migrateManifestArtifactIDs(catalog, base *Catalog) {
 			continue
 		}
 		sort.Strings(added)
-		renamed[removed[0]] = added
+		replacements[removed[0]] = added
 	}
-	if len(renamed) == 0 {
+	if len(replacements) == 0 {
 		return
 	}
 	entries := make([]ManifestEntry, 0, len(catalog.Manifest.Entries))
 	for _, entry := range catalog.Manifest.Entries {
-		next, ok := renamed[entry.ArtifactID]
+		next, ok := replacements[entry.ArtifactID]
 		if !ok {
 			entries = append(entries, entry)
 			continue

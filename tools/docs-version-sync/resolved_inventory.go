@@ -63,6 +63,14 @@ type resolvedInventoryPlaneInput struct {
 	Name              string
 	ReleaseList       []byte
 	ManifestByRelease map[string][]byte
+	OptionalImages    []resolvedInventoryOptionalImage
+}
+
+// resolvedInventoryOptionalImage names one direct image of a release that an optional setting adds.
+// The image is optional even when the release is required. Repository may omit the Docker Hub host.
+type resolvedInventoryOptionalImage struct {
+	Release    string `yaml:"release"`
+	Repository string `yaml:"repository"`
 }
 
 type helmfileRelease struct {
@@ -110,6 +118,13 @@ func generateResolvedStackInventory(source stackSourceRelease, planes []resolved
 			return resolvedStackInventory{}, err
 		}
 
+		optionalImages := make(map[string]map[string]bool)
+		for _, optional := range plane.OptionalImages {
+			if optionalImages[optional.Release] == nil {
+				optionalImages[optional.Release] = make(map[string]bool)
+			}
+			optionalImages[optional.Release][canonicalImageRepository(optional.Repository)] = false
+		}
 		for _, release := range releases {
 			releaseRequirement := ManifestOptional
 			if release.Enabled && release.Installed {
@@ -133,6 +148,12 @@ func generateResolvedStackInventory(source stackSourceRelease, planes []resolved
 				if releaseRequirement == ManifestRequired && !image.Indirect {
 					imageRequirement = ManifestRequired
 				}
+				if listed, ok := optionalImages[release.Name]; ok {
+					if _, match := listed[canonicalImageRepository(image.Repository)]; match {
+						listed[canonicalImageRepository(image.Repository)] = true
+						imageRequirement = ManifestOptional
+					}
+				}
 				mergeResolvedArtifact(artifacts, resolvedInventoryArtifact{
 					Type:       "container-image",
 					Name:       image.Name,
@@ -154,6 +175,11 @@ func generateResolvedStackInventory(source stackSourceRelease, planes []resolved
 				Chart:     release.Chart,
 				Version:   release.Version,
 			})
+		}
+		for _, optional := range plane.OptionalImages {
+			if !optionalImages[optional.Release][canonicalImageRepository(optional.Repository)] {
+				return resolvedStackInventory{}, fmt.Errorf("optional image %s for %s release %s was not found in the rendered inventory", optional.Repository, plane.Name, optional.Release)
+			}
 		}
 	}
 
@@ -510,6 +536,25 @@ func parseResolvedImageReference(reference string) (parsedImageReference, error)
 		Digest:     digest,
 		Reference:  reference,
 	}, nil
+}
+
+// canonicalImageRepository makes an image repository comparable: a repository without a registry
+// host belongs to Docker Hub, and index.docker.io is Docker Hub.
+func canonicalImageRepository(repository string) string {
+	host, rest, hasHost := strings.Cut(repository, "/")
+	if hasHost && (strings.ContainsAny(host, ".:") || host == "localhost") {
+		if host == "index.docker.io" {
+			host = "docker.io"
+		}
+		return host + "/" + rest
+	}
+	return "docker.io/" + repository
+}
+
+func validResolvedInventoryOptionalRepository(repository string) bool {
+	return repository != "" && repository == strings.TrimSpace(repository) && !strings.ContainsAny(repository, "{}$@") &&
+		!strings.HasPrefix(repository, "/") && !strings.HasSuffix(repository, "/") && strings.Contains(repository, "/") &&
+		!strings.Contains(repository[strings.LastIndex(repository, "/")+1:], ":")
 }
 
 func mergeResolvedArtifact(artifacts map[string]*resolvedInventoryArtifact, candidate resolvedInventoryArtifact) {

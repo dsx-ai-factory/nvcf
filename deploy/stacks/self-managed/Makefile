@@ -90,8 +90,10 @@ test: $(HELM_DIR)/helm $(HELMFILE_DIR)/helmfile
 	@tests/nonroot-icms-migrations.sh
 	@tests/nats-placement-tags.sh
 	@tests/nats-container-resources.sh
+	@tests/nats-prom-exporter-wiring.sh
 	@tests/nats-tls-wiring.sh
 	@tests/nats-auth-callout-wiring.sh
+	@tests/nats-auth-callout-metrics-service-name.sh
 	@tests/nats-worker-auth-wiring.sh
 	@tests/notary-image-repository.sh
 	@tests/nvcf-ui-migrations-image-tag.sh

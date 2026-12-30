@@ -732,3 +732,219 @@ func findResolvedInventoryArtifact(t *testing.T, inventory resolvedStackInventor
 	t.Fatalf("artifact %s %s not found", artifactType, reference)
 	return resolvedInventoryArtifact{}
 }
+
+const natsExporterRepository = "docker.io/natsio/prometheus-nats-exporter"
+
+func natsOptionalImageInputs(t *testing.T, exporterReference string) []resolvedInventoryPlaneInput {
+	t.Helper()
+	releases := []helmfileRelease{
+		{Name: "nats", Namespace: "nats-system", Enabled: true, Installed: true, Labels: "release-group:dependencies", Chart: "nvcf/helm-nvcf-nats", Version: "0.9.0"},
+	}
+	statefulSet := fmt.Sprintf(`
+apiVersion: apps/v1
+kind: StatefulSet
+spec:
+  template:
+    spec:
+      containers:
+        - name: nats
+          image: docker.io/synadia/nats-server:2.14.9-alpine3.22
+        - name: prom-exporter
+          image: %s
+`, exporterReference)
+	return []resolvedInventoryPlaneInput{{
+		Name:        "control-plane",
+		ReleaseList: mustMarshalHelmfileReleases(t, releases),
+		ManifestByRelease: map[string][]byte{
+			"nats": []byte(statefulSet),
+		},
+	}}
+}
+
+// addOtherRelease adds a second required release whose own container uses the exporter image.
+func addOtherRelease(t *testing.T, inputs []resolvedInventoryPlaneInput) {
+	t.Helper()
+	releases := []helmfileRelease{
+		{Name: "nats", Namespace: "nats-system", Enabled: true, Installed: true, Labels: "release-group:dependencies", Chart: "nvcf/helm-nvcf-nats", Version: "0.9.0"},
+		{Name: "other", Namespace: "other", Enabled: true, Installed: true, Labels: "release-group:dependencies", Chart: "nvcf/helm-other", Version: "1.0.0"},
+	}
+	inputs[0].ReleaseList = mustMarshalHelmfileReleases(t, releases)
+	inputs[0].ManifestByRelease["other"] = []byte(`
+apiVersion: apps/v1
+kind: Deployment
+spec:
+  template:
+    spec:
+      containers:
+        - name: sidecar
+          image: natsio/prometheus-nats-exporter:0.17.3
+`)
+}
+
+func TestResolvedInventoryDirectImageOfRequiredReleaseIsRequiredByDefault(t *testing.T) {
+	inventory, err := generateResolvedStackInventory(resolvedInventoryTestSource(), natsOptionalImageInputs(t, "natsio/prometheus-nats-exporter:0.17.3"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	exporter := findResolvedInventoryArtifact(t, inventory, "container-image", "natsio/prometheus-nats-exporter:0.17.3")
+	for _, source := range exporter.Sources {
+		if source.Requirement != ManifestRequired {
+			t.Fatalf("without an exception a direct image of a required release is required: %+v", exporter)
+		}
+	}
+}
+
+func TestResolvedInventoryOptionalImageOfRequiredRelease(t *testing.T) {
+	for _, reference := range []string{
+		"natsio/prometheus-nats-exporter:0.17.3",
+		"docker.io/natsio/prometheus-nats-exporter:0.17.3",
+		"index.docker.io/natsio/prometheus-nats-exporter:0.17.3",
+	} {
+		t.Run(reference, func(t *testing.T) {
+			inputs := natsOptionalImageInputs(t, reference)
+			inputs[0].OptionalImages = []resolvedInventoryOptionalImage{{Release: "nats", Repository: natsExporterRepository}}
+			inventory, err := generateResolvedStackInventory(resolvedInventoryTestSource(), inputs)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !findResolvedInventoryRelease(t, inventory, "control-plane", "nats").Required {
+				t.Fatal("the nats release must stay required")
+			}
+			server := findResolvedInventoryArtifact(t, inventory, "container-image", "docker.io/synadia/nats-server:2.14.9-alpine3.22")
+			if len(server.Sources) != 1 || server.Sources[0].Requirement != ManifestRequired {
+				t.Fatalf("the NATS server image must stay required: %+v", server)
+			}
+			exporter := findResolvedInventoryArtifact(t, inventory, "container-image", reference)
+			if len(exporter.Sources) != 1 || exporter.Sources[0].Release != "nats" || exporter.Sources[0].Requirement != ManifestOptional {
+				t.Fatalf("the exporter must be present and optional for the nats release: %+v", exporter)
+			}
+			artifacts, err := catalogArtifactsFromResolvedStackInventory(inventory, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, artifact := range artifacts {
+				switch artifact.Name {
+				case "prometheus-nats-exporter":
+					if artifact.Requirement != ManifestOptional {
+						t.Fatalf("the optional classification must survive catalog conversion: %+v", artifact)
+					}
+				case "nats-server":
+					if artifact.Requirement != ManifestRequired {
+						t.Fatalf("the NATS server must stay required in the catalog: %+v", artifact)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestResolvedInventoryOptionalImageDoesNotAffectOtherReleases(t *testing.T) {
+	inputs := natsOptionalImageInputs(t, "natsio/prometheus-nats-exporter:0.17.3")
+	addOtherRelease(t, inputs)
+	inputs[0].OptionalImages = []resolvedInventoryOptionalImage{{Release: "nats", Repository: natsExporterRepository}}
+	inventory, err := generateResolvedStackInventory(resolvedInventoryTestSource(), inputs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exporter := findResolvedInventoryArtifact(t, inventory, "container-image", "natsio/prometheus-nats-exporter:0.17.3")
+	if len(exporter.Sources) != 2 {
+		t.Fatalf("the same image from two releases keeps two sources: %+v", exporter)
+	}
+	for _, source := range exporter.Sources {
+		want := ManifestRequired
+		if source.Release == "nats" {
+			want = ManifestOptional
+		}
+		if source.Requirement != want {
+			t.Fatalf("source %s requirement = %s, want %s", source.Release, source.Requirement, want)
+		}
+	}
+	artifacts, err := catalogArtifactsFromResolvedStackInventory(inventory, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, artifact := range artifacts {
+		if artifact.Name == "prometheus-nats-exporter" && artifact.Requirement != ManifestRequired {
+			t.Fatalf("an image another release requires must stay required in the catalog: %+v", artifact)
+		}
+	}
+}
+
+func TestResolvedInventoryOptionalImageRejectsStaleEntries(t *testing.T) {
+	inputs := natsOptionalImageInputs(t, "natsio/prometheus-nats-exporter:0.17.3")
+	inputs[0].OptionalImages = []resolvedInventoryOptionalImage{{Release: "nats", Repository: "docker.io/natsio/not-rendered"}}
+	if _, err := generateResolvedStackInventory(resolvedInventoryTestSource(), inputs); err == nil || !strings.Contains(err.Error(), "not found in the rendered inventory") {
+		t.Fatalf("a stale optional image entry must fail, got %v", err)
+	}
+	inputs[0].OptionalImages = []resolvedInventoryOptionalImage{{Release: "missing-release", Repository: natsExporterRepository}}
+	if _, err := generateResolvedStackInventory(resolvedInventoryTestSource(), inputs); err == nil {
+		t.Fatal("an optional image entry for a release that is not rendered must fail")
+	}
+}
+
+func TestCanonicalImageRepository(t *testing.T) {
+	for input, want := range map[string]string{
+		"natsio/prometheus-nats-exporter":                         "docker.io/natsio/prometheus-nats-exporter",
+		"docker.io/natsio/prometheus-nats-exporter":               "docker.io/natsio/prometheus-nats-exporter",
+		"index.docker.io/natsio/prometheus-nats-exporter":         "docker.io/natsio/prometheus-nats-exporter",
+		"nvcr.io/nvidia/nvcf/pylon":                               "nvcr.io/nvidia/nvcf/pylon",
+		"localhost/team/image":                                    "localhost/team/image",
+		"registry.example.com:5000/team/prometheus-nats-exporter": "registry.example.com:5000/team/prometheus-nats-exporter",
+	} {
+		if got := canonicalImageRepository(input); got != want {
+			t.Errorf("canonicalImageRepository(%q) = %q, want %q", input, got, want)
+		}
+	}
+	if canonicalImageRepository("natsio/prometheus-nats-exporter") == canonicalImageRepository("quay.io/natsio/prometheus-nats-exporter") {
+		t.Error("the same name on another registry must not match")
+	}
+	if canonicalImageRepository("natsio/prometheus-nats-exporter") == canonicalImageRepository("natsio/other-exporter") {
+		t.Error("a different repository with a similar name must not match")
+	}
+}
+
+func TestValidResolvedInventoryOptionalRepository(t *testing.T) {
+	for _, valid := range []string{natsExporterRepository, "natsio/prometheus-nats-exporter", "registry.example.com:5000/team/prometheus-nats-exporter"} {
+		if !validResolvedInventoryOptionalRepository(valid) {
+			t.Errorf("%q must be valid", valid)
+		}
+	}
+	for _, invalid := range []string{"", " docker.io/x/y", "prometheus-nats-exporter", "docker.io/x/y:0.17.3", "registry.example.com:5000/team/y:0.17.3", "docker.io/x/y@sha256:abc", "docker.io/x/y/", "/x/y", "docker.io/{{ x }}/y"} {
+		if validResolvedInventoryOptionalRepository(invalid) {
+			t.Errorf("%q must be invalid", invalid)
+		}
+	}
+}
+
+func TestResolvedInventoryOptionalImageMatchesRepositoryNotBasename(t *testing.T) {
+	inputs := natsOptionalImageInputs(t, "natsio/prometheus-nats-exporter:0.17.3")
+	inputs[0].ManifestByRelease["nats"] = []byte(`
+apiVersion: apps/v1
+kind: StatefulSet
+spec:
+  template:
+    spec:
+      containers:
+        - name: prom-exporter
+          image: natsio/prometheus-nats-exporter:0.17.3
+        - name: other-registry-exporter
+          image: quay.io/natsio/prometheus-nats-exporter:0.17.3
+        - name: other-namespace-exporter
+          image: docker.io/team/prometheus-nats-exporter:0.17.3
+`)
+	inputs[0].OptionalImages = []resolvedInventoryOptionalImage{{Release: "nats", Repository: natsExporterRepository}}
+	inventory, err := generateResolvedStackInventory(resolvedInventoryTestSource(), inputs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for reference, want := range map[string]ManifestRequirement{
+		"natsio/prometheus-nats-exporter:0.17.3":         ManifestOptional,
+		"quay.io/natsio/prometheus-nats-exporter:0.17.3": ManifestRequired,
+		"docker.io/team/prometheus-nats-exporter:0.17.3": ManifestRequired,
+	} {
+		artifact := findResolvedInventoryArtifact(t, inventory, "container-image", reference)
+		if len(artifact.Sources) != 1 || artifact.Sources[0].Requirement != want {
+			t.Fatalf("%s must be %s, same basename on another registry or namespace must not match: %+v", reference, want, artifact)
+		}
+	}
+}

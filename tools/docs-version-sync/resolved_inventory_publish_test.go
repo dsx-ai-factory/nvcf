@@ -676,6 +676,21 @@ func TestLoadResolvedInventoryConfig(t *testing.T) {
 			body:    "states:\n  - plane: control-plane\n    path: deploy/stacks/self-managed/helmfile.d/01-dependencies.yaml.gotmpl\n    fullOverrides:\n      - addons.llm.enabled\n",
 			wantErr: "invalid override",
 		},
+		{
+			name:    "invalid optional image repository",
+			body:    "states:\n  - plane: control-plane\n    path: deploy/stacks/self-managed/helmfile.d/01-dependencies.yaml.gotmpl\n    optionalImages:\n      - release: nats\n        repository: prometheus-nats-exporter:0.17.3\n",
+			wantErr: "invalid optional image",
+		},
+		{
+			name:    "tagged optional image repository with a registry port",
+			body:    "states:\n  - plane: control-plane\n    path: deploy/stacks/self-managed/helmfile.d/01-dependencies.yaml.gotmpl\n    optionalImages:\n      - release: nats\n        repository: registry.example.com:5000/team/prometheus-nats-exporter:0.17.3\n",
+			wantErr: "invalid optional image",
+		},
+		{
+			name:    "optional image without a release",
+			body:    "states:\n  - plane: control-plane\n    path: deploy/stacks/self-managed/helmfile.d/01-dependencies.yaml.gotmpl\n    optionalImages:\n      - repository: docker.io/natsio/prometheus-nats-exporter\n",
+			wantErr: "invalid optional image",
+		},
 	}
 	for _, test := range invalidStates {
 		t.Run(test.name, func(t *testing.T) {
@@ -684,6 +699,11 @@ func TestLoadResolvedInventoryConfig(t *testing.T) {
 				t.Fatalf("state validation error = %v, want substring %q", err, test.wantErr)
 			}
 		})
+	}
+
+	writeFile(t, configPath, "schemaVersion: 1\npublishedChartRepository: "+testPublishedChartRepository+"\nstates:\n  - plane: control-plane\n    path: deploy/stacks/self-managed/helmfile.d/01-dependencies.yaml.gotmpl\n    optionalImages:\n      - release: nats\n        repository: registry.example.com:5000/team/prometheus-nats-exporter\n")
+	if _, err := loadResolvedInventoryConfig(repo, ""); err != nil {
+		t.Fatalf("optional image repository with a registry port: %v", err)
 	}
 
 	externalConfig := filepath.Join(t.TempDir(), "release-inventory.yaml")
@@ -1144,4 +1164,37 @@ func environmentValue(env []string, name string) string {
 		}
 	}
 	return ""
+}
+
+// TestCollectResolvedStackInventoryAppliesOptionalImages covers the path from the state in
+// release-inventory.yaml through collectResolvedStackInventory to the image requirement.
+func TestCollectResolvedStackInventoryAppliesOptionalImages(t *testing.T) {
+	t.Setenv("NVCF_RELEASE_NGC_API_KEY", "test-api-key")
+	t.Setenv("NVCF_RELEASE_HELM_REGISTRY", "registry.example.test/release/charts")
+	repo := initTestGitRepo(t)
+	statePath := "deploy/stacks/self-managed/helmfile.d/01-dependencies.yaml.gotmpl"
+	configBody := "schemaVersion: 1\npublishedChartRepository: " + testPublishedChartRepository + "\nstates:\n" +
+		"  - plane: control-plane\n    path: " + statePath + "\n    fullOverrides:\n      - addons.llm.enabled=true\n" +
+		"    optionalImages:\n      - release: nats\n        repository: docker.io/natsio/prometheus-nats-exporter\n"
+	source := commitTestStackSource(t, repo, "1.2.3", map[string]string{
+		resolvedInventoryConfigPath: configBody,
+		statePath:                   "releases: []\n",
+	})
+	runner := &fakeResolvedInventoryRunner{t: t, manifests: map[string]string{
+		"nats": "apiVersion: apps/v1\nkind: StatefulSet\nspec:\n  template:\n    spec:\n      containers:\n" +
+			"        - name: nats\n          image: docker.io/synadia/nats-server:2.14.9-alpine3.22\n" +
+			"        - name: prom-exporter\n          image: natsio/prometheus-nats-exporter:0.17.3\n",
+	}}
+	inventory, err := collectResolvedStackInventory(repo, "", source, resolvedInventoryGenerationOptions{}, runner)
+	if err != nil {
+		t.Fatalf("collectResolvedStackInventory failed: %v", err)
+	}
+	exporter := findResolvedInventoryArtifact(t, inventory, "container-image", "natsio/prometheus-nats-exporter:0.17.3")
+	if len(exporter.Sources) != 1 || exporter.Sources[0].Release != "nats" || exporter.Sources[0].Requirement != ManifestOptional {
+		t.Fatalf("the optionalImages entry from the state must reach the renderer: %+v", exporter)
+	}
+	server := findResolvedInventoryArtifact(t, inventory, "container-image", "docker.io/synadia/nats-server:2.14.9-alpine3.22")
+	if len(server.Sources) != 1 || server.Sources[0].Requirement != ManifestRequired {
+		t.Fatalf("the NATS server image must stay required: %+v", server)
+	}
 }

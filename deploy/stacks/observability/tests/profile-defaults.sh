@@ -575,7 +575,10 @@ assert_yaml_value "$autoscaler_monitor_manifest" \
 # stack passes.
 collector_values="$work_dir/control-collector-values.yaml"
 write_release_values control otel-collector "$collector_values"
+# A non-default namespace catches a hardcoded one in the Target Allocator Role.
+collector_namespace=telemetry
 helm template otel-collector "$stack_dir/charts/nvcf-otel-collector" \
+  --namespace "$collector_namespace" \
   --values "$collector_values" \
   >"$work_dir/collector-manifests.yaml"
 
@@ -620,6 +623,373 @@ assert_equal "$(profile_releases_csv control \
   --state-values-set=collector.replicas=0)" \
   'default-monitors,opentelemetry-operator,prometheus-operator-crds,victoria-metrics' \
   'collector.replicas ignored without a stack-owned collector'
+
+collector_manifests="$work_dir/collector-manifests.yaml"
+target_allocator_role="$collector_name-otel"
+target_allocator_account="$collector_name-targetallocator"
+target_allocator_secrets_role="$collector_name-otel-secrets"
+target_allocator_secrets_binding="$target_allocator_secrets_role-targetallocator"
+
+# The default keeps the Secret access earlier releases granted: get, list and
+# watch on Secrets through the ClusterRole, and no namespaced Secret Role.
+assert_equal "$(NVCF_ROLE="$target_allocator_role" yq -N -r '
+  select(.kind == "ClusterRole" and .metadata.name == strenv(NVCF_ROLE)) |
+  .metadata.name
+' "$collector_manifests")" "$target_allocator_role" \
+  "Target Allocator ClusterRole"
+assert_equal "$(yq -N -r '
+  select(.kind == "ClusterRole") | .rules[] |
+  select((.resources // []) | any_c(. == "secrets")) |
+  (.apiGroups | join(",")) + ":" + (.resources | join(",")) + ":" +
+  (.verbs | join(","))
+' "$collector_manifests")" ":secrets:get,list,watch" \
+  "default Target Allocator ClusterRole Secret rules"
+assert_equal "$(yq -N -r '
+  select(.kind == "Role" or .kind == "RoleBinding") | .kind
+' "$collector_manifests")" "" \
+  "default Target Allocator Secret Role and RoleBinding"
+assert_equal "$(yq -r '.targetAllocatorRbac.secretAccess' \
+  "$stack_dir/charts/nvcf-otel-collector/values.yaml")" "cluster" \
+  "chart default targetAllocatorRbac.secretAccess"
+
+# secretAccess=namespace is the opt-in. The Target Allocator watches Secrets in
+# its own namespace by default and the bundled monitors reference none, so
+# Secret access comes from a Role in the release namespace, never from the
+# ClusterRole.
+namespace_manifests="$work_dir/collector-manifests-namespace.yaml"
+helm template otel-collector "$stack_dir/charts/nvcf-otel-collector" \
+  --namespace "$collector_namespace" \
+  --values "$collector_values" \
+  --set targetAllocatorRbac.secretAccess=namespace \
+  >"$namespace_manifests"
+assert_equal "$(NVCF_ROLE="$target_allocator_role" yq -N -r '
+  select(.kind == "ClusterRole" and .metadata.name == strenv(NVCF_ROLE)) |
+  .metadata.name
+' "$namespace_manifests")" "$target_allocator_role" \
+  "namespace Target Allocator ClusterRole"
+assert_equal "$(yq -N -r '
+  select(.kind == "ClusterRole") | .rules[] |
+  select((.resources // []) | any_c(. == "secrets")) |
+  (.apiGroups | join(",")) + ":" + (.resources | join(","))
+' "$namespace_manifests")" "" \
+  "namespace Target Allocator ClusterRole Secret rules"
+assert_equal "$(NVCF_ROLE="$target_allocator_secrets_role" yq -N -r '
+  select(.kind == "Role" and .metadata.name == strenv(NVCF_ROLE)) |
+  .metadata.namespace + "|" +
+  ([.rules[] | (.apiGroups | join(",")) + ":" + (.resources | join(",")) +
+    ":" + (.verbs | join(","))] | join(";"))
+' "$namespace_manifests")" "$collector_namespace|:secrets:get,list,watch" \
+  "namespace Target Allocator Secret Role"
+assert_equal "$(NVCF_BINDING="$target_allocator_secrets_binding" yq -N -r '
+  select(.kind == "RoleBinding" and .metadata.name == strenv(NVCF_BINDING)) |
+  .metadata.namespace + "|" + .roleRef.kind + "/" + .roleRef.name + "|" +
+  ([.subjects[] | .kind + "/" + .namespace + "/" + .name] | join(","))
+' "$namespace_manifests")" \
+  "$collector_namespace|Role/$target_allocator_secrets_role|ServiceAccount/$collector_namespace/$target_allocator_account" \
+  "namespace Target Allocator Secret RoleBinding"
+
+# An unknown value fails the render with a message naming the field, and only
+# when the chart creates the RBAC.
+if helm template otel-collector "$stack_dir/charts/nvcf-otel-collector" \
+  --namespace "$collector_namespace" \
+  --values "$collector_values" \
+  --set targetAllocatorRbac.secretAccess=bogus \
+  >"$work_dir/collector-manifests-invalid.yaml" \
+  2>"$work_dir/collector-invalid-secret-access.err"; then
+  fail "secretAccess=bogus was accepted"
+fi
+grep -q 'targetAllocatorRbac.secretAccess must be the string "cluster" or "namespace"' \
+  "$work_dir/collector-invalid-secret-access.err" ||
+  fail "secretAccess=bogus did not fail with the field message"
+helm template otel-collector "$stack_dir/charts/nvcf-otel-collector" \
+  --namespace "$collector_namespace" \
+  --values "$collector_values" \
+  --set targetAllocatorRbac.secretAccess=bogus \
+  --set targetAllocatorRbac.create=false \
+  >/dev/null || fail "secretAccess=bogus must be ignored with create=false"
+
+# The value is checked before any fallback: a supplied value that is empty, mis-cased or of
+# the wrong type fails the render and can never fall through to the cluster-wide Secret rule.
+# Typed values go through --set-json, literal strings through --set-string.
+secret_rules='
+  select(.kind == "ClusterRole") | .rules[] |
+  select((.resources // []) | any_c(. == "secrets")) |
+  (.apiGroups | join(",")) + ":" + (.resources | join(",")) + ":" + (.verbs | join(","))
+'
+secret_role_kinds='select(.kind == "Role" or .kind == "RoleBinding") | .kind'
+render_secret_access() {
+  local output_file="$1"
+  shift
+  helm template otel-collector "$stack_dir/charts/nvcf-otel-collector" \
+    --namespace "$collector_namespace" \
+    --values "$collector_values" \
+    "$@" >"$output_file" 2>"$output_file.err"
+}
+expect_secret_access_rejected() {
+  local label="$1"
+  shift
+  if render_secret_access "$work_dir/secret-access-rejected.yaml" "$@"; then
+    fail "secretAccess $label was accepted: $(yq -N -r "$secret_rules" "$work_dir/secret-access-rejected.yaml")"
+  fi
+  grep -q 'targetAllocatorRbac.secretAccess must be the string "cluster" or "namespace"' \
+    "$work_dir/secret-access-rejected.yaml.err" ||
+    fail "secretAccess $label did not fail with the field message: $(tail -n 2 "$work_dir/secret-access-rejected.yaml.err")"
+}
+for json_value in '""' '" "' '"Namespace"' '"CLUSTER"' '"bogus"' '"cluster "' \
+  'false' 'true' '0' '1' '1.5' '[]' '["namespace"]' '{}' '{"a":"namespace"}'; do
+  expect_secret_access_rejected "json $json_value" \
+    --set-json "targetAllocatorRbac.secretAccess=$json_value"
+done
+for string_value in '' 'false' 'true' '0' 'Namespace' 'bogus'; do
+  expect_secret_access_rejected "string '$string_value'" \
+    --set-string "targetAllocatorRbac.secretAccess=$string_value"
+done
+# Absent, null and an explicit cluster keep the cluster-wide Secret rule and no Secret Role.
+# values-without-key.yaml is a values file from before the setting existed.
+yq 'del(.targetAllocatorRbac.secretAccess)' "$collector_values" >"$work_dir/values-without-key.yaml"
+for kept in 'null-json' 'null-set' 'cluster' 'old-values'; do
+  case "$kept" in
+    null-json) set -- --values "$collector_values" --set-json 'targetAllocatorRbac.secretAccess=null' ;;
+    null-set) set -- --values "$collector_values" --set 'targetAllocatorRbac.secretAccess=null' ;;
+    cluster) set -- --values "$collector_values" --set-string 'targetAllocatorRbac.secretAccess=cluster' ;;
+    old-values) set -- --values "$work_dir/values-without-key.yaml" ;;
+  esac
+  helm template otel-collector "$stack_dir/charts/nvcf-otel-collector" \
+    --namespace "$collector_namespace" "$@" \
+    >"$work_dir/secret-access-kept.yaml" 2>"$work_dir/secret-access-kept.yaml.err" ||
+    fail "secretAccess $kept failed to render: $(tail -n 2 "$work_dir/secret-access-kept.yaml.err")"
+  assert_equal "$(yq -N -r "$secret_rules" "$work_dir/secret-access-kept.yaml")" \
+    ":secrets:get,list,watch" "secretAccess $kept keeps the ClusterRole Secret rule"
+  assert_equal "$(yq -N -r "$secret_role_kinds" "$work_dir/secret-access-kept.yaml")" "" \
+    "secretAccess $kept renders no Secret Role or RoleBinding"
+done
+# Dormant invalid input stays ignored, with no allocator RBAC at all, when the chart does not
+# create the RBAC or the Target Allocator is off.
+for dormant in 'targetAllocatorRbac.create=false' 'targetAllocator.enabled=false'; do
+  for json_value in '""' 'false' '[]' '"bogus"'; do
+    render_secret_access "$work_dir/secret-access-dormant.yaml" \
+      --set "$dormant" --set-json "targetAllocatorRbac.secretAccess=$json_value" ||
+      fail "secretAccess json $json_value must be ignored with $dormant"
+    assert_equal "$(yq -N -r '
+      select(.kind == "ClusterRole" or .kind == "ClusterRoleBinding" or
+        .kind == "Role" or .kind == "RoleBinding") | .kind
+    ' "$work_dir/secret-access-dormant.yaml")" "" \
+      "secretAccess json $json_value with $dormant renders no allocator RBAC"
+  done
+done
+
+helm template otel-collector "$stack_dir/charts/nvcf-otel-collector" \
+  --namespace "$collector_namespace" \
+  --values "$collector_values" \
+  --set targetAllocatorRbac.create=false \
+  >"$work_dir/collector-manifests-without-rbac.yaml"
+assert_equal "$(yq -N -r '
+  select(.kind == "ClusterRole" or .kind == "ClusterRoleBinding" or
+    .kind == "Role" or .kind == "RoleBinding") | .kind
+' "$work_dir/collector-manifests-without-rbac.yaml")" "" \
+  "Target Allocator RBAC with targetAllocatorRbac.create=false"
+
+# The allocator reads a ConfigMap only through a direct get when a monitor
+# references one. It starts no ConfigMap informer, so list and watch are not
+# granted. The discovery verbs the other informers need stay.
+assert_equal "$(yq -N -r '
+  select(.kind == "ClusterRole") | .rules[] |
+  select((.resources // []) | any_c(. == "configmaps")) |
+  (.resources | join(",")) + ":" + (.verbs | join(","))
+' "$collector_manifests")" "configmaps:get" "Target Allocator ClusterRole ConfigMap rules"
+assert_equal "$(yq -N -r '
+  select(.kind == "ClusterRole") | .rules[] |
+  select((.resources // []) | any_c(. == "configmaps")) |
+  (.resources | join(",")) + ":" + (.verbs | join(","))
+' "$namespace_manifests")" "configmaps:get" \
+  "namespace Target Allocator ClusterRole ConfigMap rules"
+# /metrics/cadvisor exists only on the kubelet, which authorizes it as get on
+# nodes/metrics and never as a non-resource path, so it is not granted. /metrics
+# stays for the API server. nodes/metrics keeps get, list and watch because the
+# operator admission check asks for all three and warns when one is missing.
+cluster_role_rules='
+  select(.kind == "ClusterRole") | .rules[] |
+  (.apiGroups // [] | join(",")) + "|" + (.resources // [] | join(",")) + "|" +
+  (.nonResourceURLs // [] | join(",")) + "|" + (.verbs | join(","))'
+namespace_cluster_role_rules="$(printf '%s\n' \
+  'monitoring.coreos.com|servicemonitors,podmonitors,probes,scrapeconfigs||get,list,watch' \
+  '|nodes,nodes/metrics,services,endpoints,pods,namespaces||get,list,watch' \
+  '|configmaps||get' \
+  'discovery.k8s.io|endpointslices||get,list,watch' \
+  'networking.k8s.io|ingresses||get,list,watch' \
+  '||/metrics|get')"
+assert_equal "$(yq -N -r "$cluster_role_rules" "$namespace_manifests")" \
+  "$namespace_cluster_role_rules" "namespace Target Allocator ClusterRole rules"
+# The default differs from the namespace mode by the one Secret rule.
+assert_equal "$(yq -N -r "$cluster_role_rules" "$collector_manifests")" \
+  "$(printf '%s\n' \
+    'monitoring.coreos.com|servicemonitors,podmonitors,probes,scrapeconfigs||get,list,watch' \
+    '|nodes,nodes/metrics,services,endpoints,pods,namespaces||get,list,watch' \
+    '|configmaps||get' \
+    '|secrets||get,list,watch' \
+    'discovery.k8s.io|endpointslices||get,list,watch' \
+    'networking.k8s.io|ingresses||get,list,watch' \
+    '||/metrics|get')" \
+  "default Target Allocator ClusterRole rules"
+assert_equal "$(NVCF_ROLE="$target_allocator_role" yq -N -r '
+  select(.kind == "ClusterRoleBinding") |
+  .roleRef.kind + "/" + .roleRef.name + "|" +
+  ([.subjects[] | .kind + "/" + .namespace + "/" + .name] | join(","))
+' "$collector_manifests")" \
+  "ClusterRole/$target_allocator_role|ServiceAccount/$collector_namespace/$target_allocator_account" \
+  "Target Allocator ClusterRoleBinding"
+# Nothing but the allocator ClusterRole and its binding may carry RBAC by
+# default. The namespace mode adds the release namespace Role and RoleBinding.
+rbac_objects='
+  select(.kind == "ClusterRole" or .kind == "ClusterRoleBinding" or
+    .kind == "Role" or .kind == "RoleBinding") |
+  .kind + "/" + (.metadata.namespace // "-") + "/" + .metadata.name'
+default_rbac_objects="$(printf '%s\n' \
+  "ClusterRole/-/$target_allocator_role" \
+  "ClusterRoleBinding/-/$target_allocator_role-targetallocator")"
+assert_equal "$(yq -N -r "$rbac_objects" "$collector_manifests")" \
+  "$default_rbac_objects" "default Target Allocator RBAC objects"
+assert_equal "$(yq -N -r "$rbac_objects" "$namespace_manifests")" \
+  "$(printf '%s\n' "$default_rbac_objects" \
+    "Role/$collector_namespace/$target_allocator_secrets_role" \
+    "RoleBinding/$collector_namespace/$target_allocator_secrets_binding")" \
+  "namespace Target Allocator RBAC objects"
+
+# secretNamespaces reaches the OpenTelemetryCollector resource unchanged, and
+# in namespace mode the chart grants Secret access in the release namespace only. A namespace the
+# user lists must get its own Role and RoleBinding from the user.
+secret_role_scopes='
+  select(.kind == "Role" or .kind == "RoleBinding" or .kind == "ClusterRole") |
+  .kind + "/" + (.metadata.namespace // "-") + "/" + .metadata.name +
+  ([(.rules // [])[] | select((.resources // []) | any_c(. == "secrets")) |
+    ":" + (.verbs | join(","))] | join(""))'
+default_secret_scopes="$(yq -N -r "$secret_role_scopes" "$namespace_manifests")"
+helm template otel-collector "$stack_dir/charts/nvcf-otel-collector" \
+  --namespace "$collector_namespace" \
+  --values "$collector_values" \
+  --set targetAllocatorRbac.secretAccess=namespace \
+  --set-json 'targetAllocator.prometheusCR.secretNamespaces=["tenant-a","tenant-b"]' \
+  >"$work_dir/collector-manifests-secret-namespaces.yaml"
+assert_equal "$(yq -N -r '
+  select(.kind == "OpenTelemetryCollector") |
+  .spec.targetAllocator.prometheusCR.secretNamespaces | join(",")
+' "$work_dir/collector-manifests-secret-namespaces.yaml")" "tenant-a,tenant-b" \
+  "explicit secretNamespaces reaches the collector resource"
+assert_equal \
+  "$(yq -N -r "$secret_role_scopes" "$work_dir/collector-manifests-secret-namespaces.yaml")" \
+  "$default_secret_scopes" \
+  "explicit secretNamespaces grants no Secret access outside the release namespace"
+# The stack passes collector.targetAllocator through to the chart unchanged.
+secret_namespaces_values="$work_dir/collector-secret-namespaces-values.yaml"
+write_release_values control otel-collector "$secret_namespaces_values" \
+  --state-values-set 'collector.targetAllocator.prometheusCR.secretNamespaces[0]=tenant-a' \
+  --state-values-set 'collector.targetAllocator.prometheusCR.secretNamespaces[1]=tenant-b'
+assert_equal "$(yq -r '
+  .targetAllocator.prometheusCR.secretNamespaces | join(",")
+' "$secret_namespaces_values")" "tenant-a,tenant-b" \
+  "stack collector.targetAllocator secretNamespaces reaches the chart values"
+helm template otel-collector "$stack_dir/charts/nvcf-otel-collector" \
+  --namespace "$collector_namespace" \
+  --values "$secret_namespaces_values" \
+  >"$work_dir/collector-manifests-stack-secret-namespaces.yaml"
+assert_equal "$(yq -N -r '
+  select(.kind == "OpenTelemetryCollector") |
+  .spec.targetAllocator.prometheusCR.secretNamespaces | join(",")
+' "$work_dir/collector-manifests-stack-secret-namespaces.yaml")" "tenant-a,tenant-b" \
+  "stack secretNamespaces reaches the collector resource"
+# The stack forwards targetAllocatorRbac.secretAccess and defaults it to
+# cluster, so an existing install keeps its Secret access on upgrade.
+assert_equal "$(yq -r '.targetAllocatorRbac.secretAccess' "$collector_values")" \
+  "cluster" "stack default targetAllocatorRbac.secretAccess"
+secret_access_values="$work_dir/collector-secret-access-values.yaml"
+write_release_values control otel-collector "$secret_access_values" \
+  --state-values-set 'collector.targetAllocatorRbac.secretAccess=namespace'
+assert_equal "$(yq -r '.targetAllocatorRbac.secretAccess' "$secret_access_values")" \
+  "namespace" "stack collector.targetAllocatorRbac.secretAccess reaches the chart values"
+helm template otel-collector "$stack_dir/charts/nvcf-otel-collector" \
+  --namespace "$collector_namespace" \
+  --values "$secret_access_values" \
+  >"$work_dir/collector-manifests-stack-secret-access.yaml"
+assert_equal "$(yq -N -r "$rbac_objects" "$work_dir/collector-manifests-stack-secret-access.yaml")" \
+  "$(yq -N -r "$rbac_objects" "$namespace_manifests")" \
+  "stack secretAccess=namespace renders the namespace Role"
+# A malformed stack value reaches the chart and is rejected there: the values render
+# first, then the chart render fails with the field message. Non-finite numbers are
+# included because a forwarding that drops them would fall back to the default.
+stack_secret_access_case=0
+for yaml_value in '""' '" "' 'Namespace' 'bogus' 'false' 'true' '0' '1.5' '.nan' '.inf' '[]' '[namespace]' '{}' '{a: namespace}'; do
+  stack_secret_access_case=$((stack_secret_access_case + 1))
+  state_file="$work_dir/stack-secret-access-$stack_secret_access_case.yaml"
+  printf 'collector:\n  targetAllocatorRbac:\n    secretAccess: %s\n' "$yaml_value" >"$state_file"
+  write_release_values control otel-collector "$state_file.values" --state-values-file "$state_file" ||
+    fail "stack secretAccess $yaml_value: the collector values did not render"
+  if helm template otel-collector "$stack_dir/charts/nvcf-otel-collector" \
+    --namespace "$collector_namespace" --values "$state_file.values" \
+    >"$state_file.manifests" 2>"$state_file.err"; then
+    fail "stack secretAccess $yaml_value was accepted: $(yq -N -r "$secret_rules" "$state_file.manifests")"
+  fi
+  grep -q 'targetAllocatorRbac.secretAccess must be the string "cluster" or "namespace"' "$state_file.err" ||
+    fail "stack secretAccess $yaml_value did not fail with the field message: $(tail -n 2 "$state_file.err")"
+done
+# A targetAllocatorRbac that is not a map fails the stack render. It must never be read as
+# an absent setting, which would grant cluster-wide access to someone who wrote namespace.
+for yaml_value in 'namespace' '[]' 'false' '0'; do
+  stack_secret_access_case=$((stack_secret_access_case + 1))
+  state_file="$work_dir/stack-secret-access-$stack_secret_access_case.yaml"
+  printf 'collector:\n  targetAllocatorRbac: %s\n' "$yaml_value" >"$state_file"
+  if write_release_values control otel-collector "$state_file.values" --state-values-file "$state_file" 2>"$state_file.err"; then
+    fail "stack collector.targetAllocatorRbac $yaml_value was accepted"
+  fi
+done
+# Absent and null stack values keep the default.
+for yaml_block in 'collector: {}' 'collector:\n  targetAllocatorRbac: {}' \
+  'collector:\n  targetAllocatorRbac:\n    secretAccess: null' \
+  'collector:\n  targetAllocatorRbac:\n    secretAccess:' \
+  'collector:\n  targetAllocatorRbac:\n    secretAccess: cluster'; do
+  stack_secret_access_case=$((stack_secret_access_case + 1))
+  state_file="$work_dir/stack-secret-access-$stack_secret_access_case.yaml"
+  printf "$yaml_block\n" >"$state_file"
+  write_release_values control otel-collector "$state_file.values" --state-values-file "$state_file" ||
+    fail "stack values '$yaml_block' did not render"
+  helm template otel-collector "$stack_dir/charts/nvcf-otel-collector" \
+    --namespace "$collector_namespace" --values "$state_file.values" >"$state_file.manifests"
+  assert_equal "$(yq -N -r "$secret_rules" "$state_file.manifests")" ":secrets:get,list,watch" \
+    "stack values '$yaml_block' keep the ClusterRole Secret rule"
+done
+# With the discovery RBAC owned elsewhere, a malformed value stays dormant and the chart
+# renders no allocator RBAC.
+printf 'collector:\n  targetAllocatorRbac:\n    secretAccess: false\n' >"$work_dir/stack-secret-access-existing.yaml"
+write_release_values control otel-collector "$work_dir/stack-secret-access-existing.values" \
+  --state-values-file "$work_dir/stack-secret-access-existing.yaml" \
+  --state-values-set observability.components.discoveryRbac.mode=existing
+helm template otel-collector "$stack_dir/charts/nvcf-otel-collector" \
+  --namespace "$collector_namespace" --values "$work_dir/stack-secret-access-existing.values" \
+  >"$work_dir/stack-secret-access-existing.manifests"
+assert_equal "$(yq -N -r '
+  select(.kind == "ClusterRole" or .kind == "ClusterRoleBinding" or
+    .kind == "Role" or .kind == "RoleBinding") | .kind
+' "$work_dir/stack-secret-access-existing.manifests")" "" \
+  "existing discovery RBAC with a malformed secretAccess renders no allocator RBAC"
+helm template otel-collector "$stack_dir/charts/nvcf-otel-collector" \
+  --namespace "$collector_namespace" \
+  --values "$collector_values" \
+  --set targetAllocatorRbac.secretAccess=namespace \
+  --set-json 'targetAllocator.prometheusCR.secretNamespaces=[]' \
+  >"$work_dir/collector-manifests-empty-secret-namespaces.yaml"
+assert_equal \
+  "$(yq -N -r "$secret_role_scopes" "$work_dir/collector-manifests-empty-secret-namespaces.yaml")" \
+  "$default_secret_scopes" \
+  "empty secretNamespaces keeps the release namespace Secret Role"
+helm template otel-collector "$stack_dir/charts/nvcf-otel-collector" \
+  --namespace "$collector_namespace" \
+  --values "$collector_values" \
+  --set targetAllocator.enabled=false \
+  >"$work_dir/collector-manifests-no-allocator.yaml"
+assert_equal "$(yq -N -r '
+  select(.kind == "ClusterRole" or .kind == "ClusterRoleBinding" or
+    .kind == "Role" or .kind == "RoleBinding") | .kind
+' "$work_dir/collector-manifests-no-allocator.yaml")" "" \
+  "Target Allocator RBAC with targetAllocator.enabled=false"
 
 # Every supported external authentication mode must pass validation and retain
 # the external collector endpoint. Autoscaler-specific auth values are covered
