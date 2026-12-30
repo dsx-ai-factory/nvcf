@@ -45,13 +45,19 @@ import (
 // Limits are 4x requests to avoid OOM on slow GC under high load.
 // The webhook factory keeps this in one place so test assertions
 // can pin the exact shape without scattering literals.
-func buildL2WaitContainer(image, serverURL, hash, timeout string) corev1.Container {
+func buildL2WaitContainer(image, serverURL, hash string, timing InitTiming) corev1.Container {
 	env := []corev1.EnvVar{
 		{Name: "NVSNAP_SERVER_URL", Value: serverURL},
 		{Name: "NVSNAP_CHECKPOINT_HASH", Value: hash},
 	}
-	if timeout != "" {
-		env = append(env, corev1.EnvVar{Name: "NVSNAP_WAIT_TIMEOUT", Value: timeout})
+	if timing.L2WaitTimeout > 0 {
+		env = append(env, corev1.EnvVar{Name: "NVSNAP_WAIT_TIMEOUT", Value: timing.L2WaitTimeout.String()})
+	}
+	if timing.L2WaitPoll > 0 {
+		env = append(env, corev1.EnvVar{Name: "NVSNAP_POLL_INTERVAL", Value: timing.L2WaitPoll.String()})
+	}
+	if timing.L2WaitMaxPoll > 0 {
+		env = append(env, corev1.EnvVar{Name: "NVSNAP_MAX_POLL_INTERVAL", Value: timing.L2WaitMaxPoll.String()})
 	}
 	return corev1.Container{
 		Name:  "nvsnap-l2-wait",

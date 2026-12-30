@@ -26,6 +26,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -684,6 +685,7 @@ func TestMutate_InitContainerStrategy_DoesNotMountInline(t *testing.T) {
 		OverlayPreparer:     overlay,
 		RestorePrepStrategy: "init-container",
 		MountPrepInitImage:  "registry.example/nvsnap-agent:test",
+		InitTiming:          InitTiming{MountPrepDeadline: 23 * time.Minute, MountPrepPoll: 750 * time.Millisecond},
 		SignMountPrep: func(p *corev1.Pod, key, h, node string, mounts []checkpointstore.VolumeMeta) (string, error) {
 			if p.Name != "p" || p.Namespace != "default" || key == "" || h != hash || len(mounts) != 2 {
 				t.Fatal("signed a different admission")
@@ -743,6 +745,9 @@ func TestMutate_InitContainerStrategy_DoesNotMountInline(t *testing.T) {
 	}
 	if envFor("NVSNAP_PREP_TOKEN") != "one-job" {
 		t.Fatal("missing signed mount-prep credential")
+	}
+	if envFor("NVSNAP_PREP_DEADLINE") != "23m0s" || envFor("NVSNAP_PREP_POLL") != "750ms" {
+		t.Fatal("mount-prep timing did not reach the init container")
 	}
 	if got := envFor("NVSNAP_RESTORE_HASH"); got != hash {
 		t.Errorf("NVSNAP_RESTORE_HASH=%q, want %q", got, hash)

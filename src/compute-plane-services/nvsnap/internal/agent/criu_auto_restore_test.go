@@ -67,7 +67,7 @@ func TestCRIUReservePIDArgs(t *testing.T) {
 func TestCRIUIsDefault(t *testing.T) {
 	for v, want := range map[string]bool{"criu": true, "CRIU": true, "cachedir": false, "": false} {
 		t.Setenv("NVSNAP_DEFAULT_CAPTURE_PATH", v)
-		if got := criuIsDefault(); got != want {
+		if got := (&Config{}).criuIsDefault(); got != want {
 			t.Errorf("NVSNAP_DEFAULT_CAPTURE_PATH=%q: criuIsDefault = %v", v, got)
 		}
 	}

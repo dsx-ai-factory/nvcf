@@ -107,6 +107,50 @@ CAPTURE_PATH=rootfs ./scripts/test-e2e.sh vllm-small   # force the rootfs/cached
 timings for the benchmark matrix. Both verify inference *after* restore — a run
 only passes if the restored engine actually serves.
 
+**Nightly QA**. Install GNU coreutils on the runner for signal forwarding.
+Ubuntu 26.04 provides the required command as `gnutimeout`. The job checks
+for GNU timeout before it can create workloads. Use `scripts/test-e2e.sh --qa vllm-small` for a shared
+cluster. The ordinary demo command deletes other demo pods and clears
+checkpoints. QA pins `NVSNAP_QA_NODE` and checks `NVSNAP_QA_NAMESPACE_UID`
+against the UID of `nvsnap-system`. It creates uniquely named pods, deletes
+only that run's pods and verifies checkpoint ownership before cleanup.
+The workflow logs the generated `nvsnap-qa-<id>` before creating pods.
+On failure, `scripts/lib/qa.sh` reports the stage and checks the pod phase
+and container reason against an allowlist before cleanup. The workflow
+keeps raw logs, events and agent replies out of Actions.
+
+On cancellation the script skips status collection. If the namespace
+lookup fails, it makes one more attempt with a longer timeout. A different
+UID immediately stops cleanup. If a second signal interrupts the pod
+delete, the script rechecks the UID and retries that delete once.
+It waits for the pods to disappear before deleting their checkpoint.
+A terminating restore can still be reading the files.
+
+A hard kill, an API outage or a slow pod shutdown can leave a capture
+behind and pods running until their two-hour deadline. If the checkpoint
+command loses its reply, a capture can exist without a verified ID.
+Use the run ID to find pods with label `nvsnap.io/qa-run=<id>` and
+catalog entries for source pod `nvsnap-qa-<id>`. Before manual deletion,
+check the namespace, pod, model ID, hash and checkpoint ID as
+`qa_cleanup` does. The next run leaves earlier runs alone.
+
+The nightly workflow is off by default. Restrict the `nvsnap-gpu-qa`
+runner group to this workflow on `main` and its matching environment to
+`main`. Use ephemeral Linux runners with short-lived cluster and registry
+access, Bash, Python 3, kubectl, Docker CLI and Mike Farah yq v4. Reserve a
+GPU node and stage an agent that supports versioned node bundles.
+Pin its `NVSNAP_REGISTRY` and `NVSNAP_APP_VERSION` in the environment
+along with the two target variables. The runner checks the DaemonSet
+and the agent on the reserved node. The workload keeps its normal UID
+and mounts the staged tools read-only. It runs without CAP_SYS_ADMIN
+because the agent rejects mutable tool mounts. The QA pods disable
+gpushare and use an emptyDir for restore work without a `/checkpoints`
+host mount. A pass covers this CRIU v2 smoke test only. Production
+gpushare capture and restore need separate GPU validation. Verify the
+command on the reserved node before using it as a gate, then set the
+repository variable `NVSNAP_GPU_QA_ENABLED=true` to run at 09:23 UTC.
+Pull requests run only the shell fixtures.
+
 ## 5. Open a pull request
 
 1. Branch from `main` (never commit straight to `main`).

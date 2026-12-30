@@ -77,7 +77,7 @@ func tarMountPatterns(exclude []string) []string {
 	return pats
 }
 
-// rootfsDiffExcludeGlobs returns tar --exclude patterns for large,
+// RootfsDiffExcludeGlobs returns tar --exclude patterns for large,
 // re-fetchable content that must not be double-shipped in the rootfs-diff.
 // The dominant case: a model cache written to the container's writable layer
 // (e.g. HF_HOME on the rootfs). For GPU workloads the weights are loaded onto
@@ -87,9 +87,16 @@ func tarMountPatterns(exclude []string) []string {
 // is pure waste (~62G doubled on that dump). Restore stays correct because
 // CRIU never recorded those paths.
 //
-// Override or disable via NVSNAP_ROOTFS_DIFF_EXCLUDE (colon-separated tar
-// globs; an empty value disables exclusion). Disable it for any workload that
+// Override with --rootfs-diff-exclude or NVSNAP_ROOTFS_DIFF_EXCLUDE
+// (colon-separated tar globs). Disable it for any workload that
 // keeps weights mmap'd from the on-disk cache rather than copying to device.
+func (c *Config) RootfsDiffExcludeGlobs() []string {
+	if c.RootfsDiffExclude != nil {
+		return c.RootfsDiffExclude
+	}
+	return rootfsDiffExcludeGlobs()
+}
+
 func rootfsDiffExcludeGlobs() []string {
 	if v, ok := os.LookupEnv("NVSNAP_ROOTFS_DIFF_EXCLUDE"); ok {
 		if strings.TrimSpace(v) == "" {

@@ -70,7 +70,8 @@ import (
 // engine. Kept as a plain string to match CheckpointRequest.CapturePath.
 const CapturePathCRIUV2 = "criu-v2"
 
-func isCRIUV2(capturePath string) bool {
+// IsCRIUV2 reports whether backend selection treats a request as a CRIU capture.
+func (c *Config) IsCRIUV2(capturePath string) bool {
 	// criu-v2 is the only CRIU engine now: the legacy LD_PRELOAD injection
 	// path is gone, so a plain "criu" request uses the in-namespace engine
 	// too. "rootfs" (multi-GPU / arm) stays on the rootfs path — never route
@@ -82,7 +83,10 @@ func isCRIUV2(capturePath string) bool {
 	}
 	// Unspecified capture on a CRIU-default node uses v2; a rootfs-default
 	// node redirects to rootfs upstream (RootfsIsDefault) before reaching here.
-	return os.Getenv("NVSNAP_CRIU_V2") != "0" && !RootfsIsDefault()
+	if c.CRIUV2 != nil {
+		return *c.CRIUV2 && c.criuIsDefault()
+	}
+	return os.Getenv("NVSNAP_CRIU_V2") != "0" && c.criuIsDefault()
 }
 
 // v2ImagesDirInContainer is where CRIU writes images inside the container

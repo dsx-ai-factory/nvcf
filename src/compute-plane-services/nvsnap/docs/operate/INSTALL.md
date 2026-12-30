@@ -125,7 +125,10 @@ enable value checks before capturing those workloads.
 For value checks, first deploy an agent image that supports
 `--secret-env-key-file`. Supply a Secret in the release namespace with exactly
 32 random bytes in its `key` entry. Use a dedicated key, identical on
-every agent that shares captures. For example, these Helm values grant
+every agent that shares captures. Avoid a trailing newline. On install,
+upgrade and server-side dry runs, Helm needs to read this Secret to check
+the key length before rollout. Offline rendering skips the lookup.
+For example, these Helm values grant
 the agent `get` on one named Secret in each of two existing namespaces.
 
 ```yaml

@@ -48,6 +48,22 @@ EXTRA = {
     },
     "gpu-operator": {"gds": {"enabled": True}},
 }
+# The pre-delete hook runs the operator image a third time. With a
+# separate driver CR, both resources carry driver image settings.
+RENDERER = "grafana.imageRenderer.image"
+OPTIONAL = {
+    "grafana": {"imageRenderer": {"enabled": True}},
+    "gpu-operator": {
+        "operator": {"cleanupCRD": True},
+        "driver": {"nvidiaDriverCRD": {"enabled": True}},
+    },
+}
+DRIVER_IMAGES = {
+    "NVIDIADriver": "driver",
+    "NVIDIADriver.manager": "driver.manager",
+    "NVIDIADriver.gdrcopy": "gdrcopy",
+    "NVIDIADriver.gds": "gds",
+}
 # The operator receives these settings on ClusterPolicy, including
 # disabled components. It selects the final driver variant on each node.
 POLICY = {
@@ -135,6 +151,8 @@ def inventory(profile, files):
         if not isinstance(obj, dict):
             return
         if "image" in obj:
+            if path in policy:
+                raise SystemExit(f"{profile} duplicate GPU operator image setting {path}")
             policy[path] = (obj.get("repository", ""), obj["image"], obj.get("version", ""))
         for key, value in obj.items():
             visit(value, path + "." + key if path else key)
@@ -144,6 +162,11 @@ def inventory(profile, files):
             continue
         if doc["kind"] == "ClusterPolicy":
             visit(doc["spec"], "")
+        elif doc["kind"] == "NVIDIADriver":
+            visit(doc["spec"], "NVIDIADriver")
+        elif doc["kind"] == "Job" and doc["metadata"]["name"] == "gpu-operator-cleanup-crd":
+            if doc["metadata"].get("annotations", {}).get("helm.sh/hook") != "pre-delete":
+                raise SystemExit(f"{profile} GPU operator cleanup must only run on deletion")
         pod = doc.get("spec", {}).get("template", doc).get("spec", {})
         for c in pod.get("initContainers", []) + pod.get("containers", []):
             target = owned if doc["metadata"]["name"] in ("nvsnap-agent", "nvsnap-server") else deps
@@ -172,10 +195,10 @@ def check(profile, direct, slots, layers, overrides=None):
     if deps != expected:
         raise SystemExit(f"{profile} unexpected {deps - expected}, missing {expected - deps}")
     if set(policy) != slots:
-        raise SystemExit(f"{profile} changed ClusterPolicy inventory {set(policy) ^ slots}")
+        raise SystemExit(f"{profile} changed GPU operator inventory {set(policy) ^ slots}")
     for path, got in policy.items():
-        image = lookup(source, GPU + path)
-        want = coordinates(GPU + path, image)
+        key = GPU + DRIVER_IMAGES.get(path, path)
+        want = coordinates(key, lookup(source, key))
         if path == "vgpuManager" and overrides is None:
             want = ("", "vgpu-manager", "")  # User-supplied licensed image when enabled.
         if got != want:
@@ -185,7 +208,8 @@ def check(profile, direct, slots, layers, overrides=None):
 
 def mirrors(host, by_digest=False):
     layer = {}
-    paths = set(BUNDLED) | set(SHOWCASE) | set(INIT) | {GPU + key for key in POLICY | {"gds"}}
+    paths = set(BUNDLED) | set(SHOWCASE) | set(INIT) | {RENDERER}
+    paths.update(GPU + key for key in POLICY | {"gds"})
     for i, path in enumerate(sorted(paths)):
         node = layer
         for key in path.split("."):
@@ -227,13 +251,14 @@ def main():
         check(f"external {name}", remaining, slots, [{name: {"enabled": False}}])
     all_images.update(INIT)
     check("optional init", all_images, POLICY | {"gds"}, [DEMO, EXTRA])
+    all_images[RENDERER] = 1
+    all_images[GPU + "operator"] += 1
+    slots = POLICY | {"gds"} | set(DRIVER_IMAGES)
+    check("renderer, cleanup hook and driver", all_images, slots, [DEMO, EXTRA, OPTIONAL])
     for digest in (False, True):
         mirrored = mirrors("last.example", digest)
-        layers = [DEMO, EXTRA, mirrors("first.example"), mirrored]
-        if (
-            check("digest" if digest else "renamed", all_images, POLICY | {"gds"}, layers, mirrored)
-            != owned
-        ):
+        layers = [DEMO, EXTRA, OPTIONAL, mirrors("first.example"), mirrored]
+        if check("digest" if digest else "renamed", all_images, slots, layers, mirrored) != owned:
             raise SystemExit("dependency overrides changed nvsnap-owned images")
     smoke = [external, {"postInstallSmoke": {"enabled": True}}]
     legacy = {"postInstallSmoke": {"image": {"repository": "legacy.example/tool", "tag": 42}}}

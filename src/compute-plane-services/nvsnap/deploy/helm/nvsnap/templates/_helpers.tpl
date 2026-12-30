@@ -395,3 +395,79 @@ server open while the agent ran required.
 {{- end -}}
 {{- $mode -}}
 {{- end -}}
+
+{{/* Match Kubernetes label key and value syntax in both chart modes. Keep
+     legacy JSON field casing, but disallow aliases in the same selector. */}}
+{{- define "nvsnap.agent.validateCaptureSelectors" -}}
+{{- if not (kindIs "slice" .) -}}
+  {{- fail "agent.criuCaptureOptIn must be an array of label selectors" -}}
+{{- end -}}
+{{- $name := "^[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?$" -}}
+{{- $dns := "[a-z0-9]([-a-z0-9]*[a-z0-9])?" -}}
+{{- range $raw := . -}}
+  {{- if not (kindIs "map" $raw) -}}
+    {{- fail "agent.criuCaptureOptIn entries must be objects" -}}
+  {{- end -}}
+  {{- $selector := dict -}}
+  {{- range $key, $value := $raw -}}
+    {{- $field := lower $key -}}
+    {{- if or (not (has $field (list "label" "values"))) (hasKey $selector $field) -}}
+      {{- fail "agent.criuCaptureOptIn requires one label and optional values" -}}
+    {{- end -}}
+    {{- $_ := set $selector $field $value -}}
+  {{- end -}}
+  {{- if not (kindIs "string" $selector.label) -}}
+    {{- fail "agent.criuCaptureOptIn requires a string label" -}}
+  {{- end -}}
+  {{- $parts := splitList "/" $selector.label -}}
+  {{- if or (gt (len $parts) 2) (not (regexMatch $name (last $parts))) -}}
+    {{- fail "agent.criuCaptureOptIn requires a valid Kubernetes label key" -}}
+  {{- end -}}
+  {{- if eq (len $parts) 2 -}}
+    {{- $prefix := first $parts -}}
+    {{- if or (gt (len $prefix) 253) (not (regexMatch (printf "^%s([.]%s)*$" $dns $dns) $prefix)) -}}
+      {{- fail "agent.criuCaptureOptIn label prefix must be a DNS subdomain" -}}
+    {{- end -}}
+  {{- end -}}
+  {{- if hasKey $selector "values" -}}
+    {{- if not (kindIs "slice" $selector.values) -}}
+      {{- fail "agent.criuCaptureOptIn values must be an array" -}}
+    {{- end -}}
+    {{- range $value := $selector.values -}}
+      {{- if or (not (kindIs "string" $value)) (and (ne $value "") (not (regexMatch $name $value))) -}}
+        {{- fail "agent.criuCaptureOptIn values must be valid Kubernetes label values" -}}
+      {{- end -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/* Validate init helper timings before converting each integer to a Go duration. */}}
+{{- define "nvsnap.agent.initTiming" -}}
+{{- $specs := dict
+  "mountPrepDeadlineSeconds" (list "mount-prep-deadline" "s" 1 3600 900)
+  "mountPrepPollMillis" (list "mount-prep-poll" "ms" 100 60000 500)
+  "l2WaitTimeoutSeconds" (list "l2-wait-timeout" "s" 1 86400 900)
+  "l2WaitPollMillis" (list "l2-wait-poll" "ms" 100 60000 2000)
+  "l2WaitMaxPollMillis" (list "l2-wait-max-poll" "ms" 100 60000 30000) -}}
+{{- $effective := dict -}}
+{{- range $key, $spec := $specs -}}
+  {{- $value := index $.Values.webhook $key -}}
+  {{- $_ := set $effective $key (index $spec 4) -}}
+  {{- if ne $value nil -}}
+    {{- $min := index $spec 2 -}}
+    {{- $max := index $spec 3 -}}
+    {{- if or (not (regexMatch "^[1-9][0-9]{0,4}$" (mustToJson $value))) (lt (int $value) $min) (gt (int $value) $max) -}}
+      {{- fail (printf "webhook.%s must be an integer from %d to %d" $key $min $max) -}}
+    {{- end -}}
+    {{- $_ = set $effective $key (int $value) -}}
+    {{- printf "- --%s=%d%s\n" (index $spec 0) (int $value) (index $spec 1) -}}
+  {{- end -}}
+{{- end -}}
+{{- if gt $effective.mountPrepPollMillis (mul 1000 $effective.mountPrepDeadlineSeconds) -}}
+  {{- fail "mountPrepPollMillis exceeds the mount preparation deadline" -}}
+{{- end -}}
+{{- if or (gt $effective.l2WaitPollMillis $effective.l2WaitMaxPollMillis) (gt $effective.l2WaitPollMillis (mul 1000 $effective.l2WaitTimeoutSeconds)) -}}
+  {{- fail "l2WaitPollMillis exceeds the maximum interval or deadline" -}}
+{{- end -}}
+{{- end -}}

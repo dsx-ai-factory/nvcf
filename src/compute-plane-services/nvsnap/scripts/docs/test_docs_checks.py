@@ -124,9 +124,42 @@ class ReferenceTest(unittest.TestCase):
         r = ref.ROUTE.search('\trouter.HandleFunc("/v1/x/{id}", a.xHandler).Methods("GET", "POST")')
         self.assertEqual((r.group(2), r.group(3)), ("a.xHandler", '"GET", "POST"'))
 
-    def test_every_go_environment_read_has_one_role(self):
+    def test_every_runtime_environment_read_has_one_role(self):
         roles = [key for names in ref.ENV_ROLES.values() for key in names.split()]
-        self.assertCountEqual(roles, list(ref.collect_env(ref.go_files())))
+        self.assertCountEqual(roles, list(ref.runtime_env(ref.go_files())))
+
+    def test_native_and_embedded_inputs_stay_out_of_agent_allowlist(self):
+        env = ref.runtime_env(ref.go_files())
+        agent = ref.agent_env_source()
+        for name, reader in (
+            ("NVSNAP_IDLE_SELF", "cmd/nvsnap-idle/c/nvsnap-idle.c"),
+            ("NCCL_IBVERBS_LIB", "docker/agent/gpushare/gpushare.c"),
+            ("NVSNAP_IBV_REAL_LIB", "docker/agent/gpushare/nvsnap_ibv.c"),
+            ("LD_LIBRARY_PATH", "docker/agent/cuda-checkpoint-wrapper.sh"),
+            ("NVSNAP_BUNDLE_TOOLS_DST", "scripts/restore-bundle-init.sh"),
+            ("CRTOOLS_SCRIPT_ACTION", "internal/agent/dump_snapshot.go"),
+        ):
+            self.assertIn(reader, env[name])
+            self.assertNotIn(f'"{name}"', agent)
+        # A Go constant supplies this agent input. The suspend tool reads
+        # the same name when the agent forwards the value.
+        self.assertEqual(env["NVSNAP_GPUSHARE_RESUME_DIAG"],
+                         {"internal/agent/gpushare.go", "docker/agent/gpushare/nvsnap-gpu-suspend.c"})
+        self.assertIn('"NVSNAP_GPUSHARE_RESUME_DIAG"', agent)
+
+    def test_helper_inputs_exclude_writes_and_local_shell_variables(self):
+        self.assertEqual(ref.native_inputs(r"""
+            getenv("WORKER");
+            "x = os.environ['PEER']\n"
+            "os.environ['OUTPUT'] = x\n"
+            "port = os.getenv(\"PORT\")\n"
+            "host = os.environ.get('HOST', '')\n"
+        """), {"WORKER", "PEER", "PORT", "HOST"})
+        with self.assertRaisesRegex(ValueError, "dynamic"):
+            ref.native_inputs("getenv(variable_name)")
+        with self.assertRaisesRegex(ValueError, "dynamic"):
+            ref.shell_inputs('echo "${!key}"')
+        self.assertEqual(ref.shell_inputs('ROOT="${DIR:-/run}"\necho "$ROOT/$HOST"\n'), {"DIR", "HOST"})
 
     def test_agent_includes_transitive_readers_only(self):
         with tempfile.TemporaryDirectory() as tmp:

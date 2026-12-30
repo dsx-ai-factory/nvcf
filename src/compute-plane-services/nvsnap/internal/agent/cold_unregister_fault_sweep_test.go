@@ -161,7 +161,9 @@ func TestColdUnregisterFaultSweep_APersistentFailureStaysBounded(t *testing.T) {
 }
 
 func persistentColdUnregisterFailure(t *testing.T) {
-	setDeleteRetry(t, time.Millisecond, time.Millisecond, 3*time.Millisecond)
+	// Put cancellation between retries. At exactly 3 ms the context
+	// and the last retry timer can both be ready, even on a virtual clock.
+	setDeleteRetry(t, time.Millisecond, time.Millisecond, 3500*time.Microsecond)
 	ctx := context.Background()
 	n, kc, ph := coldBed(t)
 	dyn := n.a.dynClient.(interface {
@@ -187,7 +189,7 @@ func persistentColdUnregisterFailure(t *testing.T) {
 	}
 	for _, c := range per {
 		// Registration list and delete, then one pod delete at each
-		// of 0, 1, 2 and 3 ms (the deadline is inclusive).
+		// of 0, 1, 2 and 3 ms, with no fifth attempt.
 		if c != 6 {
 			t.Fatalf("calls per sweep %v: want flat and bounded", per)
 		}

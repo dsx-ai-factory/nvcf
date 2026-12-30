@@ -102,6 +102,7 @@ type WebhookConfig struct {
 	// "init-container". The agent image satisfies this (the binary
 	// lives at /nvsnap-mount-prep via symlink).
 	MountPrepInitImage string
+	InitTiming         webhook.InitTiming
 
 	// AgentHostPort is the port the nvsnap-mount-prep init container
 	// reaches the agent on (status.hostIP:AgentHostPort). Defaults to
@@ -228,7 +229,7 @@ func (a *Agent) startWebhook(ctx context.Context, cfg WebhookConfig, backend che
 		CheckpointHostRoot: a.checkpointHostRoot(),
 		// On a CRIU cluster every GPU pod runs under the gpushare library,
 		// which keeps GPU memory out of the CRIU image.
-		GPUShareByDefault: criuIsDefault(),
+		GPUShareByDefault: a.config.criuIsDefault(),
 		// Pods annotated nvsnap.io/nixl-pause get the env nixl-pause
 		// needs, where the cluster enables it.
 		NIXLPause: cfg.NIXLPause,
@@ -237,6 +238,7 @@ func (a *Agent) startWebhook(ctx context.Context, cfg WebhookConfig, backend che
 		// of doing the OverlayFS mount syscalls during admission.
 		RestorePrepStrategy: cfg.RestorePrepStrategy,
 		MountPrepInitImage:  cfg.MountPrepInitImage,
+		InitTiming:          cfg.InitTiming,
 		AgentHostPort:       cfg.AgentHostPort,
 		AgentBaseURL:        cfg.AgentBaseURL,
 	}
@@ -249,7 +251,7 @@ func (a *Agent) startWebhook(ctx context.Context, cfg WebhookConfig, backend che
 			mut.DebugEnv = nil
 		}
 	}
-	if criuIsDefault() {
+	if a.config.criuIsDefault() {
 		// A CRIU capture freezes the pods it captures; only those get
 		// their liveness probes widened.
 		mut.CaptureCandidate = a.captureCandidate
@@ -269,7 +271,7 @@ func (a *Agent) startWebhook(ctx context.Context, cfg WebhookConfig, backend che
 	a.wireCRIUAdmission(mut)
 	// Namespace capture v2 (agent.namespaceCapture): function namespaces
 	// are admitted by their restore sessions (ns_capture.go).
-	if criuIsDefault() {
+	if a.config.criuIsDefault() {
 		mut.NamespaceCapture = a.namespaceCaptureAdmission()
 	}
 	handler := &webhook.Handler{
@@ -313,7 +315,7 @@ func (a *Agent) wireCRIUAdmission(mut *webhook.Mutator) {
 		// A rootfs or cachedir restore admits only captures of the pod's
 		// tenant.
 		mut.RestoreScope = a.filesystemScope
-		if criuIsDefault() {
+		if a.config.criuIsDefault() {
 			// Helm instances restore from their group captures.
 			mut.CRIUGroups = a.lookupCRIUGroupFor
 			// A configuration CRIU cannot serve falls back to the caches.

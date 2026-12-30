@@ -92,8 +92,12 @@ The Helm chart (`deploy/helm/nvsnap`) installs:
 ## 2. The two capture methods and how one is chosen
 
 The operator sets one capture method for the whole cluster with the chart
-value `agent.captureMethod`; the chart passes it to the agent as
-`NVSNAP_DEFAULT_CAPTURE_PATH` (`templates/agent-daemonset.yaml`).
+value `agent.captureMethod`. The chart passes it to the agent as
+`NVSNAP_DEFAULT_CAPTURE_PATH` by default. Setting `agent.useCaptureFlags`
+passes it as `--capture-method`, which takes precedence over the
+environment (`templates/agent-daemonset.yaml`, `internal/agent/nim_backend.go`
+`Config.RootfsIsDefault`). See [agent settings](../cmd/agent/README.md#capture-settings)
+for capture overrides and init container timing.
 
 - **cachedir** (default): for a pod labelled `nvsnap.io/capture: "true"`, or
   the one the election picks, the webhook points the engine's caches at one

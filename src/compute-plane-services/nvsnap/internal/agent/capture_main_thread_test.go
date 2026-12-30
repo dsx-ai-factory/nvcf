@@ -167,6 +167,45 @@ func TestCheckpoint_MainThreadExitedRootfsIsRedirected(t *testing.T) {
 	}
 }
 
+func TestCaptureFlagsExplicitRequestWins(t *testing.T) {
+	t.Setenv("NVSNAP_DEFAULT_CAPTURE_PATH", "cachedir")
+	t.Setenv("NVSNAP_CRIU_V2", "0")
+	enabled, disabled := true, false
+	auto := Config{CaptureMethod: "criu", CRIUV2: &enabled}
+	explicit := Config{CaptureMethod: "criu", CRIUV2: &disabled}
+	legacy := Config{}
+	if !auto.IsCRIUV2("") || explicit.IsCRIUV2("") || legacy.IsCRIUV2("") || !legacy.RootfsIsDefault() {
+		t.Fatal("automatic requests did not respect per-agent defaults")
+	}
+	for _, cfg := range []*Config{&auto, &explicit, &legacy} {
+		if !cfg.IsCRIUV2("criu") || !cfg.IsCRIUV2("criu-v2") || cfg.IsCRIUV2("rootfs") {
+			t.Fatal("automatic defaults changed an explicit request")
+		}
+	}
+}
+
+func TestCaptureFlagsOverrideLegacyDaemon(t *testing.T) {
+	t.Setenv("NVSNAP_DEFAULT_CAPTURE_PATH", "criu")
+	t.Setenv("NVSNAP_DISABLE_CUDA", "1")
+	pid := startLeaderExitedHelper(t)
+	disabled := false
+	a := &Agent{
+		log:     logrus.New(),
+		config:  Config{CaptureMethod: "cachedir", DisableCUDA: &disabled},
+		runtime: pidRuntime{pid: uint32(pid), id: "0123456789abcdef0123"}, //nolint:gosec // test process
+	}
+	// A cachedir default must bypass the CRIU path at startup and for
+	// an automatic request, even with both legacy switches set.
+	if err := a.startCRIUAutoRestore(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	_, err := a.Checkpoint(t.Context(), CheckpointRequest{Namespace: "ns", PodName: "p"})
+	var redirect *BackendRedirectError
+	if !errors.As(err, &redirect) {
+		t.Fatalf("expected cachedir redirect, got %v", err)
+	}
+}
+
 // A thread of a process in exit_group is first running with the SIGKILL
 // exit_group sent it pending, before it is in exit (PF_EXITING): seen so
 // on a real exiting process. Such a thread is not serving; one with no

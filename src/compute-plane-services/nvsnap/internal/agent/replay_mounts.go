@@ -73,7 +73,7 @@ var virtualFsTypes = map[string]bool{
 //     2026-10-04). Pods without the mount are unaffected: the classifier
 //     only replays mountpoints that exist and are writable.
 //
-// Further entries are config-only via NVSNAP_REPLAY_MOUNTS.
+// Override with --replay-mounts or the legacy NVSNAP_REPLAY_MOUNTS.
 //
 // Beyond the allowlist, every writable disk-backed emptyDir is replayed: it
 // is state of the pod that dies with it, and a restored process expects it
@@ -116,6 +116,14 @@ func onAllowlist(mp string, allowlist []string) bool {
 // kubelet emptyDir volume.
 func isEmptyDirMount(root string) bool {
 	return strings.Contains(root, emptyDirRootMarker)
+}
+
+// ReplayMountAllowlist applies an explicit list, including an empty one.
+func (c *Config) ReplayMountAllowlist() []string {
+	if c.ReplayMounts != nil {
+		return c.ReplayMounts
+	}
+	return ReplayMountAllowlist()
 }
 
 // ReplayMountAllowlist returns the active allowlist. If the env var

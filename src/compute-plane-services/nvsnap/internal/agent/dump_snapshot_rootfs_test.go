@@ -72,6 +72,22 @@ func writeUpper(t *testing.T) string {
 	return upper
 }
 
+func TestCaptureFlagsExcludeBeforeArchiving(t *testing.T) {
+	t.Setenv("NVSNAP_ROOTFS_DIFF_EXCLUDE", "*/keep")
+	upper, ckpt := writeUpper(t), t.TempDir()
+	if err := os.WriteFile(filepath.Join(upper, "keep"), []byte("model"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a := &Agent{config: Config{RootfsDiffExclude: []string{"*/build.log"}}}
+	if err := a.mirrorRootfsDiff(t.Context(), ckpt, upper, nil, logrus.NewEntry(logrus.New())); err != nil {
+		t.Fatal(err)
+	}
+	got := archived(t, filepath.Join(ckpt, rootfsDiffArchive))
+	if len(got) != 1 || got["./keep"] != "model" {
+		t.Fatalf("unexpected archive contents: %v", got)
+	}
+}
+
 // The snapshot archives the upperdir: the archive is whole once the
 // snapshot returns, whatever becomes of the upperdir after it (the runtime
 // removes it once the dumped container is replaced).
