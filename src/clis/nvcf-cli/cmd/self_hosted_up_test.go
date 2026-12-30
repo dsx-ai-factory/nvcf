@@ -275,6 +275,44 @@ func TestUpCachedAuthRejectsCorruptStateAndReportsPersistenceFailure(t *testing.
 	}
 }
 
+// A project .nvcf-cli.yaml has its own state file, which init writes. The
+// cached admin token must come from that file: the home file can hold another
+// deployment's token cached under this deployment's fingerprint.
+func TestUpCachedAuthUsesTheActiveConfigState(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	project := filepath.Join(t.TempDir(), ".nvcf-cli.yaml")
+	require.NoError(t, os.WriteFile(project, nil, 0o600))
+	oldCfgFile, oldToken := cfgFile, selfHostedToken
+	t.Cleanup(func() { cfgFile, selfHostedToken = oldCfgFile, oldToken })
+	cfgFile, selfHostedToken = project, ""
+
+	fp := &auth.Fingerprint{IssuerURL: "https://issuer.b.example.invalid"}
+	exp := time.Now().Add(time.Hour).UTC().Truncate(time.Second)
+	homeState := state.NewStateManager()
+	homeState.SetTokens("home-deployment-a-token", "", exp, time.Time{})
+	homeState.GetState().SelfHostedAuth = &state.SelfHostedAuth{
+		Token: "home-deployment-a-token", ExpiresAt: exp, Fingerprint: fingerprintRefFromAuth(fp),
+	}
+	require.NoError(t, homeState.Save())
+
+	sink := &recordingSink{}
+	assert.False(t, tryUseCachedAdminToken(context.Background(), sink, fp), "the home cache is not used for the project")
+	assert.Empty(t, selfHostedToken)
+
+	// init wrote the project deployment's token to the project state.
+	projectState := state.NewStateManagerForConfig(project)
+	projectState.SetTokens("project-deployment-b-token", "", exp, time.Time{})
+	require.NoError(t, projectState.Save())
+	persistAdminAuthAfterInit(context.Background(), sink, fp)
+	require.True(t, tryUseCachedAdminToken(context.Background(), sink, fp))
+	assert.Equal(t, "project-deployment-b-token", selfHostedToken)
+
+	reloaded := state.NewStateManager()
+	require.NoError(t, reloaded.Load())
+	assert.Equal(t, "home-deployment-a-token", reloaded.GetState().SelfHostedAuth.Token, "the home cache is unchanged")
+}
+
 func TestUpRegistrationWriteFailurePreservesPathAndCause(t *testing.T) {
 	r := newIsolatedUpRun(t)
 	stack := t.TempDir()

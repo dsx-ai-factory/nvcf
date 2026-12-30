@@ -64,7 +64,7 @@ func TestFunctionUpdateAndInvokeRejectInvalidInputs(t *testing.T) {
 }
 
 func TestDirectGRPCInvocationRejectsMalformedTarget(t *testing.T) {
-	err := invokeViaGRPCDirect(&client.Config{BaseGRPCURL: "%"}, &state.State{APIKey: "fixture-key"}, &InvokeConfig{})
+	err := invokeViaGRPCDirect(&client.Config{BaseGRPCURL: "%", APIKey: "fixture-key"}, &state.State{}, &InvokeConfig{})
 	require.ErrorContains(t, err, "failed to connect to gRPC endpoint")
 	assert.ErrorContains(t, err, "invalid URL escape")
 }

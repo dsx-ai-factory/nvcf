@@ -60,8 +60,7 @@ func TestInvokeCommandRunsNativeGRPCAgainstLocalFixture(t *testing.T) {
 	go func() { _ = server.Serve(listener) }()
 	viper.Set("grpc_url", listener.Addr().String())
 	t.Setenv("NVCF_GRPC_URL", listener.Addr().String())
-	GetStateManagerForCurrentCommand().SetTokens("fixture-admin", "fixture-api-key", time.Time{}, time.Time{})
-	require.NoError(t, SaveStateForCurrentCommand())
+	saveFunctionKeyBoundToCurrentConfig(t, "fixture-api-key")
 	previous := invokeFlags
 	t.Cleanup(func() { invokeFlags = previous })
 	invokeFlags.useGRPC = true
@@ -78,6 +77,56 @@ func TestInvokeCommandRunsNativeGRPCAgainstLocalFixture(t *testing.T) {
 		require.Equal(t, []string{"version"}, md.Get("function-version-id"))
 	case <-time.After(2 * time.Second):
 		t.Fatal("local gRPC fixture received no request")
+	}
+}
+
+// saveFunctionKeyBoundToCurrentConfig saves key as the function API key,
+// bound to the endpoints the configuration names now, as api-key generate does.
+func saveFunctionKeyBoundToCurrentConfig(t *testing.T, key string) {
+	t.Helper()
+	// As initConfig does, so client.LoadConfig reads the same state file.
+	viper.SetConfigFile(cfgFile)
+	cfg, err := client.LoadConfigWithoutAuth()
+	require.NoError(t, err)
+	sm := GetStateManagerForCurrentCommand()
+	sm.SetTokens("fixture-admin", key, time.Time{}, time.Time{})
+	sm.SetAPIKeyBindings(functionKeyBinding(cfg), "", "", "")
+	require.NoError(t, SaveStateForCurrentCommand())
+}
+
+func TestInvokeGRPCDoesNotSendAKeyBoundToAnotherEndpoint(t *testing.T) {
+	isolateViperConfig(t)
+	configureAdminTest(t, "http://api.example.invalid")
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	received := make(chan metadata.MD, 1)
+	server := grpc.NewServer(grpc.UnknownServiceHandler(func(_ any, stream grpc.ServerStream) error {
+		md, _ := metadata.FromIncomingContext(stream.Context())
+		received <- md
+		return errors.New("fixture rejects every call")
+	}))
+	t.Cleanup(func() { server.Stop(); _ = listener.Close() })
+	go func() { _ = server.Serve(listener) }()
+
+	// The key was generated while grpc_url named another endpoint.
+	viper.Set("grpc_url", "grpc.old.example.invalid:443")
+	t.Setenv("NVCF_GRPC_URL", "grpc.old.example.invalid:443")
+	saveFunctionKeyBoundToCurrentConfig(t, "key-for-old-grpc")
+	viper.Set("grpc_url", listener.Addr().String())
+	t.Setenv("NVCF_GRPC_URL", listener.Addr().String())
+
+	previous := invokeFlags
+	t.Cleanup(func() { invokeFlags = previous })
+	invokeFlags.useGRPC = true
+	invokeFlags.inputFile = filepath.Join(t.TempDir(), "invoke.json")
+	require.NoError(t, os.WriteFile(invokeFlags.inputFile, []byte(`{"functionId":"function","versionId":"version","grpcPlaintext":true,"timeout":2,"requestBody":{"message":"fixture"}}`), 0o600))
+	var runErr error
+	captureStdout(t, func() { runErr = runInvoke(&cobra.Command{}, nil) })
+	require.ErrorContains(t, runErr, "API key required")
+	select {
+	case md := <-received:
+		t.Fatalf("the gRPC endpoint received a call with authorization %v", md.Get("authorization"))
+	case <-time.After(200 * time.Millisecond):
 	}
 }
 
@@ -418,11 +467,11 @@ func TestLoadInvokeConfigFileFlagsAndErrors(t *testing.T) {
 
 func TestNativeGRPCInvocationLocalServer(t *testing.T) {
 	for _, tc := range []struct {
-		name                                                                     string
-		jsonMode, custom, expired, missingKey, invalidBody, tlsMode, serverError bool
+		name                                                            string
+		jsonMode, custom, missingKey, invalidBody, tlsMode, serverError bool
 	}{
 		{name: "default method"}, {name: "custom method json", jsonMode: true, custom: true},
-		{name: "expired key warning", expired: true}, {name: "missing key", missingKey: true},
+		{name: "missing key", missingKey: true},
 		{name: "invalid protobuf input", invalidBody: true}, {name: "TLS handshake failure", tlsMode: true},
 		{name: "service error", serverError: true},
 	} {
@@ -460,12 +509,9 @@ func TestNativeGRPCInvocationLocalServer(t *testing.T) {
 			previousJSON := jsonOutput
 			jsonOutput = tc.jsonMode
 			t.Cleanup(func() { jsonOutput = previousJSON })
-			current := &state.State{APIKey: "grpc-unit-key"}
-			if tc.expired {
-				current.APIKeyExpiration = time.Now().Add(-time.Hour)
-			}
+			apiKey := "grpc-unit-key"
 			if tc.missingKey {
-				current.APIKey = ""
+				apiKey = ""
 			}
 			config := &InvokeConfig{FunctionID: "function-1", VersionID: "version-1", Timeout: 1, PollDurationSeconds: 3, GRPCPlaintext: !tc.tlsMode, RequestBody: map[string]any{"message": "hello"}}
 			if tc.custom {
@@ -476,7 +522,9 @@ func TestNativeGRPCInvocationLocalServer(t *testing.T) {
 				config.RequestBody["invalid"] = make(chan int)
 			}
 			var runErr error
-			out := captureStdout(t, func() { runErr = invokeViaGRPC(&client.Config{BaseGRPCURL: listener.Addr().String()}, current, config) })
+			out := captureStdout(t, func() {
+				runErr = invokeViaGRPC(&client.Config{BaseGRPCURL: listener.Addr().String(), APIKey: apiKey}, &state.State{}, config)
+			})
 			if tc.missingKey {
 				if runErr == nil || !strings.Contains(runErr.Error(), "API key required") {
 					t.Fatalf("error=%v", runErr)
@@ -507,12 +555,12 @@ func TestNativeGRPCInvocationLocalServer(t *testing.T) {
 
 func TestClusterGRPCInvocationCommandFixture(t *testing.T) {
 	for _, tc := range []struct {
-		name, output                                                            string
-		custom, expired, missingConfig, missingKey, invalidBody, commandFailure bool
+		name, output                                                   string
+		custom, missingConfig, missingKey, invalidBody, commandFailure bool
 	}{
 		{name: "json response", output: `{"reply":"ack"}`},
 		{name: "plain response", output: "plain reply", custom: true},
-		{name: "empty response", expired: true},
+		{name: "empty response"},
 		{name: "missing config", missingConfig: true}, {name: "missing key", missingKey: true},
 		{name: "invalid json input", invalidBody: true}, {name: "command failure", commandFailure: true},
 	} {
@@ -535,14 +583,11 @@ esac
 			if tc.commandFailure {
 				t.Setenv("CLI_UT_GRPC_FAIL", "1")
 			}
-			current := &state.State{APIKey: "grpc-unit-key"}
-			if tc.expired {
-				current.APIKeyExpiration = time.Now().Add(-time.Hour)
-			}
+			current := &state.State{}
+			clientConfig := &client.Config{Debug: true, APIKey: "grpc-unit-key", ClusterConfig: &client.ClusterConfig{GRPCService: "unit-grpc:10081"}}
 			if tc.missingKey {
-				current.APIKey = ""
+				clientConfig.APIKey = ""
 			}
-			clientConfig := &client.Config{Debug: true, ClusterConfig: &client.ClusterConfig{GRPCService: "unit-grpc:10081"}}
 			if tc.missingConfig {
 				clientConfig.ClusterConfig = nil
 			}

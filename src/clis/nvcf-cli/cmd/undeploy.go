@@ -114,7 +114,9 @@ func runUndeploy(cmd *cobra.Command, args []string) error {
 
 	// Execute undeploy based on mode
 	if config.ClusterMode {
-		err = undeployFunctionCluster(config, currentState.Token, functionID, versionID)
+		// config.Token is the saved admin token only when it is bound to the
+		// current endpoints.
+		err = undeployFunctionCluster(config, config.Token, functionID, versionID)
 	} else {
 		err = undeployFunctionDirect(config, functionID, versionID)
 	}

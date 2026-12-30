@@ -608,7 +608,7 @@ func (r *selfHostedUpRun) registerClusterWithRetry(cc selfhosted.ClusterClient, 
 		At:      time.Now().UTC(),
 		Context: kubectxFor(6),
 	})
-	sm := state.NewStateManager()
+	sm := selfHostedStateManager()
 	if loadErr := sm.Load(); loadErr == nil {
 		sm.ClearTokens()
 		_ = sm.Save()
@@ -1313,6 +1313,14 @@ var runSelfHostedInit = func(ctx context.Context) error {
 	return nil
 }
 
+// selfHostedStateManager returns a fresh state manager for the state file of
+// the active configuration, the one the init subprocess writes. A project
+// .nvcf-cli.yaml has its own state file, so reading the home one here would
+// cache and send the home deployment's admin token to the project's.
+func selfHostedStateManager() *state.StateManager {
+	return state.NewStateManagerForConfig(activeConfigFileForState())
+}
+
 func selfHostedInitArgs() []string {
 	if cfgFile == "" {
 		return []string{"init"}
@@ -1384,7 +1392,7 @@ func tryUseCachedAdminToken(ctx context.Context, sink progress.EventSink, fp *au
 	if fp == nil {
 		return false
 	}
-	sm := state.NewStateManager()
+	sm := selfHostedStateManager()
 	if err := sm.Load(); err != nil {
 		return false
 	}
@@ -1418,7 +1426,7 @@ func persistAdminAuthAfterInit(ctx context.Context, sink progress.EventSink, fp 
 	if fp == nil {
 		return
 	}
-	sm := state.NewStateManager()
+	sm := selfHostedStateManager()
 	if err := sm.Load(); err != nil {
 		_ = sink.Emit(ctx, progress.LastProgress{
 			Num:    5,
