@@ -897,25 +897,41 @@ func TestWithAgentConfigMapper(t *testing.T) {
 		assert.Equal(t, int64(0), int64(dest.NVCFBackend.Spec.AgentConfig.NVCFWorkerConfig.WorkerDegradationPeriod))
 	})
 
-	t.Run("returns error for invalid worker degradation period", func(t *testing.T) {
-		src := &clusterDTO{
-			ClusterConfigurations: CaseInsensitiveClusterConfigMap{
-				NVCFWorkerDegradationPeriodMinutesConfig: "invalid",
-			},
+	t.Run("worker degradation period minutes", func(t *testing.T) {
+		maxMinutes := int64(math.MaxInt64 / time.Minute)
+		tests := []struct {
+			name  string
+			value string
+			want  time.Duration
+		}{
+			{name: "maps minutes", value: "30", want: 30 * time.Minute},
+			{name: "largest value that fits a duration", value: strconv.FormatInt(maxMinutes, 10), want: time.Duration(maxMinutes) * time.Minute},
+			{name: "zero is unset", value: "0"},
+			{name: "invalid value is unset", value: "invalid"},
+			{name: "duration string is unset", value: "30min"},
+			{name: "negative is unset", value: "-5"},
+			{name: "value past the duration range is unset", value: strconv.FormatInt(maxMinutes+1, 10)},
+			{name: "value past int64 is unset", value: "99999999999999999999"},
 		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				src := &clusterDTO{
+					ClusterConfigurations: CaseInsensitiveClusterConfigMap{
+						NVCFWorkerDegradationPeriodMinutesConfig:            tt.value,
+						AgentPriorityClassNameConfig:                        "high-priority",
+						NVCAWorkerContainerRestartCountToFailInstanceConfig: "5",
+					},
+				}
+				dest := &Cluster{NVCFBackend: &nvidiaiov1.NVCFBackend{}}
 
-		dest := &Cluster{
-			NVCFBackend: &nvidiaiov1.NVCFBackend{
-				Spec: nvidiaiov1.NVCFBackendSpec{
-					NVCFBackendSpecT: nvidiaiov1.NVCFBackendSpecT{},
-				},
-			},
+				require.NoError(t, withAgentConfigMapper()(ctx, nvidiaiov1.EnvTypeProd, src, dest))
+				agentConfig := dest.NVCFBackend.Spec.AgentConfig
+				assert.Equal(t, tt.want, agentConfig.NVCFWorkerConfig.WorkerDegradationPeriod)
+				assert.Equal(t, "high-priority", agentConfig.DeploymentConfig.PriorityClassName, "other settings are still mapped")
+				assert.Equal(t, int32(5), agentConfig.NVCFWorkerConfig.WorkerContainerRestartCountToFailInstance,
+					"other settings are still mapped")
+			})
 		}
-
-		mapper := withAgentConfigMapper()
-		err := mapper(ctx, nvidiaiov1.EnvTypeProd, src, dest)
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "failed to parse worker degradation period minutes")
 	})
 
 	t.Run("maps container restart count to fail instance", func(t *testing.T) {
