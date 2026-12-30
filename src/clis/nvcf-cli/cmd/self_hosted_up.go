@@ -608,7 +608,7 @@ func (r *selfHostedUpRun) registerClusterWithRetry(cc selfhosted.ClusterClient, 
 		At:      time.Now().UTC(),
 		Context: kubectxFor(6),
 	})
-	sm := state.NewStateManager()
+	sm := selfHostedStateManager()
 	if loadErr := sm.Load(); loadErr == nil {
 		sm.ClearTokens()
 		_ = sm.Save()
@@ -1313,6 +1313,14 @@ var runSelfHostedInit = func(ctx context.Context) error {
 	return nil
 }
 
+// selfHostedStateManager returns a fresh state manager for the state file of
+// the active configuration, the one the init subprocess writes. A project
+// .nvcf-cli.yaml has its own state file, so reading the home one here would
+// cache and send the home deployment's admin token to the project's.
+func selfHostedStateManager() *state.StateManager {
+	return state.NewStateManagerForConfig(activeConfigFileForState())
+}
+
 func selfHostedInitArgs() []string {
 	if cfgFile == "" {
 		return []string{"init"}
@@ -1384,7 +1392,7 @@ func tryUseCachedAdminToken(ctx context.Context, sink progress.EventSink, fp *au
 	if fp == nil {
 		return false
 	}
-	sm := state.NewStateManager()
+	sm := selfHostedStateManager()
 	if err := sm.Load(); err != nil {
 		return false
 	}
@@ -1398,6 +1406,29 @@ func tryUseCachedAdminToken(ctx context.Context, sink progress.EventSink, fp *au
 		Fingerprint: fingerprintFromRef(cached.Fingerprint),
 	}
 	if !cache.Valid(time.Now().UTC(), fp) {
+		return false
+	}
+	// The fingerprint identifies the control plane, not the account or the
+	// ICMS and API URLs. A cached token is sent as if it were --token, so it
+	// gets no other binding check: compare its own binding here.
+	cfg, err := client.LoadConfigToReplaceAdminToken()
+	if err != nil || cached.Binding == "" || cached.Binding != client.AdminTokenBinding(cfg) {
+		_ = sink.Emit(ctx, progress.LastProgress{
+			Num:    5,
+			Detail: "cached admin token was issued for other endpoints; minting a new one",
+			At:     time.Now().UTC(),
+		})
+		return false
+	}
+	// The binding covers the configured ICMS URL only, and an explicit token
+	// gets no ICMS destination check, so the cached token is not used with an
+	// --icms-url that points elsewhere.
+	if client.KeyBinding(resolveICMSURL(selfHostedICMSURL)) != client.KeyBinding(client.ConfiguredICMSURL(cfg)) {
+		_ = sink.Emit(ctx, progress.LastProgress{
+			Num:    5,
+			Detail: "cached admin token is only used with the configured ICMS URL; minting a new one",
+			At:     time.Now().UTC(),
+		})
 		return false
 	}
 	_ = sink.Emit(ctx, progress.LastProgress{
@@ -1418,7 +1449,7 @@ func persistAdminAuthAfterInit(ctx context.Context, sink progress.EventSink, fp 
 	if fp == nil {
 		return
 	}
-	sm := state.NewStateManager()
+	sm := selfHostedStateManager()
 	if err := sm.Load(); err != nil {
 		_ = sink.Emit(ctx, progress.LastProgress{
 			Num:    5,
@@ -1435,6 +1466,7 @@ func persistAdminAuthAfterInit(ctx context.Context, sink progress.EventSink, fp 
 		Token:       s.Token,
 		ExpiresAt:   s.TokenExpiration,
 		Fingerprint: fingerprintRefFromAuth(fp),
+		Binding:     s.TokenBinding,
 	}
 	if err := sm.Save(); err != nil {
 		_ = sink.Emit(ctx, progress.LastProgress{
@@ -1443,6 +1475,16 @@ func persistAdminAuthAfterInit(ctx context.Context, sink progress.EventSink, fp 
 			At:     time.Now().UTC(),
 		})
 	}
+}
+
+// currentAdminTokenBinding returns the binding an admin token issued for the
+// active configuration carries, or "" when the configuration cannot be loaded.
+func currentAdminTokenBinding() string {
+	cfg, err := client.LoadConfigToReplaceAdminToken()
+	if err != nil {
+		return ""
+	}
+	return client.AdminTokenBinding(cfg)
 }
 
 // fingerprintFromRef converts the persisted state.FingerprintRef to the

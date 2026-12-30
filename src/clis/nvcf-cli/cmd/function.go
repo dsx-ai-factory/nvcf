@@ -2271,12 +2271,6 @@ func applySavedInvokeContext(config *InvokeConfig, currentState *state.State) {
 	}
 }
 
-func isSavedAPIKeyExpired(currentState *state.State) bool {
-	return currentState.APIKey != "" &&
-		!currentState.APIKeyExpiration.IsZero() &&
-		time.Now().After(currentState.APIKeyExpiration)
-}
-
 func validateInvokeConfig(config *InvokeConfig, useGRPC bool) error {
 	if config.VanityHost != "" {
 		if useGRPC {
@@ -2398,15 +2392,13 @@ func invokeViaGRPCCluster(clientConfig *client.Config, currentState *state.State
 	}
 
 	// Check if API key is available (required for invocation)
-	apiKey := currentState.APIKey
+	// clientConfig.APIKey is the saved key only when it is bound to the
+	// current endpoints, and NVCF_API_KEY or the config file override it.
+	apiKey := clientConfig.APIKey
 	if apiKey == "" {
 		logging.Error("No API key found for function invocation")
 		logging.Info("Generate an API key using: nvcf-cli api-key generate")
 		return fmt.Errorf("API key required for function invocation")
-	}
-
-	if isSavedAPIKeyExpired(currentState) {
-		logging.Warning("API key may be expired")
 	}
 
 	// Get gRPC service and method names
@@ -2488,15 +2480,13 @@ func invokeViaGRPCCluster(clientConfig *client.Config, currentState *state.State
 // invokeViaGRPCDirect invokes a function using native Go gRPC client (direct mode)
 func invokeViaGRPCDirect(clientConfig *client.Config, currentState *state.State, config *InvokeConfig) error {
 	// Check if API key is available
-	apiKey := currentState.APIKey
+	// clientConfig.APIKey is the saved key only when it is bound to the
+	// current endpoints, and NVCF_API_KEY or the config file override it.
+	apiKey := clientConfig.APIKey
 	if apiKey == "" {
 		logging.Error("No API key found for function invocation")
 		logging.Info("Generate an API key using: nvcf-cli api-key generate")
 		return fmt.Errorf("API key required for function invocation")
-	}
-
-	if isSavedAPIKeyExpired(currentState) {
-		logging.Warning("API key may be expired")
 	}
 
 	// Get gRPC service and method names

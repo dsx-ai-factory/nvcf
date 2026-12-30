@@ -21,6 +21,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -187,6 +188,9 @@ func (c *Client) DeleteCluster(ctx context.Context, sisURL, ncaID, clusterID str
 func (c *Client) ListClusterGroups(ctx context.Context, sisURL, ncaID, bearer string) (*ClusterGroupsResponse, error) {
 	endpoint := fmt.Sprintf("/v1/si/accounts/%s/clusterGroups", url.PathEscape(ncaID))
 
+	if err := c.checkICMSDestination(sisURL, bearer); err != nil {
+		return nil, err
+	}
 	req, err := c.newICMSRequest(ctx, http.MethodGet, sisURL, endpoint, nil)
 	if err != nil {
 		return nil, err
@@ -216,12 +220,59 @@ func (c *Client) ListClusterGroups(ctx context.Context, sisURL, ncaID, bearer st
 	return &result, nil
 }
 
+// makeICMSRequest sends a cluster-management request to ICMS with the admin
+// token set on the request. Without that, the bearer transports would fall
+// back to the function API key, which is not bound to the ICMS endpoint. An
+// OAuth2 client keeps the token its transport sets.
 func (c *Client) makeICMSRequest(ctx context.Context, method, sisURL, endpoint string, body interface{}) (*http.Response, error) {
+	bearer, err := c.icmsAdminToken(sisURL)
+	if err != nil {
+		return nil, err
+	}
 	req, err := c.newICMSRequest(ctx, method, sisURL, endpoint, body)
 	if err != nil {
 		return nil, err
 	}
+	if bearer != "" {
+		req.Header.Set("Authorization", "Bearer "+bearer)
+	}
 	return c.icmsHTTPClient().Do(req)
+}
+
+// ErrICMSAdminTokenRequired is returned, before any request is sent, when an
+// ICMS cluster-management request has no admin token to carry.
+var ErrICMSAdminTokenRequired = errors.New("ICMS cluster management requires an admin token: run 'nvcf-cli init' or set NVCF_TOKEN")
+
+// ErrICMSTokenNotBound is returned, before any request is sent, when a saved
+// admin token would go to an ICMS endpoint other than the configured one.
+var ErrICMSTokenNotBound = errors.New("the saved admin token was issued for the configured ICMS endpoint")
+
+func (c *Client) icmsAdminToken(sisURL string) (string, error) {
+	if c.config != nil && c.config.AuthType == AuthTypeOAuth2 {
+		return "", nil
+	}
+	if c.config == nil || c.config.Token == "" {
+		return "", ErrICMSAdminTokenRequired
+	}
+	if err := c.checkICMSDestination(sisURL, c.config.Token); err != nil {
+		return "", err
+	}
+	return c.config.Token, nil
+}
+
+// checkICMSDestination refuses to send the saved admin token to an ICMS
+// endpoint other than the configured one, which its binding covers. A token
+// supplied through the environment or the config file is not restricted.
+func (c *Client) checkICMSDestination(sisURL, bearer string) error {
+	if c.config == nil || !c.config.TokenFromState || bearer != c.config.Token {
+		return nil
+	}
+	configured := ConfiguredICMSURL(c.config)
+	if KeyBinding(sisURL) == KeyBinding(configured) {
+		return nil
+	}
+	return fmt.Errorf("%w %s, not %s: set icms_url and run 'nvcf-cli init' again, or set NVCF_TOKEN",
+		ErrICMSTokenNotBound, configured, sisURL)
 }
 
 // maxICMSRedirects matches the net/http default redirect limit.

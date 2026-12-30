@@ -33,9 +33,13 @@ import (
 
 func stringPtr(s string) *string { return &s }
 
+// testAdminToken is the admin token ICMS cluster-management requests carry.
+const testAdminToken = "test-admin-token"
+
 func newTestClient(httpClient *http.Client) *Client {
 	return &Client{
 		httpClient: httpClient,
+		config:     &Config{Token: testAdminToken},
 	}
 }
 
@@ -77,7 +81,7 @@ func TestMakeSISRequestOverridesHostHeaderWithICMSHostConfig(t *testing.T) {
 	defer server.Close()
 
 	c := newTestClient(server.Client())
-	c.config = &Config{ICMSHost: "sis.bare-elb.example.com"}
+	c.config = &Config{ICMSHost: "sis.bare-elb.example.com", Token: testAdminToken}
 
 	resp, err := c.makeICMSRequest(context.Background(), "GET", server.URL, "/v1/accounts/nca-1/clusters", nil)
 	require.NoError(t, err)

@@ -54,6 +54,9 @@ func runClusterListRegistered(cmd *cobra.Command, _ []string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), config.DefaultTimeout)
 	defer cancel()
 
+	if err := checkICMSURLTokenBinding(cmd, config); err != nil {
+		return err
+	}
 	clusters, err := c.ListClusters(ctx, getICMSURL(cmd, config), ncaID)
 	if err != nil {
 		return fmt.Errorf("failed to list registered clusters from ICMS: %w", err)

@@ -40,6 +40,7 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+	"github.com/spf13/viper"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
@@ -273,6 +274,121 @@ func TestUpCachedAuthRejectsCorruptStateAndReportsPersistenceFailure(t *testing.
 			assert.Equal(t, body, string(unchanged))
 		})
 	}
+}
+
+// A project .nvcf-cli.yaml has its own state file, which init writes. The
+// cached admin token must come from that file: the home file can hold another
+// deployment's token cached under this deployment's fingerprint.
+func TestUpCachedAuthUsesTheActiveConfigState(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	project := filepath.Join(t.TempDir(), ".nvcf-cli.yaml")
+	require.NoError(t, os.WriteFile(project, nil, 0o600))
+	oldCfgFile, oldToken := cfgFile, selfHostedToken
+	t.Cleanup(func() { cfgFile, selfHostedToken = oldCfgFile, oldToken })
+	cfgFile, selfHostedToken = project, ""
+
+	fp := &auth.Fingerprint{IssuerURL: "https://issuer.b.example.invalid"}
+	exp := time.Now().Add(time.Hour).UTC().Truncate(time.Second)
+	homeState := state.NewStateManager()
+	homeState.SetTokens("home-deployment-a-token", "", exp, time.Time{})
+	homeState.GetState().SelfHostedAuth = &state.SelfHostedAuth{
+		Token: "home-deployment-a-token", ExpiresAt: exp, Fingerprint: fingerprintRefFromAuth(fp),
+		Binding: currentAdminTokenBinding(),
+	}
+	require.NoError(t, homeState.Save())
+
+	sink := &recordingSink{}
+	assert.False(t, tryUseCachedAdminToken(context.Background(), sink, fp), "the home cache is not used for the project")
+	assert.Empty(t, selfHostedToken)
+
+	// init wrote the project deployment's token to the project state.
+	projectState := state.NewStateManagerForConfig(project)
+	projectState.SetTokens("project-deployment-b-token", "", exp, time.Time{})
+	projectState.SetTokenBinding(currentAdminTokenBinding())
+	require.NoError(t, projectState.Save())
+	persistAdminAuthAfterInit(context.Background(), sink, fp)
+	require.True(t, tryUseCachedAdminToken(context.Background(), sink, fp))
+	assert.Equal(t, "project-deployment-b-token", selfHostedToken)
+
+	reloaded := state.NewStateManager()
+	require.NoError(t, reloaded.Load())
+	assert.Equal(t, "home-deployment-a-token", reloaded.GetState().SelfHostedAuth.Token, "the home cache is unchanged")
+}
+
+// The fingerprint identifies the control plane, not the account or the ICMS
+// URL, so a cached admin token is reused only when the binding init recorded
+// for it matches the active configuration.
+func TestUpCachedAuthRequiresMatchingBinding(t *testing.T) {
+	isolateViperConfig(t)
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("NVCF_ICMS_URL", "")
+	t.Setenv("NVCF_SIS_URL", "")
+	oldCfgFile, oldToken, oldICMSURL := cfgFile, selfHostedToken, selfHostedICMSURL
+	t.Cleanup(func() { cfgFile, selfHostedToken, selfHostedICMSURL = oldCfgFile, oldToken, oldICMSURL })
+	cfgFile, selfHostedICMSURL = "", ""
+	viper.Set("base_http_url", "https://api.example.invalid")
+	viper.Set("icms_url", "https://icms-a.example.invalid")
+	issuedForA := currentAdminTokenBinding()
+	require.NotEmpty(t, issuedForA)
+
+	fp := &auth.Fingerprint{IssuerURL: "https://issuer.example.invalid"}
+	exp := time.Now().Add(time.Hour).UTC().Truncate(time.Second)
+	cache := func(t *testing.T, binding string) {
+		t.Helper()
+		sm := state.NewStateManager()
+		sm.SetTokens("token-for-icms-a", "", exp, time.Time{})
+		sm.GetState().SelfHostedAuth = &state.SelfHostedAuth{
+			Token: "token-for-icms-a", ExpiresAt: exp, Fingerprint: fingerprintRefFromAuth(fp), Binding: binding,
+		}
+		require.NoError(t, sm.Save())
+		selfHostedToken = ""
+	}
+
+	cache(t, issuedForA)
+	require.True(t, tryUseCachedAdminToken(context.Background(), &recordingSink{}, fp), "same account and endpoints")
+	assert.Equal(t, "token-for-icms-a", selfHostedToken)
+
+	cache(t, "")
+	sink := &recordingSink{}
+	assert.False(t, tryUseCachedAdminToken(context.Background(), sink, fp), "a cache saved before bindings")
+	assert.Empty(t, selfHostedToken)
+	assert.Contains(t, strings.Join(sink.details(), " "), "issued for other endpoints")
+
+	// A cached token can differ from the saved one after a later refresh, so
+	// it is not used with an --icms-url outside its binding.
+	cache(t, issuedForA)
+	selfHostedICMSURL = "https://icms-b.example.invalid"
+	sink = &recordingSink{}
+	assert.False(t, tryUseCachedAdminToken(context.Background(), sink, fp), "--icms-url names another endpoint")
+	assert.Empty(t, selfHostedToken)
+	assert.Contains(t, strings.Join(sink.details(), " "), "only used with the configured ICMS URL")
+	selfHostedICMSURL = "https://icms-a.example.invalid/"
+	require.True(t, tryUseCachedAdminToken(context.Background(), &recordingSink{}, fp), "--icms-url names the configured endpoint")
+	selfHostedICMSURL, selfHostedToken = "", ""
+
+	cache(t, issuedForA)
+	viper.Set("icms_url", "https://icms-b.example.invalid")
+	assert.False(t, tryUseCachedAdminToken(context.Background(), &recordingSink{}, fp), "icms_url changed")
+	assert.Empty(t, selfHostedToken)
+}
+
+func TestUpPersistedAuthRecordsTheTokenBinding(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	oldCfgFile := cfgFile
+	t.Cleanup(func() { cfgFile = oldCfgFile })
+	cfgFile = ""
+	exp := time.Now().Add(time.Hour).UTC().Truncate(time.Second)
+	sm := state.NewStateManager()
+	sm.SetTokens("minted-token", "", exp, time.Time{})
+	sm.SetTokenBinding("fixture-binding")
+	require.NoError(t, sm.Save())
+
+	persistAdminAuthAfterInit(context.Background(), &recordingSink{}, &auth.Fingerprint{IssuerURL: "https://issuer.example.invalid"})
+	reloaded := state.NewStateManager()
+	require.NoError(t, reloaded.Load())
+	require.NotNil(t, reloaded.GetState().SelfHostedAuth)
+	assert.Equal(t, "fixture-binding", reloaded.GetState().SelfHostedAuth.Binding)
 }
 
 func TestUpRegistrationWriteFailurePreservesPathAndCause(t *testing.T) {
@@ -1199,6 +1315,8 @@ func TestAuthGate_CachedTokenSkipsInit(t *testing.T) {
 
 	stateDir := t.TempDir()
 	t.Setenv("HOME", stateDir)
+	// Set before the cache is seeded, so its binding matches the run's.
+	t.Setenv("NVCF_BASE_HTTP_URL", srv.URL)
 	sm := state.NewStateManager()
 	require.NoError(t, sm.Load())
 	s := sm.GetState()
@@ -1212,6 +1330,7 @@ func TestAuthGate_CachedTokenSkipsInit(t *testing.T) {
 			JWKSKid:         "key-xyz",
 			APIKeysEndpoint: srv.URL + "/api-keys",
 		},
+		Binding: currentAdminTokenBinding(),
 	}
 	require.NoError(t, sm.Save())
 
@@ -1239,8 +1358,6 @@ func TestAuthGate_CachedTokenSkipsInit(t *testing.T) {
 		selfHostedRefreshToken = false
 		selfHostedToken = ""
 	})
-
-	t.Setenv("NVCF_BASE_HTTP_URL", srv.URL)
 
 	var sink progress.EventSink = nullSink{}
 	err := authGatePhase5(context.Background(), sink, time.Now())
@@ -1539,6 +1656,7 @@ func TestTryUseCachedAdminToken_HappyPath(t *testing.T) {
 			JWKSKid:         "key-cache",
 			APIKeysEndpoint: srv.URL + "/api-keys",
 		},
+		Binding: currentAdminTokenBinding(),
 	}
 	require.NoError(t, sm.Save())
 

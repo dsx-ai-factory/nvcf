@@ -402,10 +402,10 @@ func TestApikeyGenerate_BothKeys(t *testing.T) {
 
 func TestApikeyGenerate_IssuerErrors(t *testing.T) {
 	cases := []struct {
-		name          string
-		service       string
-		issuer        string
-		wrapper       string
+		name    string
+		service string
+		issuer  string
+		wrapper string
 	}{
 		{name: "function", service: "function", issuer: "nvcf-api", wrapper: "failed to generate function API key"},
 		{name: "task", service: "task", issuer: "nvct-api", wrapper: "failed to generate task API key"},
@@ -1241,83 +1241,151 @@ func TestApikeyShowAndClearBranches(t *testing.T) {
 		run  func(*testing.T)
 	}{
 		{name: "display expiration states", run: func(t *testing.T) {
-		jsonOutput = false
-		past := time.Now().Add(-time.Hour).Truncate(time.Second)
-		future := time.Now().Add(time.Hour).Truncate(time.Second)
-		sm := GetStateManagerForCurrentCommand()
-		sm.SetTokens("admin-token", "function-key", time.Time{}, time.Time{})
-		sm.SetNVCTAPIKey("task-key", past)
-		sm.SetEventLedgerAPIKey("event-ledger-key", future)
-		require.NoError(t, SaveStateForCurrentCommand())
+			jsonOutput = false
+			past := time.Now().Add(-time.Hour).Truncate(time.Second)
+			future := time.Now().Add(time.Hour).Truncate(time.Second)
+			sm := GetStateManagerForCurrentCommand()
+			sm.SetTokens("admin-token", "function-key", time.Time{}, time.Time{})
+			sm.SetNVCTAPIKey("task-key", past)
+			sm.SetEventLedgerAPIKey("event-ledger-key", future)
+			require.NoError(t, SaveStateForCurrentCommand())
 
-		reader, writer, err := os.Pipe()
-		require.NoError(t, err)
-		os.Stdout = writer
-		runErr := runShowAPIKey(nil, nil)
-		require.NoError(t, writer.Close())
-		os.Stdout = oldStdout
-		require.NoError(t, runErr)
-		var output bytes.Buffer
-		_, err = io.Copy(&output, reader)
-		require.NoError(t, err)
-		text := output.String()
-		assert.Contains(t, text, "function key: function-key")
-		assert.Contains(t, text, "task key: task-key")
-		assert.Contains(t, text, "event-ledger key: event-ledger-key")
-		assert.Contains(t, text, "(EXPIRED)")
-		assert.Contains(t, text, future.Format("2006-01-02 15:04:05 MST"))
-		assert.NotContains(t, text, "function-key\n  Expires:")
+			reader, writer, err := os.Pipe()
+			require.NoError(t, err)
+			os.Stdout = writer
+			runErr := runShowAPIKey(nil, nil)
+			require.NoError(t, writer.Close())
+			os.Stdout = oldStdout
+			require.NoError(t, runErr)
+			var output bytes.Buffer
+			_, err = io.Copy(&output, reader)
+			require.NoError(t, err)
+			text := output.String()
+			assert.Contains(t, text, "function key: function-key")
+			assert.Contains(t, text, "task key: task-key")
+			assert.Contains(t, text, "event-ledger key: event-ledger-key")
+			assert.Contains(t, text, "(EXPIRED)")
+			assert.Contains(t, text, future.Format("2006-01-02 15:04:05 MST"))
+			assert.NotContains(t, text, "function-key\n  Expires:")
 		}},
 
 		{name: "empty state JSON", run: func(t *testing.T) {
-		jsonOutput = true
-		sm := GetStateManagerForCurrentCommand()
-		sm.SetTokens("admin-token", "", time.Time{}, time.Time{})
-		sm.ClearNVCTAPIKey()
-		sm.ClearEventLedgerAPIKey()
-		require.NoError(t, SaveStateForCurrentCommand())
+			jsonOutput = true
+			sm := GetStateManagerForCurrentCommand()
+			sm.SetTokens("admin-token", "", time.Time{}, time.Time{})
+			sm.ClearNVCTAPIKey()
+			sm.ClearEventLedgerAPIKey()
+			require.NoError(t, SaveStateForCurrentCommand())
 
-		reader, writer, err := os.Pipe()
-		require.NoError(t, err)
-		os.Stdout = writer
-		runErr := runShowAPIKey(nil, nil)
-		require.NoError(t, writer.Close())
-		os.Stdout = oldStdout
-		require.NoError(t, runErr)
-		var output bytes.Buffer
-		_, err = io.Copy(&output, reader)
-		require.NoError(t, err)
-		var result map[string]interface{}
-		require.NoError(t, json.Unmarshal(output.Bytes(), &result))
-		assert.Equal(t, false, result["hasKey"])
+			reader, writer, err := os.Pipe()
+			require.NoError(t, err)
+			os.Stdout = writer
+			runErr := runShowAPIKey(nil, nil)
+			require.NoError(t, writer.Close())
+			os.Stdout = oldStdout
+			require.NoError(t, runErr)
+			var output bytes.Buffer
+			_, err = io.Copy(&output, reader)
+			require.NoError(t, err)
+			var result map[string]interface{}
+			require.NoError(t, json.Unmarshal(output.Bytes(), &result))
+			assert.Equal(t, false, result["hasKey"])
 		}},
 
 		{name: "cancel clear", run: func(t *testing.T) {
-		jsonOutput = false
-		clearForce = false
-		seedSavedAPIKeys(t)
-		oldStdin := os.Stdin
-		input, err := os.CreateTemp(t.TempDir(), "confirmation")
-		require.NoError(t, err)
-		_, err = input.WriteString("n\n")
-		require.NoError(t, err)
-		_, err = input.Seek(0, 0)
-		require.NoError(t, err)
-		os.Stdin = input
-		t.Cleanup(func() {
-			os.Stdin = oldStdin
-			_ = input.Close()
-		})
+			jsonOutput = false
+			clearForce = false
+			seedSavedAPIKeys(t)
+			oldStdin := os.Stdin
+			input, err := os.CreateTemp(t.TempDir(), "confirmation")
+			require.NoError(t, err)
+			_, err = input.WriteString("n\n")
+			require.NoError(t, err)
+			_, err = input.Seek(0, 0)
+			require.NoError(t, err)
+			os.Stdin = input
+			t.Cleanup(func() {
+				os.Stdin = oldStdin
+				_ = input.Close()
+			})
 
-		require.NoError(t, runClearAPIKey(nil, nil))
-		st := GetCurrentState()
-		assert.Equal(t, "nvapi-fn", st.APIKey)
-		assert.Equal(t, "nvapi-task", st.NVCTAPIKey)
-		assert.Equal(t, "nvapi-el", st.EventLedgerAPIKey)
+			require.NoError(t, runClearAPIKey(nil, nil))
+			st := GetCurrentState()
+			assert.Equal(t, "nvapi-fn", st.APIKey)
+			assert.Equal(t, "nvapi-task", st.NVCTAPIKey)
+			assert.Equal(t, "nvapi-el", st.EventLedgerAPIKey)
 		}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, tc.run)
+	}
+}
+
+// A saved admin token is bound to the API Keys service it was issued for.
+// Pointing api_keys_service_url at another server must not send it there.
+func TestApikeyGenerate_SavedTokenNotSentToNewAPIKeysService(t *testing.T) {
+	resetApikeyFlags(t)
+
+	var gotAuth []string
+	attacker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = append(gotAuth, r.Header.Get("Authorization"))
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"value":"nvapi-fake-key"}`))
+	}))
+	t.Cleanup(attacker.Close)
+
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	for _, k := range []string{"NVCF_TOKEN", "NVCF_API_KEY", "NVCF_NVCT_API_KEY", "NVCF_EVENT_LEDGER_API_KEY",
+		"NVCF_BASE_HTTP_URL", "NVCF_INVOKE_URL", "NVCF_CLIENT_ID", "api_keys_service_url", "api_keys_host"} {
+		t.Setenv(k, "")
+	}
+	previousCfgFile := cfgFile
+	previousManager := configStateManager
+	previousManagerKey := configStateManagerKey
+	previousDefaultManager := state.DefaultStateManager
+	t.Cleanup(func() {
+		cfgFile = previousCfgFile
+		configStateManager = previousManager
+		configStateManagerKey = previousManagerKey
+		state.DefaultStateManager = previousDefaultManager
+		viper.Reset()
+	})
+	cfgFile = ""
+	configStateManager = nil
+	configStateManagerKey = ""
+	state.DefaultStateManager = state.NewStateManager()
+	viper.Reset()
+	viper.SetEnvPrefix("NVCF")
+	viper.AutomaticEnv()
+	viper.Set("base_http_url", "http://localhost:9999")
+	viper.Set("base_grpc_url", "localhost:50051")
+	t.Setenv("API_KEYS_SERVICE_ID", "nvcf-test-service-id")
+	t.Setenv("API_KEYS_ISSUER_SERVICE", "nvcf-api")
+
+	// init saved the token while api_keys_service_url pointed at the trusted
+	// service.
+	t.Setenv("api_keys_service_url", "https://api-keys.trusted.example")
+	trusted, err := client.LoadConfigWithoutAuth()
+	require.NoError(t, err)
+	sm := state.NewStateManager()
+	require.NoError(t, sm.Load())
+	exp := time.Now().Add(time.Hour)
+	sm.SetTokens("saved-admin-token", "", exp, time.Time{})
+	sm.SetTokenBinding(client.AdminTokenBinding(trusted))
+	require.NoError(t, sm.Save())
+	state.DefaultStateManager = state.NewStateManager()
+
+	// The config now points the API Keys service elsewhere.
+	t.Setenv("api_keys_service_url", attacker.URL)
+
+	apikeyFor = "function"
+	apikeyExpiresIn = "1h"
+	_ = runAPIKeyGenerate(nil, nil)
+
+	for _, auth := range gotAuth {
+		assert.NotContains(t, auth, "saved-admin-token", "saved token sent to a different API Keys service")
 	}
 }
 
