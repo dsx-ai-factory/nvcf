@@ -24,13 +24,105 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	echo "github.com/labstack/echo/v4"
 
 	openairesponses "github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/api/adapters/openairesponses"
 	"github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/models"
+	"github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/ratelimit"
 	"github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/requestctx"
 )
+
+func rateLimitResultForInternalTest(limit, requested int64) *ratelimit.RateLimitResult {
+	return &ratelimit.RateLimitResult{
+		CurrentValue: limit,
+		Requested:    requested,
+		RateLimit: ratelimit.RateLimit{
+			Limit:  limit,
+			Period: time.Minute,
+		},
+	}
+}
+
+func TestTighterOversizedTieBreaking(t *testing.T) {
+	t.Parallel()
+
+	result := rateLimitResultForInternalTest(100, 150)
+	previous := rateLimitResultForInternalTest(100, 160)
+	cases := []struct {
+		name    string
+		dim     ratelimit.LimitDimension
+		prevDim ratelimit.LimitDimension
+		result  *ratelimit.RateLimitResult
+		prev    *ratelimit.RateLimitResult
+		want    bool
+	}{
+		{name: "first oversized candidate", dim: "tokens_minute", result: result, want: true},
+		{name: "smaller limit", dim: "tokens_minute", prevDim: "tokens_hour", result: rateLimitResultForInternalTest(50, 80), prev: previous, want: true},
+		{name: "larger limit", dim: "tokens_minute", prevDim: "tokens_hour", result: rateLimitResultForInternalTest(200, 220), prev: previous, want: false},
+		{name: "equal limit lexical winner", dim: "tokens_day", prevDim: "tokens_hour", result: result, prev: previous, want: true},
+		{name: "equal limit lexical loser", dim: "tokens_hour", prevDim: "tokens_day", result: result, prev: previous, want: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tighterOversized(tc.dim, tc.result, tc.prevDim, tc.prev); got != tc.want {
+				t.Fatalf("tighterOversized() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestMergeRateLimitContextsKeepsFirstOnlyGroupsAndRecalculates(t *testing.T) {
+	t.Parallel()
+
+	firstMinute := rateLimitResultForInternalTest(100, 10)
+	firstDay := rateLimitResultForInternalTest(700, 10)
+	firstOnlyGroup := rateLimitResultForInternalTest(500, 310)
+	secondMinute := rateLimitResultForInternalTest(300, 280)
+	secondHour := rateLimitResultForInternalTest(1000, 10)
+	first := &RateLimitContext{Results: rateLimitResults{
+		{ratelimit.TokensPerMinute: firstMinute, ratelimit.TokensPerDay: firstDay},
+		{ratelimit.TokensPerMinute: firstOnlyGroup},
+	}}
+	second := &RateLimitContext{Results: rateLimitResults{
+		{ratelimit.TokensPerMinute: secondMinute, ratelimit.TokensPerHour: secondHour},
+	}}
+	first.calculateStats()
+
+	merged := mergeRateLimitContexts(first, second)
+	if merged == nil || merged == first || merged == second {
+		t.Fatalf("mergeRateLimitContexts() = %p, want a distinct non-nil context", merged)
+	}
+	if len(merged.Results) != 2 || merged.Results[0][ratelimit.TokensPerMinute] != secondMinute ||
+		merged.Results[0][ratelimit.TokensPerDay] != firstDay ||
+		merged.Results[0][ratelimit.TokensPerHour] != secondHour ||
+		merged.Results[1][ratelimit.TokensPerMinute] != firstOnlyGroup {
+		t.Fatalf("merged results = %#v, want overlaid first group and preserved second first-only group", merged.Results)
+	}
+	if merged.Stats.RemainingTokens == nil || *merged.Stats.RemainingTokens != 20 {
+		t.Fatalf("merged remaining tokens = %v, want 20", merged.Stats.RemainingTokens)
+	}
+	if first.Results[0][ratelimit.TokensPerMinute] != firstMinute || first.Results[0][ratelimit.TokensPerHour] != nil ||
+		second.Results[0][ratelimit.TokensPerMinute] != secondMinute {
+		t.Fatal("mergeRateLimitContexts() mutated an input result map")
+	}
+}
+
+func TestMergeRateLimitContextsNilInputsAreIdentity(t *testing.T) {
+	t.Parallel()
+
+	first, second := &RateLimitContext{}, &RateLimitContext{}
+	if got := mergeRateLimitContexts(nil, second); got != second {
+		t.Fatalf("mergeRateLimitContexts(nil, second) = %p, want %p", got, second)
+	}
+	if got := mergeRateLimitContexts(first, nil); got != first {
+		t.Fatalf("mergeRateLimitContexts(first, nil) = %p, want %p", got, first)
+	}
+	if got := mergeRateLimitContexts(nil, nil); got != nil {
+		t.Fatalf("mergeRateLimitContexts(nil, nil) = %p, want nil", got)
+	}
+}
 
 func TestApplyResponsesSessionAffinityRejectsMalformedRawInputItem(t *testing.T) {
 	t.Parallel()
