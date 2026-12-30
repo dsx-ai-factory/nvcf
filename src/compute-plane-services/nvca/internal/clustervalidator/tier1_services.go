@@ -36,7 +36,7 @@ import (
 const helmReleaseAnnotation = "meta.helm.sh/release-name"
 
 // haInstanceLabel is the pod label the stack's charts set to the helmfile
-// release name.
+// release name, and that its HA anti-affinity, spread and PDB selectors match.
 const haInstanceLabel = "app.kubernetes.io/instance"
 
 // tier1ServiceAdvice is the advice for a Service that selects none of its
@@ -100,24 +100,65 @@ func (s *tier1Scan) judgeServices(
 		return
 	}
 	var sets *appsv1.StatefulSetList
+	var replicaSets *appsv1.ReplicaSetList
+	// owners reads the StatefulSets and ReplicaSets of ns once, when first
+	// needed, and reports whether it could.
+	owners := func() bool {
+		if sets != nil && replicaSets != nil {
+			return true
+		}
+		if sets, err = observe(ctx, func(c context.Context) (*appsv1.StatefulSetList, error) {
+			return client.AppsV1().StatefulSets(ns).List(c, metav1.ListOptions{})
+		}); err != nil {
+			s.warn(readFailure("StatefulSets in "+ns, err))
+			s.servicesUnread = true
+			return false
+		}
+		// A Deployment's pods are those of the ReplicaSets it controls, by
+		// UID: an adopted ReplicaSet keeps the name it had.
+		if replicaSets, err = observe(ctx, func(c context.Context) (*appsv1.ReplicaSetList, error) {
+			return client.AppsV1().ReplicaSets(ns).List(c, metav1.ListOptions{})
+		}); err != nil {
+			s.warn(readFailure("ReplicaSets in "+ns, err))
+			s.servicesUnread = true
+			return false
+		}
+		return true
+	}
 	rolling := func(d *appsv1.Deployment) bool { return deploymentReadiness(d, s.dates).rolling }
 	for _, svc := range judged {
 		sel := labels.SelectorFromSet(svc.Spec.Selector)
-		if slices.ContainsFunc(pods.Items, func(p corev1.Pod) bool {
-			return mayServe(&p) && sel.Matches(labels.Set(p.Labels))
+		var down []*corev1.Pod
+		ready := false
+		for i := range pods.Items {
+			p := &pods.Items[i]
+			if !mayServe(p) || !sel.Matches(labels.Set(p.Labels)) {
+				continue
+			}
+			// A Service that publishes not-ready addresses sends traffic to a
+			// matching pod with an address whether or not it is Ready.
+			if isPodReady(p) || (svc.Spec.PublishNotReadyAddresses && p.Status.PodIP != "") {
+				ready = true
+				break
+			}
+			down = append(down, p)
+		}
+		if ready {
+			continue
+		}
+		if !owners() {
+			return
+		}
+		// A matching pod that is down is left to the readiness findings only
+		// when they judge its workload: a Job's pod, or one whose owner is
+		// gone or is not assessed, shows nothing about the Service.
+		if slices.ContainsFunc(down, func(p *corev1.Pod) bool {
+			return s.readinessJudges(ns, p, deploys, sets.Items, replicaSets.Items)
 		}) {
 			continue
 		}
-		if sets == nil {
-			if sets, err = observe(ctx, func(c context.Context) (*appsv1.StatefulSetList, error) {
-				return client.AppsV1().StatefulSets(ns).List(c, metav1.ListOptions{})
-			}); err != nil {
-				s.warn(readFailure("StatefulSets in "+ns, err))
-				s.servicesUnread = true
-				return
-			}
-		}
-		if gap := selectorGap(svc, deploys, sets.Items, pods.Items, rolling); gap != "" {
+		if gap := selectorGap(svc, deploys, sets.Items, replicaSets.Items, pods.Items, rolling,
+			func(w podWorkload) bool { return s.reportsDown(ns, w.obj) }); gap != "" {
 			s.serviceGaps = append(s.serviceGaps, gap)
 		}
 	}
@@ -132,6 +173,110 @@ type podWorkload struct {
 	selector *metav1.LabelSelector
 	labels   map[string]string
 	heldBack func() string
+	// owns reports whether a pod is the workload's own, by its controller,
+	// not only by the labels its selector matches.
+	owns func(*corev1.Pod) bool
+}
+
+// deploymentPod reports whether p is a pod of d: its controller is a
+// ReplicaSet of replicaSets, by name and UID, whose own controller is d.
+func deploymentPod(d *appsv1.Deployment, p *corev1.Pod, replicaSets map[string]*appsv1.ReplicaSet) bool {
+	ref := metav1.GetControllerOf(p)
+	if ref == nil || ref.Kind != "ReplicaSet" {
+		return false
+	}
+	rs := replicaSets[ref.Name]
+	return rs != nil && rs.UID == ref.UID && metav1.IsControlledBy(rs, d)
+}
+
+// readinessJudges reports whether the readiness findings judge p, a pod of
+// ns not yet Ready: its controller is a ReplicaSet of replicaSets, by name and
+// UID, controlled by a Deployment of deploys that Tier-1 assesses, or a
+// StatefulSet of sets, by UID, that Tier-2 assesses. A Job's pod, such as a
+// hook pod left Pending, and one whose owner is gone or not assessed, are
+// judged by nothing.
+func (s *tier1Scan) readinessJudges(ns string, p *corev1.Pod, deploys []appsv1.Deployment,
+	sets []appsv1.StatefulSet, replicaSets []appsv1.ReplicaSet) bool {
+	ref := metav1.GetControllerOf(p)
+	if ref == nil {
+		return false
+	}
+	switch ref.Kind {
+	case "ReplicaSet":
+		i := slices.IndexFunc(replicaSets, func(rs appsv1.ReplicaSet) bool {
+			return rs.Name == ref.Name && rs.UID == ref.UID
+		})
+		if i < 0 {
+			return false
+		}
+		owner := metav1.GetControllerOf(&replicaSets[i])
+		if owner == nil || owner.Kind != "Deployment" {
+			return false
+		}
+		j := slices.IndexFunc(deploys, func(d appsv1.Deployment) bool { return d.UID == owner.UID })
+		return j >= 0 && s.reportsDown(ns, &deploys[j])
+	case "StatefulSet":
+		j := slices.IndexFunc(sets, func(st appsv1.StatefulSet) bool { return st.UID == ref.UID })
+		return j >= 0 && s.reportsDown(ns, &sets[j])
+	}
+	return false
+}
+
+// scaledToZero reports whether obj, a Deployment or StatefulSet, is scaled
+// to zero replicas: a Service of it has no backend by design.
+func scaledToZero(obj metav1.Object) bool {
+	switch o := obj.(type) {
+	case *appsv1.Deployment:
+		return o.Spec.Replicas != nil && *o.Spec.Replicas == 0
+	case *appsv1.StatefulSet:
+		return o.Spec.Replicas != nil && *o.Spec.Replicas == 0
+	}
+	return false
+}
+
+// reportsDown reports whether the readiness checks will report obj, a
+// Deployment or StatefulSet of ns, as not ready, or see a rollout of it that
+// can still finish: they assess it, and its status, read in the same scan,
+// shows a replica down or a rollout in progress. A paused or settled one with
+// enough Ready pods, or one whose status has not caught up with a pod that
+// just went down, is reported by nothing.
+func (s *tier1Scan) reportsDown(ns string, obj metav1.Object) bool {
+	if !s.assesses(ns, obj) {
+		return false
+	}
+	switch o := obj.(type) {
+	case *appsv1.Deployment:
+		r := deploymentReadiness(o, s.dates)
+		return r.rolling || r.ready < r.want
+	case *appsv1.StatefulSet:
+		want := int32(1)
+		if o.Spec.Replicas != nil {
+			want = *o.Spec.Replicas
+		}
+		return o.Status.ReadyReplicas < want ||
+			(o.Spec.UpdateStrategy.Type != appsv1.OnDeleteStatefulSetStrategyType &&
+				o.Status.UpdateRevision != o.Status.CurrentRevision)
+	}
+	return false
+}
+
+// assesses reports whether the readiness checks judge obj, a Deployment or
+// StatefulSet of ns: Tier-1 every Deployment but another's in a shared
+// namespace, and Tier-2 the StatefulSets tier2Assesses names.
+func (s *tier1Scan) assesses(ns string, obj metav1.Object) bool {
+	switch o := obj.(type) {
+	case *appsv1.Deployment:
+		// Envoy proxies and their controller are judged apart, and a proxy
+		// of another team's Gateway not at all, so neither stands for a
+		// stack Service's backend.
+		if s.proxyOnly[ns] || isEnvoyProxy(o.Labels) || isEnvoyController(o.Labels) {
+			return false
+		}
+		return !(s.shared[ns] && !stackOwned(ns, o))
+	case *appsv1.StatefulSet:
+		return tier2Assesses(ns, o, s.shared[ns])
+	}
+	return false
 }
 
 // mayServe reports whether p serves, or may yet serve, a Service's traffic:
@@ -151,13 +296,19 @@ func mayServe(p *corev1.Pod) bool {
 // with a rollout past its deadline or not progressing, or a StatefulSet with
 // no rollout in progress. Otherwise the gap is a workload whose template the
 // selector misses (relabelled).
-func selectorGap(svc *corev1.Service, deploys []appsv1.Deployment, sets []appsv1.StatefulSet, pods []corev1.Pod,
-	deploymentRolling func(*appsv1.Deployment) bool) string {
+func selectorGap(svc *corev1.Service, deploys []appsv1.Deployment, sets []appsv1.StatefulSet,
+	replicaSets []appsv1.ReplicaSet, pods []corev1.Pod, deploymentRolling func(*appsv1.Deployment) bool,
+	reported func(podWorkload) bool) string {
+	byName := map[string]*appsv1.ReplicaSet{}
+	for i := range replicaSets {
+		byName[replicaSets[i].Name] = &replicaSets[i]
+	}
 	var workloads []podWorkload
 	for i := range deploys {
 		d := &deploys[i]
 		workloads = append(workloads, podWorkload{"Deployment", d, d.Spec.Selector, d.Spec.Template.Labels,
-			func() string { return deploymentHeldBack(d, deploymentRolling) }})
+			func() string { return deploymentHeldBack(d, deploymentRolling) },
+			func(p *corev1.Pod) bool { return deploymentPod(d, p, byName) }})
 	}
 	for i := range sets {
 		st := &sets[i]
@@ -165,7 +316,8 @@ func selectorGap(svc *corev1.Service, deploys []appsv1.Deployment, sets []appsv1
 			return ""
 		}
 		workloads = append(workloads, podWorkload{"StatefulSet", st, st.Spec.Selector, st.Spec.Template.Labels,
-			func() string { return statefulSetHeldBack(st, pods) }})
+			func() string { return statefulSetHeldBack(st, pods) },
+			func(p *corev1.Pod) bool { return metav1.IsControlledBy(p, st) }})
 	}
 	sel := labels.SelectorFromSet(svc.Spec.Selector)
 	release := releaseOf(svc)
@@ -177,9 +329,17 @@ func selectorGap(svc *corev1.Service, deploys []appsv1.Deployment, sets []appsv1
 		if releaseOf(w.obj) != release {
 			return ""
 		}
-		ready := readyPodsSelected(w.selector, pods)
+		ready := readyPodsSelected(w, pods)
 		if len(ready) == 0 {
-			return ""
+			if reported(w) || scaledToZero(w.obj) {
+				return ""
+			}
+			// Readiness does not report it down, from a status that may
+			// predate the pods, or does not assess it at all.
+			return fmt.Sprintf("Service %s/%s selects %s, which matches no pod, and %s %s/%s of release %s, whose "+
+				"template it matches, has no Ready pod, which the readiness checks do not report",
+				svc.Namespace, svc.Name, labels.Set(svc.Spec.Selector), w.kind, w.obj.GetNamespace(),
+				w.obj.GetName(), release)
 		}
 		why := w.heldBack()
 		if why == "" {
@@ -200,15 +360,22 @@ func selectorGap(svc *corev1.Service, deploys []appsv1.Deployment, sets []appsv1
 	var releaseReady []*corev1.Pod
 	for _, w := range workloads {
 		if releaseOf(w.obj) == release {
-			r := readyPodsSelected(w.selector, pods)
+			r := readyPodsSelected(w, pods)
 			own, ready, releaseReady = append(own, w), append(ready, r), append(releaseReady, r...)
 		}
 	}
 	// The workload named is the one the selector names by the most labels it
 	// carries with their values; one it names by none is not the Service's.
+	// The intended workload is ranked before its Ready pods are looked at: one
+	// with none, such as an OpenBao server that is down, is left to the
+	// readiness findings rather than passed over for a Ready look-alike.
+	// A workload with no Ready pod keeps its rank, since relabelled reads
+	// pods it has none of. When it ranks first, the readiness findings report
+	// it down if they assess it; if not, the gap is reported without naming a
+	// Ready look-alike as the Service's target.
 	best, most := -1, 0
 	for i, w := range own {
-		if len(ready[i]) == 0 || !relabelled(svc.Spec.Selector, w.labels, ready[i], releaseReady) {
+		if len(ready[i]) > 0 && !relabelled(svc.Spec.Selector, w.labels, ready[i], releaseReady) {
 			continue
 		}
 		if n := agreeing(svc.Spec.Selector, w.labels); n > most {
@@ -217,6 +384,16 @@ func selectorGap(svc *corev1.Service, deploys []appsv1.Deployment, sets []appsv1
 	}
 	if best < 0 {
 		return ""
+	}
+	if len(ready[best]) == 0 {
+		if reported(own[best]) || scaledToZero(own[best].obj) {
+			return ""
+		}
+		w := own[best]
+		return fmt.Sprintf("Service %s/%s selects %s, which matches no pod, and %s %s/%s of release %s, whose "+
+			"template it matches best, has no Ready pod, which the readiness checks do not report",
+			svc.Namespace, svc.Name, labels.Set(svc.Spec.Selector), w.kind, w.obj.GetNamespace(), w.obj.GetName(),
+			release)
 	}
 	// The keys the template renders, and those no Ready pod carries, with the
 	// values the pods carry: a paused Deployment's Ready pods can carry values
@@ -310,7 +487,7 @@ func statefulSetHeldBack(sts *appsv1.StatefulSet, pods []corev1.Pod) string {
 	if sts.Spec.Replicas != nil {
 		want = *sts.Spec.Replicas
 	}
-	if partition, held := heldAtPartition(sts, want, readyMembers(sts, pods)); held {
+	if partition, held := heldAtPartition(sts, want, readyMembers(sts, pods), pods); held {
 		return fmt.Sprintf("its rollout is held at partition %d", partition)
 	}
 	return ""
@@ -357,14 +534,14 @@ func carriedBy(pods []*corev1.Pod, key string) bool {
 }
 
 // readyPodsSelected returns the Ready members among pods that sel selects.
-func readyPodsSelected(sel *metav1.LabelSelector, pods []corev1.Pod) []*corev1.Pod {
-	selector, err := metav1.LabelSelectorAsSelector(sel)
+func readyPodsSelected(w podWorkload, pods []corev1.Pod) []*corev1.Pod {
+	selector, err := metav1.LabelSelectorAsSelector(w.selector)
 	if err != nil || selector.Empty() {
 		return nil
 	}
 	var out []*corev1.Pod
 	for i := range pods {
-		if selector.Matches(labels.Set(pods[i].Labels)) && readyMember(&pods[i]) {
+		if selector.Matches(labels.Set(pods[i].Labels)) && readyMember(&pods[i]) && w.owns(&pods[i]) {
 			out = append(out, &pods[i])
 		}
 	}

@@ -53,6 +53,13 @@ func TestMain(m *testing.M) {
 	// transient error several times without slowing every error-path test.
 	observeTimeout, observeRetryInterval = 300*time.Millisecond, 10*time.Millisecond
 	recheckDelay = 0
+	// The validator reads these from its environment; one inherited from the
+	// shell running the tests would change what a test judges. A test that
+	// needs one sets it.
+	for _, env := range []string{externalComponentsEnv, openBaoNamespaceEnv, storageClassEnv, HAModeEnv,
+		envoyGatewayNamespaceEnv, nvcfGatewayNamesEnv} {
+		_ = os.Unsetenv(env)
+	}
 	os.Exit(m.Run())
 }
 
