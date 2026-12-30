@@ -207,30 +207,33 @@ An absent or null setting means `cluster`. Any other supplied value fails the
 render with an error that names the setting: an empty string, a different
 spelling such as `Namespace`, a boolean, a number, a list or a map. The check
 runs only while the stack manages the Target Allocator RBAC and the Target
-Allocator is enabled. The ClusterRole grants ConfigMap `get` only in both
-modes, because the Target Allocator reads a ConfigMap solely when a monitor
-references one. The default keeps Secret access unchanged on upgrade.
-`namespace` is the least-privilege setting. The default may change in a later
-major release.
+Allocator is enabled.
 
-The default monitors reference no Secrets, so `namespace` is safe for a stack
-that uses only them. The Target Allocator reads a Secret that a monitor
-references with a direct `get` in the namespace of that monitor, and it watches
-Secrets in the namespaces of
-`collector.targetAllocator.prometheusCR.secretNamespaces`. The default for that
-list is the collector namespace. In `namespace` mode this chart grants nothing
-in any other namespace, including one listed in `secretNamespaces`. An install
-that monitors Secret-backed targets outside the collector namespace must create
-a Role and RoleBinding for the Target Allocator ServiceAccount
-(`<collectorName>-targetallocator`) in each such namespace before it switches.
-Roles need `get` for the monitors and `get`, `list` and `watch` for the watched
-namespaces. Without `get`, the Target Allocator rejects only the monitors that
-reference the Secret and keeps discovering the others. Without `list` and
-`watch` in one listed namespace, monitors still load, but the Secret informer
-does not sync within 15 seconds and is skipped for all listed namespaces, so
-the Target Allocator no longer reacts to Secret changes.
+On upgrade, both modes drop ConfigMap `list` and `watch` and the
+`/metrics/cadvisor` non-resource URL from the ClusterRole. ConfigMap `get`,
+`/metrics` and `nodes/metrics` remain. The default keeps Secret access unchanged.
 
-Set it in the environment values:
+Before switching to `namespace`, check both cases below. In each external
+namespace where the Target Allocator needs Secret access, create a Role and
+RoleBinding for the `<collectorName>-targetallocator` ServiceAccount from
+the collector namespace.
+
+- **Monitor references.** Grant Secret `get` in the namespace of each monitor
+  that references a Secret. Use the monitor's `metadata.namespace`. A scrape
+  target in another namespace does not by itself require a grant there.
+  The bundled monitors reference no Secrets.
+- **Secret watches.** Grant Secret `get`, `list` and `watch` in every namespace
+  in `collector.targetAllocator.prometheusCR.secretNamespaces`, even if it
+  contains no monitors. An omitted or empty list defaults to the collector
+  namespace. Listing a namespace does not grant access to it.
+
+Without `get`, the Target Allocator skips monitors that reference the
+inaccessible Secret. If the Secret informer cannot sync within 15 seconds
+in any one watched namespace, the Target Allocator skips the informer for
+all of them and stops reacting to Secret changes. Check the Target Allocator
+logs for skipped monitors or informers.
+
+To switch, set the following in the environment values:
 
 ```yaml
 collector:
