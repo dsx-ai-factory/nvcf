@@ -190,27 +190,31 @@ const instancePodPurgeAttempts = 3
 // instancePodPurgeAttempts times, before it is left to the next pass. A Pod that is gone or being
 // deleted can be reported terminated, and so can one whose delete fails otherwise, which a later
 // pass retries.
+//
+// It also returns the live Pod the delete was conditioned on, or nil when there is none, so that what
+// is reported about the purge, such as its failure category, comes from the Pod that was removed and
+// not from the earlier read that decided to purge it.
 func (c K8sComputeBackend) deleteInstancePodForPurge(ctx context.Context, id string, p *corev1.Pod,
 	req *nvcav2beta1.ICMSRequest, state types.ICMSInstanceState,
-) bool {
+) (bool, *corev1.Pod) {
 	log := core.GetLogger(ctx).WithFields(logrus.Fields{"pod": id, "podState": state})
 	for attempt := 1; attempt <= instancePodPurgeAttempts; attempt++ {
 		cur, d, err := c.readInstancePodForPurge(ctx, id, req)
 		switch {
 		case apierrors.IsNotFound(err):
-			return true
+			return true, nil
 		case err != nil:
 			log.WithError(err).Warn("Failed to read the pod before purging it, re-evaluating it on the next pass")
-			return false
+			return false, nil
 		case cur.UID != p.UID:
 			log.Warn("Pod was replaced after it was found in this state, not purging it and re-evaluating it on the next pass")
-			return false
+			return false, nil
 		case cur.DeletionTimestamp != nil:
-			return true
+			return true, cur
 		case !d.needsPurge:
 			log.WithField("liveState", d.is).
 				Info("Pod no longer needs a purge after it was found in this state, re-evaluating it on the next pass")
-			return false
+			return false, nil
 		}
 		uid, resourceVersion := cur.UID, cur.ResourceVersion
 		err = c.clients.K8s.CoreV1().Pods(c.bk8s.podInstanceNamespace).Delete(ctx, id, metav1.DeleteOptions{
@@ -224,11 +228,11 @@ func (c K8sComputeBackend) deleteInstancePodForPurge(ctx context.Context, id str
 		if err != nil && !apierrors.IsNotFound(err) {
 			log.WithError(err).Error("Failed to delete the pod being purged, status will still be reported to ICMS")
 		}
-		return true
+		return true, cur
 	}
 	log.WithField("attempts", instancePodPurgeAttempts).
 		Warn("Pod changed before every delete of its purge, not purging it and re-evaluating it on the next pass")
-	return false
+	return false, nil
 }
 
 // readInstancePodForPurge reads the Pod live just before a purge deletes it, and decides from it.
