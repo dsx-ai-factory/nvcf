@@ -31,6 +31,7 @@ test:
 	@tests/profile-defaults.sh
 	@tests/chart-versions-selftest.sh
 	@tests/chart-versions.sh
+	@tests/chart-path.sh
 	@../self-managed/tests/observability-autoscaler.sh
 	@../nvcf-compute-plane/tests/observability-profile.sh
 
