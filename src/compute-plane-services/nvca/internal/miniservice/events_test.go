@@ -186,3 +186,34 @@ func TestSanitizeEventMessage(t *testing.T) {
 		assert.LessOrEqual(t, len(got), maxEventMessageLen)
 	})
 }
+
+func TestEmitConditionEventsForUtilsHAConditions(t *testing.T) {
+	degraded := metav1.Condition{Type: ConditionUtilsReplicasDegraded, Status: metav1.ConditionTrue,
+		Reason: "ReplicasMissing", Message: "1 of 2 desired utils replicas serving"}
+	recovered := metav1.Condition{Type: ConditionUtilsReplicasDegraded, Status: metav1.ConditionFalse,
+		Reason: "ReplicasServing", Message: "2 of 2 desired utils replicas serving"}
+	bare := metav1.Condition{Type: ConditionUtilsHA, Status: metav1.ConditionFalse, Reason: bareUtilsPodReason,
+		Message: "the instance uses the bare utils pod"}
+
+	for _, tc := range []struct {
+		name     string
+		old, new []metav1.Condition
+		want     []string
+	}{
+		{name: "degradation is a warning", new: []metav1.Condition{degraded},
+			want: []string{"Warning ReplicasMissing 1 of 2 desired utils replicas serving"}},
+		{name: "recovery is a normal event", old: []metav1.Condition{degraded}, new: []metav1.Condition{recovered},
+			want: []string{"Normal ReplicasServing UtilsReplicasDegraded condition recovered"}},
+		{name: "loss after recovery is a warning", old: []metav1.Condition{recovered}, new: []metav1.Condition{degraded},
+			want: []string{"Warning ReplicasMissing 1 of 2 desired utils replicas serving"}},
+		{name: "staying degraded emits nothing", old: []metav1.Condition{degraded}, new: []metav1.Condition{degraded}},
+		{name: "the bare utils pod record emits nothing", new: []metav1.Condition{bare}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := record.NewFakeRecorder(10)
+			r := &Reconciler{eventRecorder: rec}
+			r.emitConditionEvents(newEventTestMiniService(), tc.old, tc.new)
+			assert.Equal(t, tc.want, drainEvents(t, rec))
+		})
+	}
+}

@@ -19,6 +19,7 @@ package metering
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -51,6 +52,9 @@ type InfraMetering struct {
 	cancel       context.CancelFunc
 	lock         *sync.RWMutex
 	ticker       *time.Ticker
+	// stopped, when set, is closed once the final event is written; Close waits for it (leader-only metering of HA
+	// replicas, where a short-lived worker-init would otherwise exit before its only event is logged).
+	stopped <-chan struct{}
 }
 
 type nvcfInfraEventDataProperties struct {
@@ -101,12 +105,20 @@ func NewInfraMetering(ctx context.Context, workload Workload, config *Config, st
 	return im
 }
 
+// errEncodeEvent marks an event that could not be encoded. logEventUntil logs it, so callers do not log it again.
+var errEncodeEvent = errors.New("encode the infrastructure metering event")
+
 func (im *InfraMetering) logEvent() error {
+	return im.logEventUntil(time.Now().UTC())
+}
+
+// logEventUntil logs the event for the interval from the previous event to now. The leader-only metering of HA
+// replicas uses it to end a former leader's last interval at the time NVCA moved the mark.
+func (im *InfraMetering) logEventUntil(now time.Time) error {
 	im.lock.RLock()
 	status := im.status
 	im.lock.RUnlock()
 
-	now := time.Now().UTC()
 	duration := now.Sub(im.lastEvent)
 
 	var enc []byte
@@ -174,7 +186,7 @@ func (im *InfraMetering) logEvent() error {
 
 	if err != nil {
 		zap.L().Warn("failed to marshal metering event", zap.Error(err))
-		return err
+		return fmt.Errorf("%w: %w", errEncodeEvent, err)
 	}
 
 	// XXX: UCP requires that metering events come in this very specific format.
@@ -199,8 +211,17 @@ func startMeteringInfra(im *InfraMetering) {
 
 func (im *InfraMetering) Close() error {
 	im.cancel()
+	if im.stopped != nil {
+		select {
+		case <-im.stopped:
+		case <-time.After(closeWait):
+		}
+	}
 	return nil
 }
+
+// closeWait bounds how long Close waits for the final event of leader-only metering.
+const closeWait = finalCheckTimeout + time.Second
 
 func (im *InfraMetering) SetStatus(status InfraStatus) {
 	im.lock.Lock()

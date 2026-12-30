@@ -132,7 +132,10 @@ type AgentOptions struct {
 	NVCAWorkerContainerRestartCountToFailInstance int32
 	// NVCAWorkerContainerRestartScoreDecayPeriod overrides the NVCA worker container restart score decay period. Zero uses the NVCA default.
 	NVCAWorkerContainerRestartScoreDecayPeriod time.Duration
-	NVCAWorkloadTolerations                    []corev1.Toleration
+	// NVCAUtilsHAMode is the utils HA mode for MiniService functions: "none", "preferred", "enforced" or empty (the
+	// NVCA default, none).
+	NVCAUtilsHAMode         string
+	NVCAWorkloadTolerations []corev1.Toleration
 	// NVCAAgentTolerations is the helm-supplied fallback for NVCA agent pod
 	// tolerations, used when the NVCFBackend CR does not surface them
 	// (notably ngc-managed clusters whose CR is sourced from the NGC API).
@@ -254,6 +257,7 @@ func (o *AgentOptions) sanitizedString() string {
 	sanitized.NVCAWorkerDegradationPeriod = o.NVCAWorkerDegradationPeriod
 	sanitized.NVCAWorkerContainerRestartCountToFailInstance = o.NVCAWorkerContainerRestartCountToFailInstance
 	sanitized.NVCAWorkerContainerRestartScoreDecayPeriod = o.NVCAWorkerContainerRestartScoreDecayPeriod
+	sanitized.NVCAUtilsHAMode = o.NVCAUtilsHAMode
 	sanitized.NVCAWorkloadTolerations = append([]corev1.Toleration(nil), o.NVCAWorkloadTolerations...)
 	sanitized.NVCAAgentTolerations = append([]corev1.Toleration(nil), o.NVCAAgentTolerations...)
 	sanitized.NVCASecretMirrorSourceNamespace = o.NVCASecretMirrorSourceNamespace
@@ -359,6 +363,7 @@ func (a *Agent) backendK8sCacheBuilder(
 			WorkerDegradationPeriod:                   a.NVCAWorkerDegradationPeriod,
 			WorkerContainerRestartCountToFailInstance: a.NVCAWorkerContainerRestartCountToFailInstance,
 			WorkerContainerRestartScoreDecayPeriod:    a.NVCAWorkerContainerRestartScoreDecayPeriod,
+			UtilsHAMode:                               a.NVCAUtilsHAMode,
 		},
 		AgentResources:   &a.AgentResources,
 		WebhookResources: &a.WebhookResources,
@@ -382,6 +387,7 @@ func (a *Agent) backendK8sCacheBuilder(
 		WithContainerResources(a.AgentResources, a.WebhookResources, a.OTelCollectorResources).
 		WithNVCFWorkerConfig(a.NVCACacheMountOptionsEnabled, a.NVCACacheMountOptions, a.NVCAWorkerDegradationPeriod,
 			a.NVCAWorkerContainerRestartCountToFailInstance, a.NVCAWorkerContainerRestartScoreDecayPeriod).
+		WithUtilsHAMode(a.NVCAUtilsHAMode).
 		WithWorkloadTolerations(a.NVCAWorkloadTolerations).
 		WithGenerateImagePullSecret(a.GenerateImagePullSecret).
 		WithAdditionalImagePullSecrets(a.AdditionalImagePullSecrets).

@@ -64,6 +64,12 @@ func IsUtilsPod(pod *corev1.Pod) bool {
 	if pod.Name == common.UtilsPodName && IsMiniServiceNamespaceName(pod.Namespace) {
 		return true
 	}
+	return HasInfraWorkerContainer(pod)
+}
+
+// HasInfraWorkerContainer returns true if pod runs the infrastructure worker container: a utils or LLM worker
+// container that carries the instance ID env.
+func HasInfraWorkerContainer(pod *corev1.Pod) bool {
 	for _, c := range pod.Spec.Containers {
 		if c.Name == common.UtilsContainerName || c.Name == function.LLMWorkerContainerName {
 			for _, env := range c.Env {

@@ -25,6 +25,8 @@ import (
 
 	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/core"
 	cmnhttp "github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/http"
+	nvcaconfig "github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/types/nvca/config"
+	"github.com/sirupsen/logrus"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -194,6 +196,7 @@ func startControllerManagerForAgent(
 		metrics,
 		mscontroller.WithReValHostHeaderOverride(a.HelmReValServiceHostHeaderOverride),
 	)
+	utilsHAMode := utilsHAModeFrom(log, a.Config.Workload)
 	if err := mscontroller.BuildController(ctx, a.Config, mgr, rvClient,
 		a.backendk8scache.nfClient,
 		a.backendk8scache.regITCache,
@@ -212,6 +215,7 @@ func startControllerManagerForAgent(
 			CustomAnnotations:          a.backendk8scache.customAnnotations,
 			Kartas:                     kartas,
 			NsightProfilingAllowlist:   a.backendk8scache.nsightProfilingAllowlist,
+			UtilsHAMode:                utilsHAMode,
 		},
 	); err != nil {
 		log.WithError(err).Error("Failed to create miniservice controller")
@@ -291,4 +295,14 @@ func deleteFinalizedSystemJobs(ctx context.Context, crclient client.Client, name
 			log.Error(err, "Failed to delete system job")
 		}
 	}
+}
+
+// utilsHAModeFrom returns the utils HA mode from the NVCA config, which the operator writes from its Helm value or the
+// cluster configuration. An unknown value is none, with a warning.
+func utilsHAModeFrom(log logrus.FieldLogger, w nvcaconfig.WorkloadConfig) string {
+	mode, ok := mscontroller.NormalizeUtilsHAMode(w.UtilsHAMode)
+	if !ok {
+		log.WithField("value", w.UtilsHAMode).Warn("Unknown utils HA mode, using none")
+	}
+	return mode
 }

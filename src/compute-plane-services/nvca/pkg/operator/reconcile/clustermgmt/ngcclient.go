@@ -600,6 +600,19 @@ func withAgentConfigMapper() clusterMapper {
 			}
 		}
 
+		// Utils HA mode. An invalid value is ignored, like the restart settings above, so it does not block the other
+		// cluster settings from being reconciled.
+		var utilsHAMode string
+		if v := src.ClusterConfigurations[NVCAUtilsHAModeConfig]; v != "" {
+			switch m := strings.ToLower(strings.TrimSpace(v)); m {
+			case "none", "preferred", "enforced":
+				utilsHAMode = m
+			default:
+				core.GetLogger(ctx).WithFields(logrus.Fields{"cluster_id": src.ID, "config_key": NVCAUtilsHAModeConfig, "value": v}).
+					Warn("ignoring unknown cluster configuration override for the utils HA mode")
+			}
+		}
+
 		// Map NVCFWorkerConfig
 		dest.NVCFBackend.Spec.AgentConfig.NVCFWorkerConfig = nvidiaiov1.NVCFWorkerConfig{
 			CacheMountOptionsEnabled:                  cacheMountOptionsEnabled,
@@ -607,6 +620,7 @@ func withAgentConfigMapper() clusterMapper {
 			WorkerDegradationPeriod:                   workerDegradationPeriod,
 			WorkerContainerRestartCountToFailInstance: workerContainerRestartCountToFailInstance,
 			WorkerContainerRestartScoreDecayPeriod:    workerContainerRestartScoreDecayPeriod,
+			UtilsHAMode:                               utilsHAMode,
 		}
 
 		return nil
