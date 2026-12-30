@@ -193,6 +193,7 @@ pub async fn pexec(
     TypedHeader(InputAssetHeader(input_assets)): TypedHeader<InputAssetHeader>,
     req: Request,
 ) -> Result<Response, AppError> {
+    let _in_flight = worker_stream_service.start_invocation();
     let function_id = function_routing.function_id;
     let function_version_id = function_routing.function_version_id;
     let span = Span::current();

@@ -21,7 +21,9 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::net::Ipv4Addr;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
@@ -122,12 +124,22 @@ impl Drop for StreamToken {
     }
 }
 
+/// Counts an invocation as in flight on this server until dropped.
+pub struct InvocationGuard(Arc<WorkerStreamService>);
+
+impl Drop for InvocationGuard {
+    fn drop(&mut self) {
+        self.0.active_invocations.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 #[derive(Debug)]
 pub struct WorkerStreamService {
     properties: WorkerStreamProperties,
     self_address: String,
     request_tokens: DashMap<String, RequestEntry, RandomState>,
     response_tokens: DashMap<String, ResponseEntry, RandomState>,
+    active_invocations: AtomicUsize,
 }
 
 impl WorkerStreamService {
@@ -172,6 +184,7 @@ impl WorkerStreamService {
             properties: properties.clone(),
             request_tokens: DashMap::with_hasher(RandomState::new()),
             response_tokens: DashMap::with_hasher(RandomState::new()),
+            active_invocations: AtomicUsize::new(0),
         })
     }
 
@@ -235,6 +248,36 @@ impl WorkerStreamService {
 
     pub fn proxy_address(&self) -> Option<&str> {
         self.properties.proxy_address.as_deref()
+    }
+
+    /// Marks an invocation handler as in flight until the guard is dropped.
+    /// Take it before any await, so a call that has not created its response
+    /// token yet is counted too. The token lives inside the handler.
+    pub fn start_invocation(self: &Arc<Self>) -> InvocationGuard {
+        self.active_invocations.fetch_add(1, Ordering::Relaxed);
+        InvocationGuard(self.clone())
+    }
+
+    pub fn active_invocations(&self) -> usize {
+        self.active_invocations.load(Ordering::Relaxed)
+    }
+
+    /// Resolves once no invocation handler is in flight, so no call can still
+    /// need a worker callback. Logs the count every 5 s while it waits.
+    pub async fn wait_for_idle(&self) {
+        for second in 0u64.. {
+            let active = self.active_invocations();
+            if active == 0 {
+                return;
+            }
+            if second % 5 == 0 {
+                tracing::info!(
+                    active_invocations = active,
+                    "Waiting for invocations in flight."
+                );
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
     }
 }
 
@@ -398,5 +441,35 @@ mod tests {
             service.self_address(),
             "http://192-168-1-1.service.namespace.svc.cluster.local"
         );
+    }
+
+    #[tokio::test]
+    async fn test_wait_for_idle() {
+        let properties = WorkerStreamProperties {
+            self_address: Some("http://example.com".to_string()),
+            ..Default::default()
+        };
+        let service =
+            Arc::new(WorkerStreamService::new(&properties).expect("Should create service"));
+
+        // An invocation counts from the start of its handler, before it has a
+        // response token, so shutdown cannot start while it is still in auth.
+        let first = service.start_invocation();
+        let second = service.start_invocation();
+        assert_eq!(service.active_invocations(), 2);
+
+        drop(first);
+        assert_eq!(service.active_invocations(), 1);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), service.wait_for_idle())
+                .await
+                .is_err()
+        );
+
+        drop(second);
+        assert_eq!(service.active_invocations(), 0);
+        tokio::time::timeout(Duration::from_secs(5), service.wait_for_idle())
+            .await
+            .expect("wait should end once no invocation is in flight");
     }
 }
