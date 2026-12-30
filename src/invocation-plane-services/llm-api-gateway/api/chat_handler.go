@@ -76,8 +76,8 @@ func (h *OpenAIChatHandlers) CreateChatCompletion(ec echo.Context) error {
 	}
 
 	var request models.ChatCompletionRequest
-	if err := c.Bind(&request); err != nil {
-		return requestDecodeError(err)
+	if err := decodeRequestBody(rawBody, &request); err != nil {
+		return err
 	}
 
 	return h.handleChatCompletionRequest(c, &request, rawBody, nil, nil)
