@@ -67,10 +67,7 @@ func NewNVCFAuthMiddleware(client InvocationAuthClient) echo.MiddlewareFunc {
 
 			bearerToken := reqCtx.BearerToken
 			if bearerToken == "" {
-				if isMessagesRequest(gc.Request()) {
-					return echo.NewHTTPError(http.StatusUnauthorized, "authorization required: send the API key in Authorization: Bearer or x-api-key")
-				}
-				return echo.NewHTTPError(http.StatusUnauthorized, "bearer authorization is required")
+				return missingCredentialError(gc.Request())
 			}
 
 			authCtx, span := telemetry.Tracer().Start(gc.UserContext(), "llm-api-gateway.auth")

@@ -40,6 +40,8 @@ test "$(read_config "$default_manifest" NVCF_DECISION_IMAGE_TOKENS)" = 1024 ||
   fail "NVCF_DECISION_IMAGE_TOKENS default must be 1024"
 test "$(read_config "$default_manifest" NVCF_GATEWAY_MAX_REQUEST_BODY_BYTES)" = 52428800 ||
   fail "NVCF_GATEWAY_MAX_REQUEST_BODY_BYTES default must be 52428800"
+test "$(read_config "$default_manifest" NVCF_GATEWAY_INFERENCE_READ_TIMEOUT)" = 15s ||
+  fail "NVCF_GATEWAY_INFERENCE_READ_TIMEOUT default must be 15s"
 
 helm template llm-api-gateway "$chart_dir" \
   --namespace nvcf \
@@ -47,6 +49,7 @@ helm template llm-api-gateway "$chart_dir" \
   --set llmApiGateway.config.nvcfGrpcInsecure=true \
   --set llmApiGateway.config.decisionImageTokens=2048 \
   --set llmApiGateway.config.maxRequestBodyBytes=0 \
+  --set-string llmApiGateway.config.inferenceReadTimeout=10m \
   --set llmApiGateway.metrics.enabled=true \
   --set llmApiGateway.metrics.serviceMonitor.enabled=true \
   --set llmApiGateway.config.lastCluster.enabled=true \
@@ -59,6 +62,8 @@ test "$(read_config "$override_manifest" NVCF_DECISION_IMAGE_TOKENS)" = 2048 ||
   fail "decisionImageTokens override must render as NVCF_DECISION_IMAGE_TOKENS"
 test "$(read_config "$override_manifest" NVCF_GATEWAY_MAX_REQUEST_BODY_BYTES)" = 0 ||
   fail "maxRequestBodyBytes=0 must render as NVCF_GATEWAY_MAX_REQUEST_BODY_BYTES 0"
+test "$(read_config "$override_manifest" NVCF_GATEWAY_INFERENCE_READ_TIMEOUT)" = 10m ||
+  fail "inferenceReadTimeout override must render as NVCF_GATEWAY_INFERENCE_READ_TIMEOUT"
 # 1000000 checks that a large cap renders as a plain integer.
 for kv in ENABLED=true LOCAL_MAX_ENTRIES=1000000; do
   test "$(read_config "$override_manifest" "STARGATE_LAST_CLUSTER_${kv%%=*}")" = "${kv#*=}" ||
@@ -124,14 +129,18 @@ test "$(read_config "$override_manifest" NVCF_GATEWAY_MAX_REQUEST_BODY_BYTES)" =
   fail "maxRequestBodyBytes 9223372036854775807 in a values file must render unchanged"
 
 # An unset value, as left by helm upgrade --reuse-values from an older chart,
-# still renders the 50 MiB default because older images have none.
+# still renders the 50 MiB default because older images have none, and the
+# 15s inference read timeout.
 helm template llm-api-gateway "$chart_dir" \
   --namespace nvcf \
   --set-string llmApiGateway.image.repository=example.invalid/llm-api-gateway \
   --set llmApiGateway.config.maxRequestBodyBytes=null \
+  --set llmApiGateway.config.inferenceReadTimeout=null \
   >"$override_manifest"
 test "$(read_config "$override_manifest" NVCF_GATEWAY_MAX_REQUEST_BODY_BYTES)" = 52428800 ||
   fail "an unset maxRequestBodyBytes must render the 50 MiB default"
+test "$(read_config "$override_manifest" NVCF_GATEWAY_INFERENCE_READ_TIMEOUT)" = 15s ||
+  fail "an unset inferenceReadTimeout must render the 15s default"
 
 if ! helm template llm-api-gateway "$chart_dir" \
   --namespace nvcf \

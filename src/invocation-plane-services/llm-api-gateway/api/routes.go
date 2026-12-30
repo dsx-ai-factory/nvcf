@@ -50,14 +50,33 @@ func RegisterRoutes(e *echo.Echo, handlers *Handlers) {
 		return c.NoContent(http.StatusMethodNotAllowed)
 	})
 
-	group := e.Group(
-		"",
-		rejectClientSuppliedPriority,
-		newInferenceWriteDeadlineMiddleware(handlers.inferenceWriteTimeout()),
-	)
+	// NewContextMiddleware sets the inference read and write deadlines, because
+	// it reads the body before group middleware runs.
+	group := e.Group("", rejectClientSuppliedPriority)
 	handlers.AsOpenAIChatHandlers().RegisterRoutes(group)
 	handlers.AsResponsesHandlers().RegisterRoutes(group)
 	// Native proxy endpoints preserve the backend wire protocol.
 	handlers.AsOpenAIProxyHandlers().RegisterRoutes(group)
 	handlers.AsMessagesHandlers().RegisterRoutes(group)
+}
+
+// inferenceRoutePaths are the POST routes that read a model request body.
+var inferenceRoutePaths = map[string]struct{}{
+	chatCompletionsEndpointPath: {},
+	responsesEndpointPath:       {},
+	embeddingsEndpointPath:      {},
+	messagesEndpointPath:        {},
+	decisionsEndpointPath:       {},
+	systemOneEndpointPath:       {},
+}
+
+// isInferenceRoute reports whether the request matched an inference route.
+// Echo has routed the request before NewContextMiddleware runs, so c.Path()
+// is the registered path.
+func isInferenceRoute(c echo.Context) bool {
+	if c.Request().Method != http.MethodPost {
+		return false
+	}
+	_, ok := inferenceRoutePaths[c.Path()]
+	return ok
 }

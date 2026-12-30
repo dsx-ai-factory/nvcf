@@ -52,13 +52,34 @@ const (
 	headerMessagesRequestID = "Request-Id"
 )
 
-func NewContextMiddleware(cfg *config.Config) echo.MiddlewareFunc {
+// ContextOption configures NewContextMiddleware.
+type ContextOption func(*contextOptions)
+
+type contextOptions struct {
+	requireCredential bool
+}
+
+// RequireCredential makes NewContextMiddleware reject an inference request
+// that carries no credential with 401 before it reads the body.
+func RequireCredential() ContextOption {
+	return func(o *contextOptions) { o.requireCredential = true }
+}
+
+func NewContextMiddleware(cfg *config.Config, opts ...ContextOption) echo.MiddlewareFunc {
+	var options contextOptions
+	for _, opt := range opts {
+		opt(&options)
+	}
 	requestsTotal := telemetry.HTTPRequestsTotal()
 	requestDuration := telemetry.HTTPServerRequestDuration()
 	activeRequests := telemetry.HTTPActiveRequests()
 	var maxRequestBodyBytes int64
+	inferenceReadTimeout := config.Default().Server.InferenceReadTimeout
+	inferenceWriteTimeout := config.Default().Server.InferenceWriteTimeout
 	if cfg != nil {
 		maxRequestBodyBytes = cfg.Server.MaxRequestBodyBytes
+		inferenceReadTimeout = cfg.Server.InferenceReadTimeout
+		inferenceWriteTimeout = cfg.Server.InferenceWriteTimeout
 	}
 	maxOutboundBodyBytes := outboundBodyLimit(maxRequestBodyBytes)
 
@@ -86,7 +107,21 @@ func NewContextMiddleware(cfg *config.Config) echo.MiddlewareFunc {
 			// Enforce the body limit inside the span and before anything else
 			// buffers the body, including the routing-key lookup. A rejected
 			// request still gets the span, metrics, and completion log.
-			bodyErr := bufferRequestBody(gc.Request(), maxRequestBodyBytes)
+			var bodyErr error
+			if isInferenceRoute(gc) {
+				// Before the body read, so a slow upload does not use up the
+				// server-wide write deadline before the reply.
+				installInferenceWriteDeadline(gc, inferenceWriteTimeout)
+				if options.requireCredential && callerCredential(gc.Request()) == "" {
+					abandonRequestBody(gc)
+					bodyErr = missingCredentialError(gc.Request())
+				} else {
+					setRequestBodyReadDeadline(gc, inferenceReadTimeout)
+				}
+			}
+			if bodyErr == nil {
+				bodyErr = bufferRequestBody(gc.Request(), maxRequestBodyBytes)
+			}
 			routingKey := ""
 			if bodyErr == nil {
 				routingKey = requestRoutingKey(gc.Request())
@@ -157,6 +192,48 @@ func NewContextMiddleware(cfg *config.Config) echo.MiddlewareFunc {
 			return err
 		}
 	}
+}
+
+// missingCredentialError is the 401 for an inference request without a
+// credential, in the wording each route's clients expect.
+func missingCredentialError(r *http.Request) error {
+	if isMessagesRequest(r) {
+		return echo.NewHTTPError(http.StatusUnauthorized, "authorization required: send the API key in Authorization: Bearer or x-api-key")
+	}
+	return echo.NewHTTPError(http.StatusUnauthorized, "bearer authorization is required")
+}
+
+// setRequestBodyReadDeadline gives the request body timeout from now to
+// arrive, in place of http.Server.ReadTimeout. A request without a body is
+// left alone: on HTTP/1 the server is already reading ahead on its connection,
+// and a read deadline would end that read and cancel the request.
+func setRequestBodyReadDeadline(c echo.Context, timeout time.Duration) {
+	body := c.Request().Body
+	if timeout <= 0 || body == nil || body == http.NoBody {
+		return
+	}
+	// ErrNotSupported covers recorders; other errors mean the connection is
+	// gone and the body read reports it.
+	_ = http.NewResponseController(c.Response()).SetReadDeadline(time.Now().Add(timeout))
+}
+
+// abandonRequestBody ends a request body the gateway rejects unread. On
+// HTTP/1, writing the reply on a connection that stays open first reads up to
+// 256 KiB of the body, so a client that pauses would hold the reply; the reply
+// closes the connection instead. After the reply, net/http may still drain
+// about 256 KiB under the server read timeout before it closes, which makes it
+// less likely that a client still uploading gets a reset before it reads the
+// reply. Other bodies are closed now.
+func abandonRequestBody(c echo.Context) {
+	req := c.Request()
+	if req.Body == nil || req.Body == http.NoBody {
+		return
+	}
+	if req.ProtoMajor == 1 {
+		c.Response().Header().Set("Connection", "close")
+		return
+	}
+	_ = req.Body.Close()
 }
 
 // logRequestBodyReadFailure logs the internal cause of a body read failure,

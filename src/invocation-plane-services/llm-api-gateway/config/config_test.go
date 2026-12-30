@@ -104,6 +104,40 @@ func TestLoadFromEnvReadsInferenceWriteTimeout(t *testing.T) {
 	}
 }
 
+func TestLoadFromEnvReadsInferenceReadTimeout(t *testing.T) {
+	tests := []struct {
+		name    string
+		value   string
+		want    time.Duration
+		wantErr bool
+	}{
+		{name: "unset keeps the server read timeout", value: "", want: 15 * time.Second},
+		{name: "override", value: "2m", want: 2 * time.Minute},
+		{name: "zero is rejected", value: "0s", wantErr: true},
+		{name: "negative is rejected", value: "-1s", wantErr: true},
+		{name: "not a duration", value: "abc", wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("NVCF_GATEWAY_INFERENCE_READ_TIMEOUT", tt.value)
+
+			cfg, err := LoadFromEnv()
+			if tt.wantErr {
+				if err == nil || !strings.Contains(err.Error(), "NVCF_GATEWAY_INFERENCE_READ_TIMEOUT") {
+					t.Fatalf("LoadFromEnv() error = %v, want one naming NVCF_GATEWAY_INFERENCE_READ_TIMEOUT", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("LoadFromEnv() error = %v", err)
+			}
+			if cfg.Server.InferenceReadTimeout != tt.want {
+				t.Fatalf("inference read timeout = %s, want %s", cfg.Server.InferenceReadTimeout, tt.want)
+			}
+		})
+	}
+}
+
 func TestLoadFromEnvReadsMetricsPort(t *testing.T) {
 	t.Setenv("METRICS_PORT", "0")
 
