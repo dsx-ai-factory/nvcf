@@ -511,6 +511,27 @@ func TestCatalogRefreshSelectsOptionalExporterFromInventory(t *testing.T) {
 	next.Manifest.Entries = append(next.Manifest.Entries, entry)
 	check(refresh(inventory, next), true)
 
+	const required = "required-sidecar"
+	conflict := *base
+	conflict.Artifacts = append(slices.Clone(base.Artifacts), Artifact{
+		Name: required, Type: ArtifactTypeImage, Registry: defaultImageRegistry,
+		Version: "1.2.3", Stacks: []string{selfManagedStackKey}, Requirement: ManifestRequired,
+	})
+	conflict.Manifest.Entries = append(slices.Clone(base.Manifest.Entries), ManifestEntry{
+		ArtifactID: required, Plane: ManifestPlaneControl, Kind: ManifestKindServiceImage,
+		Requirement: ManifestOptional, Description: "Required by the inventory.",
+	})
+	for _, selected := range []resolvedStackInventory{without, inventory} {
+		updated := refresh(selected, &conflict)
+		_, err := Render("manifest-artifact-registry-paths", updated)
+		if err == nil || !strings.Contains(err.Error(), "unknown artifact "+required) {
+			_, present := updated.findArtifact(exporter)
+			t.Errorf("exporter present = %t: got %v, want an unknown artifact error for %s", present, err, required)
+		}
+	}
+	conflict.Artifacts[len(conflict.Artifacts)-1].Requirement = ""
+	check(refresh(without, &conflict), false)
+
 	entry.Requirement = ManifestRequired
 	base.Manifest.Entries[len(base.Manifest.Entries)-1] = entry
 	if _, err := resolveManifestEntries(refresh(without, base)); err == nil || !strings.Contains(err.Error(), "unknown artifact "+exporter) {
