@@ -1411,10 +1411,22 @@ func tryUseCachedAdminToken(ctx context.Context, sink progress.EventSink, fp *au
 	// The fingerprint identifies the control plane, not the account or the
 	// ICMS and API URLs. A cached token is sent as if it were --token, so it
 	// gets no other binding check: compare its own binding here.
-	if cached.Binding == "" || cached.Binding != currentAdminTokenBinding() {
+	cfg, err := client.LoadConfigToReplaceAdminToken()
+	if err != nil || cached.Binding == "" || cached.Binding != client.AdminTokenBinding(cfg) {
 		_ = sink.Emit(ctx, progress.LastProgress{
 			Num:    5,
 			Detail: "cached admin token was issued for other endpoints; minting a new one",
+			At:     time.Now().UTC(),
+		})
+		return false
+	}
+	// The binding covers the configured ICMS URL only, and an explicit token
+	// gets no ICMS destination check, so the cached token is not used with an
+	// --icms-url that points elsewhere.
+	if client.KeyBinding(resolveICMSURL(selfHostedICMSURL)) != client.KeyBinding(client.ConfiguredICMSURL(cfg)) {
+		_ = sink.Emit(ctx, progress.LastProgress{
+			Num:    5,
+			Detail: "cached admin token is only used with the configured ICMS URL; minting a new one",
 			At:     time.Now().UTC(),
 		})
 		return false

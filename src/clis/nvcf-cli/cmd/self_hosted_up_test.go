@@ -323,9 +323,10 @@ func TestUpCachedAuthRequiresMatchingBinding(t *testing.T) {
 	isolateViperConfig(t)
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("NVCF_ICMS_URL", "")
-	oldCfgFile, oldToken := cfgFile, selfHostedToken
-	t.Cleanup(func() { cfgFile, selfHostedToken = oldCfgFile, oldToken })
-	cfgFile = ""
+	t.Setenv("NVCF_SIS_URL", "")
+	oldCfgFile, oldToken, oldICMSURL := cfgFile, selfHostedToken, selfHostedICMSURL
+	t.Cleanup(func() { cfgFile, selfHostedToken, selfHostedICMSURL = oldCfgFile, oldToken, oldICMSURL })
+	cfgFile, selfHostedICMSURL = "", ""
 	viper.Set("base_http_url", "https://api.example.invalid")
 	viper.Set("icms_url", "https://icms-a.example.invalid")
 	issuedForA := currentAdminTokenBinding()
@@ -353,6 +354,18 @@ func TestUpCachedAuthRequiresMatchingBinding(t *testing.T) {
 	assert.False(t, tryUseCachedAdminToken(context.Background(), sink, fp), "a cache saved before bindings")
 	assert.Empty(t, selfHostedToken)
 	assert.Contains(t, strings.Join(sink.details(), " "), "issued for other endpoints")
+
+	// A cached token can differ from the saved one after a later refresh, so
+	// it is not used with an --icms-url outside its binding.
+	cache(t, issuedForA)
+	selfHostedICMSURL = "https://icms-b.example.invalid"
+	sink = &recordingSink{}
+	assert.False(t, tryUseCachedAdminToken(context.Background(), sink, fp), "--icms-url names another endpoint")
+	assert.Empty(t, selfHostedToken)
+	assert.Contains(t, strings.Join(sink.details(), " "), "only used with the configured ICMS URL")
+	selfHostedICMSURL = "https://icms-a.example.invalid/"
+	require.True(t, tryUseCachedAdminToken(context.Background(), &recordingSink{}, fp), "--icms-url names the configured endpoint")
+	selfHostedICMSURL, selfHostedToken = "", ""
 
 	cache(t, issuedForA)
 	viper.Set("icms_url", "https://icms-b.example.invalid")
