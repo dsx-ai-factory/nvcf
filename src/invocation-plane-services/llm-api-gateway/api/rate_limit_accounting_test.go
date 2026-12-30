@@ -1292,6 +1292,7 @@ type rateLimitCall struct {
 	mustConsume     bool
 	requestID       string
 	contextErr      error
+	hasDeadline     bool
 }
 
 func (r *recordingRateLimiter) CheckLimit(
@@ -1315,6 +1316,7 @@ func (r *recordingRateLimiter) CheckLimit(
 		requestID:       requestID,
 		contextErr:      ctx.Err(),
 	}
+	_, call.hasDeadline = ctx.Deadline()
 	r.calls = append(r.calls, call)
 
 	currentValue := limit.Limit
