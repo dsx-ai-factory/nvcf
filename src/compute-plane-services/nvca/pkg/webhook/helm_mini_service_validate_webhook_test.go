@@ -666,6 +666,160 @@ func TestValidateResourceLimitsVariousObjects(t *testing.T) {
 	}
 }
 
+func TestValidateWorkerSARestriction(t *testing.T) {
+	workerSA := "nvcf-worker"
+	legacyWorkerSA := "nvcf-worker-inst-001"
+	regularSA := "helm-instance-permissions"
+
+	tests := []struct {
+		name    string
+		obj     client.Object
+		wantErr bool
+	}{
+		{
+			name: "pod with worker SA is rejected",
+			obj: &corev1.Pod{
+				Spec: corev1.PodSpec{ServiceAccountName: workerSA},
+			},
+			wantErr: true,
+		},
+		{
+			name: "pod with legacy prefixed worker SA is rejected",
+			obj: &corev1.Pod{
+				Spec: corev1.PodSpec{ServiceAccountName: legacyWorkerSA},
+			},
+			wantErr: true,
+		},
+		{
+			name: "daemonset with worker SA is rejected",
+			obj: &appsv1.DaemonSet{
+				Spec: appsv1.DaemonSetSpec{
+					Template: corev1.PodTemplateSpec{
+						Spec: corev1.PodSpec{ServiceAccountName: workerSA},
+					},
+				},
+			},
+			wantErr: true,
+		},
+		{
+			name:    "serviceaccount named nvcf-worker is rejected",
+			obj:     &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: workerSA}},
+			wantErr: true,
+		},
+		{
+			name:    "role named nvcf-worker is rejected",
+			obj:     &rbacv1.Role{ObjectMeta: metav1.ObjectMeta{Name: workerSA}},
+			wantErr: true,
+		},
+		{
+			name: "rolebinding granting the worker SA is rejected",
+			obj: &rbacv1.RoleBinding{
+				ObjectMeta: metav1.ObjectMeta{Name: "chart-binding"},
+				Subjects:   []rbacv1.Subject{{Kind: rbacv1.ServiceAccountKind, Name: workerSA}},
+			},
+			wantErr: true,
+		},
+		{
+			name: "workload object claiming the NVCA infra annotation is rejected",
+			obj: &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Annotations: map[string]string{nvcatypes.InfraObjectAnnotationKey: "true"},
+				},
+				Spec: corev1.PodSpec{ServiceAccountName: regularSA},
+			},
+			wantErr: true,
+		},
+		{
+			name: "pod with regular SA is allowed",
+			obj: &corev1.Pod{
+				Spec: corev1.PodSpec{ServiceAccountName: regularSA},
+			},
+			wantErr: false,
+		},
+		{
+			name: "deployment with worker SA is rejected",
+			obj: &appsv1.Deployment{
+				Spec: appsv1.DeploymentSpec{
+					Template: corev1.PodTemplateSpec{
+						Spec: corev1.PodSpec{ServiceAccountName: workerSA},
+					},
+				},
+			},
+			wantErr: true,
+		},
+		{
+			name: "replicaset with worker SA is rejected",
+			obj: &appsv1.ReplicaSet{
+				Spec: appsv1.ReplicaSetSpec{
+					Template: corev1.PodTemplateSpec{
+						Spec: corev1.PodSpec{ServiceAccountName: workerSA},
+					},
+				},
+			},
+			wantErr: true,
+		},
+		{
+			name: "replicaset with regular SA is allowed",
+			obj: &appsv1.ReplicaSet{
+				Spec: appsv1.ReplicaSetSpec{
+					Template: corev1.PodTemplateSpec{
+						Spec: corev1.PodSpec{ServiceAccountName: regularSA},
+					},
+				},
+			},
+			wantErr: false,
+		},
+		{
+			name: "job with worker SA is rejected",
+			obj: &batchv1.Job{
+				Spec: batchv1.JobSpec{
+					Template: corev1.PodTemplateSpec{
+						Spec: corev1.PodSpec{ServiceAccountName: workerSA},
+					},
+				},
+			},
+			wantErr: true,
+		},
+		{
+			name: "pod with empty SA is allowed",
+			obj: &corev1.Pod{
+				Spec: corev1.PodSpec{},
+			},
+			wantErr: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			errs := validateWorkerSARestriction(tt.obj)
+			if tt.wantErr {
+				require.NotEmpty(t, errs, "expected validation error")
+				assert.Regexp(t, "nvcf-worker|nvca-infra-object", errs[0].Error())
+			} else {
+				assert.Empty(t, errs)
+			}
+		})
+	}
+}
+
+// The worker ServiceAccount rule runs in validate even when resource limits are not enforced.
+func TestValidateRejectsWorkerSAWithoutResourceLimits(t *testing.T) {
+	handler := newHelmMiniServiceValWebhookHandler(&featureflagmock.Fetcher{}).(*helmMiniServiceValWebhookHandler)
+	rs := &appsv1.ReplicaSet{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "sr-test", Name: "chart-rs"},
+		Spec: appsv1.ReplicaSetSpec{
+			Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{ServiceAccountName: "nvcf-worker"}},
+		},
+	}
+	_, err := handler.validate(context.Background(), rs)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `workload pods may not use worker ServiceAccount "nvcf-worker"`)
+
+	rs.Spec.Template.Spec.ServiceAccountName = "app"
+	_, err = handler.validate(context.Background(), rs)
+	assert.NoError(t, err)
+}
+
 func TestValidateContainerLimits_DisallowedResource(t *testing.T) {
 	badResName := corev1.ResourceName("example.com/foo")
 	pod := corev1.Pod{
