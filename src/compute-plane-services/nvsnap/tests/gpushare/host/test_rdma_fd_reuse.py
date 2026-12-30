@@ -433,12 +433,12 @@ int main(int argc, char **argv)
     } else if (!strcmp(c, "sockets")) {
         /* close_range over everything opening the device opened; the app
          * then puts a live socket at every one of those numbers but its
-         * device's own two (rdma-core closes those) and its wake eventfd;
+         * device's own two (rdma-core closes those);
          * then closes the device, as NCCL does. */
         int lo, hi, sv[2], nccl_ev = -1;
         char want[MAX_FDS];
         for (int fd = 0; fd < MAX_FDS && nccl_ev < 0; fd++) if (made[fd] == 2) nccl_ev = fd;
-        for (int fd = 0; fd < MAX_FDS; fd++) want[fd] = made[fd] && made[fd] != 3 && fd != nccl && fd != nccl_ev;
+        for (int fd = 0; fd < MAX_FDS; fd++) want[fd] = made[fd] && fd != nccl && fd != nccl_ev;
         bulk_close(made, &lo, &hi);
         if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv)) return 6;
         int n = put_at(sv[0], want), live = 0;

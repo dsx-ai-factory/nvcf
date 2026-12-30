@@ -90,8 +90,8 @@ SHELLS = {
                  "which start with NOCANCEL",
     },
     "nvsnap_ibv.c": {
-        "ibv_get_async_event": "waits in poll as the real call waits in read; its gate work is in "
-                               "async_arm and async_take",
+        "ibv_get_async_event": "tests cancellation after each bounded poll outside the gate; "
+                               "context_id guards the lookup, async_arm and async_take guard the counted work",
     },
 }
 
@@ -250,6 +250,7 @@ CUTS = (
     # a parenthesized declarator: int (ibv_query_port)(...)
     ("nvsnap_ibv.c", r"(EXPORT int \(ibv_query_port\)\([^)]*\)\s*\{\s*)NOCANCEL;\s*", "ibv_query_port"),
     # a SHELL is fine only while every locker it calls is guarded
+    ("nvsnap_ibv.c", r"(static uint64_t context_id\([^)]*\)\s*\{\s*)NOCANCEL;\s*", "ibv_get_async_event"),
     ("nvsnap_ibv.c", r"(static int async_take\([^)]*\)\s*\{\s*)NOCANCEL;\s*", "ibv_get_async_event"),
     ("gpushare.c", r"(static void \*dlsym_nccl\([^)]*\)\s*\{\s*)NOCANCEL;\s*", "dlsym"),
 )

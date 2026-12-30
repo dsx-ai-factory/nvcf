@@ -779,3 +779,35 @@ func TestGroupCheckpoint_HoldConflict(t *testing.T) {
 		})
 	}
 }
+
+// The group record can truncate the member reporting the resume error.
+// The original code is retained even when the text is gone.
+func TestMetricReason_ResumeFailureOutranksAnotherMember(t *testing.T) {
+	for _, first := range []report.Failure{
+		checkpointFailure(errWorkloadExited),
+		checkpointFailure(errNoGPUProcess("sx")),
+		report.Fail(codeMXVersion, report.Msg("needs modelexpress >= 0.7")),
+	} {
+		for _, tc := range []struct {
+			failure report.Failure
+			want    string
+		}{
+			{checkpointFailure(errResumeStalled), "resume_stalled"},
+			{checkpointFailure(errSourceLeftSuspended), "gpushare"},
+		} {
+			for _, bounded := range []bool{false, true} {
+				f := tc.failure
+				if bounded {
+					f.Detail = report.Msg("details omitted")
+				}
+				err := membersFailed(report.Msg("group checkpoint"), "s", 2, []memberFailed{
+					{report.Name("first"), first},
+					{report.Name("second"), f},
+				})
+				if got := metricReason(err, codeCheckpointFailed); got != tc.want {
+					t.Errorf("got %q want %q for %v", got, tc.want, err)
+				}
+			}
+		}
+	}
+}

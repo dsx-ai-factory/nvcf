@@ -115,6 +115,10 @@ tests:
     values: 0 0 1
   - series: nvsnap_capture_outcomes_total{job="nvsnap-agent",pod="nvsnap-agent-a",method="criu",outcome="unverified",reason="",gpu="GB300",ranks="2-4"}
     values: 0 0 1
+  # A stalled resume or a source left suspended still alerts when a
+  # different member of the group exited. The agent selects one reason.
+  - series: nvsnap_capture_outcomes_total{job="nvsnap-agent",pod="nvsnap-agent-a",method="criu",outcome="failed",reason="resume_stalled",gpu="GB300",ranks="2-4"}
+    values: 0 1 1
   - series: nvsnap_capture_outcomes_total{job="nvsnap-agent",pod="nvsnap-agent-a",method="criu",outcome="failed",reason="gpushare",gpu="GB300",ranks="5-8"}
     values: 0 1 1
   alert_rule_test:
@@ -129,6 +133,18 @@ tests:
         ranks: 2-4
       exp_annotations:
         summary: An NvSnap capture ended unverified (GB300, 2-4 ranks).
+        description: 'failed: the capture itself failed. gpushare-failed: the pod never started under the GPU library. unverified: the capture restored but its pods never served. The configuration''s next
+          deployment captures again, up to its limit.'
+        runbook_url: https://github.com/NVIDIA/nvcf/blob/main/src/compute-plane-services/nvsnap/docs/operate/RUNBOOK.md#nvsnapcapturefailed
+    - exp_labels:
+        severity: info
+        service: nvsnap
+        outcome: failed
+        reason: resume_stalled
+        gpu: GB300
+        ranks: 2-4
+      exp_annotations:
+        summary: An NvSnap capture ended failed (GB300, 2-4 ranks).
         description: 'failed: the capture itself failed. gpushare-failed: the pod never started under the GPU library. unverified: the capture restored but its pods never served. The configuration''s next
           deployment captures again, up to its limit.'
         runbook_url: https://github.com/NVIDIA/nvcf/blob/main/src/compute-plane-services/nvsnap/docs/operate/RUNBOOK.md#nvsnapcapturefailed

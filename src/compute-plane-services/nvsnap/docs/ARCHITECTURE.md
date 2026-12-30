@@ -301,6 +301,13 @@ fails on any of these:
 - two rows conflict;
 - a retry gives other peer numbers.
 
+A retained connection must still reach its recorded peer. If that check
+fails during rollback, `docker/agent/gpushare/nvsnap-gpu-suspend.c` `undo`
+reports the source as `suspended`. For new connections after a restore,
+`docker/agent/gpushare/nvsnap_ibv.c` `rport_of` checks repeated LIDs and
+`pick_gid` checks the recorded RoCE interface when reusing a GID slot.
+See the [verbs mapping rules](design/GPUSHARE.md) for the matching limits.
+
 A refused `remap` keeps the last validated peer table. `nvsnap_ibv_open`,
 and any other release of NCCL's calls, keeps them held until those queue
 pairs are connected. A `remap` that reconnects queue pairs fails when any process in

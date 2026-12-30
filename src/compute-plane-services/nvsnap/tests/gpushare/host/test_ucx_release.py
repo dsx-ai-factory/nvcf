@@ -1253,8 +1253,34 @@ static int ux_test_is(const char *name)
     const char *fault = getenv("UCX_FD_FAULT");
     return fault && !strcmp(fault, name);
 }
+/* Model a dying thread: listed once with a different files pointer,
+ * then gone. A fresh task scan must still see errors or other tables. */
+static int ux_test_exited, ux_test_rebuilding;
+static long ux_test_kcmp(const char *fn, int me, int tid, int type, long a, long b, ...)
+{
+    if (type == KCMP_FILES && tid == INT_MAX) return 1;
+    if (type == KCMP_FILES && ux_test_exited && ux_test_is("exit-denied")) return errno = EPERM, -1;
+    long r = syscall(SYS_kcmp, me, tid, type, a, b);
+    if (!r && type == KCMP_FILE && !strcmp(fn, "ux_same_file") && !ux_test_rebuilding) {
+        ux_test_rebuilding = 1;  /* first rebuild, after the stand-in was proven */
+        if (ux_test_is("reuse-after-proof")) {
+            int p[2];
+            if (pipe(p) || dup2(p[0], (int)a) < 0) abort();
+            close(p[0]);
+            close(p[1]);
+        }
+    }
+    return r;
+}
 static struct dirent *ux_test_read(DIR *d, const char *fn)
 {
+    if (!strcmp(fn, "ux_private_tables") && !ux_test_exited &&
+        (ux_test_is("exit-release") || ux_test_is("exit-denied") ||
+         (ux_test_rebuilding && ux_test_is("exit-load")))) {
+        static struct dirent exiting = { .d_name = "2147483647" };
+        ux_test_exited = 1;
+        return &exiting;
+    }
     if ((ux_test_is("task") && !strcmp(fn, "ux_private_tables")) ||
         (ux_test_is("aliases") && !strcmp(fn, "ux_fd_aliases")) ||
         (ux_test_is("sets") && !strncmp(fn, "ux_epoll", 8))) {
@@ -1339,6 +1365,7 @@ static int ux_test_nomem(const char *fn, const char *kind, size_t size)
 #define malloc(n) (ux_test_nomem(__func__, "malloc", (n)) ? NULL : malloc(n))
 #define calloc(n, m) (ux_test_nomem(__func__, "calloc", (m)) ? NULL : calloc(n, m))
 #define realloc(p, n) (ux_test_nomem(__func__, "realloc", (n)) ? NULL : realloc(p, n))
+#define syscall(nr, ...) ((nr) == SYS_kcmp ? ux_test_kcmp(__func__, __VA_ARGS__, 0, 0, 0, 0) : syscall(nr, __VA_ARGS__))
 #define readdir(d) ux_test_read((d), __func__)
 #define readlink ux_test_link
 #define fopen ux_test_open
@@ -1353,6 +1380,7 @@ static int ux_test_nomem(const char *fn, const char *kind, size_t size)
 #undef fopen
 #undef readlink
 #undef readdir
+#undef syscall
 """
 
 
@@ -1579,6 +1607,31 @@ class UcxRelease(unittest.TestCase):
         self.start(UCX_FD_FAULT=fault, **env)
         for cmd in ("i", "E", "W"):
             self.assertEqual(self.do(cmd), "0 live=1,1,1,1,1,0 uaf=0")
+
+    def test_ucx_a_thread_exiting_during_the_task_scan(self):
+        for fault in ("exit-release", "exit-load"):
+            with self.subTest(fault=fault):
+                self.watched_worker(fault)
+                self.cycle()
+                self.assertEqual(self.do("W").split()[0], "0")
+                self.doCleanups()
+
+    def test_ucx_cannot_prove_the_next_table_after_a_thread_exits(self):
+        self.watched_worker("exit-denied")
+        self.assertEqual(self.ctl("quiesce"), "ok quiesced")
+        rep = self.ctl("release")
+        self.assertIn("kcmp(KCMP_FILES)", rep)
+        self.assertEqual(self.rdma_open(), 1)
+        self.assertTrue(self.ctl("resume").startswith("ok"))
+        self.assertEqual(self.do("W").split()[0], "0")
+
+    def test_ucx_rebuild_rechecks_the_app_number_after_scanning(self):
+        self.start(UCX_FD_FAULT="reuse-after-proof")
+        self.assertTrue(self.do("i").startswith("0 "))
+        self.assertEqual(self.ctl("quiesce"), "ok quiesced")
+        self.assertTrue(self.ctl("release").startswith("ok"))
+        self.assertIn("process must be replaced", self.ctl("load"))
+        self.assertTrue(self.do("a").startswith("0 "), "the app's pipe was replaced")
 
     def test_ucx_one_watch_is_added_once_per_replacement(self):
         # The second release scan sees the first scan's retained dup.

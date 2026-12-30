@@ -122,6 +122,12 @@ func TestReason(t *testing.T) {
 		"group checkpoint s2: 2 of 2 members failed: ns/a: the workload exited during the capture; ns/b: " +
 			"the kernel reported a GPU fault during the capture: Xid 137 on 0008:06:00": "gpu_xid",
 		"group checkpoint s3: the workload stopped making progress after resume: ns/a: container engine restarted": "resume_stalled",
+		// A different member's failure to resume always counts toward
+		// the capture alert, even when one member exited or opted out.
+		WorkloadExitedText + "; " + ResumeStalledText:                       "resume_stalled",
+		NoGPUProcessText + "; " + ResumeStalledText:                         "resume_stalled",
+		ModelExpressVersionText + "; " + ResumeStalledText:                  "resume_stalled",
+		WorkloadExitedText + "; " + ResumeStalledText + "; " + GPUFaultText: "gpu_xid",
 		// The GPU tool's memory guard: its text names gpushare too.
 		"group checkpoint s4: 1 of 1 members failed: ns/w-0: 500 Internal Server Error: checkpoint failed: CRIU dump failed (criu-v2): " +
 			"gpushare suspend: nvsnap-gpu-suspend suspend: exit status 1: pid=665 refused: the checkpoint would copy 61440 MiB of GPU memory " +

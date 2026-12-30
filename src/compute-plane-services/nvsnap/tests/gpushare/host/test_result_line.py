@@ -42,6 +42,7 @@ import os
 import resource
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -266,6 +267,20 @@ HOOK_H = r"""
 #include <sys/stat.h>
 #include <errno.h>
 #include <sys/file.h>
+#include <sys/socket.h>
+static int test_getsockopt(int fd, int level, int opt, void *out, socklen_t *len)
+{
+    int r = getsockopt(fd, level, opt, out, len);
+    const char *fault = getenv("HOOK_PEERCRED");
+    if (!r && fault && level == SOL_SOCKET && opt == SO_PEERCRED) {
+        /* Leave the expected pid in memory. No bytes of it are evidence
+         * of socket ownership on a failed or incomplete read. */
+        if (!strcmp(fault, "short")) *len = sizeof(pid_t);
+        else { errno = EIO; return -1; }
+    }
+    return r;
+}
+#define getsockopt test_getsockopt
 static int test_flock(int fd, int op)
 {
     static int attempts;
@@ -1607,6 +1622,35 @@ class ResultLine(unittest.TestCase):
         self.assertIn("pid=%d: its start time cannot be verified" % other, out)
         self.assertEqual([c for c in calls if c[1] == other and c[2]], [], "a CUDA call named the lost rank")
         self.result(p, "suspend", "failed", "unknown")
+
+    def test_control_socket_bound_by_another_pid_gets_no_command(self):
+        # A process in another PID namespace can hold the same abstract
+        # name. Use the test's own socket under a live child's number.
+        child = subprocess.Popen(["sleep", "120"])
+        self.addCleanup(child.wait)
+        self.addCleanup(child.kill)
+        with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as listener:
+            listener.bind("\0nvsnap-gpushare.%d" % child.pid)
+            listener.listen()
+            listener.settimeout(2)
+            p = self.tool_run("nixl-resume", str(child.pid))
+            self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
+            self.assertIn("peer pid %d" % os.getpid(), p.stdout + p.stderr)
+            conn, _ = listener.accept()
+            with conn:
+                self.assertEqual(conn.recv(4096), b"")
+
+    def test_control_socket_needs_complete_peer_credentials(self):
+        tool, _ = self.own_state_dir_tool(hook=True)
+        for failure in ("failed", "short"):
+            with self.subTest(failure=failure):
+                pid = self.good_rank()
+                p = subprocess.run([tool, "nixl-resume", str(pid)], capture_output=True, text=True, timeout=10,
+                                   env=dict(os.environ, LD_LIBRARY_PATH=self.tmp, HOOK_PEERCRED=failure))
+                self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
+                self.assertIn("cannot verify control socket owner", p.stdout + p.stderr)
+        with open(self.log + ".2") as f:
+            self.assertFalse(any(line.rstrip("\n").split(" ", 1)[1] for line in f))
 
     def test_command_never_reaches_a_rank_lost_after_its_peer_check(self):
         # CodeRabbit (#4189, Q8): ctl_rep_ms checked the rank's identity

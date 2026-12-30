@@ -2227,6 +2227,9 @@ fail:
  * of /proc/self/fd's sight and of dup2's reach. */
 static int ux_private_tables(const char **where)
 {
+    int retries = 0;
+    double deadline = 0;
+retry:
     *where = "/proc/self/task";
     DIR *d = opendir(GPUSHARE_PROC_SELF "/task");
     if (!d) return -1;
@@ -2248,6 +2251,18 @@ static int ux_private_tables(const char **where)
     }
     int e = errno;
     closedir(d);
+    /* A thread dropping its files on exit can still appear in /task and
+     * compare different, even after pthread_join. Only a complete fresh
+     * scan can clear a mismatch. Never retry a failed listing or kcmp,
+     * and bound the extra scans across all threads while ux_mu is held. */
+    if (r > 0 && retries < 5) {
+        if (!retries) deadline = ux_now() + 0.025;
+        /* One immediate scan, then at most four waits of 5 ms. */
+        if (!retries || (ux_now() + 0.005 <= deadline && !usleep(5000))) {
+            retries++;
+            goto retry;
+        }
+    }
     errno = e;
     return r;
 }
@@ -2900,6 +2915,13 @@ static ucs_status_t ux_rebuild_worker(struct ux_obj *o)
                 return UCS_ERR_IO_ERROR;  /* as any failed step here: UCX work keeps waiting */
             }
             free(al);
+            /* A task scan can wait for a thread to exit. Recheck the
+             * stand-in before waking it or replacing the app's number. */
+            if (ux_same_file(o->u.w.efd, o->u.w.placeholder) != 1) {
+                ux_ulog("worker event fd %d: the stand-in cannot be proven after the scan: left alone", o->u.w.efd);
+                ux_epreg_free(now, nn);
+                return UCS_ERR_IO_ERROR;
+            }
             free(o->u.w.alias);
             o->u.w.alias = NULL;
             o->u.w.n_alias = 0;
