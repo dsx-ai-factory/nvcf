@@ -113,7 +113,7 @@ These parameters apply to all deployment modes.
 
 ```yaml
  networkPolicy:
-   clusterNetworkCIDRs:        # CIDRs that workload pods are NOT allowed to access
+   clusterNetworkCIDRs:        # IPv4 CIDRs that workload pods are NOT allowed to access. 169.254.0.0/16 is always added.
      - "10.0.0.0/8"
      - "172.16.0.0/12"
      - "192.168.0.0/16"

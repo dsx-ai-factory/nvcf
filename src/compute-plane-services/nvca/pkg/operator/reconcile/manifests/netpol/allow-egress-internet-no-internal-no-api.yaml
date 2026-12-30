@@ -27,6 +27,15 @@ spec:
         {{- range .K8sClusterNetworkCIDRs }}
         - {{.}}
         {{- end }}
+  # NodeLocal DNSCache listens on this link-local address, which the rule above blocks.
+  - to:
+    - ipBlock:
+        cidr: 169.254.20.10/32
+    ports:
+    - port: 53
+      protocol: UDP
+    - port: 53
+      protocol: TCP
   - to:
     - namespaceSelector: {}
       podSelector:

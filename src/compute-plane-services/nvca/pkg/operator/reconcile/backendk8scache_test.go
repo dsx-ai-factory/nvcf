@@ -28,6 +28,7 @@ import (
 	"slices"
 	"sort"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -3448,6 +3449,76 @@ func TestSyncNVCFBackend_AgentWithoutValidatorSettingStaysWhileDisabled(t *testi
 	c.clusterValidatorEnabled = true
 	require.NoError(t, c.syncNVCFBackend(ctx, nb, false))
 	assert.Equal(t, before+1, agentUpdates(), "enabling it rolls the agent once")
+}
+
+// A cluster an older operator set up has a policy that leaves the metadata
+// endpoint open, and nothing in its configuration changes with the operator
+// upgrade. The first sync must still replace the policy and restart the agent,
+// which applies it to the shared namespace on startup. Later syncs must not.
+func TestSyncNVCFBackend_UpgradeBlocksInstanceMetadata(t *testing.T) {
+	for name, tt := range map[string]struct {
+		cidrs       []string
+		wantRollout int
+	}{
+		"list without link-local": {cidrs: []string{"10.0.0.0/8"}, wantRollout: 1},
+		"list with link-local":    {cidrs: []string{"10.0.0.0/8", "169.254.0.0/16"}, wantRollout: 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := &BackendK8sCache{
+				clients:                mockKubeClients(),
+				operatorNamespace:      NVCAOperatorNamespace,
+				eventRecorder:          record.NewFakeRecorder(200),
+				ngcServiceKeyFetcher:   &mockTokenFetcher{token: "randomkey"},
+				now:                    time.Now,
+				k8sClusterNetworkCIDRs: tt.cidrs,
+			}
+			ctx := newTestContext()
+			nb := getTestNVCFBackendAllFeatures()
+			nb.Spec.Overrides = nil
+			require.NoError(t, c.CreateOrUpdateNVCFBackend(ctx, nb))
+			require.NoError(t, c.syncNVCFBackend(ctx, nb, false))
+
+			// Put back what the older operator recorded and rendered.
+			backends := c.clients.NVCAOP.NvcfV1().NVCFBackends(c.operatorNamespace)
+			nb, err := backends.Get(ctx, nb.Name, metav1.GetOptions{})
+			require.NoError(t, err)
+			nb.Status.K8sClusterNetworkCIDRs = tt.cidrs
+			_, err = backends.UpdateStatus(ctx, nb, metav1.UpdateOptions{})
+			require.NoError(t, err)
+			k8s := c.clients.K8s.(*fakek8sclient.Clientset)
+			configMaps := k8s.CoreV1().ConfigMaps(getSystemNamespace(nb))
+			cm, err := configMaps.Get(ctx, NetworkPoliciesConfigmapName, metav1.GetOptions{})
+			require.NoError(t, err)
+			if tt.wantRollout > 0 {
+				cm.Data[EgressNetworkPolicyNameKey] = strings.ReplaceAll(
+					cm.Data[EgressNetworkPolicyNameKey], "        - 169.254.0.0/16\n", "")
+				require.True(t, egressAllows(t, cm.Data[EgressNetworkPolicyNameKey], "169.254.169.254", corev1.ProtocolTCP, 80))
+				_, err = configMaps.Update(ctx, cm, metav1.UpdateOptions{})
+				require.NoError(t, err)
+			}
+			k8s.ClearActions()
+			agentUpdates := func() int {
+				n := 0
+				for _, a := range k8s.Actions() {
+					if a.GetVerb() == "update" && a.GetResource().Resource == "deployments" &&
+						a.(k8stesting.UpdateAction).GetObject().(*appsv1.Deployment).Name == nvcaoptypes.NVCAModuleName {
+						n++
+					}
+				}
+				return n
+			}
+
+			for range 2 {
+				nb, err = backends.Get(ctx, nb.Name, metav1.GetOptions{})
+				require.NoError(t, err)
+				require.NoError(t, c.syncNVCFBackend(ctx, nb, false))
+				cm, err = configMaps.Get(ctx, NetworkPoliciesConfigmapName, metav1.GetOptions{})
+				require.NoError(t, err)
+				assert.False(t, egressAllows(t, cm.Data[EgressNetworkPolicyNameKey], "169.254.169.254", corev1.ProtocolTCP, 80))
+				assert.Equal(t, tt.wantRollout, agentUpdates())
+			}
+		})
+	}
 }
 
 // A webhook caBundle that no longer matches the stored serving cert must be

@@ -193,6 +193,49 @@ func TestEnsureNetworkPolicies(t *testing.T) {
 	assert.Len(t, npList1.Items, 4)
 }
 
+// TestEnsureNetworkPoliciesReplacesExistingPolicy verifies that a namespace
+// created before a policy change gets the new rules. Running functions depend
+// on this when an upgrade closes an egress path.
+func TestEnsureNetworkPoliciesReplacesExistingPolicy(t *testing.T) {
+	const (
+		namespace = "test-namespace"
+		name      = "allow-egress-internet-no-internal-no-api"
+	)
+	for scope, ensure := range map[string]func(*k8sfake.Clientset, map[string]string) error{
+		"shared namespace": func(c *k8sfake.Clientset, nps map[string]string) error {
+			return EnsureNetworkPoliciesSharedPodInstanceNamespace(context.Background(), namespace, nps, &featureflagmock.Fetcher{}, c, nil)
+		},
+		"function namespace": func(c *k8sfake.Clientset, nps map[string]string) error {
+			return EnsureNetworkPoliciesFunctionNamespace(context.Background(), namespace, nps, &featureflagmock.Fetcher{}, c, nil)
+		},
+	} {
+		t.Run(scope, func(t *testing.T) {
+			k8sClient := k8sfake.NewSimpleClientset()
+			except := func() []string {
+				np, err := k8sClient.NetworkingV1().NetworkPolicies(namespace).Get(context.Background(), name, metav1.GetOptions{})
+				require.NoError(t, err)
+				var cidrs []string
+				for _, rule := range np.Spec.Egress {
+					for _, peer := range rule.To {
+						if peer.IPBlock != nil {
+							cidrs = append(cidrs, peer.IPBlock.Except...)
+						}
+					}
+				}
+				return cidrs
+			}
+
+			nps := newNetworkPolicyConfigMap("nvca-system").Data
+			require.NoError(t, ensure(k8sClient, nps))
+			require.Empty(t, except())
+
+			nps[name] += "        except: [169.254.0.0/16]\n"
+			require.NoError(t, ensure(k8sClient, nps))
+			assert.Equal(t, []string{"169.254.0.0/16"}, except())
+		})
+	}
+}
+
 // TestEnsureNetworkPoliciesFunctionNamespaceAllowsIntraNamespaceAccess
 // verifies that function namespaces (one MiniService/Helm release per
 // namespace, single-tenant) still get the same-namespace ingress rule on

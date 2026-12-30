@@ -272,7 +272,7 @@ The NVCA operator requires outbound network connectivity to pull images, charts,
 | Policy Name | Description |
 | --- | --- |
 | allow-egress-gxcache | Allows egress traffic to the GX Cache namespace for caching operations (only relevant for NVIDIA managed clusters) |
-| allow-egress-internet-no-internal-no-api | Allows egress traffic to the public internet (0.0.0.0/0) but blocks traffic to common private IP ranges. Also allows DNS resolution via kube-dns. |
+| allow-egress-internet-no-internal-no-api | Allows egress traffic to the public internet (0.0.0.0/0) but blocks traffic to common private IP ranges and link-local addresses, including the cloud instance metadata endpoint. Also allows DNS resolution via kube-dns and NodeLocal DNSCache. |
 | allow-egress-intra-namespace | Allows pod-to-pod communication within the same namespace. Applied only to per-instance function namespaces (for example a MiniService's utils pod reaching its own inference pod), never to the shared `nvcf-backend` namespace. |
 | allow-egress-nvcf-cache | Allows egress traffic to NVCF cache services (only relevant for NVIDIA managed clusters) |
 | allow-egress-prometheus-nvcf-byoo | Allows egress traffic to Prometheus monitoring endpoints (only relevant for NVIDIA managed clusters) |
@@ -391,6 +391,29 @@ You can customize the `allow-egress-internet-no-internal-no-api` policy with hel
 ```
 
 This command will override the default k8s networking CIDRs specified in the `allow-egress-internet-no-internal-no-api` with your input.
+
+The list accepts IPv4 CIDRs only. NVCA always blocks `169.254.0.0/16` as well, whether or not it is in your list.
+
+## Block Access to Cloud Instance Metadata
+
+Cloud nodes serve credentials for the node's role at `169.254.169.254`. A pod that can reach this address can act as the node. The `allow-egress-internet-no-internal-no-api` policy blocks the link-local range `169.254.0.0/16`, except for DNS on `169.254.20.10`, the default NodeLocal DNSCache address.
+
+The network policy alone is not enough:
+
+- Pods with `hostNetwork: true` bypass network policies.
+- The policy has no effect if your CNI does not enforce network policies.
+- Network policies are additive. A custom policy that allows `0.0.0.0/0` makes the metadata endpoint reachable again.
+
+On AWS, also require IMDSv2 with a hop limit of 1 on every node, so that responses do not reach pods outside the host network:
+
+```bash
+aws ec2 modify-instance-metadata-options --instance-id <instance-id> \
+  --http-tokens required --http-put-response-hop-limit 1
+```
+
+Set the same options in the launch template so that new nodes get them. Before you do, check that no other pod on the cluster depends on instance metadata.
+
+If NodeLocal DNSCache listens on a different link-local address in your cluster, allow port 53 to that address with `networkPolicy.customPolicies`.
 
 ## Advanced: Additional Configuration Options
 
