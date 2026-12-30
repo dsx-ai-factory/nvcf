@@ -25,6 +25,7 @@ image:
   registry: ""
   repository: ""
   tag: ""
+replicas: 1
 imagePullSecrets: []
 
 targetAllocatorRbac:
