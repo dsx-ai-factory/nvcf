@@ -77,6 +77,52 @@ func TestClusterClientWrappersAndMalformedGRPCTarget(t *testing.T) {
 	assert.ErrorContains(t, err, "invalid URL escape")
 }
 
+// An explicit token, such as self-hosted --token, is not the saved admin
+// token, so the saved token's ICMS binding does not restrict where it goes.
+// The saved token passed explicitly keeps that restriction.
+func TestClusterClientExplicitTokenIsNotHeldToTheSavedBinding(t *testing.T) {
+	previous := viper.GetViper()
+	previousState := state.DefaultStateManager
+	viper.Reset()
+	t.Setenv("HOME", t.TempDir())
+	state.DefaultStateManager = state.NewStateManager()
+	t.Cleanup(func() { *viper.GetViper() = *previous; state.DefaultStateManager = previousState })
+	for _, key := range []string{"NVCF_TOKEN", "NVCF_API_KEY", "NVCF_ICMS_URL", "NVCF_OAUTH2_CLIENT_ID", "NVCF_OAUTH2_CLIENT_SECRET", "NVCF_OAUTH2_TOKEN_ENDPOINT", "NVCF_GRPC_URL", "NVCF_BASE_GRPC_URL"} {
+		t.Setenv(key, "")
+	}
+	viper.Set("base_http_url", "http://api.example.invalid")
+	viper.Set("icms_url", "http://icms-a.example.invalid")
+	viper.Set("grpc_url", "127.0.0.1:1")
+	cfg, err := client.LoadConfigWithoutAuth()
+	require.NoError(t, err)
+	sm := state.DefaultStateManager
+	sm.SetTokens("saved-for-icms-a", "", time.Now().Add(time.Hour), time.Time{})
+	sm.SetTokenBinding(client.AdminTokenBinding(cfg))
+	require.NoError(t, sm.Save())
+
+	var got []string
+	icmsB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = append(got, r.Header.Get("Authorization"))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[]`))
+	}))
+	defer icmsB.Close()
+
+	explicit, err := NewClusterClientWithToken(icmsB.URL, "explicit-for-icms-b")
+	require.NoError(t, err)
+	defer explicit.Close()
+	_, err = explicit.DeleteClusterByName(context.Background(), "nca", "absent")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"Bearer explicit-for-icms-b"}, got)
+
+	saved, err := NewClusterClientWithToken(icmsB.URL, "saved-for-icms-a")
+	require.NoError(t, err)
+	defer saved.Close()
+	_, err = saved.DeleteClusterByName(context.Background(), "nca", "absent")
+	require.ErrorContains(t, err, "issued for the configured ICMS endpoint")
+	assert.Len(t, got, 1, "the saved token is not sent to another ICMS endpoint")
+}
+
 type fakeClusterClient struct {
 	registerCalls int
 	resp          *RegisterResponse

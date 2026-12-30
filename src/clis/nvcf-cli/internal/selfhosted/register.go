@@ -162,6 +162,13 @@ func NewClusterClientWithTokenAndTrust(sisURL, token string, tlsCfg *tls.Config)
 		return nil, fmt.Errorf("failed to load client config: %w", err)
 	}
 	if token != "" {
+		// An explicit token that is not the saved one was not issued under
+		// the saved binding, so the saved-token ICMS destination check does
+		// not apply to it. A cached token passed here was checked against
+		// its own binding before use.
+		if token != cfg.Token {
+			cfg.TokenFromState = false
+		}
 		cfg.Token = token
 	}
 	cfg.TLSConfig = tlsCfg

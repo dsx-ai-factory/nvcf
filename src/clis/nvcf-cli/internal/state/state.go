@@ -44,6 +44,10 @@ type SelfHostedAuth struct {
 	Token       string          `json:"token,omitempty"`
 	ExpiresAt   time.Time       `json:"expiresAt,omitempty"`
 	Fingerprint *FingerprintRef `json:"fingerprint,omitempty"`
+	// Binding is the account and endpoints Token was issued for, as recorded
+	// by init. The fingerprint does not cover them, so a cached token is reused
+	// only when Binding matches the active configuration.
+	Binding string `json:"binding,omitempty"`
 }
 
 // FingerprintRef is the persistent form of auth.Fingerprint. It mirrors

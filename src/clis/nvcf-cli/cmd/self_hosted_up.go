@@ -1408,6 +1408,17 @@ func tryUseCachedAdminToken(ctx context.Context, sink progress.EventSink, fp *au
 	if !cache.Valid(time.Now().UTC(), fp) {
 		return false
 	}
+	// The fingerprint identifies the control plane, not the account or the
+	// ICMS and API URLs. A cached token is sent as if it were --token, so it
+	// gets no other binding check: compare its own binding here.
+	if cached.Binding == "" || cached.Binding != currentAdminTokenBinding() {
+		_ = sink.Emit(ctx, progress.LastProgress{
+			Num:    5,
+			Detail: "cached admin token was issued for other endpoints; minting a new one",
+			At:     time.Now().UTC(),
+		})
+		return false
+	}
 	_ = sink.Emit(ctx, progress.LastProgress{
 		Num:    5,
 		Detail: "using cached admin token (fingerprint matches)",
@@ -1443,6 +1454,7 @@ func persistAdminAuthAfterInit(ctx context.Context, sink progress.EventSink, fp 
 		Token:       s.Token,
 		ExpiresAt:   s.TokenExpiration,
 		Fingerprint: fingerprintRefFromAuth(fp),
+		Binding:     s.TokenBinding,
 	}
 	if err := sm.Save(); err != nil {
 		_ = sink.Emit(ctx, progress.LastProgress{
@@ -1451,6 +1463,16 @@ func persistAdminAuthAfterInit(ctx context.Context, sink progress.EventSink, fp 
 			At:     time.Now().UTC(),
 		})
 	}
+}
+
+// currentAdminTokenBinding returns the binding an admin token issued for the
+// active configuration carries, or "" when the configuration cannot be loaded.
+func currentAdminTokenBinding() string {
+	cfg, err := client.LoadConfigToReplaceAdminToken()
+	if err != nil {
+		return ""
+	}
+	return client.AdminTokenBinding(cfg)
 }
 
 // fingerprintFromRef converts the persisted state.FingerprintRef to the
