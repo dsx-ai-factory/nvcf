@@ -36,9 +36,10 @@ import (
 )
 
 const (
-	notes   = "docs/overview/release-notes"
-	chapter = notes + "/upgrade-paths.md"
-	plans   = notes + "/upgrade-plans.json"
+	notes       = "docs/overview/release-notes"
+	chapter     = notes + "/upgrade-paths.md"
+	plans       = notes + "/upgrade-plans.json"
+	embeddedDir = "src/libraries/go/lib/pkg/upgradeadvisor/embedded"
 )
 
 func main() {
@@ -55,9 +56,25 @@ func main() {
 	}
 }
 
+// Record exactly the inputs that the validated loader read, without
+// maintaining a second manifest list or re-encoding the digest inputs.
+type catalogInputs struct {
+	fs.FS
+	data map[string][]byte
+}
+
+func (in catalogInputs) ReadFile(name string) ([]byte, error) {
+	b, err := fs.ReadFile(in.FS, name)
+	if err == nil {
+		in.data[name] = b
+	}
+	return b, err
+}
+
 func run(root string, check bool) error {
 	files := os.DirFS(root)
-	c, err := advisor.Load(files)
+	inputs := catalogInputs{files, make(map[string][]byte)}
+	c, err := advisor.Load(inputs)
 	if err != nil {
 		return err
 	}
@@ -68,19 +85,35 @@ func run(root string, check bool) error {
 	if err := checkLinks(files, md); err != nil {
 		return err
 	}
-	for _, output := range []struct {
-		name string
-		data []byte
-	}{{chapter, md}, {plans, js}} {
+	manifests, err := fs.Glob(files, embeddedDir+"/deploy/releases/*/manifest.json")
+	if err != nil {
+		return err
+	}
+	for _, name := range manifests {
+		if _, ok := inputs.data[strings.TrimPrefix(name, embeddedDir+"/")]; !ok {
+			return fmt.Errorf("remove unreferenced embedded manifest %s", name)
+		}
+	}
+	outputs := map[string][]byte{chapter: md, plans: js}
+	for name, data := range inputs.data {
+		outputs[embeddedDir+"/"+name] = data
+	}
+	for name, data := range outputs {
 		if check {
-			current, err := fs.ReadFile(files, output.name)
+			current, err := fs.ReadFile(files, name)
 			if err != nil {
 				return err
 			}
-			if !bytes.Equal(current, output.data) {
-				return fmt.Errorf("%s is stale. Run go run -C tools/upgrade-paths . --repo ../..", output.name)
+			if !bytes.Equal(current, data) {
+				return fmt.Errorf("%s is stale. Run go run -C tools/upgrade-paths . --repo ../..", name)
 			}
-		} else if err := os.WriteFile(filepath.Join(root, output.name), output.data, 0644); err != nil {
+			continue
+		}
+		dst := filepath.Join(root, name)
+		if err := os.MkdirAll(filepath.Dir(dst), 0755); err != nil {
+			return err
+		}
+		if err := os.WriteFile(dst, data, 0644); err != nil {
 			return err
 		}
 	}

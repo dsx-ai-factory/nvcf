@@ -222,24 +222,58 @@ flowchart LR
    for each required stop. The generator rejects a
    mismatch in the route, qualification or stop range. Keep the procedure
    links and stack versions in the catalog and manifests.
-7. Regenerate both files and run the checks from the repository root.
+7. Regenerate the reference and embedded files. Run the checks from the repository root.
 
 ```bash
 go run -C tools/upgrade-paths . --repo ../..
 go test -C src/libraries/go/lib -mod=vendor ./pkg/upgradeadvisor/...
 go test -C tools/upgrade-paths ./...
+tools/ci/check-upgrade-planner
 ./tools/ci/check-docs
 tools/ci/preview-docs --check
 ```
 
 Commit the catalog with `upgrade-paths.md` and `upgrade-plans.json` under
-`docs/overview/release-notes/`. CI compares both files byte for byte.
+`docs/overview/release-notes/`. Include the generated copies of the YAML
+and manifests in `src/libraries/go/lib/pkg/upgradeadvisor/embedded/`.
+Remove any unreferenced embedded manifests. Run Gazelle when the file list
+changes. CI compares all generated files byte for byte.
+The CLI and browser module embed the same snapshot. CI compares both with
+every JSON reference plan and checks the CLI exit codes and Markdown.
+The next CLI release delivers the updated catalog to offline operators.
+For an urgent correction, distribute the reviewed YAML and all referenced
+manifests together with their repository-relative paths for `--catalog`.
 The SHA-256 digest covers the YAML bytes followed by each manifest path,
 a zero byte and the manifest bytes in catalog order. It identifies the
 inputs. Every completion check remains pending.
 
 For an existing maintained edition, use the reviewed generated files for
 that edition and its navigation. Follow [Correct docs without a release](#correct-docs-without-a-release).
+
+### Check the Web planner in Development
+
+The Web planner is off by default. From a trusted checkout, run the
+following command to check a temporary site without publishing it.
+
+```bash
+NVCF_WEB_PLANNER=1 tools/ci/preview-docs --check
+```
+
+The build adds a React component to the staged Development edition.
+It bundles the WebAssembly module and the matching Go runtime. It leaves
+the maintained editions unchanged.
+
+The hosted PR preview runs the default branch's tools. Merge the trusted
+builder before adding `docs/overview/release-notes/upgrade-planner.mdx`.
+The page selects the trusted component when the PR catalog and reference
+plans match the default branch. A preview skips the component when they
+differ. Run the local check above to test a changed catalog or component.
+
+Before enabling the planner for publication, confirm that the Fern site
+supports custom React components. Test a hosted preview. Compare downloads
+with the CLI and follow the procedure links. Check that the browser can run
+WebAssembly and that analytics do not transmit selections or URL fragments.
+Only then set `NVCF_WEB_PLANNER=1` for the trusted publication job.
 
 ## Prepare and activate maintained docs
 

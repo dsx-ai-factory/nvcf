@@ -26,6 +26,9 @@ if [[ "$docs_mode" == umbrella ]]; then
   staged="$(mktemp -d)"
   trap 'rm -rf "$staged"' EXIT
   go run -C tools/docs-version-sync . umbrella docs-stage --repo "$repo_root" --out "$staged/source"
+  if [[ "${NVCF_WEB_PLANNER:-}" == 1 ]]; then
+    ./tools/ci/build-upgrade-planner "$staged/planner" "$staged/source"
+  fi
   cd "$staged/source"
   "$repo_root/tools/ci/run-fern" check
 else

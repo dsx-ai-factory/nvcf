@@ -224,3 +224,21 @@ func TestMarkdownEscapesCatalogText(t *testing.T) {
 		t.Fatal(out)
 	}
 }
+
+func TestTextAndOverride(t *testing.T) {
+	s := fixture()
+	s.Stops = []StopRule{stop(b)}
+	s.Stops[0].Reason = "Stay below <2 & verify."
+	r := Plan(loadFixture(t, s), Request{a, d})
+	r.CatalogOverride = true
+	for _, output := range []string{Text(r), Markdown(r)} {
+		for _, want := range []string{"Catalog override", r.Digest, "Required upgrade stop", "Check " + b, "Verify health.", "Verify data.", "pending", "./guide.md#upgrade"} {
+			if !strings.Contains(output, want) {
+				t.Errorf("missing %q in %s", want, output)
+			}
+		}
+	}
+	if !strings.Contains(Text(r), "<2 & verify.") || !strings.Contains(Markdown(r), "&lt;2 &amp; verify.") {
+		t.Fatal("wrong escaping")
+	}
+}

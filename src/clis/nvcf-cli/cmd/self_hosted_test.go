@@ -209,7 +209,7 @@ func configureSelfHostedTestConfig(t *testing.T, body string) {
 
 	configPath := filepath.Join(t.TempDir(), "nvcf-cli.yaml")
 	require.NoError(t, os.WriteFile(configPath, []byte(body), 0o600))
-	// Cobra's OnInitialize callback reruns initConfig for every Execute call.
+	// The self-hosted persistent hook reruns initConfig for online commands.
 	// Keep it pinned to this fixture instead of letting it rediscover a
 	// developer's ~/.nvcf-cli.yaml during command tests.
 	cfgFile = configPath

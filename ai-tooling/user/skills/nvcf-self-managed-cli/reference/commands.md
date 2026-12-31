@@ -24,6 +24,14 @@ Full subcommand list. Always pair with [flags.md](flags.md) for global flags and
 | `self-hosted down --all [--confirm]` | Orchestrator: tear down every registered compute plane + control plane | progress | Bounded parallelism via `--all-concurrency` (default 4); `--confirm` required in non-interactive |
 | `self-hosted down --plan-only ...` | Orchestrator dry-run: phases + helm releases + ICMS rows + ETAs (no helm/helmfile contact) | JSONL | **Always run before any actual `down`** |
 
+## Offline upgrade planning
+
+Run `nvcf-cli self-hosted upgrade plan --from 1.0.4 --to 1.1.1 --output json`.
+Use product versions. No cluster, token or configuration is required.
+Report the catalog version, digest, required stops and procedure links.
+All checks remain pending. A plan does not qualify or execute an upgrade.
+Catalog updates arrive with a later CLI release.
+
 ## Cluster management
 
 | Command | Purpose | Notes |

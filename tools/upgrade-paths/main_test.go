@@ -224,7 +224,7 @@ func TestCheckDoesNotRewriteStaleFiles(t *testing.T) {
 			}
 		}
 	}
-	for _, name := range []string{plans, chapter} {
+	for _, name := range []string{plans, chapter, embeddedDir + "/" + advisor.CatalogPath, embeddedDir + "/deploy/releases/1.1.1/manifest.json"} {
 		if err := run(root, false); err != nil {
 			t.Fatal(err)
 		}
@@ -241,6 +241,16 @@ func TestCheckDoesNotRewriteStaleFiles(t *testing.T) {
 		if got, err := os.ReadFile(file); err != nil || string(got) != "stale" {
 			t.Fatal("check mode changed the output")
 		}
+	}
+	extra := embeddedDir + "/deploy/releases/9.9.9/manifest.json"
+	if err := os.MkdirAll(filepath.Dir(filepath.Join(root, extra)), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, extra), []byte("{}"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := run(root, true); err == nil || !strings.Contains(err.Error(), extra) {
+		t.Fatalf("unexpected stale manifest result: %v", err)
 	}
 }
 

@@ -41,6 +41,11 @@ SH
 cat > "$workdir/bin/go" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
+if [[ "$5" == umbrella && "$6" == docs-stage ]]; then
+  [[ "$3" == "$TOOL_ROOT/tools/docs-version-sync" ]]
+  mv "$8" "${10}"
+  exit 0
+fi
 [ "$#" -eq 8 ]
 if [[ "$5" == umbrella && "$6" == docs-mode ]]; then
   echo "${FIXTURE_DOCS_MODE:-legacy}"
@@ -116,6 +121,12 @@ cp tools/ci/run-fern tools/ci/preview-docs
 [[ ! -e "$workdir/untrusted-tool-ran" ]] || { echo 'preview ran a script from the source checkout'; exit 1; }
 grep -q invoked "$workdir/trusted-calls"
 grep -q '^Preview URL: https://' "$workdir/split.txt"
+if DOCS_PREVIEW_SOURCE="$SOURCE_REPO" NVCF_WEB_PLANNER=1 \
+    "$workdir/trusted/tools/ci/preview-docs" --check > "$workdir/planner.txt" 2>&1; then
+  echo 'expected the planner to reject a separate source checkout'; exit 1
+fi
+grep -q 'without DOCS_PREVIEW_SOURCE' "$workdir/planner.txt"
+[[ ! -e "$workdir/untrusted-tool-ran" ]]
 cp "$workdir/run-fern.orig" tools/ci/run-fern
 cp "$workdir/preview-docs.orig" tools/ci/preview-docs
 # Links in the docs tree are copied as content, and only when they resolve
@@ -161,5 +172,38 @@ for failure in failed unknown; do
   [[ "$status" == "$expected" ]] || { echo "preview accepted $failure docs mode: $status"; exit 1; }
   [[ ! -e "$workdir/fern-calls" ]]
   if [[ "$failure" == unknown ]]; then grep -q 'Unknown docs mode' "$workdir/mode.log"; fi
+done
+# The privileged job can use the default branch's planner for a PR page
+# with the same inputs. It must never use a builder from the PR itself.
+notes=docs/overview/release-notes
+mkdir -p "$notes" "$workdir/trusted/$notes"
+printf 'test page\n' > "$notes/upgrade-planner.mdx"
+printf 'catalog\n' > docs/upgrade-paths.yaml
+printf 'plans\n' > "$notes/upgrade-plans.json"
+cp docs/upgrade-paths.yaml "$workdir/trusted/docs/"
+cp "$notes/upgrade-plans.json" "$workdir/trusted/$notes/"
+printf '#!/usr/bin/env bash\nexit 99\n' > tools/ci/build-upgrade-planner
+cat > "$workdir/trusted/tools/ci/build-upgrade-planner" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ "$2" != "$SOURCE_REPO" && -f "$2/docs/overview/release-notes/upgrade-planner.mdx" ]]
+echo trusted-planner
+SH
+chmod +x tools/ci/build-upgrade-planner "$workdir/trusted/tools/ci/build-upgrade-planner"
+for input in matching plans catalog; do
+  case "$input" in
+    plans) printf 'changed\n' > "$notes/upgrade-plans.json" ;;
+    catalog)
+      cp "$workdir/trusted/$notes/upgrade-plans.json" "$notes/upgrade-plans.json"
+      printf 'changed\n' > docs/upgrade-paths.yaml ;;
+  esac
+  EXPECT_CHECK=1 FIXTURE_DOCS_MODE=umbrella TOOL_ROOT="$workdir/trusted" DOCS_PREVIEW_SOURCE="$SOURCE_REPO" \
+    "$workdir/trusted/tools/ci/preview-docs" --check > "$workdir/$input.txt" 2>&1
+  if [[ "$input" == matching ]]; then
+    grep -q '^trusted-planner$' "$workdir/$input.txt"
+  else
+    grep -q 'Skipping the Web planner' "$workdir/$input.txt"
+    ! grep -q '^trusted-planner$' "$workdir/$input.txt"
+  fi
 done
 echo 'test-preview-docs: PASS'

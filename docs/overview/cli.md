@@ -14,7 +14,7 @@ The NVCF Self-hosted CLI provides:
 
 ## Prerequisites
 
-- Network access to NVCF API endpoints
+- Network access for commands that contact NVCF. Upgrade planning works offline.
 - A source checkout with Bazel/Bazelisk when you build from the repository
 - [NGC CLI installed](https://org.ngc.nvidia.com/setup/installers/cli) when you download the CLI release from NGC
 
@@ -80,6 +80,49 @@ The downloaded package includes:
 - `.nvcf-cli.yaml.template` - Configuration template
 - `examples/` - Sample configuration files
 - `USAGE-GUIDE.md` - Detailed usage documentation
+
+## Plan an upgrade offline
+
+Use NVCF product versions for the source and target. The command does not
+read your configuration, access a cluster or require a token. It does not
+change the installation or run any of the checks.
+
+```bash
+nvcf-cli self-hosted upgrade plan --from 1.0.4 --to 1.1.1
+nvcf-cli self-hosted upgrade plan --from 1.0.4 --to 1.1.1 --output json
+nvcf-cli self-hosted upgrade plan --from 1.0.4 --to 1.1.1 --output markdown
+```
+
+The default format is `text`. For automation, read one JSON result from
+standard output, including on exits 6 and 7. The plan lists required stops,
+stack versions, procedures and pending checks. A selected path does not
+establish that the upgrade is qualified. Review the
+[Upgrade Paths](./release-notes/upgrade-paths.md) and follow each linked guide.
+Relative procedure links start in the release notes directory.
+
+| Exit code | Status | Action |
+| --- | --- | --- |
+| 0 | `planned` | Review the plan before scheduling maintenance. |
+| 0 | `no-change` | The versions match. No upgrade is necessary. |
+| 6 | `invalid-input` | Check for a downgrade or an unknown release. |
+| 7 | `no-path` | No declared route satisfies the request. Do not infer a route from version order. |
+| 1 | No plan | Read the diagnostic on standard error. Check the flags and catalog files. |
+
+Each CLI release includes a snapshot of the catalog and the release manifests.
+Catalog updates arrive with a later CLI release. Compare `catalog_version`
+and `digest` when two plans differ. The digest identifies the inputs.
+It does not authenticate the publisher.
+
+If you receive a corrected catalog from a trusted source, extract it and pass
+the root directory. It must contain `docs/upgrade-paths.yaml` and every
+`deploy/releases/<version>/manifest.json` that the catalog lists.
+
+```bash
+nvcf-cli self-hosted upgrade plan --from 1.0.4 --to 1.1.1 --catalog ./corrected-catalog
+```
+
+The plan shows `Catalog override` or `"catalog_override": true` in JSON.
+If validation fails, the command exits without using the embedded catalog.
 
 ## Configuration
 

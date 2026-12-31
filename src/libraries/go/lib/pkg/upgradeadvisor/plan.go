@@ -37,14 +37,15 @@ type Request struct {
 }
 
 type Result struct {
-	Status         string       `json:"status"`
-	Message        string       `json:"message"`
-	CatalogVersion string       `json:"catalog_version"`
-	Digest         string       `json:"digest"`
-	Request        Request      `json:"request"`
-	Path           []Release    `json:"path"`
-	RequiredStops  []StopRule   `json:"required_stops"`
-	Legs           []Transition `json:"legs"`
+	Status          string       `json:"status"`
+	Message         string       `json:"message"`
+	CatalogVersion  string       `json:"catalog_version"`
+	CatalogOverride bool         `json:"catalog_override,omitempty"`
+	Digest          string       `json:"digest"`
+	Request         Request      `json:"request"`
+	Path            []Release    `json:"path"`
+	RequiredStops   []StopRule   `json:"required_stops"`
+	Legs            []Transition `json:"legs"`
 }
 
 func (c *Catalog) Versions() []string {

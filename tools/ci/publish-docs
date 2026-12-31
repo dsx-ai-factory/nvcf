@@ -33,6 +33,9 @@ if [[ "$docs_mode" == umbrella ]]; then
   ./tools/ci/check-doc-version-sync
   workspace="$(mktemp -d)"
   run_sync umbrella docs-stage --repo "$repo_root" --out "$workspace/source"
+  if [[ "${NVCF_WEB_PLANNER:-}" == 1 ]]; then
+    ./tools/ci/build-upgrade-planner "$workspace/planner" "$workspace/source"
+  fi
   cd "$workspace/source"
   "$repo_root/tools/ci/run-fern" check
   if [[ -n "${DOCS_BUILD_RECEIPT:-}" ]]; then

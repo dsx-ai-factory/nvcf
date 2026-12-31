@@ -115,9 +115,10 @@ type State struct {
 
 // StateManager handles loading and saving persistent state
 type StateManager struct {
-	statePath string
-	state     *State
-	logger    *logging.Logger
+	statePath    string
+	warnOnAccess bool
+	state        *State
+	logger       *logging.Logger
 }
 
 // NewStateManager creates a new state manager
@@ -129,7 +130,6 @@ func NewStateManager() *StateManager {
 func NewStateManagerForConfig(configName string) *StateManager {
 	homeDir, err := os.UserHomeDir()
 	if err != nil {
-		logging.Warning("Could not determine home directory, using current directory for state file")
 		homeDir = "."
 	}
 
@@ -152,14 +152,25 @@ func NewStateManagerForConfig(configName string) *StateManager {
 	}
 
 	return &StateManager{
-		statePath: statePath,
-		state:     &State{},
-		logger:    logging.NewLogger(),
+		statePath:    statePath,
+		warnOnAccess: err != nil,
+		state:        &State{},
+		logger:       logging.NewLogger(),
+	}
+}
+
+// The default manager is created at package initialization. Commands that
+// never access state must not get a warning mixed into their output.
+func (sm *StateManager) warnIfNoHome() {
+	if sm.warnOnAccess {
+		logging.Warning("Could not determine home directory, using current directory for state file")
+		sm.warnOnAccess = false
 	}
 }
 
 // Load reads the state from disk
 func (sm *StateManager) Load() error {
+	sm.warnIfNoHome()
 	if _, err := os.Stat(sm.statePath); os.IsNotExist(err) {
 		// State file doesn't exist, start with empty state
 		sm.state = &State{
@@ -187,6 +198,7 @@ func (sm *StateManager) Load() error {
 
 // Save writes the state to disk
 func (sm *StateManager) Save() error {
+	sm.warnIfNoHome()
 	sm.state.LastModified = time.Now()
 
 	data, err := json.MarshalIndent(sm.state, "", "  ")

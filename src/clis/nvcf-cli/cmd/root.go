@@ -110,6 +110,7 @@ Examples:
   # Check status
   nvcf-cli status                                     # View current configuration`,
 	PersistentPreRun: func(cmd *cobra.Command, args []string) {
+		initConfig()
 		logging.SetJSONOutput(jsonOutput)
 	},
 }
@@ -218,8 +219,6 @@ func HasCurrentFunction() bool {
 }
 
 func init() {
-	cobra.OnInitialize(initConfig)
-
 	// Global flags
 	rootCmd.PersistentFlags().StringVar(&cfgFile, "config", "", "config file (default is $HOME/.nvcf-cli.yaml)")
 	rootCmd.PersistentFlags().Bool("debug", false, "enable debug logging")

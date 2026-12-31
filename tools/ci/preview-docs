@@ -20,6 +20,10 @@ fi
 tool_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 repo_root="$tool_root"
 if [ -n "${DOCS_PREVIEW_SOURCE:-}" ]; then
+  if [[ "${NVCF_WEB_PLANNER:-}" == 1 ]]; then
+    echo 'Preview the planner from a trusted checkout without DOCS_PREVIEW_SOURCE.' >&2
+    exit 1
+  fi
   repo_root="$(cd "$DOCS_PREVIEW_SOURCE" && pwd)"
 fi
 cd "$repo_root"
@@ -99,6 +103,21 @@ if [ -f "$preview_workspace/source/fern/editions.yml" ]; then
     cp "$tool_root/tools/ci/run-fern" "$preview_workspace/source/tools/ci/run-fern"
     go run -C "$tool_root/tools/docs-version-sync" . umbrella docs-stage \
       --repo "$preview_workspace/source" --out "$preview_workspace/approved"
+    # A PR can request the trusted component by including the page. Never
+    # build Go or JavaScript from the PR checkout in the privileged job.
+    planner="${NVCF_WEB_PLANNER:-0}"
+    notes=docs/overview/release-notes
+    if [[ -n "${DOCS_PREVIEW_SOURCE:-}" && -f "$preview_workspace/approved/$notes/upgrade-planner.mdx" ]]; then
+      if cmp -s "$tool_root/docs/upgrade-paths.yaml" "$preview_workspace/approved/docs/upgrade-paths.yaml" &&
+         cmp -s "$tool_root/$notes/upgrade-plans.json" "$preview_workspace/approved/$notes/upgrade-plans.json"; then
+        planner=1
+      else
+        echo "Skipping the Web planner because the PR catalog differs from the trusted build." >&2
+      fi
+    fi
+    if [[ "$planner" == 1 ]]; then
+      "$tool_root/tools/ci/build-upgrade-planner" "$preview_workspace/planner" "$preview_workspace/approved"
+    fi
     cd "$preview_workspace/approved"
   else
     cd "$preview_workspace/source"
