@@ -121,6 +121,7 @@ func TestNewNVCFWorker_Normalization(t *testing.T) {
 		w, err := NewNVCFWorker(context.Background(), newTestLogger(t), cfg)
 		require.NoError(t, err)
 		assert.Equal(t, defaultSharedConfigDir, w.config.SharedConfigDir)
+		assert.Equal(t, defaultSharedConfigDir, w.meteringConfig.StateDir, "the metering marker dir, shared")
 	})
 
 	t.Run("asset and response dirs default when empty", func(t *testing.T) {

@@ -21,6 +21,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -37,6 +38,8 @@ import (
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -64,6 +67,8 @@ import (
 	featureflagmock "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/featureflag/mock"
 	fakenodefeatures "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/nodefeatures/fake"
 	nvcatypes "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/types"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/miniservice"
 )
 
 var (
@@ -79,10 +84,30 @@ type controllerTestCase struct {
 	configure      func(*nvcaconfig.Config, *featureflagmock.Fetcher)
 	additionalEnvs []corev1.EnvVar
 	assertUtilsPod func(*testing.T, context.Context, client.Client, *v1alpha1.MiniService, *corev1.Pod)
+	// workerIdentityDisabled runs the controller with delegated worker identity off.
+	workerIdentityDisabled bool
+	// withoutEnvs drops these variables from the request environment.
+	withoutEnvs []string
+	// wantNoWorkerToken expects the utils pod without the worker token although worker identity is on.
+	wantNoWorkerToken bool
 }
 
 func TestController(t *testing.T) {
 	testController(t, controllerTestCase{functionType: "DEFAULT"})
+}
+
+func TestControllerWorkerIdentityDisabled(t *testing.T) {
+	testController(t, controllerTestCase{functionType: "DEFAULT", workerIdentityDisabled: true})
+}
+
+// A request whose worker cannot use the mounted token (here NATS token mode: no NKEY_SEED) keeps the bootstrap
+// credential: no worker token, no identity objects.
+func TestControllerWorkerTokenIneligible(t *testing.T) {
+	testController(t, controllerTestCase{
+		functionType:      "DEFAULT",
+		withoutEnvs:       []string{workerNkeySeedEnvKey},
+		wantNoWorkerToken: true,
+	})
 }
 
 func TestControllerHelmLLMTransportTLS(t *testing.T) {
@@ -236,6 +261,9 @@ func testController(t *testing.T, tc controllerTestCase) {
 			metrics.WithRegisterer(prometheus.NewRegistry()),
 		),
 		cacheDir: t.TempDir(),
+		// Exercise delegated worker identity provisioning on the utils pod.
+		WorkerIdentityEnabled: !tc.workerIdentityDisabled,
+		ClusterID:             "cl-test",
 	}
 
 	cfg := nvcaconfig.Config{
@@ -288,6 +316,7 @@ func testController(t *testing.T, tc controllerTestCase) {
 		{Name: "NVCF_FQDN", Value: "https://api.example.test"},
 		{Name: "NVCF_FQDN_GRPC", Value: "https://grpc.example.test"},
 		{Name: "NVCF_FQDN_NATS", Value: "tls://nats.example.test:4222"},
+		{Name: "NKEY_SEED", Value: "test-nkey-seed"},
 		{Name: "NVCF_WORKER_TOKEN", Value: "tok"},
 		{Name: "OTEL_CONTAINER", Value: "registry.example.test/nvcf-core/opentelemetry-collector:0.74.0"},
 		{Name: "OTEL_EXPORTER_OTLP_ENDPOINT", Value: "https://otel.example.test:8282"},
@@ -297,6 +326,7 @@ func testController(t *testing.T, tc controllerTestCase) {
 		{Name: "UTILS_CONTAINER", Value: "registry.example.test/nvcf-core/nvcf_worker_utils:2.21.4"},
 	}
 	envs = append(envs, tc.additionalEnvs...)
+	envs = slices.DeleteFunc(envs, func(e corev1.EnvVar) bool { return slices.Contains(tc.withoutEnvs, e.Name) })
 
 	sr := &nvcav2beta1.ICMSRequest{}
 	sr.Name = "sr-7788caf9-cac0-42a4-820d-36bde3ced020"
@@ -447,6 +477,11 @@ rules:
 	if tc.assertUtilsPod != nil {
 		tc.assertUtilsPod(t, ctx, crclient, ms, utilsPod)
 	}
+	if tc.workerIdentityDisabled || tc.wantNoWorkerToken {
+		assertNoWorkerIdentity(t, ctx, crclient, ms, utilsPod)
+	} else {
+		assertWorkerIdentity(t, ctx, crclient, ms, utilsPod)
+	}
 
 	utilsPod.Status.Phase = corev1.PodRunning
 	utilsPod.Status.Conditions = []corev1.PodCondition{
@@ -483,6 +518,7 @@ rules:
 		assert.Equal(ct, v1alpha1.MiniServiceInstallFailed, ms.Status.Phase)
 	}, 5*time.Second, 100*time.Millisecond)
 	cmpConditions(t, []metav1.Condition{
+		bareUtilsPodCondition,
 		{
 			Type:    v1alpha1.MiniServiceConditionInstallSuccessful,
 			Status:  metav1.ConditionFalse,
@@ -777,3 +813,53 @@ type fakeManager struct {
 }
 
 func (f *fakeManager) GetCache() cache.Cache { return f.cache }
+
+// assertWorkerIdentity checks delegated worker identity: the utils pod runs as the fixed worker SA with only the
+// audience-bound projected token mounted, and the identity objects exist in the namespace.
+func assertWorkerIdentity(
+	t *testing.T, ctx context.Context, crclient client.Client, ms *v1alpha1.MiniService, utilsPod *corev1.Pod,
+) {
+	t.Helper()
+	assert.Equal(t, miniservice.WorkerServiceAccountName, utilsPod.Spec.ServiceAccountName)
+	if assert.NotNil(t, utilsPod.Spec.AutomountServiceAccountToken) {
+		assert.False(t, *utilsPod.Spec.AutomountServiceAccountToken)
+	}
+	var workerTokenVolume *corev1.Volume
+	for i := range utilsPod.Spec.Volumes {
+		if utilsPod.Spec.Volumes[i].Name == miniserviceWorkerTokenVolumeName {
+			workerTokenVolume = &utilsPod.Spec.Volumes[i]
+		}
+	}
+	if assert.NotNil(t, workerTokenVolume, "utils pod must mount the projected worker token") &&
+		assert.NotNil(t, workerTokenVolume.Projected) && assert.Len(t, workerTokenVolume.Projected.Sources, 1) {
+		assert.Equal(t, "nvcf-icms:cl-test", workerTokenVolume.Projected.Sources[0].ServiceAccountToken.Audience)
+	}
+	workerIdentityKey := client.ObjectKey{Name: miniservice.WorkerServiceAccountName, Namespace: ms.Spec.Namespace}
+	assert.NoError(t, crclient.Get(ctx, workerIdentityKey, &corev1.ServiceAccount{}))
+	workerRole := &rbacv1.Role{}
+	if assert.NoError(t, crclient.Get(ctx, workerIdentityKey, workerRole)) {
+		assert.Empty(t, workerRole.Rules)
+	}
+	assert.NoError(t, crclient.Get(ctx, workerIdentityKey, &rbacv1.RoleBinding{}))
+}
+
+// assertNoWorkerIdentity checks that with delegated worker identity off the utils pod keeps its default
+// ServiceAccount, gets no worker token volume or env, and no identity object is created.
+func assertNoWorkerIdentity(
+	t *testing.T, ctx context.Context, crclient client.Client, ms *v1alpha1.MiniService, utilsPod *corev1.Pod,
+) {
+	t.Helper()
+	assert.NotEqual(t, miniservice.WorkerServiceAccountName, utilsPod.Spec.ServiceAccountName)
+	for _, v := range utilsPod.Spec.Volumes {
+		assert.NotEqual(t, miniserviceWorkerTokenVolumeName, v.Name)
+	}
+	for _, c := range utilsPod.Spec.Containers {
+		for _, e := range c.Env {
+			assert.NotEqual(t, miniserviceWorkerTokenFilePathEnvKey, e.Name)
+		}
+	}
+	workerIdentityKey := client.ObjectKey{Name: miniservice.WorkerServiceAccountName, Namespace: ms.Spec.Namespace}
+	assert.True(t, apierrors.IsNotFound(crclient.Get(ctx, workerIdentityKey, &corev1.ServiceAccount{})))
+	assert.True(t, apierrors.IsNotFound(crclient.Get(ctx, workerIdentityKey, &rbacv1.Role{})))
+	assert.True(t, apierrors.IsNotFound(crclient.Get(ctx, workerIdentityKey, &rbacv1.RoleBinding{})))
+}

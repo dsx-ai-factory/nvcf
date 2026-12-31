@@ -1986,6 +1986,10 @@ func (bc *BackendK8sCache) mergeAgentConfigs(nb *nvidiaiov1.NVCFBackend) nvidiai
 		if config.NVCFWorkerConfig.WorkerContainerRestartScoreDecayPeriod <= 0 {
 			config.NVCFWorkerConfig.WorkerContainerRestartScoreDecayPeriod = bc.nvcfWorkerConfig.WorkerContainerRestartScoreDecayPeriod
 		}
+		// Utils HA mode: an explicit cluster configuration wins over the helm value.
+		if config.NVCFWorkerConfig.UtilsHAMode == "" {
+			config.NVCFWorkerConfig.UtilsHAMode = bc.nvcfWorkerConfig.UtilsHAMode
+		}
 	} else {
 		// Helm-managed: Use local worker config
 		config.NVCFWorkerConfig = bc.nvcfWorkerConfig
@@ -2689,6 +2693,7 @@ func (bc *BackendK8sCache) newAgentConfig(ctx context.Context, nb *nvidiaiov1.NV
 	if effectiveConfig.NVCFWorkerConfig.WorkerContainerRestartScoreDecayPeriod > 0 {
 		cfg.Workload.WorkerContainerRestartScoreDecayPeriod = effectiveConfig.NVCFWorkerConfig.WorkerContainerRestartScoreDecayPeriod
 	}
+	cfg.Workload.UtilsHAMode = serializedUtilsHAMode(effectiveConfig.NVCFWorkerConfig.UtilsHAMode)
 
 	if effectiveConfig.NVCFWorkerConfig.CacheMountOptionsEnabled {
 		if effectiveConfig.NVCFWorkerConfig.CacheMountOptions == "" {

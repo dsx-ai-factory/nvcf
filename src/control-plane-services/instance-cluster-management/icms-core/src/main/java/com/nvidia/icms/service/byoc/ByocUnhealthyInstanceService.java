@@ -181,6 +181,7 @@ public class ByocUnhealthyInstanceService {
         entityAfter.forEach(entity -> {
             try {
                 instanceV2Repository.update(entity);
+                byocTerminateService.revokeWorkerIdentifiers(entity);
                 functionDeploymentStagesService.sendFunctionDeploymentStage(entity,
                                                                             FndsStages.STAGE_DESTROYED.toString());
                 unhealthyInstanceServiceHelper.sendAuditForUnhealthyInstance(

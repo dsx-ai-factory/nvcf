@@ -168,6 +168,10 @@ func validateNotReservedObject(obj client.Object) error {
 func (v *helmMiniServiceValWebhookHandler) validate(ctx context.Context, obj client.Object) (warnings admission.Warnings, err error) {
 	var errs []error
 
+	// Workload pods must never run as a worker ServiceAccount, regardless of
+	// AllowWorkloadKubernetesAPIAccess, to prevent Helm charts from forging worker tokens.
+	errs = append(errs, validateWorkerSARestriction(obj)...)
+
 	if shouldEnforceResourceLimits(v.fff, obj) {
 		warns, verrs := v.validateResourceLimits(ctx, obj)
 		warnings = append(warnings, warns...)
@@ -175,6 +179,17 @@ func (v *helmMiniServiceValWebhookHandler) validate(ctx context.Context, obj cli
 	}
 
 	return warnings, errors.Join(errs...)
+}
+
+// validateWorkerSARestriction rejects workload objects that could assume or alter the worker
+// identity (pod templates running as the worker ServiceAccount, identity objects reusing its
+// name, RoleBindings granting it permissions, objects claiming to be NVCA infra). The same rule
+// is enforced by the MiniService reconciler before workload objects are applied.
+func validateWorkerSARestriction(obj client.Object) []error {
+	if err := miniservice.ValidateWorkloadObject(obj); err != nil {
+		return []error{err}
+	}
+	return nil
 }
 
 func (v *helmMiniServiceValWebhookHandler) validateResourceLimits(ctx context.Context, obj client.Object) (

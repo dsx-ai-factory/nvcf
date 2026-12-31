@@ -33,6 +33,15 @@
 # Trade-off: Logs won't include pod labels/annotations from K8s API, but will have essential
 # NVCF-specific metadata from the OTel collector
 
+{{if .LogReaderScript -}}
+# Exports only from the utils replica that NVCA marks as the log reader of its node; the bare pod always exports.
+[FILTER]
+    Name    lua
+    Match   *
+    script  {{.LogReaderScript}}
+    call    log_reader
+
+{{end -}}
 [FILTER]
     Name    modify
     Match   *

@@ -80,7 +80,8 @@ func (in *NvcfInitializer) Run(ctx context.Context) error {
 	defer in.client.Close()
 
 	// Start infra metering
-	infraMetering := metering.NewInfraMetering(ctx, metering.Function, in.meteringConfg, metering.InfraInitializing)
+	infraMetering := metering.NewInfraMeteringForReplica(ctx, metering.Function, in.meteringConfg,
+		metering.InfraInitializing)
 	defer utils.Close(infraMetering.Close)
 
 	// Start ess agent assertion token refreshing

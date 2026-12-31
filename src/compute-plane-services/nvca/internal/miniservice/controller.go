@@ -54,6 +54,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/metrics"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/miniservice/chartcache"
@@ -128,6 +129,16 @@ type ControllerOptions struct {
 	// profiling enabled. Shared with BackendK8sCache.
 	NsightProfilingAllowlist *profiling.Allowlist
 
+	// UtilsHAMode is the utils HA mode: UtilsHAModeNone or empty (one bare utils pod, the default), UtilsHAModePreferred
+	// or UtilsHAModeEnforced (two utils replicas with soft or hard pod anti-affinity). Replicas are only created when
+	// the instance concurrency allows at least one request per replica. An unknown value means none.
+	UtilsHAMode string
+	// WorkerIdentityEnabled gates projected ServiceAccount token provisioning for
+	// MiniService utils pods (self-hosted PSAT mode).
+	WorkerIdentityEnabled bool
+	// ClusterID is the NVCF cluster identifier, used to set the PSAT token audience.
+	ClusterID string
+
 	// Internal use.
 	cacheDir string
 }
@@ -185,6 +196,7 @@ func BuildController(ctx context.Context,
 		cfg:               cfg,
 		Client:            metrics.NewInstrumentedCRClient(mgr.GetClient()),
 		RESTConfig:        mgr.GetConfig(),
+		apiReader:         mgr.GetAPIReader(),
 		ReValClient:       rvClient,
 		tracer:            otel.NewTracer(),
 		Decoder:           newFlexibleDecoder(mgr.GetScheme(), extraGVKs...),
@@ -195,6 +207,8 @@ func BuildController(ctx context.Context,
 		enabledAttrs:      enabledAttrs,
 		gvkCache:          gvkc,
 		now:               time.Now,
+		// The reconcile context comes from the manager and carries no logrus entry, so keep the agent's here.
+		replicaEventLog: core.GetLogger(ctx),
 		newImpersonatingClient: func(namespace string) (client.Client, error) {
 			username := miniservice.InstanceServiceAccountUsername(namespace)
 			cfg := rest.CopyConfig(mgr.GetConfig())
@@ -209,6 +223,7 @@ func BuildController(ctx context.Context,
 		},
 		newPermissionsChecker:             newSelfSubjectAccessReviewPermissionsChecker,
 		failedWorkloadUpdateRevisionCache: map[string]error{},
+		leaseRenewals:                     &leaseRenewalQueue{},
 	}
 
 	if r.regITCache == nil {
@@ -278,7 +293,9 @@ func BuildController(ctx context.Context,
 		Watches(&corev1.PersistentVolumeClaim{}, miniserviceLabelEventHandler).
 		Watches(&appsv1.Deployment{}, miniserviceLabelEventHandler).
 		Watches(&appsv1.StatefulSet{}, miniserviceLabelEventHandler).
-		Watches(&appsv1.ReplicaSet{}, miniserviceLabelEventHandler)
+		Watches(&appsv1.ReplicaSet{}, miniserviceLabelEventHandler).
+		// Metering lease renewals of HA instances come due on a timer, not on an object event.
+		WatchesRawSource(source.TypedFunc[reconcile.Request](r.leaseRenewals.start))
 
 	// Watch extra validation policy types so events are registered. A watch on a kind the
 	// API server does not serve never syncs, which makes the manager exit and the agent crash

@@ -27,6 +27,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/labels"
 
 	nvcametrics "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/metrics"
@@ -527,4 +528,30 @@ func (m *MockBackendK8sCache) applyICMSRequestStatusChange(_ context.Context, _ 
 func (m *MockStatusCache) GetStatusForLevel(level types.StatusLevel) types.AgentHealth {
 	args := m.Called(level)
 	return args.Get(0).(types.AgentHealth)
+}
+
+func TestHandleSelfDestructStopsJWKSUpdaters(t *testing.T) {
+	ctx := core.WithDefaultLogger(context.Background())
+
+	lister := &MockICMSRequestLister{}
+	lister.On("List", mock.Anything).Return([]*nvcav2beta1.ICMSRequest{}, nil)
+	agent := &Agent{
+		AgentOptions: &AgentOptions{NCAId: "test-nca-id", ClusterName: "test-cluster"},
+		backendk8scache: &BackendK8sCache{
+			icmsRequestLister: lister,
+			icmsRequestHelper: &MockICMSRequestHelper{},
+		},
+		selfDestruct: &atomic.Bool{},
+	}
+
+	first := agent.jwksUpdaterContext(ctx)
+	second := agent.jwksUpdaterContext(ctx)
+	require.NoError(t, first.Err())
+	require.NoError(t, second.Err())
+
+	require.NoError(t, agent.handleSelfDestruct(ctx))
+
+	assert.ErrorIs(t, first.Err(), context.Canceled, "self-destruct must stop the first JWKS updater")
+	assert.ErrorIs(t, second.Err(), context.Canceled, "self-destruct must stop the second JWKS updater")
+	assert.NoError(t, ctx.Err(), "self-destruct must not cancel the agent context")
 }

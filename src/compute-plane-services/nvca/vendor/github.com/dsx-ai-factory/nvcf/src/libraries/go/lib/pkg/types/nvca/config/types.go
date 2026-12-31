@@ -965,6 +965,13 @@ type WorkloadConfig struct {
 	// grace period of the pod that runs Pylon are derived from it, for Helm
 	// LLM functions too. Zero uses the translator default.
 	LLMInferenceStopPause time.Duration `yaml:",omitempty"`
+
+	// UtilsHAMode is the utils HA mode for MiniService (Helm) functions: "none" or empty (one utils pod, the
+	// default), "preferred" (two utils replicas, placed on separate nodes when possible) or "enforced" (two utils
+	// replicas that never share a node). Only a new instance that is eligible gets replicas: a function, not a task
+	// or an LLM function, with a concurrency limit of at least 2 and a utils pod that carries a delegated worker
+	// token. Other instances keep one utils pod.
+	UtilsHAMode string `yaml:",omitempty"`
 }
 
 // TrustMode controls how the NVCA agent's LLM worker pins the QUIC TLS
