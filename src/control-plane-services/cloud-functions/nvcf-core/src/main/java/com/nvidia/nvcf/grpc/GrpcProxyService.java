@@ -111,6 +111,8 @@ public class GrpcProxyService extends ProxyImplBase {
                                         .setFunctionId(request.getFunctionId())
                                         .setClientAuthSubject(first.subject())
                                         .setClientNcaId(first.ncaId())
+                                        .setClientOwnerNcaId(
+                                                accountService.getOwnerNcaId(authentication, first.ncaId()))
                                         .addAllFunctionVersions(versions)
                                         .build());
         responseObserver.onCompleted();

@@ -53,7 +53,7 @@ type geoLookuper interface {
 }
 
 type rateLimiter interface {
-	IsRateLimited(ctx context.Context, ncaId, functionId, functionVersionId string, isSyncCheck bool) bool
+	IsRateLimited(ctx context.Context, ncaId, functionId, functionVersionId, clientAuthSubject, ownerNcaId string, isSyncCheck bool) bool
 }
 
 type FunctionInvoker struct {
@@ -189,7 +189,7 @@ func (f *FunctionInvoker) InvokeStatefulFunction(ctx context.Context, conn net.C
 
 		metrics.IncrFunctionRequest(proxyAuthResponse.FunctionId, functionVersion.FunctionVersionId, proxyAuthResponse.ClientNcaId)
 
-		if functionVersion.GetHasRateLimit() && f.rateLimit.IsRateLimited(ctx, proxyAuthResponse.ClientNcaId, proxyAuthResponse.FunctionId, functionVersion.FunctionVersionId, functionVersion.GetSyncCheck()) {
+		if functionVersion.GetHasRateLimit() && f.rateLimit.IsRateLimited(ctx, proxyAuthResponse.ClientNcaId, proxyAuthResponse.FunctionId, functionVersion.FunctionVersionId, proxyAuthResponse.ClientAuthSubject, proxyAuthResponse.ClientOwnerNcaId, functionVersion.GetSyncCheck()) {
 			// maps to 429 if non-grpc
 			err := nverrors.NewNVError(errors.New("exceeded rate limit")).WithCode(grpcCodes.ResourceExhausted)
 			return Result{}, nil, err

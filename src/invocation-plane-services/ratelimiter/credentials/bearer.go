@@ -22,12 +22,18 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/fsnotify/fsnotify"
 	"go.uber.org/zap"
 )
+
+// targetWatchRetryInterval is how long the watcher waits before resolving the secrets path
+// again or retrying a failed directory watch
+const targetWatchRetryInterval = time.Second
 
 // BearerTokenCredentials is a custom implementation of grpc.PerRPCCredentials
 // that adds a bearer token to each request and automatically refreshes from a secrets file
@@ -38,11 +44,17 @@ type BearerTokenCredentials struct {
 	tokenKey     string
 	watcherDone  chan struct{}
 	closeOnce    sync.Once
+	// eventHandled, when set, is called with the event path after the watcher has handled an event
+	eventHandled func(path string)
 }
 
 // NewBearerTokenCredentials creates a new BearerTokenCredentials that reads the token
 // from the specified key in the secrets file
 func NewBearerTokenCredentials(secretsPath, tokenKey string, skipSecurity bool) (*BearerTokenCredentials, error) {
+	return newBearerTokenCredentials(secretsPath, tokenKey, skipSecurity, nil)
+}
+
+func newBearerTokenCredentials(secretsPath, tokenKey string, skipSecurity bool, eventHandled func(path string)) (*BearerTokenCredentials, error) {
 	// Read the initial token
 	token, err := ReadTokenFromFile(secretsPath, tokenKey)
 	if err != nil {
@@ -54,6 +66,7 @@ func NewBearerTokenCredentials(secretsPath, tokenKey string, skipSecurity bool) 
 		secretsPath:  secretsPath,
 		tokenKey:     tokenKey,
 		watcherDone:  make(chan struct{}),
+		eventHandled: eventHandled,
 	}
 
 	// Store initial token
@@ -110,10 +123,48 @@ func (c *BearerTokenCredentials) startFileWatcher() error {
 		return err
 	}
 
-	if err := watcher.Add(c.secretsPath); err != nil {
+	// Watch the parent directory so the watch survives the file (or its symlink target) being replaced
+	secretsPath := filepath.Clean(c.secretsPath)
+	secretsDir := filepath.Dir(secretsPath)
+	// The target can be removed after the initial read, in which case the watcher retries until it resolves
+	realPath, resolveErr := filepath.EvalSymlinks(secretsPath)
+	if err := watcher.Add(secretsDir); err != nil {
 		zap.L().Error("Bearer token file watch failed",
 			zap.String("secrets-file", c.secretsPath),
 			zap.Error(err))
+		watcher.Close()
+		return err
+	}
+
+	// Also watch the directory of the resolved file so in-place writes to a symlink target
+	// outside the configured directory are seen. Only the watcher goroutine calls this after setup.
+	targetDir := ""
+	watchTargetDir := func(path string) error {
+		dir := ""
+		if path != "" && filepath.Dir(path) != secretsDir {
+			dir = filepath.Dir(path)
+		}
+		if dir == targetDir {
+			return nil
+		}
+		if targetDir != "" {
+			_ = watcher.Remove(targetDir)
+		}
+		targetDir = ""
+		if dir == "" {
+			return nil
+		}
+		if err := watcher.Add(dir); err != nil {
+			zap.L().Error("Bearer token target directory watch failed",
+				zap.String("secrets-file", c.secretsPath),
+				zap.String("target-dir", dir),
+				zap.Error(err))
+			return err
+		}
+		targetDir = dir
+		return nil
+	}
+	if err := watchTargetDir(realPath); err != nil {
 		watcher.Close()
 		return err
 	}
@@ -124,6 +175,68 @@ func (c *BearerTokenCredentials) startFileWatcher() error {
 	)
 	go func() {
 		defer watcher.Close()
+		// secretsDirWatched is false once the configured directory was removed or renamed with its watch
+		secretsDirWatched := true
+		// retry fires while the configured path does not resolve or a directory watch must be added again
+		var retry <-chan time.Time
+		if resolveErr != nil {
+			retry = time.After(targetWatchRetryInterval)
+		}
+		reload := func() {
+			if token, err := ReadTokenFromFile(c.secretsPath, c.tokenKey); err == nil {
+				c.updateToken(token)
+			} else {
+				zap.L().Error("Error reading updated token", zap.Error(err))
+			}
+		}
+		// track restores the directory watches and follows the configured path to its current target.
+		// It reports false when it has to be tried again later.
+		track := func() bool {
+			if !secretsDirWatched {
+				if err := watcher.Add(secretsDir); err != nil {
+					return false
+				}
+				secretsDirWatched = true
+			}
+			currentPath, err := filepath.EvalSymlinks(secretsPath)
+			if err != nil {
+				// Keep the last target and its directory watch while the path does not resolve,
+				// so a target that is deleted and then recreated in place is still seen
+				return false
+			}
+			realPath = currentPath
+			return watchTargetDir(currentPath) == nil
+		}
+		handle := func(event fsnotify.Event) {
+			eventPath := filepath.Clean(event.Name)
+			// A directory that is removed or renamed takes its watch with it
+			dirGone := false
+			if event.Has(fsnotify.Remove) || event.Has(fsnotify.Rename) {
+				if eventPath == secretsDir {
+					secretsDirWatched = false
+					dirGone = true
+				}
+				if targetDir != "" && eventPath == targetDir {
+					targetDir = ""
+					dirGone = true
+				}
+			}
+			// Reload on events for the configured path or its resolved target, or when the target changed
+			currentPath, err := filepath.EvalSymlinks(secretsPath)
+			if err != nil {
+				currentPath = ""
+			}
+			targetChanged := currentPath != "" && currentPath != realPath
+			if eventPath != secretsPath && eventPath != realPath && !targetChanged && !dirGone {
+				return
+			}
+			retry = nil
+			if !track() {
+				retry = time.After(targetWatchRetryInterval)
+			}
+			zap.L().Debug("File write detected, updating token")
+			reload()
+		}
 		for {
 			select {
 			// watch for events
@@ -134,18 +247,18 @@ func (c *BearerTokenCredentials) startFileWatcher() error {
 				zap.L().Debug("Received file watcher event",
 					zap.String("secrets-file", event.Name),
 					zap.Any("op", event.Op.String()))
-				if !event.Op.Has(fsnotify.Write) {
-					// In the case of any other events, file gets removed from the watcher. Add it again to continue receiving changes to the credentials file
-					// See https://github.com/fsnotify/fsnotify/issues/363#issuecomment-993622433
-					watcher.Add(event.Name)
+				handle(event)
+				if c.eventHandled != nil {
+					c.eventHandled(event.Name)
 				}
-				zap.L().Debug("File write detected, updating token")
-				// Update token if file changed
-				if token, err := ReadTokenFromFile(c.secretsPath, c.tokenKey); err == nil {
-					c.updateToken(token)
-				} else {
-					zap.L().Error("Error reading updated token", zap.Error(err))
+			case <-retry:
+				retry = nil
+				if !track() {
+					retry = time.After(targetWatchRetryInterval)
+					continue
 				}
+				// Changes made while the path did not resolve or a directory was not watched were missed
+				reload()
 			// watch for errors
 			case err, ok := <-watcher.Errors:
 				if !ok {

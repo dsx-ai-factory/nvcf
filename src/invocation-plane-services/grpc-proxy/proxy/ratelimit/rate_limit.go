@@ -33,9 +33,11 @@ import (
 )
 
 type CacheKey struct {
-	NcaId      string
-	FunctionId string
-	VersionId  string
+	NcaId             string
+	FunctionId        string
+	VersionId         string
+	ClientAuthSubject string
+	OwnerNcaId        string
 }
 
 type RateLimitService struct {
@@ -45,7 +47,7 @@ type RateLimitService struct {
 
 type NoOpRateLimitService struct{}
 
-func (r NoOpRateLimitService) IsRateLimited(context.Context, string, string, string, bool) bool {
+func (r NoOpRateLimitService) IsRateLimited(context.Context, string, string, string, string, string, bool) bool {
 	return false
 }
 
@@ -127,12 +129,12 @@ func NewRateLimitService(rateLimitClient pbRatelimiter.RateLimitServiceClient) (
 	}, nil
 }
 
-func (r *RateLimitService) IsRateLimited(ctx context.Context, ncaId, functionId, functionVersionId string, isSyncCheck bool) bool {
-	rateLimitCacheKey := CacheKey{ncaId, functionId, functionVersionId}
+func (r *RateLimitService) IsRateLimited(ctx context.Context, ncaId, functionId, functionVersionId, clientAuthSubject, ownerNcaId string, isSyncCheck bool) bool {
+	rateLimitCacheKey := CacheKey{ncaId, functionId, functionVersionId, clientAuthSubject, ownerNcaId}
 	if isSyncCheck || r.RateLimitCache.Get(rateLimitCacheKey) != nil {
 		// Either sync rate limiting is enabled or the key is in the cache so this function has been rate limited before
 		// and needs to be rechecked synchronously
-		rateLimitResult, err := r.checkRateExternal(ctx, ncaId, functionId, functionVersionId)
+		rateLimitResult, err := r.checkRateExternal(ctx, ncaId, functionId, functionVersionId, clientAuthSubject, ownerNcaId)
 		if err != nil {
 			zap.L().Warn("external rate limit check failed", zap.Error(err),
 				zap.String("ncaId", ncaId), zap.String("functionId", functionId), zap.String("functionVersionId", functionVersionId))
@@ -148,7 +150,7 @@ func (r *RateLimitService) IsRateLimited(ctx context.Context, ncaId, functionId,
 	go func() {
 		// we expect the parent request to be cancelled if the response is quick, but we still want the rate limit check to go through
 		ctx := context.WithoutCancel(ctx)
-		rateLimitResult, err := r.checkRateExternal(ctx, ncaId, functionId, functionVersionId)
+		rateLimitResult, err := r.checkRateExternal(ctx, ncaId, functionId, functionVersionId, clientAuthSubject, ownerNcaId)
 		if err != nil {
 			zap.L().Warn("external rate limit check failed", zap.Error(err),
 				zap.String("ncaId", ncaId), zap.String("functionId", functionId), zap.String("functionVersionId", functionVersionId))
@@ -161,7 +163,7 @@ func (r *RateLimitService) IsRateLimited(ctx context.Context, ncaId, functionId,
 	return false
 }
 
-func (r *RateLimitService) checkRateExternal(ctx context.Context, ncaId, functionId, functionVersionId string) (pbRatelimiter.RateLimitResult, error) {
+func (r *RateLimitService) checkRateExternal(ctx context.Context, ncaId, functionId, functionVersionId, clientAuthSubject, ownerNcaId string) (pbRatelimiter.RateLimitResult, error) {
 	ctx, cancel := context.WithTimeout(ctx, 1*time.Second)
 	defer cancel()
 
@@ -169,6 +171,8 @@ func (r *RateLimitService) checkRateExternal(ctx context.Context, ncaId, functio
 		NcaId:             ncaId,
 		FunctionId:        functionId,
 		FunctionVersionId: functionVersionId,
+		ClientAuthSubject: clientAuthSubject,
+		OwnerNcaId:        ownerNcaId,
 	}
 	rateLimitResponse, err := r.client.RateLimit(ctx, rateLimitRequest)
 	if err != nil {

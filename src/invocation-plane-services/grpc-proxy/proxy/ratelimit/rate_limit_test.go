@@ -140,6 +140,7 @@ func TestRateLimitService_IsRateLimited(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to create rate limit service: %v", err)
 	}
+	t.Cleanup(rateLimitService.RateLimitCache.Stop)
 
 	ctx := context.Background()
 	ncaId := "test-nca-id"
@@ -147,13 +148,13 @@ func TestRateLimitService_IsRateLimited(t *testing.T) {
 	functionVersionId := "test-function-version-id"
 
 	t.Run("rate limit async cache miss and external check allow", func(t *testing.T) {
-		result := rateLimitService.IsRateLimited(ctx, ncaId, functionId, functionVersionId, false)
+		result := rateLimitService.IsRateLimited(ctx, ncaId, functionId, functionVersionId, "", "", false)
 		rateLimitService.RateLimitCache.DeleteAll()
 		assert.False(t, result)
 	})
 
 	t.Run("rate limit async cache miss and external check disallow", func(t *testing.T) {
-		result := rateLimitService.IsRateLimited(ctx, ncaId, functionId, functionVersionId, false)
+		result := rateLimitService.IsRateLimited(ctx, ncaId, functionId, functionVersionId, "", "", false)
 		rateLimitService.RateLimitCache.DeleteAll()
 		assert.False(t, result) // allow, then add to cache
 	})
@@ -161,17 +162,17 @@ func TestRateLimitService_IsRateLimited(t *testing.T) {
 	t.Run("rate limit sync cache miss and external check disallow", func(t *testing.T) {
 		rateLimitStatus.Store(lo.ToPtr(pbRatelimiter.RateLimitResult_DISALLOW))
 
-		result := rateLimitService.IsRateLimited(ctx, ncaId, functionId, functionVersionId, true)
+		result := rateLimitService.IsRateLimited(ctx, ncaId, functionId, functionVersionId, "", "", true)
 		rateLimitService.RateLimitCache.DeleteAll()
 		assert.True(t, result)
 	})
 
 	t.Run("rate limit async cache hit and external check disallow", func(t *testing.T) {
 		rateLimitStatus.Store(lo.ToPtr(pbRatelimiter.RateLimitResult_DISALLOW))
-		rateLimitCacheKey := ratelimit.CacheKey{ncaId, functionId, functionVersionId}
+		rateLimitCacheKey := ratelimit.CacheKey{ncaId, functionId, functionVersionId, "", ""}
 		rateLimitService.RateLimitCache.Set(rateLimitCacheKey, struct{}{}, ttlcache.DefaultTTL)
 
-		result := rateLimitService.IsRateLimited(ctx, ncaId, functionId, functionVersionId, false)
+		result := rateLimitService.IsRateLimited(ctx, ncaId, functionId, functionVersionId, "", "", false)
 		rateLimitService.RateLimitCache.DeleteAll()
 		assert.True(t, result)
 	})
@@ -180,12 +181,12 @@ func TestRateLimitService_IsRateLimited(t *testing.T) {
 		rateLimitStatus.Store(lo.ToPtr(pbRatelimiter.RateLimitResult_DISALLOW))
 
 		// The first call will be async and should return false
-		result := rateLimitService.IsRateLimited(ctx, ncaId, functionId, functionVersionId, false)
+		result := rateLimitService.IsRateLimited(ctx, ncaId, functionId, functionVersionId, "", "", false)
 		assert.False(t, result)
 
 		// Wait for the async check to complete and then check again; should be true
 		time.Sleep(100 * time.Millisecond)
-		result = rateLimitService.IsRateLimited(ctx, ncaId, functionId, functionVersionId, false)
+		result = rateLimitService.IsRateLimited(ctx, ncaId, functionId, functionVersionId, "", "", false)
 		rateLimitService.RateLimitCache.DeleteAll()
 		assert.True(t, result)
 
@@ -194,9 +195,56 @@ func TestRateLimitService_IsRateLimited(t *testing.T) {
 	t.Run("rate limit sync cache miss and external check disallow", func(t *testing.T) {
 		rateLimitStatus.Store(lo.ToPtr(pbRatelimiter.RateLimitResult_DISALLOW))
 
-		result := rateLimitService.IsRateLimited(ctx, ncaId, functionId, functionVersionId, true)
+		result := rateLimitService.IsRateLimited(ctx, ncaId, functionId, functionVersionId, "", "", true)
 		assert.True(t, result)
 	})
+}
+
+func TestRateLimitService_IsRateLimitedSendsCallerAndOwner(t *testing.T) {
+	received := atomic.NewPointer[pbRatelimiter.RateLimitRequest](nil)
+	callback := func(ctx context.Context, req *pbRatelimiter.RateLimitRequest) (*pbRatelimiter.RateLimitResponse, error) {
+		received.Store(req)
+		return &pbRatelimiter.RateLimitResponse{Result: pbRatelimiter.RateLimitResult_DISALLOW}, nil
+	}
+
+	server, err := NewRateLimitMockServer(callback)
+	if err != nil {
+		t.Fatalf("failed to create server: %v", err)
+	}
+	server.Start()
+	defer server.Stop()
+
+	u := url.URL{Scheme: "http", Host: server.Address}
+	client, err := NewRateLimitClientNoAuth(u.String())
+	if err != nil {
+		t.Fatalf("failed to create new rate limit client: %v", err)
+	}
+	rateLimitService, err := ratelimit.NewRateLimitService(client)
+	if err != nil {
+		t.Fatalf("failed to create rate limit service: %v", err)
+	}
+	t.Cleanup(rateLimitService.RateLimitCache.Stop)
+
+	ctx := context.Background()
+	result :=rateLimitService.IsRateLimited(ctx, "test-nca-id", "test-function-id", "test-function-version-id", "test-subject", "test-owner-nca-id", true)
+	assert.True(t, result)
+
+	req := received.Load()
+	if assert.NotNil(t, req) {
+		assert.Equal(t, "test-nca-id", req.NcaId)
+		assert.Equal(t, "test-subject", req.ClientAuthSubject)
+		assert.Equal(t, "test-owner-nca-id", req.OwnerNcaId)
+	}
+
+	// the denial is cached under the exact caller and owner
+	own := ratelimit.CacheKey{"test-nca-id", "test-function-id", "test-function-version-id", "test-subject", "test-owner-nca-id"}
+	assert.NotNil(t, rateLimitService.RateLimitCache.Get(own))
+
+	// a denial for one caller must not be cached against another caller or another owner account
+	otherSubject := ratelimit.CacheKey{"test-nca-id", "test-function-id", "test-function-version-id", "other-subject", "test-owner-nca-id"}
+	assert.Nil(t, rateLimitService.RateLimitCache.Get(otherSubject))
+	otherOwner := ratelimit.CacheKey{"test-nca-id", "test-function-id", "test-function-version-id", "test-subject", "other-owner-nca-id"}
+	assert.Nil(t, rateLimitService.RateLimitCache.Get(otherOwner))
 }
 
 func TestNoOpRateLimitService_IsRateLimited(t *testing.T) {
@@ -208,12 +256,12 @@ func TestNoOpRateLimitService_IsRateLimited(t *testing.T) {
 	functionVersionId := "test-function-version-id"
 
 	t.Run("no-op rate limit async", func(t *testing.T) {
-		result := noOpService.IsRateLimited(ctx, ncaId, functionId, functionVersionId, false)
+		result := noOpService.IsRateLimited(ctx, ncaId, functionId, functionVersionId, "", "", false)
 		assert.False(t, result)
 	})
 
 	t.Run("no-op rate limit sync", func(t *testing.T) {
-		result := noOpService.IsRateLimited(ctx, ncaId, functionId, functionVersionId, true)
+		result := noOpService.IsRateLimited(ctx, ncaId, functionId, functionVersionId, "", "", true)
 		assert.False(t, result)
 	})
 }

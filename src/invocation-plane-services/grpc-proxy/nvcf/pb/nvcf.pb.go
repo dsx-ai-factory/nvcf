@@ -1006,6 +1006,7 @@ type ProxyAuthResponse struct {
 	FunctionVersions  []*ProxyAuthResponse_FunctionVersion `protobuf:"bytes,2,rep,name=functionVersions,proto3" json:"functionVersions,omitempty"`
 	ClientAuthSubject string                               `protobuf:"bytes,3,opt,name=clientAuthSubject,proto3" json:"clientAuthSubject,omitempty"`
 	ClientNcaId       string                               `protobuf:"bytes,4,opt,name=clientNcaId,proto3" json:"clientNcaId,omitempty"`
+	ClientOwnerNcaId  string                               `protobuf:"bytes,5,opt,name=clientOwnerNcaId,proto3" json:"clientOwnerNcaId,omitempty"`
 	unknownFields     protoimpl.UnknownFields
 	sizeCache         protoimpl.SizeCache
 }
@@ -1064,6 +1065,13 @@ func (x *ProxyAuthResponse) GetClientAuthSubject() string {
 func (x *ProxyAuthResponse) GetClientNcaId() string {
 	if x != nil {
 		return x.ClientNcaId
+	}
+	return ""
+}
+
+func (x *ProxyAuthResponse) GetClientOwnerNcaId() string {
+	if x != nil {
+		return x.ClientOwnerNcaId
 	}
 	return ""
 }
@@ -3923,14 +3931,15 @@ const file_nvcf_proto_rawDesc = "" +
 	"functionId\x18\x02 \x01(\tR\n" +
 	"functionId\x121\n" +
 	"\x11functionVersionId\x18\x03 \x01(\tH\x00R\x11functionVersionId\x88\x01\x01B\x14\n" +
-	"\x12_functionVersionId\"\xec\x04\n" +
+	"\x12_functionVersionId\"\x98\x05\n" +
 	"\x11ProxyAuthResponse\x12\x1e\n" +
 	"\n" +
 	"functionId\x18\x01 \x01(\tR\n" +
 	"functionId\x12S\n" +
 	"\x10functionVersions\x18\x02 \x03(\v2'.nvcf.ProxyAuthResponse.FunctionVersionR\x10functionVersions\x12,\n" +
 	"\x11clientAuthSubject\x18\x03 \x01(\tR\x11clientAuthSubject\x12 \n" +
-	"\vclientNcaId\x18\x04 \x01(\tR\vclientNcaId\x1a\x91\x03\n" +
+	"\vclientNcaId\x18\x04 \x01(\tR\vclientNcaId\x12*\n" +
+	"\x10clientOwnerNcaId\x18\x05 \x01(\tR\x10clientOwnerNcaId\x1a\x91\x03\n" +
 	"\x0fFunctionVersion\x12,\n" +
 	"\x11functionVersionId\x18\x01 \x01(\tR\x11functionVersionId\x12H\n" +
 	"\x04type\x18\x02 \x01(\x0e24.nvcf.ProxyAuthResponse.FunctionVersion.FunctionTypeR\x04type\x12Z\n" +
