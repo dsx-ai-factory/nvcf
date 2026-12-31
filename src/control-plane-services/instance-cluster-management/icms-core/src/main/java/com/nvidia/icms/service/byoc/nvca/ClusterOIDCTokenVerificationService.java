@@ -7,11 +7,20 @@ package com.nvidia.icms.service.byoc.nvca;
 import com.nvidia.icms.configuration.security.AuthManagerResolverConfiguration;
 import com.nvidia.icms.configuration.security.JwtSizeLimitFilter;
 import com.nvidia.icms.outbound.cassandra.byoc.entity.ClusterEntity;
+import com.nvidia.icms.util.AuthUtils;
 import java.nio.charset.StandardCharsets;
+import java.text.ParseException;
+import java.util.List;
 import java.util.Optional;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.commons.lang3.StringUtils;
+import org.springframework.security.oauth2.core.DelegatingOAuth2TokenValidator;
+import org.springframework.security.oauth2.core.OAuth2Error;
+import org.springframework.security.oauth2.core.OAuth2TokenValidator;
+import org.springframework.security.oauth2.core.OAuth2TokenValidatorResult;
 import org.springframework.security.oauth2.jwt.Jwt;
+import org.springframework.security.oauth2.jwt.JwtClaimNames;
 import org.springframework.security.oauth2.jwt.JwtDecoder;
 import org.springframework.stereotype.Service;
 
@@ -34,7 +43,7 @@ import org.springframework.stereotype.Service;
 @Slf4j
 @Service
 @RequiredArgsConstructor
-public class NvcaTokenVerificationService {
+public class ClusterOIDCTokenVerificationService {
 
     private final AuthManagerResolverConfiguration authManagerResolver;
     private final ClusterOidcIdentityService clusterOidcIdentityService;
@@ -46,6 +55,64 @@ public class NvcaTokenVerificationService {
      * @return verification outcome (see {@link Outcome})
      */
     public Outcome verify(String token) {
+        return verifyWithDecoder(token,
+                cluster -> authManagerResolver.buildJwtDecoderFromJwks(cluster.getJwks()));
+    }
+
+    /**
+     * Verify a delegated worker JWT with a caller-chosen subject validator (worker tokens use
+     * {@link com.nvidia.icms.configuration.security.AuthManagerResolverConfiguration#workerSubjectValidator()}).
+     * Signature, timestamp and audience checks are those of {@link #verify(String)}. In addition,
+     * {@code iss} must equal the cluster's registered OIDC issuer (a cluster without one is
+     * rejected), and the audience must hold exactly one {@code nvcf-icms:} entry.
+     */
+    public Outcome verify(String token, OAuth2TokenValidator<Jwt> subjectValidator) {
+        return verifyWithDecoder(token,
+                cluster -> authManagerResolver.buildJwtDecoderFromJwks(cluster.getJwks(),
+                        new DelegatingOAuth2TokenValidator<>(
+                                subjectValidator,
+                                registeredIssuerValidator(cluster.getOidcIssuer()),
+                                singleClusterAudienceValidator())));
+    }
+
+    /** Exact match of {@code iss} against the cluster's registered issuer, as NVCA calls require. */
+    static OAuth2TokenValidator<Jwt> registeredIssuerValidator(String registeredIssuer) {
+        return jwt -> {
+            if (StringUtils.isBlank(registeredIssuer)) {
+                return OAuth2TokenValidatorResult.failure(
+                        new OAuth2Error("invalid_token", "Cluster has no registered OIDC issuer", null));
+            }
+            if (!registeredIssuer.equals(jwt.getClaimAsString(JwtClaimNames.ISS))) {
+                return OAuth2TokenValidatorResult.failure(
+                        new OAuth2Error("invalid_token", "Issuer does not match the cluster's registered issuer",
+                                null));
+            }
+            return OAuth2TokenValidatorResult.success();
+        };
+    }
+
+    /** Exactly one {@code nvcf-icms:} audience entry; a repeated entry for the same cluster is rejected. */
+    static OAuth2TokenValidator<Jwt> singleClusterAudienceValidator() {
+        return jwt -> {
+            List<String> audiences = jwt.getAudience();
+            long clusterEntries = audiences == null ? 0 : audiences.stream()
+                    .filter(aud -> aud != null && aud.startsWith(AuthUtils.PSAT_AUDIENCE_PREFIX))
+                    .count();
+            if (clusterEntries != 1) {
+                return OAuth2TokenValidatorResult.failure(
+                        new OAuth2Error("invalid_token",
+                                "Token audience must contain exactly one nvcf-icms:{clusterId} entry", null));
+            }
+            return OAuth2TokenValidatorResult.success();
+        };
+    }
+
+    @FunctionalInterface
+    private interface DecoderFactory {
+        JwtDecoder build(ClusterEntity cluster) throws ParseException;
+    }
+
+    private Outcome verifyWithDecoder(String token, DecoderFactory decoderFactory) {
         if (token == null || token.isBlank()) {
             return Outcome.reject(RejectReason.MISSING_TOKEN, "token is required");
         }
@@ -75,7 +142,7 @@ public class NvcaTokenVerificationService {
         }
 
         try {
-            JwtDecoder decoder = authManagerResolver.buildJwtDecoderFromJwks(cluster.get().getJwks());
+            JwtDecoder decoder = decoderFactory.build(cluster.get());
             Jwt jwt = decoder.decode(token);
             return Outcome.active(jwt, clusterIdFromAud);
         } catch (Exception e) {
@@ -101,11 +168,11 @@ public class NvcaTokenVerificationService {
             this.errorMessage = errorMessage;
         }
 
-        static Outcome active(Jwt jwt, String clusterId) {
+        public static Outcome active(Jwt jwt, String clusterId) {
             return new Outcome(jwt, clusterId, null, null);
         }
 
-        static Outcome reject(RejectReason reason, String message) {
+        public static Outcome reject(RejectReason reason, String message) {
             return new Outcome(null, null, reason, message);
         }
 
