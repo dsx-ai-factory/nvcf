@@ -19,7 +19,6 @@ package upgradeadvisor
 
 import (
 	"fmt"
-	"slices"
 	"strings"
 )
 
@@ -56,7 +55,7 @@ func catalogTitle(r Result) string {
 
 // Text renders the same plan without Markdown markup or entity escapes.
 func Text(r Result) string {
-	return fmt.Sprintf("Upgrade plan\n\n%s %s (%s)\n\n%s", catalogTitle(r), plainText(r.CatalogVersion), r.Digest, renderBody(r, false))
+	return fmt.Sprintf("Upgrade plan\n============\n\n%s %s (%s)\n\n%s", catalogTitle(r), plainText(r.CatalogVersion), r.Digest, renderBody(r, false))
 }
 
 func plainText(s string) string {
@@ -79,6 +78,23 @@ func renderBody(r Result, markdown bool) string {
 		link = func(label, url string) string { return "[" + label + "](" + EscapeMarkdownURL(url) + ")" }
 	}
 	fmt.Fprintf(&b, "Status: %s. %s\n", code(r.Status), prose(r.Message))
+	stops := make(map[string][]StopRule)
+	var versions []string
+	for _, rule := range r.RequiredStops {
+		if len(stops[rule.Version]) == 0 {
+			versions = append(versions, rule.Version)
+		}
+		stops[rule.Version] = append(stops[rule.Version], rule)
+	}
+	if r.Status == Planned {
+		fmt.Fprintf(&b, "\nTransitions: %d | Required upgrade stops: %d\n", len(r.Legs), len(stops))
+		path := formatPath(r.Path, stops)
+		if markdown {
+			fmt.Fprintf(&b, "\n## Upgrade path\n\n```text\n%s\n```\n", path)
+		} else {
+			fmt.Fprintf(&b, "\nUpgrade path\n\n%s\n", path)
+		}
+	}
 	for i, release := range r.Path {
 		label := "Intermediate release"
 		switch {
@@ -86,34 +102,88 @@ func renderBody(r Result, markdown bool) string {
 			label = "Current"
 		case i == len(r.Path)-1:
 			label = "Target"
-		case slices.ContainsFunc(r.RequiredStops, func(s StopRule) bool { return s.Version == release.Version }):
-			label = "Required upgrade stop"
+		case len(stops[release.Version]) > 0:
+			label = "Required stop"
 		}
 		if i == 0 {
 			b.WriteString("\n")
 		}
 		fmt.Fprintf(&b, "- %s: %s (%s)\n", label, release.Version, release.Stacks)
 	}
-	for _, s := range r.RequiredStops {
-		fmt.Fprintf(&b, "\nRequired upgrade stop at %s. %s\n", s.Version, prose(s.Reason))
-		writeChecks(&b, s.Checks, prose)
+	// A blocked request still has requirements, but no transition to attach them to.
+	if r.Status == NoPath {
+		for _, version := range versions {
+			writeStop(&b, stops[version], 0, markdown, prose)
+		}
 	}
-	for _, leg := range r.Legs {
+	for i, leg := range r.Legs {
+		title := fmt.Sprintf("Transition %d of %d: Upgrade %s to %s", i+1, len(r.Legs), leg.From, leg.To)
+		if markdown {
+			fmt.Fprintf(&b, "\n## %s\n", link(title, leg.Procedure))
+		} else {
+			line := strings.Repeat("-", 56)
+			fmt.Fprintf(&b, "\n%s\n%s\n%s\nProcedure: %s\n", line, title, line, leg.Procedure)
+		}
 		writeLeg(&b, leg, prose, code, link)
+		if rules := stops[leg.To]; len(rules) > 0 {
+			writeStop(&b, rules, i+2, markdown, prose)
+		}
 	}
 	return b.String()
+}
+
+func formatPath(path []Release, stops map[string][]StopRule) string {
+	var b strings.Builder
+	width := 0
+	for i, release := range path {
+		node := release.Version
+		if len(stops[node]) > 0 {
+			node = "[STOP] " + node
+		}
+		if i > 0 {
+			const arrow = " -> "
+			if width+len(arrow)+len(node) > 80 {
+				b.WriteByte('\n')
+				width = 0
+			}
+			b.WriteString(arrow)
+			width += len(arrow)
+		}
+		b.WriteString(node)
+		width += len(node)
+	}
+	return b.String()
+}
+
+func writeStop(b *strings.Builder, rules []StopRule, next int, markdown bool, prose func(string) string) {
+	title := "Required upgrade stop: " + rules[0].Version
+	switch {
+	case markdown:
+		fmt.Fprintf(b, "\n## %s\n", title)
+	case next == 0:
+		fmt.Fprintf(b, "\n%s\n", title)
+	default:
+		line := strings.Repeat("=", 56)
+		fmt.Fprintf(b, "\n%s\n[STOP] %s\n%s\n", line, title, line)
+	}
+	if next > 0 {
+		fmt.Fprintf(b, "\nComplete these checks before Transition %d.\n", next)
+	}
+	for _, rule := range rules {
+		fmt.Fprintf(b, "\n%s\n", prose(rule.Reason))
+		writeChecks(b, rule.Checks, prose)
+	}
 }
 
 func writeChecks(b *strings.Builder, checks []Check, prose func(string) string) {
 	b.WriteString("\nCompletion checks (pending):\n\n")
 	for _, check := range checks {
-		fmt.Fprintf(b, "- %s\n", prose(check.Text))
+		fmt.Fprintf(b, "- [PENDING] %s\n", prose(check.Text))
 	}
 }
 
 func writeLeg(b *strings.Builder, t Transition, prose, code func(string) string, link func(string, string) string) {
-	title := fmt.Sprintf("Upgrade %s to %s", t.From, t.To)
-	fmt.Fprintf(b, "\n%s. %s\n", link(title, t.Procedure), prose(t.Reason))
+	fmt.Fprintf(b, "\n%s\n", prose(t.Reason))
 	fmt.Fprintf(b, "\nSupport: %s. Qualification: %s. %s.\n", prose(t.Support), prose(t.Qualification), link("Evidence", t.Evidence))
 	if t.Qualification != "qualified" {
 		b.WriteString("This transition is not marked as qualified.\n")

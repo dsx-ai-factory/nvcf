@@ -1,7 +1,7 @@
 # Upgrade Planner
 
 Select your current NVCF version and the target release.
-Choose `Plan upgrade` to see the path and the equivalent CLI command.
+Choose `Plan upgrade` to see the path and any required stops.
 The planner runs in your browser. It does not inspect your installation
 or execute the upgrade. All checks remain pending.
 
@@ -11,12 +11,19 @@ import { UpgradePlanner } from "./UpgradePlanner"
 
 ## Use the plan
 
-For example, select 1.0.1 and 1.1.1 to see the required stop at 1.0.4.
-Complete the checks at 1.0.4 before you continue to 1.1.1.
+For example, select 1.0.1 and 1.1.1 to see two transitions.
+The first transition opens by default. Expand each transition to review
+its instructions. The guide links and required stops stay visible.
 
-Review the procedures and check the qualification status of each transition.
+1. Review the guide and stack update order for each transition.
+2. After you reach 1.0.4, complete the checks at the required stop.
+3. Resolve any failures before you continue to 1.1.1.
+
+Check the qualification status of each transition.
 See [Upgrade Paths](./upgrade-paths.md) for the scope of the published guides.
 
+Open `Plan details` to see the catalog digest and stack versions.
+Choose `Copy CLI command` to plan the same upgrade with the CLI.
 Download JSON for automation or Markdown for your maintenance notes.
 A shared link includes the selected releases. It uses the catalog available
 when you open the link. Compare the digest with your saved plan.

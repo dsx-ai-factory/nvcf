@@ -8,7 +8,7 @@ type Matrix = { "control-plane": string; "compute-plane": string; observability:
 type Check = { text: string; status: string };
 type Plan = {
   request: { from: string; to: string };
-  status: string;
+  status: "planned" | "no-change" | "no-path" | "invalid-input";
   message: string;
   catalog_version: string;
   digest: string;
@@ -58,11 +58,11 @@ function MatrixView({ stacks }: { stacks: Matrix }) {
   return <span className="versions">Control Plane {stacks["control-plane"]} / Compute Plane {stacks["compute-plane"]} / Observability {stacks.observability}</span>;
 }
 
-function ReleasePath({ plan }: { plan: Plan }) {
+function ReleasePath({ plan, stops }: { plan: Plan; stops: Map<string, Plan["required_stops"]> }) {
   if (plan.path.length < 2) return null;
   return <ol className="release-path" role="list" aria-label="Upgrade path">
     {plan.path.map(({ version }, index) => {
-      const required = plan.required_stops.some(stop => stop.version === version);
+      const required = stops.has(version);
       const label = index === 0 ? "Current" : index === plan.path.length - 1 ? "Target" :
         required ? "Required upgrade stop" : "Intermediate release";
       return <li key={version}>
@@ -78,7 +78,53 @@ function ReleasePath({ plan }: { plan: Plan }) {
 }
 
 function Checks({ checks }: { checks: Check[] }) {
-  return <ul>{checks.map((c, i) => <li key={i}>{c.text} ({c.status})</li>)}</ul>;
+  return <ul>{checks.map((c, i) => <li key={i}><span className="check-status">{c.status}</span> {c.text}</li>)}</ul>;
+}
+
+function RequiredStop({ rules, next }: { rules: Plan["required_stops"]; next?: number }) {
+  return <aside className="required-stop">
+    <h3>Required upgrade stop at {rules[0].version}</h3>
+    {next && <p>Complete these checks before Transition {next}. Resolve any failures before you continue.</p>}
+    {rules.map(rule => <React.Fragment key={rule.id}>
+      <p>{rule.reason}</p>
+      <Checks checks={rule.checks} />
+    </React.Fragment>)}
+  </aside>;
+}
+
+const stackNames: Record<string, string> = {
+  "control-plane": "Control Plane", "compute-plane": "Compute Plane", observability: "Observability",
+};
+
+function Transition({ leg, index }: { leg: Plan["legs"][number]; index: number }) {
+  return <section className="transition-card">
+    <h3 className="transition">
+      <span className="transition-number">Transition {index + 1}</span>
+      <a href={guide(leg.procedure)}>Upgrade {leg.from} to {leg.to}</a>
+    </h3>
+    <ol className="stack-order" role="list" aria-label="Stack update order">
+      {leg.updates.map((u, i) => <li key={i}>{stackNames[u.stack] ?? u.stack}</li>)}
+    </ol>
+    <p className="support">Support: {leg.support}. Qualification: {leg.qualification}. <a href={guide(leg.evidence)}>Evidence</a></p>
+    {leg.qualification !== "qualified" && <p className="support">
+      {leg.qualification === "validated" ? "The catalog records validation evidence. It does not mark this transition as qualified." :
+        "The catalog has no qualification assessment for this transition."}
+    </p>}
+    <details open={index === 0}>
+      <summary>Transition {index + 1} details</summary>
+      <p>{leg.reason}</p>
+      <h4>Prerequisites</h4>
+      <ul>{leg.prerequisites.map((p, i) => <li key={i}>{p}</li>)}</ul>
+      <h4>Configuration</h4>
+      <ul>{leg.configuration.map((p, i) => <li key={i}>{p}</li>)}</ul>
+      <h4>Stack update order</h4>
+      <ol>{leg.updates.map((u, i) => <li key={i}>
+        Update {u.stack} to {u.version}. {u.check.text} ({u.check.status})
+        <br /><MatrixView stacks={u.matrix} />
+      </li>)}</ol>
+      <h4>Completion checks</h4><Checks checks={leg.checks} />
+    </details>
+  </section>;
 }
 
 function download(plan: Plan, format: "json" | "md") {
@@ -94,60 +140,73 @@ function download(plan: Plan, format: "json" | "md") {
 function Result({ plan }: { plan: Plan }) {
   const [notice, setNotice] = React.useState("");
   const { from, to } = plan.request;
+  const command = `nvcf-cli self-hosted upgrade plan --from ${from} --to ${to}`;
+  const stops = new Map<string, Plan["required_stops"]>();
+  for (const rule of plan.required_stops) {
+    const rules = stops.get(rule.version);
+    if (rules) rules.push(rule);
+    else stops.set(rule.version, [rule]);
+  }
+  async function copy(text: string, label: "Link" | "CLI command") {
+    try {
+      await navigator.clipboard.writeText(text);
+      setNotice(label + " copied.");
+    } catch {
+      setNotice((label === "Link" ? "Copy this link: " : "Copy this CLI command: ") + text);
+    }
+  }
   async function share() {
     const url = new URL(location.href);
     url.search = "";
     url.hash = new URLSearchParams({ From: from, To: to }).toString();
-    try {
-      await navigator.clipboard.writeText(url.href);
-      setNotice("Link copied.");
-    } catch {
-      setNotice("Copy this link: " + url.href);
-    }
+    await copy(url.href, "Link");
   }
   return <section aria-label="Upgrade plan">
-    <p role="status"><strong className="outcome">{plan.status}</strong> {plan.message}</p>
-    <ReleasePath plan={plan} />
-    <pre><code>nvcf-cli self-hosted upgrade plan --from {from} --to {to}</code></pre>
-    <p>Catalog {plan.catalog_version} <code className="digest">{plan.digest}</code></p>
+    <h3>Upgrade overview</h3>
+    <p role="status">
+      <strong className="outcome">{plan.status}</strong>{" "}
+      {plan.status === "no-change" && "Both releases are the same. "}{plan.message}
+    </p>
+    {plan.status === "planned" && <>
+      <p className="counts">
+        <span>{plan.legs.length} transition{plan.legs.length === 1 ? "" : "s"}</span>
+        <span>{stops.size} required upgrade stop{stops.size === 1 ? "" : "s"}</span>
+      </p>
+      <ReleasePath plan={plan} stops={stops} />
+      <p>Review the guide for each transition in order. All checks remain pending.</p>
+    </>}
+    {plan.status === "no-path" && <>
+      <p>See <a href={guide("./upgrade-paths.md")}>Upgrade Paths</a> for documented procedures.</p>
+      {Array.from(stops, ([version, rules]) => <RequiredStop key={version} rules={rules} />)}
+    </>}
+    <code className="cli-command">{command}</code>
     <div className="actions">
+      <button type="button" onClick={() => copy(command, "CLI command")}>Copy CLI command</button>
       <button type="button" onClick={() => download(plan, "json")}>Download JSON</button>
       <button type="button" onClick={() => download(plan, "md")}>Download Markdown</button>
       <button type="button" onClick={share}>Copy link</button>
     </div>
-    <p role="status">{notice}</p>
-    {plan.path.length > 0 && <>
-      <h3>Stack versions by release</h3>
-      <dl className="stack-versions">
-        {plan.path.map(r => <React.Fragment key={r.version}>
-          <dt>{r.version}</dt>
-          <dd><MatrixView stacks={r.stacks} /></dd>
-        </React.Fragment>)}
-      </dl>
-    </>}
-    {plan.required_stops.map(stop => <section key={stop.id}>
-      <h3>Required upgrade stop at {stop.version}</h3>
-      <p>{stop.reason}</p><Checks checks={stop.checks} />
-    </section>)}
-    {plan.legs.map((leg, index) => <section key={leg.id}>
-      <h3 className="transition">
-        <span className="transition-number">Transition {index + 1}</span>
-        <a href={guide(leg.procedure)}>Upgrade {leg.from} to {leg.to}</a>
-      </h3>
-      <p>{leg.reason}</p>
-      <p>Support: {leg.support}. Qualification: {leg.qualification}. <a href={guide(leg.evidence)}>Evidence</a></p>
-      {leg.qualification !== "qualified" && <p>This transition is not marked as qualified.</p>}
-      <h4>Prerequisites</h4>
-      <ul>{leg.prerequisites.map((p,i) => <li key={i}>{p}</li>)}</ul>
-      <h4>Configuration</h4>
-      <ul>{leg.configuration.map((p,i) => <li key={i}>{p}</li>)}</ul>
-      <h4>Stack update order</h4>
-      <ol>{leg.updates.map((u,i) => <li key={i}>
-        Update {u.stack} to {u.version}. {u.check.text} ({u.check.status})
-        <br /><MatrixView stacks={u.matrix} />
-      </li>)}</ol>
-      <h4>Completion checks</h4><Checks checks={leg.checks} />
-    </section>)}
+    {notice && <p role="status">{notice}</p>}
+    <details className="plan-details">
+      <summary>Plan details <span>Catalog {plan.catalog_version}</span></summary>
+      <p>Catalog digest <code className="digest">{plan.digest}</code></p>
+      {plan.path.length > 0 && <>
+        <h4>Stack versions by release</h4>
+        <dl className="stack-versions">
+          {plan.path.map(r => <React.Fragment key={r.version}>
+            <dt>{r.version}</dt>
+            <dd><MatrixView stacks={r.stacks} /></dd>
+          </React.Fragment>)}
+        </dl>
+      </>}
+    </details>
+    {plan.legs.map((leg, index) => {
+      const rules = stops.get(leg.to);
+      return <React.Fragment key={leg.id}>
+        <Transition leg={leg} index={index} />
+        {rules && <RequiredStop rules={rules} next={index + 2} />}
+      </React.Fragment>;
+    })}
   </section>;
 }
 

@@ -104,6 +104,9 @@ func TestStagePlanner(t *testing.T) {
 		"test wasm_exec.js", "test LICENSE", "1-0-4-to-1-1-1-upgrade", "<style>{", ".nvcf-upgrade-planner button",
 		`aria-label="Upgrade path"`, "Required upgrade stop", "Intermediate release",
 		"Transition {index + 1}", ".nvcf-upgrade-planner .release-path", ".nvcf-upgrade-planner .transition-number",
+		"Upgrade overview", "Copy CLI command", "Plan details", "Stack versions by release",
+		`aria-label="Stack update order"`, "<details open={index === 0}>", "Complete these checks before Transition",
+		`<aside className="required-stop">`, ".nvcf-upgrade-planner .required-stop",
 	} {
 		if !strings.Contains(source, want) {
 			t.Errorf("missing %q in generated component", want)

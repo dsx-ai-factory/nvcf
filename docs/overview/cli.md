@@ -93,8 +93,10 @@ nvcf-cli self-hosted upgrade plan --from 1.0.4 --to 1.1.1 --output json
 nvcf-cli self-hosted upgrade plan --from 1.0.4 --to 1.1.1 --output markdown
 ```
 
-The first example shows the required stop at 1.0.4. Complete the checks
-at 1.0.4 before you continue to 1.1.1.
+The first example shows `1.0.1 -> [STOP] 1.0.4 -> 1.1.1`.
+Read the numbered transitions in order. At each `[STOP]`, complete
+the listed checks before you continue to the next transition.
+The CLI marks checks as pending because it does not run them.
 
 The default format is `text`. For automation, read one JSON result from
 standard output, including on exits 6 and 7. The plan lists required stops,

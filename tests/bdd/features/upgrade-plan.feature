@@ -32,12 +32,16 @@ Feature: Plan a self-hosted upgrade offline
       "${NVCF_CLI}" self-hosted upgrade plan --from 1.0.1 --to 1.1.1
       """
     Then the command output should contain all:
-      | text                         |
-      | Required upgrade stop: 1.0.4 |
-      | requires the 1.0.4 baseline  |
-      | Completion checks (pending)  |
-      | Upgrade 1.0.1 to 1.0.4       |
-      | Upgrade 1.0.4 to 1.1.1       |
+      | text                                      |
+      | 1.0.1 -> [STOP] 1.0.4 -> 1.1.1            |
+      | Required upgrade stops: 1                 |
+      | Transition 1 of 2: Upgrade 1.0.1 to 1.0.4 |
+      | [STOP] Required upgrade stop: 1.0.4       |
+      | requires the 1.0.4 baseline               |
+      | Complete these checks before Transition 2 |
+      | Completion checks (pending)               |
+      | [PENDING]                                 |
+      | Transition 2 of 2: Upgrade 1.0.4 to 1.1.1 |
 
   Scenario: Display a Markdown procedure for the maintenance window
     When I successfully run command:
@@ -45,6 +49,7 @@ Feature: Plan a self-hosted upgrade offline
       "${NVCF_CLI}" self-hosted upgrade plan --from 1.1.0 --to 1.1.1 --output markdown
       """
     Then the command output should contain "# Upgrade plan"
+    And the command output should contain "Transition 1 of 1: Upgrade 1.1.0 to 1.1.1"
     And the command output should contain "choose-your-upgrade-path"
     And the command output should contain "Completion checks (pending)"
 
