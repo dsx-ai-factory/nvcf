@@ -45,6 +45,26 @@ Feature: Plan a self-hosted upgrade offline
     And the command output should contain "Procedure: https://docs.nvidia.com/nvcf/release-notes/1-0-2-to-1-0-4-upgrade"
     And the command output should contain "Procedure: https://docs.nvidia.com/nvcf/release-notes/1-0-4-to-1-1-1-upgrade#choose-your-upgrade-path"
 
+  Scenario: Show a direct route without a stop
+    When I successfully run command:
+      """
+      "${NVCF_CLI}" self-hosted upgrade plan --from 1.0.4 --to 1.1.1 --output text
+      """
+    Then the command output should contain "1.0.4 -> 1.1.1"
+    And the command output should contain "Required upgrade stops: 0"
+    And the command output should not contain "[STOP]"
+
+  Scenario: Do not suggest a procedure for a blocked route
+    When I run command:
+      """
+      "${NVCF_CLI}" self-hosted upgrade plan --from 1.0.4 --to 1.1.0 --output text
+      """
+    Then the command exit code should be 7
+    And the command output should contain "Status: no-path"
+    And the command output should not contain "Procedure:"
+    And the command output should not contain " -> "
+    And the command output should not contain "[STOP]"
+
   Scenario: Display a Markdown procedure for the maintenance window
     When I successfully run command:
       """
