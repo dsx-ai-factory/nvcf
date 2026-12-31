@@ -263,11 +263,21 @@ The build adds a React component to the staged Development edition.
 It bundles the WebAssembly module and the matching Go runtime. It leaves
 the maintained editions unchanged.
 
-The hosted PR preview runs the default branch's tools. Merge the trusted
-builder before adding `docs/overview/release-notes/upgrade-planner.mdx`.
-The page selects the trusted component when the PR catalog and reference
-plans match the default branch. A preview skips the component when they
-differ. Run the local check above to test a changed catalog or component.
+The automatic PR preview runs the default branch's tools. It can show the
+planner after the builder reaches the default branch. The builder adds the
+component when the PR includes `docs/overview/release-notes/upgrade-planner.mdx`
+and its catalog and reference plans match the default branch.
+
+To test a changed builder or catalog before merge, review the branch first.
+Run the following command from that trusted branch. The workflow uses the
+branch's tools and the Fern credential to create an isolated preview.
+
+```bash
+gh workflow run fern-docs-ci.yml --ref "$(git branch --show-current)" -f preview=planner
+```
+
+Open the preview URL in the `Hosted Docs Preview` job summary.
+In Development, select Release Notes, Upgrade Notes, then Upgrade Planner.
 
 Before enabling the planner for publication, confirm that the Fern site
 supports custom React components. Test a hosted preview. Compare downloads
