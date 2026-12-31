@@ -43,8 +43,8 @@ func (r *Reconciler) recordEvent(ms *v1alpha1.MiniService, eventType, reason, me
 }
 
 // emitConditionEvents records a Warning event for each MiniService status condition that
-// transitioned to False during this reconcile, and a Normal recovery event for each
-// condition that transitioned back to True. Conditions whose Status and Reason are
+// transitioned to its abnormal status during this reconcile, and a Normal recovery event for each
+// condition that transitioned back from it. Conditions whose Status and Reason are
 // unchanged are skipped, so an unresolved abnormal state is not re-announced on every
 // reconcile.
 func (r *Reconciler) emitConditionEvents(ms *v1alpha1.MiniService, oldConditions, newConditions []metav1.Condition) {
@@ -53,16 +53,32 @@ func (r *Reconciler) emitConditionEvents(ms *v1alpha1.MiniService, oldConditions
 		if oldCond != nil && oldCond.Status == cond.Status && oldCond.Reason == cond.Reason {
 			continue
 		}
-
+		abnormal, healthy, ok := conditionPolarity(cond.Type)
+		if !ok {
+			continue
+		}
 		switch cond.Status {
-		case metav1.ConditionFalse:
+		case abnormal:
 			r.recordEvent(ms, corev1.EventTypeWarning, cond.Reason, "%s", sanitizeEventMessage(cond.Message))
-		case metav1.ConditionTrue:
-			if oldCond != nil && oldCond.Status == metav1.ConditionFalse {
+		case healthy:
+			if oldCond != nil && oldCond.Status == abnormal {
 				r.recordEvent(ms, corev1.EventTypeNormal, cond.Reason, "%s condition recovered", cond.Type)
 			}
 		}
 	}
+}
+
+// conditionPolarity returns the abnormal and the healthy status of a condition type. Most conditions are healthy when
+// True. UtilsReplicasDegraded is abnormal when True. UtilsHA records the form of the utils object, not health, so it
+// emits no events (ok is false).
+func conditionPolarity(condType string) (abnormal, healthy metav1.ConditionStatus, ok bool) {
+	switch condType {
+	case ConditionUtilsHA:
+		return "", "", false
+	case ConditionUtilsReplicasDegraded:
+		return metav1.ConditionTrue, metav1.ConditionFalse, true
+	}
+	return metav1.ConditionFalse, metav1.ConditionTrue, true
 }
 
 // sanitizeEventMessage collapses a condition message to a single line and truncates it,
