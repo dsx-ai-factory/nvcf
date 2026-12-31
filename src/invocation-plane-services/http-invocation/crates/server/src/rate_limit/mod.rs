@@ -58,6 +58,10 @@ pub enum LimitResult {
     Limited,
 }
 
+const INITIAL_RETRY_DELAY: Duration = Duration::from_millis(250);
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(5);
+const CONNECTION_RETRY_TIMEOUT: Duration = Duration::from_secs(30);
+
 #[derive(Eq, PartialEq, Hash, Debug)]
 struct RateLimitCacheKey {
     client_auth_subject: String,
@@ -65,6 +69,69 @@ struct RateLimitCacheKey {
     owner_nca_id: String,
     function_id: Uuid,
     function_version_id: Uuid,
+}
+
+async fn connect_with_retry(
+    grpc_config: &GrpcClientConfig,
+    address: &str,
+    retry_timeout: Duration,
+) -> anyhow::Result<tonic::transport::Channel> {
+    let deadline = tokio::time::Instant::now() + retry_timeout;
+    let mut delay = INITIAL_RETRY_DELAY;
+
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+
+        if remaining.is_zero() {
+            return Err(anyhow::anyhow!(
+                "rate limiter connection retry deadline exceeded"
+            ));
+        }
+
+        let attempt =
+            tokio::time::timeout(remaining, grpc_config.build_grpc_channel(address)).await;
+
+        match attempt {
+            Err(_) => {
+                return Err(anyhow::anyhow!(
+                    "rate limiter connection retry deadline exceeded"
+                ));
+            }
+            Ok(Ok(channel)) => return Ok(channel),
+            Ok(Err(error)) => {
+                let retryable = error.chain().any(|cause| {
+                    cause
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|io_error| {
+                            matches!(
+                                io_error.kind(),
+                                std::io::ErrorKind::ConnectionRefused
+                                    | std::io::ErrorKind::TimedOut
+                            )
+                        })
+                });
+
+                if !retryable {
+                    return Err(error);
+                }
+
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+
+                if remaining.is_zero() {
+                    return Err(error.context("rate limiter connection retry deadline exceeded"));
+                }
+
+                tracing::warn!(
+                    %error,
+                    ?delay,
+                    "rate limiter unavailable; retrying connection"
+                );
+
+                tokio::time::sleep(delay.min(remaining)).await;
+                delay = (delay * 2).min(MAX_RETRY_DELAY);
+            }
+        }
+    }
 }
 
 impl RateLimitService {
@@ -85,7 +152,7 @@ impl RateLimitService {
         tracing::info!("connecting to nvcf rate limiter {}", rate_limit_address);
 
         let channel = if rate_limit_enabled {
-            grpc_config.build_grpc_channel(rate_limit_address).await?
+            connect_with_retry(grpc_config, rate_limit_address, CONNECTION_RETRY_TIMEOUT).await?
         } else {
             grpc_config.build_grpc_channel_lazy(rate_limit_address)?
         };
@@ -240,7 +307,20 @@ impl RateLimitService {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::settings::GrpcClientConfig;
+
+    struct MockRateLimitServer;
+    #[tonic::async_trait]
+
+    impl rate_limit_api::rate_limit_service_server::RateLimitService for MockRateLimitServer {
+        async fn rate_limit(
+            &self,
+            _request: tonic::Request<RateLimitRequest>,
+        ) -> Result<tonic::Response<rate_limit_api::RateLimitResponse>, tonic::Status> {
+            Ok(tonic::Response::new(rate_limit_api::RateLimitResponse {
+                result: RateLimitResult::Allow as i32,
+            }))
+        }
+    }
 
     #[tokio::test]
     async fn test_rate_limit_service_new_disabled() {
@@ -263,6 +343,99 @@ mod tests {
 
         let service = result.unwrap();
         assert!(!service.enabled, "Service should be disabled");
+    }
+    #[tokio::test]
+    async fn test_connect_with_retry_does_not_retry_invalid_address() {
+        let grpc_config = GrpcClientConfig::default();
+        let started = tokio::time::Instant::now();
+
+        let result =
+            connect_with_retry(&grpc_config, "not-a-valid-uri", Duration::from_secs(5)).await;
+
+        let elapsed = started.elapsed();
+
+        assert!(result.is_err(), "Expected invalid address to fail");
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "Invalid address should fail immediately, took {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_connect_with_retry_fails_after_deadline() {
+        let grpc_config = GrpcClientConfig::default();
+
+        // Reserve a local port, then release it so nothing is listening.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+
+        let started = tokio::time::Instant::now();
+
+        let result = connect_with_retry(
+            &grpc_config,
+            &format!("http://{address}"),
+            Duration::from_secs(1),
+        )
+        .await;
+
+        let elapsed = started.elapsed();
+
+        let error = result.expect_err("Expected connection to fail");
+
+        assert!(
+            format!("{error:#}").contains("deadline exceeded"),
+            "Unexpected error: {error:#}"
+        );
+
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "Retry took too long: {elapsed:?}"
+        );
+    }
+    #[tokio::test]
+    async fn test_connect_with_retry_succeeds_when_server_starts() {
+        // Reserve an address, then release it so no server is listening.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+
+        // Start the actual gRPC server after 400 ms.
+        let server_address = address;
+        let server = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+
+            let listener = tokio::net::TcpListener::bind(server_address).await.unwrap();
+
+            let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+
+            tonic::transport::Server::builder()
+                .add_service(
+                    rate_limit_api::rate_limit_service_server::RateLimitServiceServer::new(
+                        MockRateLimitServer,
+                    ),
+                )
+                .serve_with_incoming(incoming)
+                .await
+                .unwrap();
+        });
+
+        let grpc_config = GrpcClientConfig::default();
+
+        let result = connect_with_retry(
+            &grpc_config,
+            &format!("http://{address}"),
+            Duration::from_secs(5),
+        )
+        .await;
+
+        server.abort();
+
+        assert!(
+            result.is_ok(),
+            "Expected connection to succeed after server starts: {:?}",
+            result.err()
+        );
     }
 
     #[tokio::test]
