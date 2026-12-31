@@ -31,10 +31,12 @@ import io.micrometer.core.instrument.binder.cache.CaffeineStatsCounter;
 import io.micrometer.observation.annotation.Observed;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.http.client.reactive.ReactorClientHttpConnector;
 import org.springframework.stereotype.Service;
 import org.springframework.web.reactive.function.client.WebClient;
 import org.springframework.web.reactive.function.client.WebClientRequestException;
 import reactor.core.publisher.Mono;
+import reactor.netty.http.client.HttpClient;
 
 @Service
 @Slf4j
@@ -43,11 +45,22 @@ public class JwkSetService {
     private final TelemetryComponents telemetryComponents;
     private final WebClient webClient;
     private final AsyncLoadingCache<String, JWKSet> jwkCache;
+    private final JwksUrlPolicy jwksUrlPolicy;
 
     public JwkSetService(WebClient.Builder webClientBuilder, JwkCacheProperties jwkCacheProperties, MeterRegistry meterRegistry,
-                         @Qualifier(TelemetryComponentsImpl.BEAN_NAME) TelemetryComponents telemetryComponents) {
+                         @Qualifier(TelemetryComponentsImpl.BEAN_NAME) TelemetryComponents telemetryComponents,
+                         JwksUrlPolicy jwksUrlPolicy) {
         this.telemetryComponents = telemetryComponents;
-        this.webClient = webClientBuilder.build();
+        this.jwksUrlPolicy = jwksUrlPolicy;
+        // Check the address of every connection the client opens, whatever its (asynchronous)
+        // resolver returned and including IP literals, so a name that resolves differently
+        // after the pre-check cannot reach a blocked address.
+        var connectGuard = new ConnectAddressGuard(jwksUrlPolicy);
+        this.webClient = webClientBuilder
+                .clientConnector(new ReactorClientHttpConnector(HttpClient.create()
+                        .doOnChannelInit((observer, channel, remoteAddress) ->
+                                channel.pipeline().addFirst(connectGuard))))
+                .build();
         var jwkCacheStats = new CaffeineStatsCounter(meterRegistry, "jwkCache");
         this.jwkCache = Caffeine.newBuilder()
                 // expire after TTL
@@ -78,10 +91,21 @@ public class JwkSetService {
     }
 
     public Mono<JWKSet> loadJWKSet(String jwksUrl)  {
+        // Check the URL before every fetch; the connect guard checks the address it resolves to.
+        // The web client does not follow redirects, so a 3xx response cannot send the request
+        // elsewhere.
+        return Mono.fromRunnable(() -> jwksUrlPolicy.check(jwksUrl))
+                .then(fetchJWKSet(jwksUrl));
+    }
+
+    private Mono<JWKSet> fetchJWKSet(String jwksUrl) {
         return webClient.get()
                 .uri(jwksUrl)
                 .retrieve()
                 .bodyToMono(String.class)
+                // A redirect or other empty response is not followed and has no key set.
+                .switchIfEmpty(Mono.error(() -> new UnauthorizedException(
+                        "empty jwks set response for jwksURL " + jwksUrl)))
                 .onErrorResume(e -> {
                     if (e instanceof WebClientRequestException) {
                         String errMsg = String.format("failed to download public key for jwksURL %s", jwksUrl);

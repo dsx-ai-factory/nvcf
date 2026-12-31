@@ -106,6 +106,7 @@ ess:
       jwks: ${ess.auth.operator.iss}/.well-known/jwks.json
       client-id: &operator_sub operator-oauth2-client-1
     service-id: localhost
+    allow-loopback-jwks: true
 
 audit:
   hmac: # dummy hmac keys for ITs.
