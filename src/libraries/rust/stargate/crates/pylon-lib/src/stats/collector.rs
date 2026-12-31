@@ -2546,6 +2546,124 @@ mod tests {
         assert_eq!(aggregator.request_counter_identity_count(), 0);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn unsuccessful_observations_finalize_engine_stats_without_stale_cleanup() {
+        for state in [
+            RequestObservationState::Failed,
+            RequestObservationState::Cancelled,
+        ] {
+            for fallback in [false, true] {
+                for counters_first in [false, true] {
+                    if fallback && !counters_first {
+                        continue;
+                    }
+                    let config = config!(
+                        engine_stats_request_ttl: seconds(1),
+                        engine_stats_model_ttl: seconds(60),
+                        openai_fallback_stats_enabled: fallback,
+                    );
+                    let mut aggregator = test_aggregator(config);
+                    if counters_first {
+                        aggregator.stream("req-unsuccessful", (0, 0), false, Duration::ZERO);
+                        assert_eq!(aggregator.live_request_count(), 1);
+                    }
+                    let event =
+                        aggregator
+                            .runtime_state
+                            .transition_request_observation(observation(
+                                RequestObservationEndpoint::ChatCompletions,
+                                "req-unsuccessful",
+                                state,
+                            ));
+                    if fallback {
+                        aggregator.apply_fallback_observation(&event);
+                    } else {
+                        aggregator.apply_stream_observation(&event);
+                    }
+                    assert_eq!(
+                        aggregator.live_request_count(),
+                        0,
+                        "{state:?}, fallback={fallback}, counters_first={counters_first}",
+                    );
+                    assert_eq!(aggregator.request_counter_identity_count(), 1);
+                    let snapshot = aggregator.snapshot("model-a");
+                    assert!(
+                        aggregator
+                            .stream("req-unsuccessful", (100, 20), false, milliseconds(100))
+                            .is_empty(),
+                        "late unfinished counters must not reopen an unsuccessful request",
+                    );
+                    assert!(
+                        aggregator
+                            .stream("req-unsuccessful", (100, 20), true, milliseconds(200))
+                            .is_empty(),
+                        "late finished counters must not publish unsuccessful throughput",
+                    );
+                    assert_eq!(aggregator.snapshot("model-a"), snapshot);
+                    assert_eq!(aggregator.live_request_count(), 0);
+                    assert!(aggregator.sweep(seconds(2)).is_empty());
+                    assert_eq!(
+                        aggregator.request_counter_identity_count(),
+                        0,
+                        "the tombstone must expire after one TTL, without stale finalization",
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fallback_unsuccessful_observations_do_not_create_engine_stats_identities() {
+        let mut aggregator = test_aggregator(StatsCollectorConfig::default());
+        for state in [
+            RequestObservationState::Failed,
+            RequestObservationState::Cancelled,
+        ] {
+            let event = aggregator
+                .runtime_state
+                .transition_request_observation(observation(
+                    RequestObservationEndpoint::ChatCompletions,
+                    "req-fallback-only",
+                    state,
+                ));
+            aggregator.apply_fallback_observation(&event);
+        }
+        assert_eq!(aggregator.request_counter_identity_count(), 0);
+    }
+
+    #[test]
+    fn unsuccessful_observation_does_not_finalize_a_replacement_generation() {
+        let mut aggregator = test_aggregator(StatsCollectorConfig::default());
+        let event = aggregator
+            .runtime_state
+            .transition_request_observation(observation(
+                RequestObservationEndpoint::ChatCompletions,
+                "req-reused",
+                RequestObservationState::Failed,
+            ));
+        let retired = event.generation.as_ref().unwrap();
+        aggregator.runtime_state.retire_generation(retired);
+        assert!(aggregator.retire_generation(retired));
+        let replacement = ModelGeneration::new("model-a", 1);
+        assert!(
+            aggregator
+                .runtime_state
+                .begin_generation(replacement.clone())
+        );
+        aggregator
+            .begin_generation(replacement, ModelStatsInitialization::Empty)
+            .unwrap();
+        aggregator.stream("req-reused", (0, 0), false, Duration::ZERO);
+
+        aggregator.apply_stream_observation(&event);
+        aggregator.apply_fallback_observation(&event);
+
+        assert_eq!(aggregator.live_request_count(), 1);
+        let stats = aggregator.stream_stats("req-reused", (0, 10), true, seconds(1));
+        assert_eq!(stats.output_tps, 10.0);
+        assert_eq!(aggregator.live_request_count(), 0);
+    }
+
     #[test]
     fn stats_aggregator_keeps_bounded_request_state_for_many_cumulative_updates() {
         const REQUESTS: usize = 256;
