@@ -1,0 +1,18 @@
+# SPDX-FileCopyrightText: Copyright (c) NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+load("@rules_go//go:def.bzl", "go_library")
+
+go_library(
+    name = "embedded",
+    srcs = ["files.go"],
+    embedsrcs = [
+        "deploy/releases/1.0.4/manifest.json",
+        "deploy/releases/1.1.0/manifest.json",
+        "deploy/releases/1.1.1/manifest.json",
+        "docs/upgrade-paths.yaml",
+        "docs/upgrade-paths/editions/1.0.1.json",
+    ],
+    importpath = "github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/upgradeadvisor/embedded",
+    visibility = ["//visibility:public"],
+)

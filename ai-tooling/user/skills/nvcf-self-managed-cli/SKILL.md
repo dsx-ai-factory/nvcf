@@ -3,7 +3,7 @@ name: nvcf-self-managed-cli
 description: |
   Install, operate, and tear down self-hosted NVIDIA Cloud Functions (NVCF)
   deployments with nvcf-cli. Use for control-plane or compute-plane install,
-  status checks, cluster registration, function deploy/invoke, task
+  offline upgrade planning, status checks, cluster registration, function deploy/invoke, task
   create/list/cancel/delete, API keys, admin tokens, JWKS rotation,
   failed-install diagnosis, and uninstall or down workflows. Trigger keywords:
   nvcf, nvcf-cli, self-hosted nvcf, self-managed nvcf, NVCFBackend, NVCA, NCP,
@@ -28,6 +28,7 @@ Token Budget:
 
 ## When to use
 
+- "plan an upgrade" / "find required upgrade stops" (see [commands](reference/commands.md#offline-upgrade-planning))
 - "install self-hosted NVCF" / "bring up an NVCF cluster"
 - "register a (compute|GPU) cluster with NVCF"
 - "deploy a (container|GPU) function" / "invoke an NVCF function"

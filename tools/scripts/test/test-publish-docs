@@ -31,6 +31,12 @@ set -euo pipefail
 [[ "$PWD" == "$FIXTURE_ROOT" ]]
 echo catalog-check >> "$FIXTURE_LOG"
 SH
+cat > "$workdir/source/tools/ci/build-upgrade-planner" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ -f "$2/docs-build-receipt.json" && "$2" != "$FIXTURE_ROOT" ]]
+echo planner >> "$FIXTURE_LOG"
+SH
 cat > "$workdir/source/tools/ci/run-fern" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -68,6 +74,9 @@ done
 : > "$FIXTURE_LOG"
 FIXTURE_MODE=umbrella "$workdir/source/tools/ci/publish-docs" --check
 ! grep -q generate "$FIXTURE_LOG"
+: > "$FIXTURE_LOG"
+NVCF_WEB_PLANNER=1 FIXTURE_MODE=umbrella "$workdir/source/tools/ci/publish-docs" --check
+[[ "$(cat "$FIXTURE_LOG")" == $'catalog-check\nplanner\ncheck' ]]
 for tree in docs fern; do
   for dirty in tracked staged untracked ignored; do
     case "$dirty" in

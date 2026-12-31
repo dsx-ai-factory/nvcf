@@ -39,6 +39,10 @@ func TestStateManagerUsesRelativePathWhenHomeIsUnavailable(t *testing.T) {
 	require.Equal(t, ".nvcf-cli.fixture.state", sm.statePath)
 	require.NotNil(t, sm.state)
 	require.NotNil(t, sm.logger)
+	require.True(t, sm.warnOnAccess)
+	sm.statePath = filepath.Join(t.TempDir(), sm.statePath)
+	require.NoError(t, sm.Load())
+	require.False(t, sm.warnOnAccess)
 }
 
 // newTestStateManager creates a StateManager backed by a file in a temp dir.

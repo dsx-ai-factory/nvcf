@@ -108,7 +108,7 @@ func init() {
 	selfHostedCmd.PersistentFlags().StringVar(&selfHostedToken, "token", "",
 		"Admin JWT (overrides stored session, suppresses init prompt)")
 	selfHostedCmd.PersistentFlags().StringVar(&selfHostedOutput, "output", "text",
-		"Output format for check: text or json")
+		"Output format: text or json (upgrade plan also accepts markdown)")
 	selfHostedCmd.PersistentFlags().StringVar(&selfHostedWait, "wait", "",
 		"check only: run the checks again, 5s apart, until they pass or the duration elapses (e.g. 15m), "+
 			"then exit 5. Each run includes the cluster-validator Job, which can take up to 5m; "+
@@ -120,7 +120,7 @@ func init() {
 	selfHostedCmd.PersistentFlags().StringVar(&selfHostedNATSURL, "nats-url", "",
 		"NATS endpoint for the compute plane agent (default: derived from ICMS/API URL; env: NVCF_NATS_URL)")
 	selfHostedCmd.PersistentFlags().BoolVar(&selfHostedJSON, "json", false,
-		"Emit JSONL events on stderr (one per line, schemaVersion: 1)")
+		"Emit JSONL events on stderr (upgrade plan writes one JSON result to stdout)")
 	selfHostedCmd.PersistentFlags().BoolVar(&selfHostedPlain, "plain", false,
 		"Force plain streaming output (RFC3339-prefixed lines)")
 	selfHostedCmd.PersistentFlags().BoolVar(&selfHostedAccessible, "accessible", false,
@@ -133,6 +133,9 @@ func init() {
 		"kubeconfig context for compute plane (split-cluster mode; pair with --control-plane-context)")
 
 	selfHostedCmd.PersistentPreRunE = func(_ *cobra.Command, _ []string) error {
+		// Cobra runs only the nearest persistent hook. Offline commands
+		// override this hook to skip configuration and cluster validation.
+		initConfig()
 		return kubectx.ValidateFlags(selfHostedControlPlaneContext, selfHostedComputePlaneContext)
 	}
 }

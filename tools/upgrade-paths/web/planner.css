@@ -1,0 +1,212 @@
+/* SPDX-FileCopyrightText: Copyright (c) NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+.nvcf-upgrade-planner {
+  container-type: inline-size;
+  --release-tint: color-mix(in srgb, #76b900 13%, transparent);
+  border: 1px solid color-mix(in srgb, currentColor 25%, transparent);
+  border-radius: 8px;
+  padding: 1.25rem;
+  margin-block: 1.5rem;
+  overflow-wrap: anywhere;
+}
+.nvcf-upgrade-planner form, .nvcf-upgrade-planner .actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .75rem;
+  align-items: end;
+  margin-block-end: 1rem;
+}
+.nvcf-upgrade-planner .outcome {
+  background: color-mix(in srgb, currentColor 9%, transparent);
+  border-radius: 4px;
+  padding: .25rem .5rem;
+  margin-right: .375rem;
+}
+.nvcf-upgrade-planner .versions { font-size: .9em; }
+.nvcf-upgrade-planner .counts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .25rem 1.5rem;
+  font-weight: 600;
+}
+.nvcf-upgrade-planner .cli-command {
+  display: block;
+  padding: .75rem;
+  margin-bottom: .75rem;
+  color: inherit;
+  background: color-mix(in srgb, currentColor 6%, transparent);
+}
+.nvcf-upgrade-planner summary {
+  cursor: pointer;
+  font-weight: 600;
+  padding-block: .625rem;
+  min-height: 44px;
+}
+.nvcf-upgrade-planner summary::marker { color: #76b900; }
+.nvcf-upgrade-planner .plan-details summary span {
+  display: inline-block;
+  margin-inline-start: .5rem;
+  font-size: .875rem;
+  font-weight: 400;
+}
+.nvcf-upgrade-planner .digest {
+  display: block;
+  width: fit-content;
+  max-width: 100%;
+  font-size: .82em;
+}
+.nvcf-upgrade-planner li + li { margin-block-start: .625rem; }
+.nvcf-upgrade-planner .release-path {
+  display: grid;
+  gap: 2rem;
+  max-width: 42rem;
+  margin: 1.5rem auto;
+  padding: 0;
+  list-style: none;
+}
+.nvcf-upgrade-planner .release-path li {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: .75rem;
+  padding: 0;
+  margin: 0;
+  font-size: .9rem;
+  line-height: 1.35;
+}
+.nvcf-upgrade-planner .release-path svg {
+  position: absolute;
+  width: 1.5rem;
+  height: 1.5rem;
+  left: 2.25rem;
+  top: -1.75rem;
+  transform: rotate(90deg);
+}
+.nvcf-upgrade-planner .release {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 6rem;
+  min-height: 2.75rem;
+  background: var(--release-tint);
+  border-radius: .375rem;
+  font-size: 1.125rem;
+  font-weight: 700;
+}
+.nvcf-upgrade-planner .release.required {
+  box-shadow: inset 0 0 0 2px #76b900;
+}
+@container (min-width: 34rem) {
+  .nvcf-upgrade-planner .release-path:not(:has(> li:nth-child(5))) {
+    grid-auto-flow: column;
+    grid-auto-columns: minmax(0, 1fr);
+    text-align: center;
+    & li { flex-direction: column; gap: .5rem; }
+    & svg { left: -1.75rem; top: .625rem; transform: none; }
+  }
+}
+.nvcf-upgrade-planner .stack-versions {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: .5rem .75rem;
+  align-items: baseline;
+}
+.nvcf-upgrade-planner .stack-versions dt { margin: 0; font-weight: 600; }
+.nvcf-upgrade-planner .stack-versions dd { margin: 0; padding: 0; }
+.nvcf-upgrade-planner .transition {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .5rem .75rem;
+}
+.nvcf-upgrade-planner .transition-number {
+  padding: .25rem .625rem;
+  border-radius: .375rem;
+  background: var(--release-tint);
+  font-size: .9375rem;
+  font-weight: 600;
+  line-height: 1.5;
+}
+.nvcf-upgrade-planner .stack-order {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .375rem .75rem;
+  padding: 0;
+  list-style: none;
+  counter-reset: stack;
+}
+.nvcf-upgrade-planner .stack-order li {
+  counter-increment: stack;
+  margin: 0;
+  padding: 0;
+  font-size: .925rem;
+  font-weight: 600;
+}
+.nvcf-upgrade-planner .stack-order li::before {
+  content: counter(stack);
+  margin-right: .375rem;
+  background: var(--release-tint);
+  border-radius: 50%;
+  display: inline-grid;
+  place-items: center;
+  width: 1.5rem;
+  height: 1.5rem;
+}
+.nvcf-upgrade-planner .support {
+  margin: .375rem 0;
+  font-size: .9rem;
+}
+.nvcf-upgrade-planner .required-stop {
+  margin-block: 1.25rem;
+  padding: 1rem;
+  border: 1px solid #c28a22;
+  border-inline-start-width: 4px;
+  border-radius: .375rem;
+  background: color-mix(in srgb, #f5ac28 9%, transparent);
+}
+.nvcf-upgrade-planner .required-stop h3 { margin-top: 0; }
+.nvcf-upgrade-planner .required-stop > :last-child { margin-bottom: 0; }
+.nvcf-upgrade-planner .check-status {
+  display: inline-block;
+  padding: .125rem .375rem;
+  border: 1px solid currentColor;
+  border-radius: .25rem;
+  font-size: .75rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  line-height: 1.25;
+}
+.nvcf-upgrade-planner select, .nvcf-upgrade-planner button {
+  color: inherit;
+  background: transparent;
+  border: 1px solid currentColor;
+  border-radius: 4px;
+  min-height: 44px;
+  padding: .5rem .875rem;
+  cursor: pointer;
+}
+.nvcf-upgrade-planner select { min-width: 9rem; margin-top: .375rem; }
+.nvcf-upgrade-planner button:hover { box-shadow: 0 0 0 1px currentColor; }
+.nvcf-upgrade-planner button[type="submit"] {
+  background: #76b900;
+  color: #111;
+  font-weight: 600;
+  border-color: #76b900;
+}
+.nvcf-upgrade-planner :focus-visible { outline: 2px solid currentColor; outline-offset: 3px; }
+.nvcf-upgrade-planner pre, .nvcf-upgrade-planner code { white-space: pre-wrap; overflow-wrap: anywhere; }
+.nvcf-upgrade-planner section { border-top: 1px solid #8886; margin-top: 1rem; }
+.nvcf-upgrade-planner .required-stop + section { border-top: 0; }
+.nvcf-upgrade-planner a { text-decoration: underline; }
+@container (max-width: 42rem) {
+  .nvcf-upgrade-planner .actions {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    align-items: stretch;
+  }
+  .nvcf-upgrade-planner .actions button { font-size: .9rem; padding-inline: .375rem; }
+}
+@container (max-width: 32rem) {
+  .nvcf-upgrade-planner .stack-order { flex-direction: column; }
+}

@@ -120,6 +120,30 @@ jobs:
             src/clis/nvcf-cli/internal/agentskill/skilldata_generated.go >/dev/null
           ./tools/ci/check-go-codegen src/clis/nvcf-cli --command 'go generate ./internal/agentskill/...'
 
+  upgrade-planner:
+    name: Upgrade planner parity
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: src/clis/nvcf-cli/go.mod
+          cache-dependency-path: |
+            src/clis/nvcf-cli/go.sum
+            tools/upgrade-paths/go.sum
+            tests/bdd/go.sum
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: fern/.node-version
+      - name: Compare the CLI and WebAssembly module with all published plans
+        run: |
+          GOOS=js GOARCH=wasm go vet -C tools/upgrade-paths ./wasm
+          tools/ci/check-upgrade-planner
+      - name: Check the offline command with the built CLI
+        working-directory: tests/bdd
+        run: go test -count=1 -run '^TestUpgradePlan$' .
+
   helm-charts:
     name: helm charts
     runs-on: ubuntu-latest

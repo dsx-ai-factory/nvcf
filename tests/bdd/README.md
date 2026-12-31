@@ -39,6 +39,35 @@ AGENTS.md   Rules for working in this directory.
 
 ## Running
 
+### Upgrade planning
+
+These suites build the CLI. They do not need a cluster or credentials.
+Run the offline CLI scenarios from the repository root.
+
+```sh
+go test -C tests/bdd -count=1 -run '^TestUpgradePlan$' -v .
+```
+
+To test both interfaces, use a running Fern preview from the same revision
+as the CLI. Export `NVCF_UPGRADE_PLANNER_URL` with the full Upgrade Planner page
+URL. Use a local preview or an isolated preview from Fern Docs CI with
+`preview=planner`. Install Node.js 22, Chrome and jq first.
+
+```sh
+tools_dir="$(mktemp -d)"
+npm install --prefix "$tools_dir" --no-save --ignore-scripts playwright@1.66.1
+NODE_PATH="$tools_dir/node_modules" go test -C tests/bdd -count=1 \
+  -run '^(TestUpgradePlan|TestWebUpgradePlanner)$' -timeout 6m -v .
+```
+
+The browser scenarios check the transition order, the initial expansion
+and the stop checks after collapse. They cover a direct upgrade, a blocked
+path, equal releases and a downgrade. The suite compares the downloaded
+Markdown byte for byte with CLI output. It compares JSON by value.
+Use `go test -C tests/bdd -short ./...` to check step wiring without a browser.
+
+### Upgrade checks on an existing installation
+
 `TestUpgradeReadOnlyChecks` exercises the downloadable upgrade scripts against
 an existing installation. Export the dedicated kubeconfig/context variables and
 the selected control-plane stack version from the

@@ -150,6 +150,25 @@ func TestStopsUseOriginalRequest(t *testing.T) {
 	if len(result.RequiredStops) != 3 || result.RequiredStops[0].Version != b || result.RequiredStops[2].Version != c {
 		t.Fatalf("wrong stops: %+v", result.RequiredStops)
 	}
+	for _, output := range []string{Text(result), Markdown(result)} {
+		remaining := output
+		for _, want := range []string{
+			"Transitions: 3", "Required upgrade stops: 2", a + " -> [STOP] " + b + " -> [STOP] " + c + " -> " + d,
+			"Transition 1 of 3", "Upgrade " + a + " to " + b, "Verify data.",
+			"Required upgrade stop: " + b, "Complete " + b, "Check " + b, "Second reason.", "Second check.",
+			"Transition 2 of 3", "Upgrade " + b + " to " + c, "Required upgrade stop: " + c, "Check " + c,
+			"Transition 3 of 3", "Upgrade " + c + " to " + d,
+		} {
+			var found bool
+			_, remaining, found = strings.Cut(remaining, want)
+			if !found {
+				t.Fatalf("missing or out of order: %q in %s", want, output)
+			}
+		}
+		if strings.Count(output, "Required upgrade stop: "+b) != 1 {
+			t.Fatalf("expected one heading for both rules at %s: %s", b, output)
+		}
+	}
 	md := Markdown(result)
 	for _, want := range []string{cat.Digest, cat.Version, "Second reason.", "Second check.", "Complete " + b, "./guide.md#upgrade", "Check (pending)", "not marked as qualified"} {
 		if !strings.Contains(md, want) {
@@ -170,6 +189,61 @@ func TestStopsUseOriginalRequest(t *testing.T) {
 	blocked := assertPath(t, loadFixture(t, s), Request{a, d}, NoPath)
 	if len(blocked.RequiredStops) != 3 || !strings.Contains(Markdown(blocked), "Second check.") {
 		t.Fatal(blocked)
+	}
+	for _, output := range []string{Text(blocked), Markdown(blocked)} {
+		if !strings.Contains(output, "Second check.") || strings.Contains(output, "Transition 1") ||
+			strings.Contains(output, " -> ") || strings.Contains(output, "[STOP]") {
+			t.Fatalf("expected unmet requirements without a route: %s", output)
+		}
+	}
+}
+
+func TestPlanOverview(t *testing.T) {
+	cat := loadFixture(t, fixture())
+	for _, req := range []Request{{a, a}, {d, a}, {a, "unknown"}, {a, b}, {a, d}} {
+		plan := Plan(cat, req)
+		for _, output := range []string{Text(plan), Markdown(plan)} {
+			if strings.Contains(output, "[STOP]") || strings.Contains(output, "Required upgrade stop: ") {
+				t.Fatalf("unexpected stop for %v: %s", req, output)
+			}
+			if plan.Status != Planned {
+				if strings.Contains(output, " -> ") || strings.Contains(output, "Transition 1") {
+					t.Fatalf("unexpected path for %v: %s", req, output)
+				}
+				continue
+			}
+			path := a + " -> " + b
+			if req.To == d {
+				path = a + " -> " + c + " -> " + d
+			}
+			if !strings.Contains(output, path) || !strings.Contains(output, "Required upgrade stops: 0") {
+				t.Fatalf("missing path for %v: %s", req, output)
+			}
+		}
+	}
+}
+
+func TestLongPathBreaksBeforeAnArrow(t *testing.T) {
+	var path []Release
+	var nodes []string
+	stops := make(map[string][]StopRule)
+	for i := 0; i < 15; i++ {
+		v := fmt.Sprintf("1.%d.0", i)
+		path = append(path, Release{Version: v})
+		if i%2 == 1 {
+			stops[v] = []StopRule{stop(v)}
+			v = "[STOP] " + v
+		}
+		nodes = append(nodes, v)
+	}
+	got := formatPath(path, stops)
+	if strings.ReplaceAll(got, "\n", "") != strings.Join(nodes, " -> ") {
+		t.Fatalf("incomplete path: %s", got)
+	}
+	for i, line := range strings.Split(got, "\n") {
+		if len(line) > 80 || (i > 0 && !strings.HasPrefix(line, " -> ")) {
+			t.Fatalf("bad line break: %q", line)
+		}
 	}
 }
 
@@ -222,5 +296,23 @@ func TestMarkdownEscapesCatalogText(t *testing.T) {
 	if !strings.Contains(out, "](https://example.org/guide?x=1&amp;y=2)") ||
 		!strings.Contains(out, "](https://example.org/results?value=&amp;copy;)") {
 		t.Fatal(out)
+	}
+}
+
+func TestTextAndOverride(t *testing.T) {
+	s := fixture()
+	s.Stops = []StopRule{stop(b)}
+	s.Stops[0].Reason = "Stay below <2 & verify."
+	r := Plan(loadFixture(t, s), Request{a, d})
+	r.CatalogOverride = true
+	for _, output := range []string{Text(r), Markdown(r)} {
+		for _, want := range []string{"Catalog override", r.Digest, "Required upgrade stop", "Check " + b, "Verify health.", "Verify data.", "pending", "./guide.md#upgrade"} {
+			if !strings.Contains(output, want) {
+				t.Errorf("missing %q in %s", want, output)
+			}
+		}
+	}
+	if !strings.Contains(Text(r), "<2 & verify.") || !strings.Contains(Markdown(r), "&lt;2 &amp; verify.") {
+		t.Fatal("wrong escaping")
 	}
 }

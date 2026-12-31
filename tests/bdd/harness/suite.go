@@ -49,11 +49,9 @@ type Suite struct {
 	teardownMu    sync.Mutex
 }
 
-// NewSuite resolves Config, creates the run-id directory tree, builds
-// nvcf-cli into Config.CLIPath, and exports the env vars feature files
-// interpolate. The returned Suite is ready to drive a Godog scenario
-// initializer.
-func NewSuite(t *testing.T) (*Suite, error) {
+// NewCLISuite builds the CLI and sets up command recording without
+// cluster cleanup or access to the operator's CLI state.
+func NewCLISuite(t *testing.T) (*Suite, error) {
 	t.Helper()
 	cfg, err := ResolveConfig()
 	if err != nil {
@@ -79,6 +77,16 @@ func NewSuite(t *testing.T) (*Suite, error) {
 		Ledger:    NewLedger(cfg.LedgerDir),
 		EnvLedger: NewEnvLedger(),
 		Cache:     NewCommandCache(),
+	}
+	return suite, nil
+}
+
+// NewSuite also prepares the deployment environment and preserves its state.
+func NewSuite(t *testing.T) (*Suite, error) {
+	t.Helper()
+	suite, err := NewCLISuite(t)
+	if err != nil {
+		return nil, err
 	}
 	// Pre-suite destructive cleanup (BDD_CLEANUP_MODE) runs BEFORE
 	// snapshotting the CLI state file. Rationale: any destructive

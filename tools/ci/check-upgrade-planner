@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# SPDX-FileCopyrightText: Copyright (c) NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+out="$(mktemp -d)"
+trap 'rm -rf "$out"' EXIT
+go build -C src/clis/nvcf-cli -o "$out/nvcf-cli" .
+tools/ci/build-upgrade-planner "$out/web"
+mkdir "$out/home"
+node tools/upgrade-paths/verify.mjs "$out/nvcf-cli" "$out/web" "$out/home"
