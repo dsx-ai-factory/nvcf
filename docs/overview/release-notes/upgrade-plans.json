@@ -2,8 +2,403 @@
   {
     "status": "no-change",
     "message": "No upgrade is necessary.",
-    "catalog_version": "1.1.1-r1",
-    "digest": "sha256:1b01b04f340c5f8333303b3ea8cd56474b215b14490f2ae5eb2f4bdf3caae7d3",
+    "catalog_version": "1.1.1-r2",
+    "digest": "sha256:c6b9f7eeac2d30925b7206d6eb2b67431fb7fe87ebe5ea1fe5ce1a33af91f05b",
+    "request": {
+      "from": "1.0.1",
+      "to": "1.0.1"
+    },
+    "path": [
+      {
+        "version": "1.0.1",
+        "stacks": {
+          "control-plane": "1.0.1",
+          "compute-plane": "1.0.0",
+          "observability": "1.0.0"
+        }
+      }
+    ],
+    "required_stops": [],
+    "legs": []
+  },
+  {
+    "status": "planned",
+    "message": "The planner selected a path. It did not run any checks.",
+    "catalog_version": "1.1.1-r2",
+    "digest": "sha256:c6b9f7eeac2d30925b7206d6eb2b67431fb7fe87ebe5ea1fe5ce1a33af91f05b",
+    "request": {
+      "from": "1.0.1",
+      "to": "1.0.4"
+    },
+    "path": [
+      {
+        "version": "1.0.1",
+        "stacks": {
+          "control-plane": "1.0.1",
+          "compute-plane": "1.0.0",
+          "observability": "1.0.0"
+        }
+      },
+      {
+        "version": "1.0.4",
+        "stacks": {
+          "control-plane": "1.0.10",
+          "compute-plane": "1.0.5",
+          "observability": "1.0.0"
+        }
+      }
+    ],
+    "required_stops": [],
+    "legs": [
+      {
+        "id": "1.0.1-to-1.0.4",
+        "from": "1.0.1",
+        "to": "1.0.4",
+        "priority": 10,
+        "reason": "Complete the 1.0.4 baseline before continuing to 1.1.1. The stack update order changes at 1.0.4.",
+        "procedure": "./1.0.2-to-1.0.4-upgrade.md",
+        "support": "documented",
+        "qualification": "validated",
+        "evidence": "https://github.com/dsx-ai-factory/nvcf/issues/3428#issuecomment-7135688346",
+        "prerequisites": [
+          "Schedule a maintenance window. Verify the 1.0.4 artifacts and back up configuration, databases and persistent volumes.",
+          "Record the expected response of an existing function. Refresh the hostname policy before upgrading the compute plane."
+        ],
+        "configuration": [
+          "Transfer deployment settings and secrets. Retain the target chart and image versions.",
+          "Reuse the cluster registration and account ID. Keep Observability at 1.0.0."
+        ],
+        "checks": [
+          {
+            "text": "Invoke the existing function and compare the response. Check secret access. Resume submissions and verify queue progress.",
+            "status": "pending"
+          }
+        ],
+        "updates": [
+          {
+            "stack": "compute-plane",
+            "check": {
+              "text": "Verify the operator, agents and backend on each GPU cluster. Drain pending work before the control-plane changes.",
+              "status": "pending"
+            },
+            "version": "1.0.5",
+            "matrix": {
+              "control-plane": "1.0.1",
+              "compute-plane": "1.0.5",
+              "observability": "1.0.0"
+            }
+          },
+          {
+            "stack": "control-plane",
+            "check": {
+              "text": "Follow the OpenBao bridge, dependency migrations and core stages in order. Verify the upgrade receipt.",
+              "status": "pending"
+            },
+            "version": "1.0.10",
+            "matrix": {
+              "control-plane": "1.0.10",
+              "compute-plane": "1.0.5",
+              "observability": "1.0.0"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "status": "planned",
+    "message": "The planner selected a path. It did not run any checks.",
+    "catalog_version": "1.1.1-r2",
+    "digest": "sha256:c6b9f7eeac2d30925b7206d6eb2b67431fb7fe87ebe5ea1fe5ce1a33af91f05b",
+    "request": {
+      "from": "1.0.1",
+      "to": "1.1.0"
+    },
+    "path": [
+      {
+        "version": "1.0.1",
+        "stacks": {
+          "control-plane": "1.0.1",
+          "compute-plane": "1.0.0",
+          "observability": "1.0.0"
+        }
+      },
+      {
+        "version": "1.1.0",
+        "previous_version": "1.0.4",
+        "stacks": {
+          "control-plane": "1.1.5",
+          "compute-plane": "1.1.0",
+          "observability": "1.1.0"
+        }
+      }
+    ],
+    "required_stops": [],
+    "legs": [
+      {
+        "id": "1.0.1-to-1.1.0",
+        "from": "1.0.1",
+        "to": "1.1.0",
+        "priority": 20,
+        "reason": "Use this procedure only when targeting 1.1.0. To reach 1.1.1 from 1.0.1, stop at 1.0.4 instead.",
+        "procedure": "./1.0.1-to-1.1.0-upgrade.md#cross-stack-upgrade-order",
+        "support": "documented",
+        "qualification": "validated",
+        "evidence": "https://github.com/dsx-ai-factory/nvcf/issues/3375#issuecomment-7123266225",
+        "prerequisites": [
+          "Schedule maintenance, back up data and configuration, and record canary results.",
+          "Before NATS restarts, patch NVCA 3.10.0 through 3.10.2 to a compatible 3.10 patch at or above 3.10.3.",
+          "Refresh the hostname policy and drain pending work."
+        ],
+        "configuration": [
+          "Choose the high availability mode. Preserve the registration and account ID for each compute cluster.",
+          "Use the target Observability package for this plan. The guide also permits keeping 1.0.0 outside this release combination."
+        ],
+        "checks": [
+          {
+            "text": "Verify the final diff exits with code 0 and shows no changes. Compare canary results and monitor the queue.",
+            "status": "pending"
+          }
+        ],
+        "updates": [
+          {
+            "stack": "control-plane",
+            "check": {
+              "text": "Follow the guide for dependencies, migrations, OpenBao pod replacement, core services and Cassandra replication.",
+              "status": "pending"
+            },
+            "version": "1.1.5",
+            "matrix": {
+              "control-plane": "1.1.5",
+              "compute-plane": "1.0.0",
+              "observability": "1.0.0"
+            }
+          },
+          {
+            "stack": "observability",
+            "check": {
+              "text": "Verify the enabled observability components during the control-plane procedure. Check the control plane before upgrading GPU clusters.",
+              "status": "pending"
+            },
+            "version": "1.1.0",
+            "matrix": {
+              "control-plane": "1.1.5",
+              "compute-plane": "1.0.0",
+              "observability": "1.1.0"
+            }
+          },
+          {
+            "stack": "compute-plane",
+            "check": {
+              "text": "Check each GPU cluster's registration, nodes and NVCA backend.",
+              "status": "pending"
+            },
+            "version": "1.1.0",
+            "matrix": {
+              "control-plane": "1.1.5",
+              "compute-plane": "1.1.0",
+              "observability": "1.1.0"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "status": "planned",
+    "message": "The planner selected a path. It did not run any checks.",
+    "catalog_version": "1.1.1-r2",
+    "digest": "sha256:c6b9f7eeac2d30925b7206d6eb2b67431fb7fe87ebe5ea1fe5ce1a33af91f05b",
+    "request": {
+      "from": "1.0.1",
+      "to": "1.1.1"
+    },
+    "path": [
+      {
+        "version": "1.0.1",
+        "stacks": {
+          "control-plane": "1.0.1",
+          "compute-plane": "1.0.0",
+          "observability": "1.0.0"
+        }
+      },
+      {
+        "version": "1.0.4",
+        "stacks": {
+          "control-plane": "1.0.10",
+          "compute-plane": "1.0.5",
+          "observability": "1.0.0"
+        }
+      },
+      {
+        "version": "1.1.1",
+        "previous_version": "1.1.0",
+        "stacks": {
+          "control-plane": "1.1.9",
+          "compute-plane": "1.1.1",
+          "observability": "1.1.0"
+        }
+      }
+    ],
+    "required_stops": [
+      {
+        "id": "complete-1.0.4",
+        "version": "1.0.4",
+        "from": "\u003e=1.0.1 \u003c1.0.4",
+        "to": "=1.1.1",
+        "reason": "The 1.1.1 procedure for the 1.0 series requires the 1.0.4 baseline.",
+        "checks": [
+          {
+            "text": "Verify the existing function response, secret access and queue progress on 1.0.4.",
+            "status": "pending"
+          }
+        ]
+      }
+    ],
+    "legs": [
+      {
+        "id": "1.0.1-to-1.0.4",
+        "from": "1.0.1",
+        "to": "1.0.4",
+        "priority": 10,
+        "reason": "Complete the 1.0.4 baseline before continuing to 1.1.1. The stack update order changes at 1.0.4.",
+        "procedure": "./1.0.2-to-1.0.4-upgrade.md",
+        "support": "documented",
+        "qualification": "validated",
+        "evidence": "https://github.com/dsx-ai-factory/nvcf/issues/3428#issuecomment-7135688346",
+        "prerequisites": [
+          "Schedule a maintenance window. Verify the 1.0.4 artifacts and back up configuration, databases and persistent volumes.",
+          "Record the expected response of an existing function. Refresh the hostname policy before upgrading the compute plane."
+        ],
+        "configuration": [
+          "Transfer deployment settings and secrets. Retain the target chart and image versions.",
+          "Reuse the cluster registration and account ID. Keep Observability at 1.0.0."
+        ],
+        "checks": [
+          {
+            "text": "Invoke the existing function and compare the response. Check secret access. Resume submissions and verify queue progress.",
+            "status": "pending"
+          }
+        ],
+        "updates": [
+          {
+            "stack": "compute-plane",
+            "check": {
+              "text": "Verify the operator, agents and backend on each GPU cluster. Drain pending work before the control-plane changes.",
+              "status": "pending"
+            },
+            "version": "1.0.5",
+            "matrix": {
+              "control-plane": "1.0.1",
+              "compute-plane": "1.0.5",
+              "observability": "1.0.0"
+            }
+          },
+          {
+            "stack": "control-plane",
+            "check": {
+              "text": "Follow the OpenBao bridge, dependency migrations and core stages in order. Verify the upgrade receipt.",
+              "status": "pending"
+            },
+            "version": "1.0.10",
+            "matrix": {
+              "control-plane": "1.0.10",
+              "compute-plane": "1.0.5",
+              "observability": "1.0.0"
+            }
+          }
+        ]
+      },
+      {
+        "id": "1.0.4-to-1.1.1",
+        "from": "1.0.4",
+        "to": "1.1.1",
+        "priority": 10,
+        "reason": "Upgrade directly to 1.1.1 to keep the versioned OpenBao JWT plugin. Do not install 1.1.0 on 1.0.4.",
+        "procedure": "./1.0.4-to-1.1.1-upgrade.md#choose-your-upgrade-path",
+        "support": "documented",
+        "qualification": "validated",
+        "evidence": "https://github.com/dsx-ai-factory/nvcf/issues/3428#issuecomment-7135688346",
+        "prerequisites": [
+          "Schedule a maintenance window. Verify the artifacts and back up persistent data, secrets and configuration.",
+          "Record canary results and cluster identities. Drain pending work before the first change."
+        ],
+        "configuration": [
+          "Choose the high availability mode. Keep the target chart and image versions and reuse each compute registration.",
+          "This plan uses the target Observability package. The guide also permits retaining 1.0.0 outside this exact release combination."
+        ],
+        "checks": [
+          {
+            "text": "Verify the final control-plane diff exits with code 0 and shows no changes.",
+            "status": "pending"
+          },
+          {
+            "text": "Compare canary results and persistent data. Test a new function, a new task and secret access before resuming traffic.",
+            "status": "pending"
+          }
+        ],
+        "updates": [
+          {
+            "stack": "control-plane",
+            "check": {
+              "text": "Follow the staged procedure. Verify migrations, OpenBao and core services before the observability stages.",
+              "status": "pending"
+            },
+            "version": "1.1.9",
+            "matrix": {
+              "control-plane": "1.1.9",
+              "compute-plane": "1.0.5",
+              "observability": "1.0.0"
+            }
+          },
+          {
+            "stack": "observability",
+            "check": {
+              "text": "During the control-plane procedure, verify the observability releases, then finish and verify the control plane.",
+              "status": "pending"
+            },
+            "version": "1.1.0",
+            "matrix": {
+              "control-plane": "1.1.9",
+              "compute-plane": "1.0.5",
+              "observability": "1.1.0"
+            }
+          },
+          {
+            "stack": "compute-plane",
+            "check": {
+              "text": "Verify each GPU cluster is ready and retains its registration.",
+              "status": "pending"
+            },
+            "version": "1.1.1",
+            "matrix": {
+              "control-plane": "1.1.9",
+              "compute-plane": "1.1.1",
+              "observability": "1.1.0"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "status": "invalid-input",
+    "message": "The target release precedes the source release. Select a later target.",
+    "catalog_version": "1.1.1-r2",
+    "digest": "sha256:c6b9f7eeac2d30925b7206d6eb2b67431fb7fe87ebe5ea1fe5ce1a33af91f05b",
+    "request": {
+      "from": "1.0.4",
+      "to": "1.0.1"
+    },
+    "path": [],
+    "required_stops": [],
+    "legs": []
+  },
+  {
+    "status": "no-change",
+    "message": "No upgrade is necessary.",
+    "catalog_version": "1.1.1-r2",
+    "digest": "sha256:c6b9f7eeac2d30925b7206d6eb2b67431fb7fe87ebe5ea1fe5ce1a33af91f05b",
     "request": {
       "from": "1.0.4",
       "to": "1.0.4"
@@ -24,8 +419,8 @@
   {
     "status": "no-path",
     "message": "No declared upgrade path exists for these releases.",
-    "catalog_version": "1.1.1-r1",
-    "digest": "sha256:1b01b04f340c5f8333303b3ea8cd56474b215b14490f2ae5eb2f4bdf3caae7d3",
+    "catalog_version": "1.1.1-r2",
+    "digest": "sha256:c6b9f7eeac2d30925b7206d6eb2b67431fb7fe87ebe5ea1fe5ce1a33af91f05b",
     "request": {
       "from": "1.0.4",
       "to": "1.1.0"
@@ -37,8 +432,8 @@
   {
     "status": "planned",
     "message": "The planner selected a path. It did not run any checks.",
-    "catalog_version": "1.1.1-r1",
-    "digest": "sha256:1b01b04f340c5f8333303b3ea8cd56474b215b14490f2ae5eb2f4bdf3caae7d3",
+    "catalog_version": "1.1.1-r2",
+    "digest": "sha256:c6b9f7eeac2d30925b7206d6eb2b67431fb7fe87ebe5ea1fe5ce1a33af91f05b",
     "request": {
       "from": "1.0.4",
       "to": "1.1.1"
@@ -139,8 +534,21 @@
   {
     "status": "invalid-input",
     "message": "The target release precedes the source release. Select a later target.",
-    "catalog_version": "1.1.1-r1",
-    "digest": "sha256:1b01b04f340c5f8333303b3ea8cd56474b215b14490f2ae5eb2f4bdf3caae7d3",
+    "catalog_version": "1.1.1-r2",
+    "digest": "sha256:c6b9f7eeac2d30925b7206d6eb2b67431fb7fe87ebe5ea1fe5ce1a33af91f05b",
+    "request": {
+      "from": "1.1.0",
+      "to": "1.0.1"
+    },
+    "path": [],
+    "required_stops": [],
+    "legs": []
+  },
+  {
+    "status": "invalid-input",
+    "message": "The target release precedes the source release. Select a later target.",
+    "catalog_version": "1.1.1-r2",
+    "digest": "sha256:c6b9f7eeac2d30925b7206d6eb2b67431fb7fe87ebe5ea1fe5ce1a33af91f05b",
     "request": {
       "from": "1.1.0",
       "to": "1.0.4"
@@ -152,8 +560,8 @@
   {
     "status": "no-change",
     "message": "No upgrade is necessary.",
-    "catalog_version": "1.1.1-r1",
-    "digest": "sha256:1b01b04f340c5f8333303b3ea8cd56474b215b14490f2ae5eb2f4bdf3caae7d3",
+    "catalog_version": "1.1.1-r2",
+    "digest": "sha256:c6b9f7eeac2d30925b7206d6eb2b67431fb7fe87ebe5ea1fe5ce1a33af91f05b",
     "request": {
       "from": "1.1.0",
       "to": "1.1.0"
@@ -175,8 +583,8 @@
   {
     "status": "planned",
     "message": "The planner selected a path. It did not run any checks.",
-    "catalog_version": "1.1.1-r1",
-    "digest": "sha256:1b01b04f340c5f8333303b3ea8cd56474b215b14490f2ae5eb2f4bdf3caae7d3",
+    "catalog_version": "1.1.1-r2",
+    "digest": "sha256:c6b9f7eeac2d30925b7206d6eb2b67431fb7fe87ebe5ea1fe5ce1a33af91f05b",
     "request": {
       "from": "1.1.0",
       "to": "1.1.1"
@@ -265,8 +673,21 @@
   {
     "status": "invalid-input",
     "message": "The target release precedes the source release. Select a later target.",
-    "catalog_version": "1.1.1-r1",
-    "digest": "sha256:1b01b04f340c5f8333303b3ea8cd56474b215b14490f2ae5eb2f4bdf3caae7d3",
+    "catalog_version": "1.1.1-r2",
+    "digest": "sha256:c6b9f7eeac2d30925b7206d6eb2b67431fb7fe87ebe5ea1fe5ce1a33af91f05b",
+    "request": {
+      "from": "1.1.1",
+      "to": "1.0.1"
+    },
+    "path": [],
+    "required_stops": [],
+    "legs": []
+  },
+  {
+    "status": "invalid-input",
+    "message": "The target release precedes the source release. Select a later target.",
+    "catalog_version": "1.1.1-r2",
+    "digest": "sha256:c6b9f7eeac2d30925b7206d6eb2b67431fb7fe87ebe5ea1fe5ce1a33af91f05b",
     "request": {
       "from": "1.1.1",
       "to": "1.0.4"
@@ -278,8 +699,8 @@
   {
     "status": "invalid-input",
     "message": "The target release precedes the source release. Select a later target.",
-    "catalog_version": "1.1.1-r1",
-    "digest": "sha256:1b01b04f340c5f8333303b3ea8cd56474b215b14490f2ae5eb2f4bdf3caae7d3",
+    "catalog_version": "1.1.1-r2",
+    "digest": "sha256:c6b9f7eeac2d30925b7206d6eb2b67431fb7fe87ebe5ea1fe5ce1a33af91f05b",
     "request": {
       "from": "1.1.1",
       "to": "1.1.0"
@@ -291,8 +712,8 @@
   {
     "status": "no-change",
     "message": "No upgrade is necessary.",
-    "catalog_version": "1.1.1-r1",
-    "digest": "sha256:1b01b04f340c5f8333303b3ea8cd56474b215b14490f2ae5eb2f4bdf3caae7d3",
+    "catalog_version": "1.1.1-r2",
+    "digest": "sha256:c6b9f7eeac2d30925b7206d6eb2b67431fb7fe87ebe5ea1fe5ce1a33af91f05b",
     "request": {
       "from": "1.1.1",
       "to": "1.1.1"
