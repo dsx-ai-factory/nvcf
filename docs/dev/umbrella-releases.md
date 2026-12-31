@@ -179,6 +179,81 @@ anonymous downloads of every asset and record the `nvcf/X.Y.Z` tag commit and
 manifest digest. Product publication does not change the docs default or
 publish the site.
 
+## Update the upgrade paths
+
+The upgrade guide maintainer updates the catalog
+when preparing a release. QA reviews the evidence and its scope. The release
+owner approves the rules and the status of each transition.
+
+```mermaid
+flowchart LR
+    C["Upgrade catalog"] --> P["Go planner"]
+    M["Release manifests"] --> P
+    E["Pinned historical edition manifests"] --> P
+    P --> G["Documentation generator"]
+    T["Reviewed procedure summaries"] --> G
+    G --> D["Upgrade Paths chapter"]
+    G --> J["All release pairs in JSON"]
+```
+
+1. Add the repository-relative path of the final schema 2 manifest to
+   `docs/upgrade-paths.yaml`. Increment the catalog label for each revision.
+   The catalog includes the 1.0.1 documentation edition and the 1.0.4,
+   1.1.0 and 1.1.1 umbrella releases. The chapter also links to guidance
+   for 1.0.2 and 1.0.3. These two editions have no planner entries.
+
+   For a historical edition without an umbrella manifest, use
+   `legacy_editions`. Copy the original schema 1 `docs/edition-manifest.json`
+   from the approved commit in `fern/editions.yml` to
+   `docs/upgrade-paths/editions/<version>.json`. Record the edition version,
+   full commit SHA and SHA-256 of the original bytes in the catalog.
+   Include the copy in any embedded catalog. Never create a product
+   manifest for a documentation edition.
+2. Add one transition for each published procedure between listed releases.
+   Link the guide and its evidence. Record prerequisites, configuration,
+   stack order and checks. List the complete version combination after each
+   step in `allowed_states`, including the target. The planner takes each
+   update version from the target manifest. It checks peer versions in
+   schema 2 manifests. A historical edition supplies only the starting
+   stack versions. The guide maintainer reviews temporary combinations.
+3. Set a unique positive priority per source. Among the shortest paths the
+   planner compares priorities from the first transition onward. Lower
+   numbers take precedence. A manifest's `previous_version` selects the
+   example for the chapter. It never authorizes an upgrade.
+4. Record required stops with their reasons and checks. Both SemVer ranges
+   match the original request. A stop must lie strictly between the endpoints.
+   Record all applicable rules even when the catalog lacks a complete path.
+5. Record `documented` support for a published procedure. Use `not-assessed`
+   until QA records results. Use `validated` for successful tests within the
+   scope of the linked evidence. Only release qualification can authorize
+   `qualified` for a transition. A qualified product manifest alone cannot.
+6. Review `tools/upgrade-paths/chapter.md.tmpl` against the guides and test
+   evidence. Summarize the upgrade order, checks and limitations for each
+   starting version. Use `Direct` for each direct procedure and `Stop`
+   for each required stop. Use `Via` to show a two-stage path with one
+   required stop. The generator rejects a
+   mismatch in the route, qualification or stop range. Keep the procedure
+   links and stack versions in the catalog and manifests.
+7. Regenerate both files and run the checks from the repository root.
+
+```bash
+go run -C tools/upgrade-paths . --repo ../..
+go test -C src/libraries/go/lib -mod=vendor ./pkg/upgradeadvisor/...
+go test -C tools/upgrade-paths ./...
+./tools/ci/check-docs
+tools/ci/preview-docs --check
+```
+
+Commit the catalog with `upgrade-paths.md` and `upgrade-plans.json` under
+`docs/overview/release-notes/`. CI compares both files byte for byte.
+The SHA-256 digest covers the YAML bytes followed by the release manifests
+and then the historical edition copies. Within each list, the planner hashes
+each path, a zero byte and the file bytes in catalog order.
+Every completion check remains pending.
+
+For an existing maintained edition, use the reviewed generated files for
+that edition and its navigation. Follow [Correct docs without a release](#correct-docs-without-a-release).
+
 ## Prepare and activate maintained docs
 
 Maintained docs support qualified schema 1 and schema 2 products. Schema 1

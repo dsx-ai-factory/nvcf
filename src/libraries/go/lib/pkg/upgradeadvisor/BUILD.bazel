@@ -1,0 +1,29 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "upgradeadvisor",
+    srcs = [
+        "catalog.go",
+        "markdown.go",
+        "plan.go",
+    ],
+    importpath = "github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/upgradeadvisor",
+    visibility = ["//visibility:public"],
+    deps = [
+        "@com_github_masterminds_semver_v3//:semver",
+        "@in_yaml_go_yaml_v3//:yaml",
+    ],
+)
+
+go_test(
+    name = "upgradeadvisor_test",
+    srcs = [
+        "catalog_test.go",
+        "plan_test.go",
+    ],
+    embed = [":upgradeadvisor"],
+    deps = ["@in_yaml_go_yaml_v3//:yaml"],
+)

@@ -1,0 +1,138 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+schema_version: 1
+version: 1.1.1-r2
+manifests:
+  - deploy/releases/1.0.4/manifest.json
+  - deploy/releases/1.1.0/manifest.json
+  - deploy/releases/1.1.1/manifest.json
+
+legacy_editions:
+  # Copy docs/edition-manifest.json from the edition commit in fern/editions.yml.
+  - version: 1.0.1
+    commit: 570d4a47927c148159a1ec660b3ba746ccefece8
+    sha256: 8e5e31261d808c5f862885c2a35fcdf1eadcb97f5cbbce53fa0a08dd234d8215
+
+upgrade_stops:
+  - id: complete-1.0.4
+    version: 1.0.4
+    from: ">=1.0.1 <1.0.4"
+    to: "=1.1.1"
+    reason: The 1.1.1 procedure for the 1.0 series requires the 1.0.4 baseline.
+    checks:
+      - Verify the existing function response, secret access and queue progress on 1.0.4.
+
+transitions:
+  - id: 1.0.1-to-1.0.4
+    from: 1.0.1
+    to: 1.0.4
+    priority: 10
+    reason: Complete the 1.0.4 baseline before continuing to 1.1.1. The stack update order changes at 1.0.4.
+    procedure: ./1.0.2-to-1.0.4-upgrade.md
+    support: documented
+    qualification: validated
+    evidence: https://github.com/dsx-ai-factory/nvcf/issues/3428#issuecomment-7135688346
+    prerequisites:
+      - Schedule a maintenance window. Verify the 1.0.4 artifacts and back up configuration, databases and persistent volumes.
+      - Record the expected response of an existing function. Refresh the hostname policy before upgrading the compute plane.
+    configuration:
+      - Transfer deployment settings and secrets. Retain the target chart and image versions.
+      - Reuse the cluster registration and account ID. Keep Observability at 1.0.0.
+    steps:
+      - stack: compute-plane
+        check: Verify the operator, agents and backend on each GPU cluster. Drain pending work before the control-plane changes.
+      - stack: control-plane
+        check: Follow the OpenBao bridge, dependency migrations and core stages in order. Verify the upgrade receipt.
+    allowed_states:
+      - {control-plane: 1.0.1, compute-plane: 1.0.5, observability: 1.0.0}
+      - {control-plane: 1.0.10, compute-plane: 1.0.5, observability: 1.0.0}
+    checks:
+      - Invoke the existing function and compare the response. Check secret access. Resume submissions and verify queue progress.
+
+  - id: 1.0.1-to-1.1.0
+    from: 1.0.1
+    to: 1.1.0
+    priority: 20
+    reason: Use this procedure only when targeting 1.1.0. To reach 1.1.1 from 1.0.1, stop at 1.0.4 instead.
+    procedure: ./1.0.1-to-1.1.0-upgrade.md#cross-stack-upgrade-order
+    support: documented
+    qualification: validated
+    evidence: https://github.com/dsx-ai-factory/nvcf/issues/3375#issuecomment-7123266225
+    prerequisites:
+      - Schedule maintenance, back up data and configuration, and record canary results.
+      - Before NATS restarts, patch NVCA 3.10.0 through 3.10.2 to a compatible 3.10 patch at or above 3.10.3.
+      - Refresh the hostname policy and drain pending work.
+    configuration:
+      - Choose the high availability mode. Preserve the registration and account ID for each compute cluster.
+      - Use the target Observability package for this plan. The guide also permits keeping 1.0.0 outside this release combination.
+    steps:
+      - stack: control-plane
+        check: Follow the guide for dependencies, migrations, OpenBao pod replacement, core services and Cassandra replication.
+      - stack: observability
+        check: Verify the enabled observability components during the control-plane procedure. Check the control plane before upgrading GPU clusters.
+      - stack: compute-plane
+        check: Check each GPU cluster's registration, nodes and NVCA backend.
+    allowed_states:
+      - {control-plane: 1.1.5, compute-plane: 1.0.0, observability: 1.0.0}
+      - {control-plane: 1.1.5, compute-plane: 1.0.0, observability: 1.1.0}
+      - {control-plane: 1.1.5, compute-plane: 1.1.0, observability: 1.1.0}
+    checks:
+      - Verify the final diff exits with code 0 and shows no changes. Compare canary results and monitor the queue.
+
+  - id: 1.0.4-to-1.1.1
+    from: 1.0.4
+    to: 1.1.1
+    priority: 10
+    reason: Upgrade directly to 1.1.1 to keep the versioned OpenBao JWT plugin. Do not install 1.1.0 on 1.0.4.
+    procedure: ./1.0.4-to-1.1.1-upgrade.md#choose-your-upgrade-path
+    support: documented
+    qualification: validated
+    evidence: https://github.com/dsx-ai-factory/nvcf/issues/3428#issuecomment-7135688346
+    prerequisites:
+      - Schedule a maintenance window. Verify the artifacts and back up persistent data, secrets and configuration.
+      - Record canary results and cluster identities. Drain pending work before the first change.
+    configuration:
+      - Choose the high availability mode. Keep the target chart and image versions and reuse each compute registration.
+      - This plan uses the target Observability package. The guide also permits retaining 1.0.0 outside this exact release combination.
+    steps:
+      - stack: control-plane
+        check: Follow the staged procedure. Verify migrations, OpenBao and core services before the observability stages.
+      - stack: observability
+        check: During the control-plane procedure, verify the observability releases, then finish and verify the control plane.
+      - stack: compute-plane
+        check: Verify each GPU cluster is ready and retains its registration.
+    allowed_states:
+      - {control-plane: 1.1.9, compute-plane: 1.0.5, observability: 1.0.0}
+      - {control-plane: 1.1.9, compute-plane: 1.0.5, observability: 1.1.0}
+      - {control-plane: 1.1.9, compute-plane: 1.1.1, observability: 1.1.0}
+    checks:
+      - Verify the final control-plane diff exits with code 0 and shows no changes.
+      - Compare canary results and persistent data. Test a new function, a new task and secret access before resuming traffic.
+
+  - id: 1.1.0-to-1.1.1
+    from: 1.1.0
+    to: 1.1.1
+    priority: 10
+    reason: Apply the 1.1.1 patch with the OpenBao bridge before dependency migrations.
+    procedure: ./1.1.0-to-1.1.1-upgrade.md#choose-your-upgrade-path
+    support: documented
+    qualification: validated
+    evidence: https://github.com/dsx-ai-factory/nvcf/issues/3428#issuecomment-7135688346
+    prerequisites:
+      - Schedule a maintenance window. Verify the artifacts, spare capacity and backups of configuration, databases and persistent volumes.
+      - Pause submissions and drain pending work before the OpenBao bridge.
+    configuration:
+      - Transfer deployment settings and secrets. Keep the target pins and the existing compute registration and account ID.
+      - Keep the current Observability version. Check the cert-manager image settings if you use a mirror.
+    steps:
+      - stack: control-plane
+        check: Verify the OpenBao bridge, migrations, service health, upgrade receipt and canary response in the order in the guide.
+      - stack: compute-plane
+        check: Verify NVCA and the enabled collectors on each GPU cluster.
+    allowed_states:
+      - {control-plane: 1.1.9, compute-plane: 1.1.0, observability: 1.1.0}
+      - {control-plane: 1.1.9, compute-plane: 1.1.1, observability: 1.1.0}
+    checks:
+      - Verify the canary response and secret access. Resume submissions and monitor queue progress.
+      - Redeploy active functions and tasks to use the patched worker images.

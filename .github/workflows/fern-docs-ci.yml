@@ -35,6 +35,9 @@ on:
       - 'tools/ci/docs-links.toml'
       - 'tools/scripts/test/test-check-doc-links'
       - 'tools/docs-version-sync/**'
+      - 'tools/upgrade-paths/**'
+      - 'src/libraries/go/lib/pkg/upgradeadvisor/**'
+      - 'deploy/releases/*/manifest.json'
       - 'tools/scripts/test/test-run-fern'
       - 'tools/scripts/test/test-preview-docs'
       - 'tools/scripts/test/test-publish-docs'
@@ -81,6 +84,14 @@ jobs:
 
       - name: Test docs version and edition tooling
         run: go test -C tools/docs-version-sync ./...
+
+      - name: Test upgrade planning and documentation
+        run: |
+          go test -C src/libraries/go/lib -mod=vendor ./pkg/upgradeadvisor/...
+          go vet -C src/libraries/go/lib -mod=vendor ./pkg/upgradeadvisor/...
+          go test -C tools/upgrade-paths ./...
+          go vet -C tools/upgrade-paths ./...
+          GOOS=js GOARCH=wasm go test -C src/libraries/go/lib -mod=vendor -c -o "$RUNNER_TEMP/upgradeadvisor.test.wasm" ./pkg/upgradeadvisor
 
       - name: Validate documentation
         run: ./tools/ci/check-docs
