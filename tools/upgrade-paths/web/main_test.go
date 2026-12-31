@@ -42,7 +42,10 @@ func stagedFiles(t *testing.T) (string, string) {
 			t.Fatal(err)
 		}
 	}
-	if err := os.WriteFile(filepath.Join(site, notes+"upgrade-planner.mdx"), []byte("<UpgradePlanner />"), 0644); err != nil {
+	page := `import { UpgradePlanner } from "./UpgradePlanner"
+
+<UpgradePlanner />`
+	if err := os.WriteFile(filepath.Join(site, notes+"upgrade-planner.mdx"), []byte(page), 0644); err != nil {
 		t.Fatal(err)
 	}
 	for _, name := range []string{"planner.wasm", "wasm_exec.js", "LICENSE"} {
@@ -74,7 +77,7 @@ func TestStagePlanner(t *testing.T) {
 		t.Fatal(err)
 	}
 	for name, want := range map[string]string{
-		"fern/docs.yml":               "mdx-components:",
+		"fern/docs.yml":               "mdx-components:\n    - ../docs/overview/release-notes/UpgradePlanner.tsx\n",
 		"fern/navigation.yml":         "slug: upgrade-planner",
 		"fern/custom.css":             ".nvcf-upgrade-planner",
 		notes + "upgrade-paths.md":    "./upgrade-planner.mdx",
@@ -92,7 +95,7 @@ func TestStagePlanner(t *testing.T) {
 			}
 		}
 	}
-	source := read(t, site, "fern/components/UpgradePlanner.tsx")
+	source := read(t, site, notes+"UpgradePlanner.tsx")
 	for _, marker := range []string{"GO_RUNTIME", "GUIDE_SLUGS", "WASM_GZIP"} {
 		if strings.Contains(source, marker) {
 			t.Errorf("unresolved marker %s", marker)
@@ -105,6 +108,22 @@ func TestStagePlanner(t *testing.T) {
 	}
 	if err := stage(site, assets); err == nil {
 		t.Fatal("staging twice must not duplicate navigation")
+	}
+}
+
+func TestRejectUnresolvedImport(t *testing.T) {
+	site, assets := stagedFiles(t)
+	if err := os.WriteFile(filepath.Join(site, "docs-build-receipt.json"), []byte("{}"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	page := `import { UpgradePlanner } from "@/components/UpgradePlanner"
+
+<UpgradePlanner />`
+	if err := os.WriteFile(filepath.Join(site, notes+"upgrade-planner.mdx"), []byte(page), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := stage(site, assets); err == nil || !strings.Contains(err.Error(), "UpgradePlanner component") {
+		t.Fatalf("expected unresolved import rejection, got %v", err)
 	}
 }
 
