@@ -67,6 +67,23 @@ func MarkdownBody(r Result) string {
 	return renderBody(r, true)
 }
 
+// Standalone plans have no release notes directory. Only resolve guides with
+// a known Fern slug, leaving external URLs and custom catalog paths intact.
+var procedureSlugs = map[string]string{
+	"./1.0.2-to-1.0.4-upgrade.md": "1-0-2-to-1-0-4-upgrade",
+	"./1.0.1-to-1.1.0-upgrade.md": "1-0-1-to-1-1-0-upgrade",
+	"./1.0.4-to-1.1.1-upgrade.md": "1-0-4-to-1-1-1-upgrade",
+	"./1.1.0-to-1.1.1-upgrade.md": "1-1-0-to-1-1-1-upgrade",
+}
+
+func procedureURL(link string) string {
+	file, _, _ := strings.Cut(link, "#")
+	if slug, ok := procedureSlugs[file]; ok {
+		return "https://docs.nvidia.com/nvcf/release-notes/" + slug + link[len(file):]
+	}
+	return link
+}
+
 func renderBody(r Result, markdown bool) string {
 	var b strings.Builder
 	prose := plainText
@@ -118,11 +135,12 @@ func renderBody(r Result, markdown bool) string {
 	}
 	for i, leg := range r.Legs {
 		title := fmt.Sprintf("Transition %d of %d: Upgrade %s to %s", i+1, len(r.Legs), leg.From, leg.To)
+		procedure := procedureURL(leg.Procedure)
 		if markdown {
-			fmt.Fprintf(&b, "\n## %s\n", link(title, leg.Procedure))
+			fmt.Fprintf(&b, "\n## %s\n", link(title, procedure))
 		} else {
 			line := strings.Repeat("-", 56)
-			fmt.Fprintf(&b, "\n%s\n%s\n%s\nProcedure: %s\n", line, title, line, leg.Procedure)
+			fmt.Fprintf(&b, "\n%s\n%s\n%s\nProcedure: %s\n", line, title, line, procedure)
 		}
 		writeLeg(&b, leg, prose, code, link)
 		if rules := stops[leg.To]; len(rules) > 0 {

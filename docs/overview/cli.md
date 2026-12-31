@@ -103,7 +103,9 @@ standard output, including on exits 6 and 7. The plan lists required stops,
 stack versions, procedures and pending checks. A selected path does not
 establish that the upgrade is qualified. Review the
 [Upgrade Paths](./release-notes/upgrade-paths.md) and follow each linked guide.
-Relative procedure links start in the release notes directory.
+Text and Markdown link to the published upgrade guides. The CLI does not
+contact the documentation site. JSON keeps the original catalog links.
+Relative links start in the release notes directory.
 
 | Exit code | Status | Action |
 | --- | --- | --- |

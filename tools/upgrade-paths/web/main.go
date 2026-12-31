@@ -55,6 +55,38 @@ func main() {
 const notes = "docs/overview/release-notes/"
 const componentPath = notes + "UpgradePlanner.tsx"
 
+func guideSlugs(nav []byte) (map[string]string, error) {
+	var navigation struct {
+		Navigation []struct {
+			Tab    string
+			Layout []struct {
+				Section  string
+				Contents []struct{ Path, Slug string }
+			}
+		}
+	}
+	if err := yaml.Unmarshal(nav, &navigation); err != nil {
+		return nil, err
+	}
+	slugs := map[string]string{}
+	for _, tab := range navigation.Navigation {
+		if tab.Tab != "release-notes" {
+			continue
+		}
+		for _, section := range tab.Layout {
+			if section.Section != "Upgrade Notes" {
+				continue
+			}
+			for _, entry := range section.Contents {
+				if strings.HasPrefix(entry.Path, "../"+notes) && entry.Slug != "" {
+					slugs["./"+path.Base(entry.Path)] = entry.Slug
+				}
+			}
+		}
+	}
+	return slugs, nil
+}
+
 func stage(site, assets string) error {
 	root, err := os.OpenRoot(site)
 	if err != nil {
@@ -89,33 +121,9 @@ func stage(site, assets string) error {
 	if err != nil {
 		return err
 	}
-	var navigation struct {
-		Navigation []struct {
-			Tab    string
-			Layout []struct {
-				Section  string
-				Contents []struct{ Path, Slug string }
-			}
-		}
-	}
-	if err := yaml.Unmarshal(nav, &navigation); err != nil {
+	slugs, err := guideSlugs(nav)
+	if err != nil {
 		return err
-	}
-	slugs := map[string]string{}
-	for _, tab := range navigation.Navigation {
-		if tab.Tab != "release-notes" {
-			continue
-		}
-		for _, section := range tab.Layout {
-			if section.Section != "Upgrade Notes" {
-				continue
-			}
-			for _, entry := range section.Contents {
-				if strings.HasPrefix(entry.Path, "../"+notes) && entry.Slug != "" {
-					slugs["./"+path.Base(entry.Path)] = entry.Slug
-				}
-			}
-		}
 	}
 	if slugs["./upgrade-paths.md"] != "upgrade-paths" {
 		return fmt.Errorf("missing Development Upgrade Paths navigation")

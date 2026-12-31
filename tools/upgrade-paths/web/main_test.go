@@ -23,6 +23,7 @@ import (
 	"strings"
 	"testing"
 
+	advisor "github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/upgradeadvisor"
 	"go.yaml.in/yaml/v3"
 )
 
@@ -63,6 +64,36 @@ func read(t *testing.T, dir, file string) string {
 		t.Fatal(err)
 	}
 	return string(data)
+}
+
+func TestStandaloneProcedureLinksMatchFern(t *testing.T) {
+	const repo = "../../.."
+	slugs, err := guideSlugs([]byte(read(t, repo, "fern/navigation.yml")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	catalog, err := advisor.Load(os.DirFS(repo))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, leg := range catalog.Transitions {
+		want := leg.Procedure
+		if strings.HasPrefix(want, "./") {
+			file, _, _ := strings.Cut(want, "#")
+			if slugs[file] == "" {
+				t.Fatalf("missing Fern page for %s", file)
+			}
+			want = "https://docs.nvidia.com/nvcf/release-notes/" + slugs[file] + strings.TrimPrefix(want, file)
+		}
+		plan := advisor.Result{Status: advisor.Planned, Legs: []advisor.Transition{leg}}
+		if !strings.Contains(advisor.Text(plan), "Procedure: "+want+"\n") ||
+			!strings.Contains(advisor.Markdown(plan), "]("+advisor.EscapeMarkdownURL(want)+")") {
+			t.Errorf("expected procedure %s in text and Markdown for %s", want, leg.ID)
+		}
+		if plan.Legs[0].Procedure != leg.Procedure {
+			t.Errorf("rendering changed the JSON procedure for %s", leg.ID)
+		}
+	}
 }
 
 func TestStagePlanner(t *testing.T) {

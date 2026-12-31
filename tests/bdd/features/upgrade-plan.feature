@@ -42,6 +42,8 @@ Feature: Plan a self-hosted upgrade offline
       | Completion checks (pending)               |
       | [PENDING]                                 |
       | Transition 2 of 2: Upgrade 1.0.4 to 1.1.1 |
+    And the command output should contain "Procedure: https://docs.nvidia.com/nvcf/release-notes/1-0-2-to-1-0-4-upgrade"
+    And the command output should contain "Procedure: https://docs.nvidia.com/nvcf/release-notes/1-0-4-to-1-1-1-upgrade#choose-your-upgrade-path"
 
   Scenario: Display a Markdown procedure for the maintenance window
     When I successfully run command:
@@ -50,7 +52,7 @@ Feature: Plan a self-hosted upgrade offline
       """
     Then the command output should contain "# Upgrade plan"
     And the command output should contain "Transition 1 of 1: Upgrade 1.1.0 to 1.1.1"
-    And the command output should contain "choose-your-upgrade-path"
+    And the command output should contain "](https://docs.nvidia.com/nvcf/release-notes/1-1-0-to-1-1-1-upgrade#choose-your-upgrade-path)"
     And the command output should contain "Completion checks (pending)"
 
   Scenario: Use a local copy of the reviewed catalog

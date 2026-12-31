@@ -58,12 +58,14 @@ func TestUpgradePlanFeatureFileWiresToSteps(t *testing.T) {
 		switch {
 		case strings.Contains(command, "--from 1.0.1 --to 1.1.1"):
 			return harness.Result{Stdout: "Required upgrade stops: 1\n1.0.1 -> [STOP] 1.0.4 -> 1.1.1\n" +
-				"Transition 1 of 2: Upgrade 1.0.1 to 1.0.4\n[STOP] Required upgrade stop: 1.0.4\n" +
+				"Transition 1 of 2: Upgrade 1.0.1 to 1.0.4\nProcedure: https://docs.nvidia.com/nvcf/release-notes/1-0-2-to-1-0-4-upgrade\n" +
+				"[STOP] Required upgrade stop: 1.0.4\n" +
 				"requires the 1.0.4 baseline\nComplete these checks before Transition 2\n" +
-				"Completion checks (pending)\n[PENDING]\nTransition 2 of 2: Upgrade 1.0.4 to 1.1.1"}, true
+				"Completion checks (pending)\n[PENDING]\nTransition 2 of 2: Upgrade 1.0.4 to 1.1.1\n" +
+				"Procedure: https://docs.nvidia.com/nvcf/release-notes/1-0-4-to-1-1-1-upgrade#choose-your-upgrade-path"}, true
 		case strings.Contains(command, "--output markdown"):
-			return harness.Result{Stdout: "# Upgrade plan\nTransition 1 of 1: Upgrade 1.1.0 to 1.1.1\n" +
-				"choose-your-upgrade-path\nCompletion checks (pending)"}, true
+			return harness.Result{Stdout: "# Upgrade plan\n[Transition 1 of 1: Upgrade 1.1.0 to 1.1.1]" +
+				"(https://docs.nvidia.com/nvcf/release-notes/1-1-0-to-1-1-1-upgrade#choose-your-upgrade-path)\nCompletion checks (pending)"}, true
 		case strings.Contains(command, "--catalog"):
 			return harness.Result{Stdout: "Catalog override\nStack update order"}, true
 		}
