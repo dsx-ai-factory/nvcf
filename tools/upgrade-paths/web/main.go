@@ -52,6 +52,7 @@ func main() {
 }
 
 const notes = "docs/overview/release-notes/"
+const componentPath = notes + "UpgradePlanner.tsx"
 
 func stage(site, assets string) error {
 	root, err := os.OpenRoot(site)
@@ -79,7 +80,8 @@ func stage(site, assets string) error {
 	if err != nil {
 		return err
 	}
-	if !bytes.Contains(page, []byte("<UpgradePlanner />")) {
+	if !bytes.Contains(page, []byte(`import { UpgradePlanner } from "./UpgradePlanner"`)) ||
+		!bytes.Contains(page, []byte("<UpgradePlanner />")) {
 		return fmt.Errorf("missing UpgradePlanner component in the Development page")
 	}
 	nav, err := root.ReadFile("fern/navigation.yml")
@@ -141,12 +143,10 @@ func stage(site, assets string) error {
 	if err != nil {
 		return err
 	}
-	if err := root.MkdirAll("fern/components", 0755); err != nil {
-		return err
-	}
-	// Keep the checked-in chapter and the approved release editions unchanged.
+	// The page is outside fern/, where Fern cannot resolve @/components.
+	// Put the component beside the page and register only the generated file.
 	for _, edit := range []struct{ name, anchor, insert string }{
-		{"fern/docs.yml", "title: NVIDIA Cloud Functions\n", "\nexperimental:\n  mdx-components:\n    - ./components\n"},
+		{"fern/docs.yml", "title: NVIDIA Cloud Functions\n", "\nexperimental:\n  mdx-components:\n    - ../" + componentPath + "\n"},
 		{"fern/navigation.yml", "      slug: upgrade-paths\n", "    - page: Upgrade Planner\n      path: ../" + notes + "upgrade-planner.mdx\n      slug: upgrade-planner\n"},
 		{notes + "upgrade-paths.md", "# Upgrade Paths\n", "\n[Plan an upgrade in your browser](./upgrade-planner.mdx).\n"},
 		{"docs/overview/cli.md", "## Plan an upgrade offline\n", "\nYou can also use the [Web planner](./release-notes/upgrade-planner.mdx).\n"},
@@ -170,7 +170,7 @@ func stage(site, assets string) error {
 	if err := root.WriteFile("fern/custom.css", append(css, styles...), 0644); err != nil {
 		return err
 	}
-	return root.WriteFile("fern/components/UpgradePlanner.tsx", []byte(source), 0644)
+	return root.WriteFile(componentPath, []byte(source), 0644)
 }
 
 // Package the module and its matching Go runtime with the component. Fern
