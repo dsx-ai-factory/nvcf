@@ -53,8 +53,8 @@ public class InvocationAssertionTokenController {
 
     public static final String DESC_200 = "Invocation assertion token is issued";
     public static final String DESC_403 = """
-            Either missing scope in the auth(JWT / ApiKey) token and/or missing resource entry
-             in the ApiKey for the function.
+            The caller used an invocation token, lacks the required scope, or used an API key
+            without access to the requested function.
             """;
     public static final String DESC_429 =
             "Client is doing too many requests per second and should slow down request rate.";

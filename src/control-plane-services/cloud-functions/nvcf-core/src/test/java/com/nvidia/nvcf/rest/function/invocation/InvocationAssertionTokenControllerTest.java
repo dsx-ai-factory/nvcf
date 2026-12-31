@@ -537,9 +537,9 @@ class InvocationAssertionTokenControllerTest extends BaseFunctionInvocationTest 
     }
 
     @Test
-    void assertionTokenCannotWidenVersionsOnSingleFunctionEndpoint() {
+    void assertionTokenCannotIssueSingleFunctionTokenForItsOwnFunction() {
         setFunctionActive(TEST_FUNCTION_ID, TEST_VERSION_ID_1);
-        var token = assertionToken(new BasicFunctionDto(TEST_FUNCTION_ID, TEST_VERSION_ID_1));
+        var token = assertionToken(new BasicFunctionDto(TEST_FUNCTION_ID, null));
 
         var response = issueSingleFunctionToken(token, TEST_FUNCTION_ID);
 
@@ -547,16 +547,14 @@ class InvocationAssertionTokenControllerTest extends BaseFunctionInvocationTest 
     }
 
     @Test
-    void assertionTokenCanIssueTokenWithinItsFunctions() {
+    void assertionTokenCannotIssueBulkTokenWithinItsFunctions() {
         setFunctionActive(TEST_FUNCTION_ID, TEST_VERSION_ID_1);
         var token = assertionToken(new BasicFunctionDto(TEST_FUNCTION_ID, null));
 
         var response = issueBulkToken(token,
                                       new BasicFunctionDto(TEST_FUNCTION_ID, TEST_VERSION_ID_1));
 
-        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
-        assertThat(intendedFunctions(response))
-                .containsExactly(new BasicFunctionDto(TEST_FUNCTION_ID, TEST_VERSION_ID_1));
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.FORBIDDEN);
     }
 
     @Test
