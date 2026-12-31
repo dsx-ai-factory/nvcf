@@ -201,7 +201,7 @@ class MigrationReadGateIntegrationTest {
         keysDao.create(KEY_VO_1, owner);
         template.insert(OwnerStatusByAccountModel.builder()
                 .ncaId(properties.getNcaId()).ownerType(owner.getOwnerType()).ownerId(owner.getOwnerId())
-                .ownerStatus(accountStatus).createdAt(TEST_TIME).updatedAt(TEST_TIME.plusSeconds(60)).build());
+                .ownerStatus(accountStatus).createdAt(TEST_TIME).updatedAt(TEST_TIME.minusSeconds(60)).build());
         var key = keyLoader.loadKeyByHash(KEY_VO_1.getKeyHash());
 
         for (var completed : new boolean[] {false, true, false}) {
@@ -216,6 +216,25 @@ class MigrationReadGateIntegrationTest {
             } else {
                 ownerValidator.assertKeyOwnerValid(key);
             }
+        }
+    }
+
+    @Test
+    void newerAccountSuspensionIsNotHiddenByTheLegacyStatusAfterAMarkerReset() {
+        var owner = KEY_OWNER_VO_1.toBuilder().ownerStatus(ACTIVE).build();
+        keysDao.create(KEY_VO_1, owner);
+        template.insert(OwnerStatusByAccountModel.builder()
+                .ncaId(properties.getNcaId()).ownerType(owner.getOwnerType()).ownerId(owner.getOwnerId())
+                .ownerStatus(SUSPENDED).createdAt(TEST_TIME).updatedAt(TEST_TIME.plusSeconds(60)).build());
+        var key = keyLoader.loadKeyByHash(KEY_VO_1.getKeyHash());
+
+        for (var completed : new boolean[] {true, false}) {
+            setMarker(completed);
+            ownerValidator.invalidateCaches();
+            assertThat(adminFacade.getKeyOwner(owner.getOwnerType(), owner.getOwnerId()).getStatus())
+                    .isEqualTo(SUSPENDED);
+            assertThatThrownBy(() -> ownerValidator.assertKeyOwnerValid(key))
+                    .isInstanceOf(NotFoundException.class);
         }
     }
 

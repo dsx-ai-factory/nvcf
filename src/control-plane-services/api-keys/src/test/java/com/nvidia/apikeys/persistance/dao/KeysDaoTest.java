@@ -498,7 +498,7 @@ class KeysDaoTest {
         when(markers.isCompleted(COMPLETION_MARKER_TABLE_NAME, COMPLETION_MARKER_RECORD_KEY)).thenReturn(false, true, false);
         when(properties.getNcaId()).thenReturn(NCA_ID);
         var accountStatus = OWNER_STATUS_MODEL_1.toBuilder().ownerStatus(KeyOwnerStatus.SUSPENDED)
-                .updatedAt(TEST_TIME.plusSeconds(60)).build();
+                .updatedAt(TEST_TIME.minusSeconds(60)).build();
         var accountOwner = KEY_OWNER_VO_1.toBuilder().ownerStatus(accountStatus.getOwnerStatus())
                 .ownerStatusUpdatedAt(accountStatus.getUpdatedAt()).build();
         var legacyStatus = KEY_BY_OWNER_AND_SERVICE_MODEL_1;
@@ -523,6 +523,50 @@ class KeysDaoTest {
 
         verify(ownerStatusRepository).findByNcaIdAndOwnerTypeAndOwnerId(NCA_ID, USER, USER_KEY_OWNER_ID_1);
         verifyNoInteractions(keyByOwnerAndServiceRepositoryMock, keyOwnerVoBuilder);
+    }
+
+    @Test
+    void suspensionThatReachedOnlyTheAccountRowSurvivesAMarkerReset() {
+        var suspended = KEY_OWNER_VO_1.toBuilder().ownerStatus(KeyOwnerStatus.SUSPENDED)
+                .ownerStatusUpdatedAt(TEST_TIME.plusSeconds(60)).build();
+        var accountStatus = OWNER_STATUS_MODEL_1.toBuilder().ownerStatus(KeyOwnerStatus.SUSPENDED)
+                .updatedAt(suspended.getOwnerStatusUpdatedAt()).build();
+        mockOwnerStatusBatch(suspended);
+        when(cassandraBatchOperationsMock.execute()).thenThrow(batchlogTimeout());
+        when(markers.isCompleted(COMPLETION_MARKER_TABLE_NAME, COMPLETION_MARKER_RECORD_KEY))
+                .thenReturn(true, false);
+        when(cassandraTemplateMock.getCqlOperations()).thenReturn(cqlOperations);
+        when(cqlOperations.execute(any(SimpleStatement.class))).thenAnswer(invocation -> {
+            SimpleStatement statement = invocation.getArgument(0);
+            if (statement.getQuery().contains("keys_by_owner_and_service (")) {
+                throw writeTimeout("SIMPLE");
+            }
+            return true;
+        });
+        assertThatThrownBy(() -> dao.save(suspended)).isInstanceOf(ServiceUnavailableException.class);
+
+        when(ownerStatusRepository.findByNcaIdAndOwnerTypeAndOwnerId(NCA_ID, USER, USER_KEY_OWNER_ID_1))
+                .thenReturn(Optional.of(accountStatus));
+        when(keyByOwnerAndServiceRepositoryMock.findFirstByOwnerTypeAndOwnerId(USER, USER_KEY_OWNER_ID_1))
+                .thenReturn(Optional.of(KEY_BY_OWNER_AND_SERVICE_MODEL_1));
+        when(keyOwnerVoBuilder.getKeyOwnerVoFromModel(accountStatus)).thenReturn(suspended);
+
+        assertThat(dao.getKeyOwner(USER, USER_KEY_OWNER_ID_1)).contains(suspended);
+    }
+
+    @Test
+    void legacyStatusStillWinsBeforeCutoverWhenItIsNewer() {
+        var accountStatus = OWNER_STATUS_MODEL_1.toBuilder().ownerStatus(KeyOwnerStatus.SUSPENDED)
+                .updatedAt(TEST_TIME.minusSeconds(60)).build();
+        when(markers.isCompleted(COMPLETION_MARKER_TABLE_NAME, COMPLETION_MARKER_RECORD_KEY)).thenReturn(false);
+        when(properties.getNcaId()).thenReturn(NCA_ID);
+        when(ownerStatusRepository.findByNcaIdAndOwnerTypeAndOwnerId(NCA_ID, USER, USER_KEY_OWNER_ID_1))
+                .thenReturn(Optional.of(accountStatus));
+        when(keyByOwnerAndServiceRepositoryMock.findFirstByOwnerTypeAndOwnerId(USER, USER_KEY_OWNER_ID_1))
+                .thenReturn(Optional.of(KEY_BY_OWNER_AND_SERVICE_MODEL_1));
+        when(keyOwnerVoBuilder.getKeyOwnerVoFromModel(KEY_BY_OWNER_AND_SERVICE_MODEL_1)).thenReturn(KEY_OWNER_VO_1);
+
+        assertThat(dao.getKeyOwner(USER, USER_KEY_OWNER_ID_1)).contains(KEY_OWNER_VO_1);
     }
 
     @Test

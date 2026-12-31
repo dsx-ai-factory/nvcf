@@ -210,8 +210,28 @@ public class KeysDao {
         // need to be careful here when listing without service id to get key owner status
         // you're no guaranteed to have any keys so user may come back with all fields as null
         // except for partition key and static column values that will stick forever
-        return keyByOwnerAndServiceRepository.findFirstByOwnerTypeAndOwnerId(type, subject)
-                .map(keyOwnerVoBuilder::getKeyOwnerVoFromModel);
+        var legacyOwner = keyByOwnerAndServiceRepository.findFirstByOwnerTypeAndOwnerId(type, subject);
+        // After a marker reset a status write that reached only the account row must not be hidden by the stale legacy row
+        var newerAccountStatus = ownerStatusRepository.findByNcaIdAndOwnerTypeAndOwnerId(
+                        properties.getNcaId(), type, subject)
+                .filter(accountStatus -> isNewerThanLegacyStatus(accountStatus, legacyOwner));
+        if (newerAccountStatus.isPresent()) {
+            return newerAccountStatus.map(keyOwnerVoBuilder::getKeyOwnerVoFromModel);
+        }
+        return legacyOwner.map(keyOwnerVoBuilder::getKeyOwnerVoFromModel);
+    }
+
+    private boolean isNewerThanLegacyStatus(OwnerStatusByAccountModel accountStatus,
+            Optional<KeyByOwnerAndServiceModel> legacyOwner) {
+        if (accountStatus.getOwnerStatus() == null) {
+            return false;
+        }
+        if (legacyOwner.isEmpty()) {
+            return true;
+        }
+        var legacyUpdatedAt = legacyOwner.map(KeyByOwnerAndServiceModel::getOwnerStatusUpdatedAt).orElse(null);
+        return accountStatus.getUpdatedAt() != null && legacyUpdatedAt != null
+                && accountStatus.getUpdatedAt().isAfter(legacyUpdatedAt);
     }
 
     public Optional<KeyByOwnerAndServiceVo> getKeyByOwnerAndServiceAndId(
