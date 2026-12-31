@@ -37,8 +37,9 @@ use super::test_support::test_proxy_app_state_with_lb_config;
 use super::{OpenAiProxyEndpoint, ProxyAppState, ProxyRequestError, prepare_proxy_request};
 use crate::load_balancer::routing_methods::{UPDATE_HINT, routing_methods};
 use crate::load_balancer::{
-    LoadBalancerAlgorithm, LoadBalancerAlgorithmConfig, LoadBalancerConfig, LoadBalancerRouter,
-    PowerOfNAlgorithmConfig, WaitAndWidenAlgorithmConfig, create_load_balancer_with_config,
+    LoadBalancerAlgorithm, LoadBalancerAlgorithmConfig, LoadBalancerAlgorithmOverride,
+    LoadBalancerConfig, LoadBalancerRouter, PowerOfNAlgorithmConfig, WaitAndWidenAlgorithmConfig,
+    create_load_balancer_with_config,
 };
 
 const STARGATE_GUIDE: Doc = Doc {
@@ -127,6 +128,55 @@ fn routing_methods_match_the_algorithm_parsers() {
             method.name,
             "the {algorithm} load balancer displays a different name.\n{UPDATE_HINT}"
         );
+    }
+}
+
+/// Every spelling must select the same method wherever an `lb-config.json`
+/// names one, after Stargate builds its router from the file.
+#[test]
+fn every_routing_method_spelling_parses_in_lb_config_files() {
+    for method in &routing_methods().methods {
+        let algorithm = method.algorithm();
+        for spelling in method.spellings() {
+            let raw = serde_json::json!({
+                "default": spelling,
+                "request_algorithms": { spelling: spelling },
+                "models": {
+                    "short": spelling,
+                    "detailed": {
+                        "algorithm": spelling,
+                        "request_algorithms": { spelling: { "algorithm": spelling } },
+                    },
+                },
+            })
+            .to_string();
+            let context = format!("lb config naming `{spelling}`");
+            let config: LoadBalancerConfig = serde_json::from_str(&raw)
+                .unwrap_or_else(|error| panic!("{context}: {error}\n{UPDATE_HINT}"));
+            let router = LoadBalancerRouter::from_config(&config)
+                .unwrap_or_else(|error| panic!("{context}: {error}\n{UPDATE_HINT}"));
+            let algorithm_override = LoadBalancerAlgorithmOverride::parse(spelling)
+                .unwrap_or_else(|error| panic!("{context}: override {error:?}\n{UPDATE_HINT}"));
+
+            assert_eq!(config.default, algorithm, "{context}: default");
+            for model in ["short", "detailed", "unlisted"] {
+                assert_eq!(
+                    router.algorithm_config(model).algorithm(),
+                    algorithm,
+                    "{context}: model {model}\n{UPDATE_HINT}"
+                );
+                let resolved = router
+                    .resolve_algorithm_override(model, Some(&algorithm_override))
+                    .unwrap_or_else(|error| {
+                        panic!("{context}: request algorithm for {model}: {error:?}")
+                    });
+                assert_eq!(
+                    resolved.config().algorithm(),
+                    algorithm,
+                    "{context}: request algorithm for {model}\n{UPDATE_HINT}"
+                );
+            }
+        }
     }
 }
 
