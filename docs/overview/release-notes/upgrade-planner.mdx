@@ -1,0 +1,22 @@
+# Upgrade Planner
+
+Select your current NVCF product release and the target release.
+Choose `Plan upgrade` to see the path and the equivalent CLI command.
+The planner runs in your browser. It does not inspect your installation
+or execute the upgrade. All checks remain pending.
+
+import { UpgradePlanner } from "@/components/UpgradePlanner"
+
+<UpgradePlanner />
+
+## Use the plan
+
+Review the procedures and check the qualification status of each transition.
+See [Upgrade Paths](./upgrade-paths.md) for the scope of the published guides.
+
+Download JSON for automation or Markdown for your maintenance notes.
+A shared link includes the selected releases. It uses the catalog available
+when you open the link. Compare the digest with your saved plan.
+
+For disconnected installations, use the
+[offline CLI command](../cli.md#plan-an-upgrade-offline).

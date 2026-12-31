@@ -26,6 +26,7 @@ on:
       - 'fern/**'
       - 'tools/ci/run-fern'
       - 'tools/ci/check-docs'
+      - 'tools/ci/build-upgrade-planner'
       - 'tools/ci/check-doc-version-sync'
       - 'tools/ci/check-doc-editions'
       - 'tools/ci/preview-docs'
@@ -98,6 +99,8 @@ jobs:
 
       - name: Validate the staged edition layout
         if: ${{ !cancelled() }}
+        env:
+          NVCF_WEB_PLANNER: ${{ github.event_name == 'pull_request' && github.base_ref == 'main' && '1' || '0' }}
         run: ./tools/ci/preview-docs --check
 
   preview:
