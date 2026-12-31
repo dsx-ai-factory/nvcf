@@ -121,7 +121,17 @@ func (d chapterData) Direct(from, to, qualification string) (procedure, error) {
 	return procedure{link, guide, d.catalog.Releases[from].Stacks, d.catalog.Releases[to].Stacks}, nil
 }
 
-// Earlier documentation editions have no manifests or planner results.
+// Verify the full request. Two valid direct procedures alone do not prove
+// that the planner selects this stop for the requested destination.
+func (d chapterData) Via(from, stop, to string) (string, error) {
+	result := advisor.Plan(d.catalog, advisor.Request{From: from, To: to})
+	if result.Status != advisor.Planned || len(result.Path) != 3 || result.Path[1].Version != stop ||
+		len(result.RequiredStops) != 1 || result.RequiredStops[0].Version != stop {
+		return "", fmt.Errorf("review the required stop at %s for %s to %s", stop, from, to)
+	}
+	return fmt.Sprintf("%s -> %s -> %s", result.Path[0].Version, result.Path[1].Version, result.Path[2].Version), nil
+}
+
 func (d chapterData) Stop(version, from, to string) (advisor.StopRule, error) {
 	for _, rule := range d.catalog.Stops {
 		if rule.Version == version && rule.From == from && rule.To == to {

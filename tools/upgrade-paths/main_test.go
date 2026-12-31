@@ -24,6 +24,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -33,6 +34,64 @@ import (
 
 const repo = "../.."
 
+func TestRequiredStopFrom101(t *testing.T) {
+	cat, err := advisor.Load(os.DirFS(repo))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := advisor.Request{From: "1.0.1", To: "1.1.1"}
+	assertStop := func(status string) {
+		t.Helper()
+		r := advisor.Plan(cat, req)
+		if r.Status != status || len(r.RequiredStops) != 1 || r.RequiredStops[0].Version != "1.0.4" {
+			t.Fatalf("wrong result or required stops: %+v", r)
+		}
+		if status == advisor.NoPath {
+			if len(r.Path) != 0 || len(r.Legs) != 0 {
+				t.Fatalf("unexpected bypass: %+v", r)
+			}
+			return
+		}
+		want := []advisor.Release{cat.Releases[req.From], cat.Releases["1.0.4"], cat.Releases[req.To]}
+		if !slices.Equal(r.Path, want) || len(r.Legs) != 2 || r.Legs[0].To != "1.0.4" || r.Legs[1].From != "1.0.4" {
+			t.Fatalf("unexpected route: %+v", r)
+		}
+		if !strings.Contains(advisor.Markdown(r), "Required upgrade stop: 1.0.4") {
+			t.Fatal("missing stop in the planner's Markdown")
+		}
+	}
+	assertStop(advisor.Planned)
+
+	// Load puts the preferred edge first. Give the alternative route that
+	// position and confirm that only the stop prevents its selection.
+	legs := cat.Transitions
+	i := slices.IndexFunc(legs, func(t advisor.Transition) bool { return t.From == req.From && t.To == "1.0.4" })
+	j := slices.IndexFunc(legs, func(t advisor.Transition) bool { return t.From == req.From && t.To == "1.1.0" })
+	if i < 0 || j < 0 {
+		t.Fatal("missing direct procedures from 1.0.1")
+	}
+	if i < j {
+		legs[i].Priority, legs[j].Priority = legs[j].Priority, legs[i].Priority
+		legs[i], legs[j] = legs[j], legs[i]
+	}
+	withoutStop := *cat
+	withoutStop.Stops = nil
+	if alt := advisor.Plan(&withoutStop, req); len(alt.Path) != 3 || alt.Path[1].Version != "1.1.0" {
+		t.Fatalf("expected competing route through 1.1.0: %+v", alt)
+	}
+	if _, err := (chapterData{catalog: &withoutStop}).Via(req.From, "1.0.4", req.To); err == nil {
+		t.Fatal("the chapter must not advertise a stop the planner did not require")
+	}
+	assertStop(advisor.Planned)
+	cat.Transitions = slices.DeleteFunc(cat.Transitions, func(leg advisor.Transition) bool {
+		return leg.From == req.From && leg.To == "1.0.4"
+	})
+	assertStop(advisor.NoPath)
+	if _, err := (chapterData{catalog: cat}).Via(req.From, "1.0.4", req.To); err == nil {
+		t.Fatal("the chapter must not display a route with a missing procedure")
+	}
+}
+
 func TestPublishedPaths(t *testing.T) {
 	files := os.DirFS(repo)
 	cat, err := advisor.Load(files)
@@ -40,6 +99,8 @@ func TestPublishedPaths(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, pair := range []struct{ from, to, status, order string }{
+		{"1.0.1", "1.0.4", advisor.Planned, "compute-plane control-plane"},
+		{"1.0.1", "1.1.0", advisor.Planned, "control-plane observability compute-plane"},
 		{"1.0.4", "1.1.1", advisor.Planned, "control-plane observability compute-plane"},
 		{"1.1.0", "1.1.1", advisor.Planned, "control-plane compute-plane"},
 		{"1.0.4", "1.1.0", advisor.NoPath, ""},
@@ -63,7 +124,11 @@ func TestPublishedPaths(t *testing.T) {
 		if strings.Join(order, " ") != pair.order || leg.Steps[len(order)-1].Matrix != cat.Releases[pair.to].Stacks {
 			t.Errorf("wrong update order or target for %+v", pair)
 		}
-		if leg.Qualification != "validated" || leg.Support != "documented" || !strings.Contains(leg.Procedure, pair.from+"-to-"+pair.to) {
+		guide := pair.from + "-to-" + pair.to
+		if pair.to == "1.0.4" {
+			guide = "1.0.2-to-1.0.4"
+		}
+		if leg.Qualification != "validated" || leg.Support != "documented" || !strings.Contains(leg.Procedure, guide) {
 			t.Fatalf("unexpected procedure or evidence: %+v", leg)
 		}
 	}
@@ -92,8 +157,8 @@ func TestGeneratedReference(t *testing.T) {
 	}
 	for _, want := range []string{"Catalog version " + catalogLabel(cat.Version), cat.Digest, "All checks remain pending", "1.0.3 documentation edition",
 		"before the control plane", "control plane before the compute plane", "OpenBao bridge",
-		"single-cluster and multi-cluster AWS", "does not list either path as qualified",
-		"| 1.0.4 | This is the first release", "| 1.1.0 | No guide covers an upgrade from 1.0.4 to 1.1.0.",
+		"single-cluster and multi-cluster AWS", "1.0.1 -> 1.0.4 -> 1.1.1", "Stop at 1.0.4.",
+		"| 1.0.4 | From 1.0.1 through 1.0.3", "| 1.1.0 | No guide covers an upgrade from 1.0.4 to 1.1.0.",
 		"| 1.1.1 | From 1.1.0, follow the [direct upgrade procedure]"} {
 		if !bytes.Contains(md, []byte(want)) {
 			t.Errorf("chapter lacks %q", want)
@@ -121,7 +186,7 @@ func TestGeneratedReference(t *testing.T) {
 		t.Fatal(err)
 	}
 	versions := cat.Versions()
-	if len(records) != len(versions)*len(versions) {
+	if !slices.Equal(versions, []string{"1.0.1", "1.0.4", "1.1.0", "1.1.1"}) || len(records) != len(versions)*len(versions) {
 		t.Fatalf("got %d plans", len(records))
 	}
 	for i, record := range records {
@@ -170,7 +235,11 @@ func TestChapterUsesCatalogInputs(t *testing.T) {
 		t.Fatal(err)
 	}
 	c.Version = "test<rev>{x}|`"
-	c.Transitions[0].Procedure = "https://example.org/guide?value=&copy;#start"
+	for i, leg := range c.Transitions {
+		if leg.From == "1.0.4" && leg.To == "1.1.1" {
+			c.Transitions[i].Procedure = "https://example.org/guide?value=&copy;#start"
+		}
+	}
 	target := c.Releases["1.1.1"]
 	target.Previous = "1.0.4"
 	c.Releases[target.Version] = target
@@ -205,7 +274,7 @@ func TestPreviousGuidance(t *testing.T) {
 
 func TestCheckDoesNotRewriteStaleFiles(t *testing.T) {
 	root := t.TempDir()
-	for _, pattern := range []string{advisor.CatalogPath, "deploy/releases/*/manifest.json", notes + "/*-upgrade.md", "docs/overview/compatibility-matrix.md"} {
+	for _, pattern := range []string{advisor.CatalogPath, "deploy/releases/*/manifest.json", "docs/upgrade-paths/editions/*.json", notes + "/*-upgrade.md", "docs/overview/compatibility-matrix.md"} {
 		paths, err := fs.Glob(os.DirFS(repo), pattern)
 		if err != nil {
 			t.Fatal(err)
