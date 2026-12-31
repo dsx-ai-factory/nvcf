@@ -100,7 +100,11 @@ func TestStagePlanner(t *testing.T) {
 			t.Errorf("unresolved marker %s", marker)
 		}
 	}
-	for _, want := range []string{"test wasm_exec.js", "test LICENSE", "1-0-4-to-1-1-1-upgrade", "<style>{", ".nvcf-upgrade-planner button"} {
+	for _, want := range []string{
+		"test wasm_exec.js", "test LICENSE", "1-0-4-to-1-1-1-upgrade", "<style>{", ".nvcf-upgrade-planner button",
+		`aria-label="Upgrade path"`, "Required upgrade stop", "Intermediate release",
+		"Transition {index + 1}", ".nvcf-upgrade-planner .release-path", ".nvcf-upgrade-planner .transition-number",
+	} {
 		if !strings.Contains(source, want) {
 			t.Errorf("missing %q in generated component", want)
 		}

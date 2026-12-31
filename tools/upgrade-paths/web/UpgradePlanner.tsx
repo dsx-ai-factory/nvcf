@@ -58,6 +58,25 @@ function MatrixView({ stacks }: { stacks: Matrix }) {
   return <span className="versions">Control Plane {stacks["control-plane"]} / Compute Plane {stacks["compute-plane"]} / Observability {stacks.observability}</span>;
 }
 
+function ReleasePath({ plan }: { plan: Plan }) {
+  if (plan.path.length < 2) return null;
+  return <ol className="release-path" role="list" aria-label="Upgrade path">
+    {plan.path.map(({ version }, index) => {
+      const required = plan.required_stops.some(stop => stop.version === version);
+      const label = index === 0 ? "Current" : index === plan.path.length - 1 ? "Target" :
+        required ? "Required upgrade stop" : "Intermediate release";
+      return <li key={version}>
+        {index > 0 && <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+          strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+          <path d="M3 12h18m-7-7 7 7-7 7" />
+        </svg>}
+        <span className={required ? "release required" : "release"}>{version}</span>
+        <span>{label}</span>
+      </li>;
+    })}
+  </ol>;
+}
+
 function Checks({ checks }: { checks: Check[] }) {
   return <ul>{checks.map((c, i) => <li key={i}>{c.text} ({c.status})</li>)}</ul>;
 }
@@ -88,6 +107,7 @@ function Result({ plan }: { plan: Plan }) {
   }
   return <section aria-label="Upgrade plan">
     <p role="status"><strong className="outcome">{plan.status}</strong> {plan.message}</p>
+    <ReleasePath plan={plan} />
     <pre><code>nvcf-cli self-hosted upgrade plan --from {from} --to {to}</code></pre>
     <p>Catalog {plan.catalog_version} <code className="digest">{plan.digest}</code></p>
     <div className="actions">
@@ -96,18 +116,24 @@ function Result({ plan }: { plan: Plan }) {
       <button type="button" onClick={share}>Copy link</button>
     </div>
     <p role="status">{notice}</p>
-    {plan.path.length > 0 && <ol>{plan.path.map((r, i) =>
-      <li key={r.version}>
-        <strong>{i === 0 ? "Current" : i === plan.path.length - 1 ? "Target" :
-          plan.required_stops.some(s => s.version === r.version) ? "Required upgrade stop" : "Intermediate release"} {r.version}</strong>
-        <br /><MatrixView stacks={r.stacks} />
-      </li>)}</ol>}
+    {plan.path.length > 0 && <>
+      <h3>Stack versions by release</h3>
+      <dl className="stack-versions">
+        {plan.path.map(r => <React.Fragment key={r.version}>
+          <dt>{r.version}</dt>
+          <dd><MatrixView stacks={r.stacks} /></dd>
+        </React.Fragment>)}
+      </dl>
+    </>}
     {plan.required_stops.map(stop => <section key={stop.id}>
       <h3>Required upgrade stop at {stop.version}</h3>
       <p>{stop.reason}</p><Checks checks={stop.checks} />
     </section>)}
-    {plan.legs.map(leg => <section key={leg.id}>
-      <h3><a href={guide(leg.procedure)}>Upgrade {leg.from} to {leg.to}</a></h3>
+    {plan.legs.map((leg, index) => <section key={leg.id}>
+      <h3 className="transition">
+        <span className="transition-number">Transition {index + 1}</span>
+        <a href={guide(leg.procedure)}>Upgrade {leg.from} to {leg.to}</a>
+      </h3>
       <p>{leg.reason}</p>
       <p>Support: {leg.support}. Qualification: {leg.qualification}. <a href={guide(leg.evidence)}>Evidence</a></p>
       {leg.qualification !== "qualified" && <p>This transition is not marked as qualified.</p>}
