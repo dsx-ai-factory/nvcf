@@ -30,7 +30,7 @@ func stagedFiles(t *testing.T) (string, string) {
 	t.Helper()
 	site, assets := t.TempDir(), t.TempDir()
 	for _, name := range []string{
-		"fern/docs.yml", "fern/navigation.yml", "fern/custom.css",
+		"fern/docs.yml", "fern/navigation.yml",
 		"docs/overview/cli.md", notes + "upgrade-paths.md", notes + "upgrade-plans.json",
 	} {
 		dst := filepath.Join(site, name)
@@ -79,7 +79,6 @@ func TestStagePlanner(t *testing.T) {
 	for name, want := range map[string]string{
 		"fern/docs.yml":               "mdx-components:\n    - ../docs/overview/release-notes/UpgradePlanner.tsx\n",
 		"fern/navigation.yml":         "slug: upgrade-planner",
-		"fern/custom.css":             ".nvcf-upgrade-planner",
 		notes + "upgrade-paths.md":    "./upgrade-planner.mdx",
 		"docs/overview/cli.md":        "./release-notes/upgrade-planner.mdx",
 		notes + "upgrade-planner.mdx": "<UpgradePlanner />",
@@ -96,12 +95,12 @@ func TestStagePlanner(t *testing.T) {
 		}
 	}
 	source := read(t, site, notes+"UpgradePlanner.tsx")
-	for _, marker := range []string{"GO_RUNTIME", "GUIDE_SLUGS", "WASM_GZIP"} {
+	for _, marker := range []string{"GO_RUNTIME", "GUIDE_SLUGS", "WASM_GZIP", "PLANNER_CSS"} {
 		if strings.Contains(source, marker) {
 			t.Errorf("unresolved marker %s", marker)
 		}
 	}
-	for _, want := range []string{"test wasm_exec.js", "test LICENSE", "1-0-4-to-1-1-1-upgrade"} {
+	for _, want := range []string{"test wasm_exec.js", "test LICENSE", "1-0-4-to-1-1-1-upgrade", "<style>{", ".nvcf-upgrade-planner button"} {
 		if !strings.Contains(source, want) {
 			t.Errorf("missing %q in generated component", want)
 		}

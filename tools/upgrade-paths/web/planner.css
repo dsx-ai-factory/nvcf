@@ -22,6 +22,12 @@
   margin-right: .375rem;
 }
 .nvcf-upgrade-planner .versions { font-size: .9em; }
+.nvcf-upgrade-planner .digest {
+  display: block;
+  width: fit-content;
+  max-width: 100%;
+  font-size: .82em;
+}
 .nvcf-upgrade-planner li + li { margin-block-start: .625rem; }
 .nvcf-upgrade-planner select, .nvcf-upgrade-planner button {
   color: inherit;
