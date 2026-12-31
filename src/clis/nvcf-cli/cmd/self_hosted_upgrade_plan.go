@@ -87,7 +87,7 @@ func newUpgradePlan() *cobra.Command {
 	}
 	cmd.Flags().StringVar(&request.From, "from", "", "Source NVCF release (required)")
 	cmd.Flags().StringVar(&request.To, "to", "", "Target NVCF release (required)")
-	cmd.Flags().StringVar(&directory, "catalog", "", "Read a corrected catalog and manifests from this local root directory")
+	cmd.Flags().StringVar(&directory, "catalog", "", "Read a corrected catalog and its release and edition manifests from this local root directory")
 	return cmd
 }
 

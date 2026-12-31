@@ -11,6 +11,7 @@ go_library(
         "deploy/releases/1.1.0/manifest.json",
         "deploy/releases/1.1.1/manifest.json",
         "docs/upgrade-paths.yaml",
+        "docs/upgrade-paths/editions/1.0.1.json",
     ],
     importpath = "github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/upgradeadvisor/embedded",
     visibility = ["//visibility:public"],

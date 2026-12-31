@@ -1,6 +1,6 @@
 # Upgrade Planner
 
-Select your current NVCF product release and the target release.
+Select your current NVCF version and the target release.
 Choose `Plan upgrade` to see the path and the equivalent CLI command.
 The planner runs in your browser. It does not inspect your installation
 or execute the upgrade. All checks remain pending.
@@ -10,6 +10,9 @@ import { UpgradePlanner } from "./UpgradePlanner"
 <UpgradePlanner />
 
 ## Use the plan
+
+For example, select 1.0.1 and 1.1.1 to see the required stop at 1.0.4.
+Complete the checks at 1.0.4 before you continue to 1.1.1.
 
 Review the procedures and check the qualification status of each transition.
 See [Upgrade Paths](./upgrade-paths.md) for the scope of the published guides.

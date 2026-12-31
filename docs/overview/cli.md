@@ -88,10 +88,13 @@ read your configuration, access a cluster or require a token. It does not
 change the installation or run any of the checks.
 
 ```bash
-nvcf-cli self-hosted upgrade plan --from 1.0.4 --to 1.1.1
+nvcf-cli self-hosted upgrade plan --from 1.0.1 --to 1.1.1
 nvcf-cli self-hosted upgrade plan --from 1.0.4 --to 1.1.1 --output json
 nvcf-cli self-hosted upgrade plan --from 1.0.4 --to 1.1.1 --output markdown
 ```
+
+The first example shows the required stop at 1.0.4. Complete the checks
+at 1.0.4 before you continue to 1.1.1.
 
 The default format is `text`. For automation, read one JSON result from
 standard output, including on exits 6 and 7. The plan lists required stops,
@@ -108,14 +111,17 @@ Relative procedure links start in the release notes directory.
 | 7 | `no-path` | No declared route satisfies the request. Do not infer a route from version order. |
 | 1 | No plan | Read the diagnostic on standard error. Check the flags and catalog files. |
 
-Each CLI release includes a snapshot of the catalog and the release manifests.
+Each CLI release includes the catalog and its release and edition manifests.
 Catalog updates arrive with a later CLI release. Compare `catalog_version`
 and `digest` when two plans differ. The digest identifies the inputs.
 It does not authenticate the publisher.
 
 If you receive a corrected catalog from a trusted source, extract it and pass
-the root directory. It must contain `docs/upgrade-paths.yaml` and every
-`deploy/releases/<version>/manifest.json` that the catalog lists.
+the root directory. Include `docs/upgrade-paths.yaml` and the files it references.
+Preserve the directory structure for both types of manifests.
+
+- `deploy/releases/<version>/manifest.json` for each release in `manifests`.
+- `docs/upgrade-paths/editions/<version>.json` for each entry in `legacy_editions`.
 
 ```bash
 nvcf-cli self-hosted upgrade plan --from 1.0.4 --to 1.1.1 --catalog ./corrected-catalog

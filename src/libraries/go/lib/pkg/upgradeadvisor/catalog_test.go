@@ -18,9 +18,71 @@ limitations under the License.
 package upgradeadvisor
 
 import (
+	"crypto/sha256"
+	"fmt"
 	"strings"
 	"testing"
+	"testing/fstest"
 )
+
+func TestLegacyEdition(t *testing.T) {
+	const snapshot = `{"schema_version":1,"docs_edition":{"version":"0.9.0","status":"qualified"},
+		"stacks":{"control-plane":{"version":"0.9.1"},"compute-plane":{"version":"0.9.2"},"observability":{"version":"0.9.3"}}}`
+	const version = "0.9.0"
+	const commit = "0123456789abcdef0123456789abcdef01234567"
+	hash := func(data string) string { return fmt.Sprintf("%x", sha256.Sum256([]byte(data))) }
+	makeFiles := func(pin legacyEdition, data string) fstest.MapFS {
+		s := fixture()
+		s.LegacyEditions = []legacyEdition{pin}
+		files := filesFor(t, s)
+		files["docs/upgrade-paths/editions/"+pin.Version+".json"] = &fstest.MapFile{Data: []byte(data)}
+		return files
+	}
+	pin := legacyEdition{version, commit, hash(snapshot)}
+	files := makeFiles(pin, snapshot)
+	cat, err := Load(files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cat.Releases[version]; got != (Release{Version: version, Stacks: Matrix{"0.9.1", "0.9.2", "0.9.3"}}) {
+		t.Fatalf("unexpected legacy release: %+v", got)
+	}
+	h := sha256.New()
+	h.Write(files[CatalogPath].Data)
+	for _, p := range append(fixture().Manifests, "docs/upgrade-paths/editions/0.9.0.json") {
+		fmt.Fprintf(h, "%s\x00%s", p, files[p].Data)
+	}
+	if cat.Digest != fmt.Sprintf("sha256:%x", h.Sum(nil)) {
+		t.Fatal("digest must include the edition path and bytes after the release manifests")
+	}
+	for name, change := range map[string]func(*legacyEdition, *string){
+		"version mismatch": func(p *legacyEdition, _ *string) { p.Version = "0.8.0" },
+		"invalid commit":   func(p *legacyEdition, _ *string) { p.Commit = "main" },
+		"unsafe version":   func(p *legacyEdition, _ *string) { p.Version = "../0.9.0" },
+		"duplicate release": func(p *legacyEdition, data *string) {
+			p.Version = a
+			*data = strings.Replace(snapshot, version, a, 1)
+		},
+		"wrong schema": func(_ *legacyEdition, data *string) {
+			*data = strings.Replace(snapshot, `"schema_version":1`, `"schema_version":2`, 1)
+		},
+		"draft":         func(_ *legacyEdition, data *string) { *data = strings.Replace(snapshot, "qualified", "draft", 1) },
+		"missing stack": func(_ *legacyEdition, data *string) { *data = strings.Replace(snapshot, "observability", "unknown", 1) },
+		"invalid stack": func(_ *legacyEdition, data *string) { *data = strings.Replace(snapshot, "0.9.2", "0.9.2-rc1", 1) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			p, data := pin, snapshot
+			change(&p, &data)
+			p.SHA256 = hash(data)
+			if got, err := Load(makeFiles(p, data)); err == nil || got != nil {
+				t.Fatal("expected rejection of whole catalog")
+			}
+		})
+	}
+	if got, err := Load(makeFiles(pin, snapshot+"\n")); err == nil || got != nil || !strings.Contains(err.Error(), "SHA-256 mismatch") {
+		t.Fatalf("expected a digest error for modified bytes, got %v", err)
+	}
+}
 
 func TestRejectCatalog(t *testing.T) {
 	for name, mutate := range map[string]func(*source){

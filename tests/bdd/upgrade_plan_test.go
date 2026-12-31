@@ -56,6 +56,9 @@ func TestUpgradePlanFeatureFileWiresToSteps(t *testing.T) {
 			return harness.Result{}, false
 		}
 		switch {
+		case strings.Contains(command, "--from 1.0.1 --to 1.1.1"):
+			return harness.Result{Stdout: "Required upgrade stop: 1.0.4\nrequires the 1.0.4 baseline\n" +
+				"Completion checks (pending)\nUpgrade 1.0.1 to 1.0.4\nUpgrade 1.0.4 to 1.1.1"}, true
 		case strings.Contains(command, "--output markdown"):
 			return harness.Result{Stdout: "# Upgrade plan\nchoose-your-upgrade-path\nCompletion checks (pending)"}, true
 		case strings.Contains(command, "--catalog"):

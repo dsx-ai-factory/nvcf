@@ -23,5 +23,5 @@ import "embed"
 // Files contains the original bytes at their repository-relative paths.
 // Regenerate with go run -C tools/upgrade-paths . from the repository root.
 //
-//go:embed docs/upgrade-paths.yaml deploy/releases/*/manifest.json
+//go:embed docs/upgrade-paths.yaml deploy/releases/*/manifest.json docs/upgrade-paths/editions/*.json
 var Files embed.FS

@@ -37,11 +37,20 @@ import (
 const CatalogPath = "docs/upgrade-paths.yaml"
 
 type source struct {
-	Schema      int          `yaml:"schema_version"`
-	Version     string       `yaml:"version"`
-	Manifests   []string     `yaml:"manifests"`
-	Stops       []StopRule   `yaml:"upgrade_stops"`
-	Transitions []Transition `yaml:"transitions"`
+	Schema         int             `yaml:"schema_version"`
+	Version        string          `yaml:"version"`
+	Manifests      []string        `yaml:"manifests"`
+	LegacyEditions []legacyEdition `yaml:"legacy_editions,omitempty"`
+	Stops          []StopRule      `yaml:"upgrade_stops"`
+	Transitions    []Transition    `yaml:"transitions"`
+}
+
+// Legacy editions predate umbrella releases. Keep a pinned copy so planning
+// works offline without reading the current development edition or Git history.
+type legacyEdition struct {
+	Version string `yaml:"version"`
+	Commit  string `yaml:"commit"`
+	SHA256  string `yaml:"sha256"`
 }
 
 type Catalog struct {
@@ -150,6 +159,16 @@ func Load(files fs.FS) (*Catalog, error) {
 	c := &Catalog{Version: s.Version, Releases: make(map[string]Release), Stops: s.Stops, Transitions: s.Transitions}
 	h := sha256.New()
 	h.Write(raw)
+	add := func(p string, data []byte, r Release) error {
+		if _, found := c.Releases[r.Version]; found {
+			return fmt.Errorf("duplicate release %s", r.Version)
+		}
+		c.Releases[r.Version] = r
+		h.Write([]byte(p))
+		h.Write([]byte{0})
+		h.Write(data)
+		return nil
+	}
 	for _, p := range s.Manifests {
 		if !fs.ValidPath(p) || !strings.HasPrefix(p, "deploy/releases/") || !strings.HasSuffix(p, "/manifest.json") {
 			return nil, fmt.Errorf("invalid manifest path %q", p)
@@ -162,22 +181,64 @@ func Load(files fs.FS) (*Catalog, error) {
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", p, err)
 		}
-		if _, found := c.Releases[r.Version]; found {
-			return nil, fmt.Errorf("duplicate release %s", r.Version)
-		}
 		if p != "deploy/releases/"+r.Version+"/manifest.json" {
 			return nil, fmt.Errorf("%s: release version is %s", p, r.Version)
 		}
-		c.Releases[r.Version] = r
-		h.Write([]byte(p))
-		h.Write([]byte{0})
-		h.Write(data)
+		if err := add(p, data, r); err != nil {
+			return nil, err
+		}
+	}
+	for _, edition := range s.LegacyEditions {
+		if !stable(edition.Version) || !commitID.MatchString(edition.Commit) {
+			return nil, fmt.Errorf("%s: invalid legacy edition version %q or commit %q", CatalogPath, edition.Version, edition.Commit)
+		}
+		p := "docs/upgrade-paths/editions/" + edition.Version + ".json"
+		data, err := fs.ReadFile(files, p)
+		if err != nil {
+			return nil, err
+		}
+		r, err := edition.read(data)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", p, err)
+		}
+		if err := add(p, data, r); err != nil {
+			return nil, err
+		}
 	}
 	c.Digest = fmt.Sprintf("sha256:%x", h.Sum(nil))
 	if err := c.validate(); err != nil {
 		return nil, fmt.Errorf("%s: %w", CatalogPath, err)
 	}
 	return c, nil
+}
+
+var commitID = regexp.MustCompile(`^[0-9a-f]{40}$`)
+
+func (e legacyEdition) read(data []byte) (Release, error) {
+	if fmt.Sprintf("%x", sha256.Sum256(data)) != e.SHA256 {
+		return Release{}, fmt.Errorf("SHA-256 mismatch for edition at %s", e.Commit)
+	}
+	var m struct {
+		Schema  int `json:"schema_version"`
+		Edition struct {
+			Version string `json:"version"`
+			Status  string `json:"status"`
+		} `json:"docs_edition"`
+		Stacks map[string]struct {
+			Version string `json:"version"`
+		} `json:"stacks"`
+	}
+	if err := json.Unmarshal(data, &m); err != nil {
+		return Release{}, err
+	}
+	if m.Schema != 1 || m.Edition.Version != e.Version || m.Edition.Status != "qualified" {
+		return Release{}, fmt.Errorf("expected qualified schema 1 docs edition %s", e.Version)
+	}
+	stacks := Matrix{m.Stacks["control-plane"].Version, m.Stacks["compute-plane"].Version, m.Stacks["observability"].Version}
+	if len(m.Stacks) != 3 || !stable(stacks.Control) || !stable(stacks.Compute) || !stable(stacks.Observability) {
+		return Release{}, fmt.Errorf("expected three stable stack versions")
+	}
+	return Release{Version: e.Version, Stacks: stacks}, nil
 }
 
 func stable(v string) bool {

@@ -8,7 +8,8 @@ Find your current NVCF version or documentation edition. Read the full guide for
 
 | Current version | What to do |
 | --- | --- |
-| 1.0.1, 1.0.2 or the 1.0.3 documentation edition | [Upgrade to 1.0.4](./1.0.2-to-1.0.4-upgrade.md). Complete the checks at 1.0.4. Then follow the [1.0.4 to 1.1.1 guide](./1.0.4-to-1.1.1-upgrade.md#choose-your-upgrade-path). |
+| 1.0.1 | `1.0.1 -> 1.0.4 -> 1.1.1`. Complete the [required stop at 1.0.4](#required-stop-at-104) before you continue. |
+| 1.0.2 or the 1.0.3 documentation edition | [Upgrade to 1.0.4](./1.0.2-to-1.0.4-upgrade.md). Complete the checks at 1.0.4. Then follow the [1.0.4 to 1.1.1 guide](./1.0.4-to-1.1.1-upgrade.md#choose-your-upgrade-path). |
 | 1.0.4 | [Upgrade directly to 1.1.1](./1.0.4-to-1.1.1-upgrade.md#choose-your-upgrade-path). Do not install 1.1.0 as an intermediate release. |
 | 1.1.0 | [Upgrade directly to 1.1.1](./1.1.0-to-1.1.1-upgrade.md#choose-your-upgrade-path). Follow the OpenBao bridge procedure before dependency migrations. |
 
@@ -17,13 +18,16 @@ This page does not inspect your deployment. All checks remain pending until you 
 
 ## Required stop at 1.0.4
 
-If you run 1.0.1 through 1.0.3, upgrade to 1.0.4 before you upgrade to 1.1.1.
-The upgrade order changes at 1.0.4.
+The upgrade order changes at 1.0.4. If you start at 1.0.1, follow these two guides in order.
+The same stop applies to 1.0.2 and the 1.0.3 documentation edition.
 
-1. To reach 1.0.4, [update the compute plane](./1.0.2-to-1.0.4-upgrade.md#3-upgrade-the-existing-compute-plane) before the control plane.
-2. At 1.0.4, [invoke an existing function](./1.0.2-to-1.0.4-upgrade.md#6-resume-workloads). Check the response and access to secrets.
-3. Resume submissions and check that the queue makes progress.
-4. To reach 1.1.1, update the control plane before the compute plane.
+1. [Upgrade from 1.0.1 to 1.0.4](./1.0.2-to-1.0.4-upgrade.md). Update the compute plane before the control plane.
+2. Stop at 1.0.4. [Invoke an existing function](./1.0.2-to-1.0.4-upgrade.md#6-resume-workloads). Verify the response and access to secrets.
+   Resume submissions and confirm that the queue makes progress. Resolve any failures before you continue.
+3. [Upgrade from 1.0.4 to 1.1.1](./1.0.4-to-1.1.1-upgrade.md#choose-your-upgrade-path). Update the control plane before the compute plane.
+
+Use the [direct upgrade from 1.0.1 to 1.1.0](./1.0.1-to-1.1.0-upgrade.md#cross-stack-upgrade-order) only if your target is 1.1.0.
+Do not use 1.1.0 as an intermediate release on the way from 1.0.1 to 1.1.1.
 
 ## Plan the upgrade to 1.1.1
 
@@ -32,7 +36,7 @@ Back up your configuration and persistent data. Pause new submissions. Drain pen
 Review the recovery limits for upgrades from [1.0.4](./1.0.4-to-1.1.1-upgrade.md#rollback-boundary) or [1.1.0](./1.1.0-to-1.1.1-upgrade.md#rollback-boundary) before you start.
 Reinstalling the previous packages does not reverse data migrations.
 
-For both paths to 1.1.1, upgrade and check the control plane before you upgrade each GPU cluster.
+For the final upgrade to 1.1.1, upgrade and check the control plane before you upgrade each GPU cluster.
 
 ### From 1.0.4
 
@@ -59,17 +63,19 @@ Redeploy active functions and tasks to use the patched worker images.
 ## Test coverage and limitations
 
 NVIDIA tested both direct upgrades to 1.1.1 on single-cluster and multi-cluster AWS deployments.
-The upgrade catalog does not list either path as qualified.
+NVIDIA also tested the full path from 1.0.1 through 1.0.4 to 1.1.1 in both environments.
 
 On multi-cluster AWS deployments, collecting compute-plane metrics across clusters remains experimental.
 See the [Observability limitations](./1.0.4-to-1.1.1-upgrade.md#observability).
 
 ## Release versions
 
-The table shows the stack versions in each NVCF release package. See the [Compatibility Matrix](../compatibility-matrix.md) for the compatibility policy.
+The 1.0.1 row shows the original documentation edition. Later rows show NVCF release packages.
+See the [Compatibility Matrix](../compatibility-matrix.md) for the compatibility policy.
 
 | NVCF | Self-Managed (control plane) | Compute Plane | Observability |
 | --- | --- | --- | --- |
+| 1.0.1 | 1.0.1 | 1.0.0 | 1.0.0 |
 | 1.0.4 | 1.0.10 | 1.0.5 | 1.0.0 |
 | 1.1.0 | 1.1.5 | 1.1.0 | 1.1.0 |
 | 1.1.1 | 1.1.9 | 1.1.1 | 1.1.0 |
@@ -81,14 +87,15 @@ If you upgrade from 1.0.4, you can keep Observability 1.0.0.
 
 | Target | Guidance |
 | --- | --- |
-| 1.0.4 | This is the first release in the table. For 1.0.1 through 1.0.3, see the [guide to 1.0.4](./1.0.2-to-1.0.4-upgrade.md). |
+| 1.0.1 | This documentation edition is the earliest starting point in the table. |
+| 1.0.4 | From 1.0.1 through 1.0.3, follow the [guide to 1.0.4](./1.0.2-to-1.0.4-upgrade.md). |
 | 1.1.0 | No guide covers an upgrade from 1.0.4 to 1.1.0. If you run 1.0.4, follow the [guide to 1.1.1](./1.0.4-to-1.1.1-upgrade.md#choose-your-upgrade-path). |
 | 1.1.1 | From 1.1.0, follow the [direct upgrade procedure](./1.1.0-to-1.1.1-upgrade.md#choose-your-upgrade-path). |
 
 ## Upgrade catalog reference
 
-Catalog version `1.1.1-r1`
+Catalog version `1.1.1-r2`
 
-Catalog digest `sha256:1b01b04f340c5f8333303b3ea8cd56474b215b14490f2ae5eb2f4bdf3caae7d3`
+Catalog digest `sha256:c6b9f7eeac2d30925b7206d6eb2b67431fb7fe87ebe5ea1fe5ce1a33af91f05b`
 
-The digest identifies the upgrade rules and release manifests. Use the checksums from the release to check downloaded files.
+The digest identifies the upgrade rules, release manifests and historical edition data. Use the checksums from the release to check downloaded files.

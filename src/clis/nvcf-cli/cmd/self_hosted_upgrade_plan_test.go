@@ -54,6 +54,7 @@ func TestUpgradePlanResults(t *testing.T) {
 		from, to, status string
 		code             int
 	}{
+		{"1.0.1", "1.1.1", "planned", 0},
 		{"1.0.4", "1.1.1", "planned", 0},
 		{"1.1.1", "1.1.1", "no-change", 0},
 		{"1.1.1", "1.0.4", "invalid-input", 6},
@@ -110,6 +111,37 @@ func TestUpgradePlanOverride(t *testing.T) {
 	require.Equal(t, 1, code)
 	require.Empty(t, out)
 	require.Contains(t, diagnostic, "unknown_key")
+}
+
+func TestUpgradePlanRequiresPinnedEdition(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.CopyFS(dir, embedded.Files))
+	args := []string{"--from", "1.0.1", "--to", "1.1.1", "--catalog", dir, "--output", "json"}
+	code, out, diagnostic := runPlan(t, args...)
+	require.Equal(t, 0, code)
+	require.Empty(t, diagnostic)
+	var plan advisor.Result
+	require.NoError(t, json.Unmarshal([]byte(out), &plan))
+	require.True(t, plan.CatalogOverride)
+	require.Len(t, plan.RequiredStops, 1)
+	require.Equal(t, "1.0.4", plan.RequiredStops[0].Version)
+	require.Len(t, plan.Legs, 2)
+	require.Equal(t, "1.0.4", plan.Legs[0].To)
+	require.Equal(t, "1.0.4", plan.Legs[1].From)
+
+	const edition = "docs/upgrade-paths/editions/1.0.1.json"
+	name := filepath.Join(dir, edition)
+	require.NoError(t, os.WriteFile(name, []byte("{}"), 0644))
+	code, out, diagnostic = runPlan(t, args...)
+	require.Equal(t, 1, code)
+	require.Empty(t, out)
+	require.Contains(t, diagnostic, "SHA-256 mismatch")
+
+	require.NoError(t, os.Remove(name))
+	code, out, diagnostic = runPlan(t, args...)
+	require.Equal(t, 1, code)
+	require.Empty(t, out)
+	require.Contains(t, diagnostic, "1.0.1.json")
 }
 
 func TestUpgradePlanRejectsEscapingLink(t *testing.T) {

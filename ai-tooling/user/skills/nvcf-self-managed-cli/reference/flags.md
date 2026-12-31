@@ -32,7 +32,7 @@
 |---|---|---|
 | `--from VERSION` | Source NVCF product release | Required |
 | `--to VERSION` | Target NVCF product release | Required |
-| `--catalog DIR` | Trusted local root with `docs/upgrade-paths.yaml` and all referenced release manifests | Embedded catalog |
+| `--catalog DIR` | Trusted local root with `docs/upgrade-paths.yaml`, release manifests and all referenced `docs/upgrade-paths/editions/<version>.json` files | Embedded catalog |
 | `--output=text\|json\|markdown` | One plan on stdout. For this command, `--json` selects JSON. | `text` |
 
 An override replaces the whole catalog. Report `catalog_override` when present.

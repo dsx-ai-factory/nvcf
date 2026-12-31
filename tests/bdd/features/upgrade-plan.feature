@@ -26,6 +26,19 @@ Feature: Plan a self-hosted upgrade offline
       | 1.1.1   | 1.0.4 | 6    | invalid-input | precedes               |
       | unknown | 1.1.1 | 6    | invalid-input | newer nvcf-cli         |
 
+  Scenario: Show the required 1.0.4 stop before continuing to 1.1.1
+    When I successfully run command:
+      """
+      "${NVCF_CLI}" self-hosted upgrade plan --from 1.0.1 --to 1.1.1
+      """
+    Then the command output should contain all:
+      | text                         |
+      | Required upgrade stop: 1.0.4 |
+      | requires the 1.0.4 baseline  |
+      | Completion checks (pending)  |
+      | Upgrade 1.0.1 to 1.0.4       |
+      | Upgrade 1.0.4 to 1.1.1       |
+
   Scenario: Display a Markdown procedure for the maintenance window
     When I successfully run command:
       """
