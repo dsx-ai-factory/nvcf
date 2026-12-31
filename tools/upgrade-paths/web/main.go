@@ -29,6 +29,7 @@ import (
 	"path"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 
 	"go.yaml.in/yaml/v3"
@@ -38,7 +39,7 @@ import (
 var component string
 
 //go:embed planner.css
-var styles []byte
+var styles string
 
 func main() {
 	if len(os.Args) != 3 {
@@ -163,13 +164,6 @@ func stage(site, assets string) error {
 			return err
 		}
 	}
-	css, err := root.ReadFile("fern/custom.css")
-	if err != nil {
-		return err
-	}
-	if err := root.WriteFile("fern/custom.css", append(css, styles...), 0644); err != nil {
-		return err
-	}
 	return root.WriteFile(componentPath, []byte(source), 0644)
 }
 
@@ -201,6 +195,8 @@ func bundle(dir string, slugs map[string]string) (string, error) {
 		return "", err
 	}
 	return strings.NewReplacer(
+		// Hosted previews can omit site-wide custom CSS.
+		`"PLANNER_CSS"`, strconv.Quote(styles),
 		"/* GO_RUNTIME */", "/*!\n"+string(license)+"*/\n"+string(runtime),
 		"WASM_GZIP", base64.StdEncoding.EncodeToString(buf.Bytes()),
 		"{/* GUIDE_SLUGS */}", string(pages),

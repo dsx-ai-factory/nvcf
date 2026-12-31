@@ -89,7 +89,7 @@ function Result({ plan }: { plan: Plan }) {
   return <section aria-label="Upgrade plan">
     <p role="status"><strong className="outcome">{plan.status}</strong> {plan.message}</p>
     <pre><code>nvcf-cli self-hosted upgrade plan --from {from} --to {to}</code></pre>
-    <p>Catalog {plan.catalog_version} <code>{plan.digest}</code></p>
+    <p>Catalog {plan.catalog_version} <code className="digest">{plan.digest}</code></p>
     <div className="actions">
       <button type="button" onClick={() => download(plan, "json")}>Download JSON</button>
       <button type="button" onClick={() => download(plan, "md")}>Download Markdown</button>
@@ -176,6 +176,7 @@ export function UpgradePlanner() {
   if (!catalog) return <p role="status">Loading the upgrade catalog...</p>;
   const options = catalog.versions.map(v => <option key={v}>{v}</option>);
   return <div className="nvcf-upgrade-planner">
+    <style>{"PLANNER_CSS"}</style>
     <form onSubmit={e => { e.preventDefault(); compute(from, to); }}>
       <label>Current release<br /><select value={from} onChange={e => select(e.target.value, to)}>{options}</select></label>
       <label>Target release<br /><select value={to} onChange={e => select(from, e.target.value)}>{options}</select></label>
