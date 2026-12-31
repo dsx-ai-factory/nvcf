@@ -85,6 +85,15 @@ logic into `dsl/`.
   excludes it unless `BDD_GRPC_ACQUISITION_WAIT` is set, because it needs a
   gRPC proxy that reads `nvcf-poll-seconds`. Its wiring test is
   `TestGrpcAcquisitionWaitScenarioIsOptIn`.
+- The LLM undeploy-under-load scenario (`@llm-undeploy-under-load`) in the
+  single-cluster Helmfile feature is opt-in: `TestSingleClusterHelmfile`
+  excludes it unless `BDD_LLM_UNDEPLOY_UNDER_LOAD` is set, because it needs
+  two free instances and a Pylon that drains its registration before it
+  stops. It sits before the first LLM scenario under a
+  `# LLM undeploy under load` comment, which the Vanity request body wiring
+  test uses to stop its slice. Its wiring tests are in
+  `llm_undeploy_under_load_test.go`, and `llm_stream_load_script_test.go`
+  covers `scripts/llm-stream-load.py`.
 - The BYOO feature reads its task sample from `SAMPLE_BYOO_TASK_IMAGE` and its
   function sample from `SAMPLE_BYOO_FUNCTION_IMAGE`. Tag every BYOO
   scenario that installs, upgrades, or removes a release with `@stack-change`
