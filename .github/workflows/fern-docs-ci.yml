@@ -49,7 +49,7 @@ on:
         description: Publish an isolated hosted preview from this branch
         type: choice
         default: none
-        options: [none, edition, canonical]
+        options: [none, edition, canonical, planner]
 
 permissions:
   contents: read
@@ -100,7 +100,7 @@ jobs:
       - name: Validate the staged edition layout
         if: ${{ !cancelled() }}
         env:
-          NVCF_WEB_PLANNER: ${{ github.event_name == 'pull_request' && github.base_ref == 'main' && '1' || '0' }}
+          NVCF_WEB_PLANNER: ${{ (inputs.preview == 'planner' || (github.event_name == 'pull_request' && github.base_ref == 'main')) && '1' || '0' }}
         run: ./tools/ci/preview-docs --check
 
   preview:
@@ -126,6 +126,7 @@ jobs:
           DOCS_PREVIEW_ID: nvcf-${{ github.run_id }}
           DOCS_PREVIEW_SKIP_COMMENT: '1'
           DOCS_PREVIEW_CONFIG: ${{ inputs.preview == 'canonical' && 'fern/docs.yml' || '' }}
+          NVCF_WEB_PLANNER: ${{ inputs.preview == 'planner' && '1' || '0' }}
         run: |
           set -euo pipefail
           ./tools/ci/preview-docs | tee "$RUNNER_TEMP/docs-preview.log"
