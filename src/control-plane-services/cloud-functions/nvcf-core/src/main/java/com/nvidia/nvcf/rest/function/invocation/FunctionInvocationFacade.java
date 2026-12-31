@@ -25,8 +25,6 @@ import static java.lang.String.format;
 import com.nvidia.boot.exceptions.ForbiddenException;
 import com.nvidia.boot.exceptions.NotFoundException;
 import com.nvidia.nvcf.configuration.notary.NotaryServiceAuthenticationToken;
-import com.nvidia.nvcf.configuration.notary.NotaryServiceAuthenticationToken.AllowedVersions;
-import com.nvidia.nvcf.configuration.notary.NotaryServiceAuthenticationToken.WildcardVersions;
 import com.nvidia.nvcf.rest.function.invocation.dto.InvocableFunctionDto;
 import com.nvidia.nvcf.rest.function.invocation.dto.InvocationTokenRequest;
 import com.nvidia.nvcf.rest.function.invocation.dto.InvocationTokenResponse;
@@ -43,7 +41,6 @@ import jakarta.annotation.Nullable;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import lombok.RequiredArgsConstructor;
@@ -60,8 +57,9 @@ public class FunctionInvocationFacade {
             "Function invocation request id '{}': Validated function id '{}' belongs to account '{}'";
     private static final String MESG_INVALID_REQUEST_ID =
             "Function invocation request id '%s': Invalid invocation request id specified";
-    private static final String MESG_FUNCTION_NOT_IN_ASSERTION =
-            "Function id '%s', version '%s': Not allowed by the invocation token";
+    private static final String FUNCTION_ID_AND_VERSION = "Function id '%s', version '%s'";
+    private static final String MESG_INVOCATION_TOKEN_REISSUE =
+            "Invocation tokens cannot issue invocation tokens";
 
     private final NotaryClient notaryClient;
     private final FunctionInvocationValidationService functionInvocationValidationService;
@@ -95,18 +93,21 @@ public class FunctionInvocationFacade {
             UUID functionId,
             @Nullable UUID versionId,
             Authentication authentication) {
-        validateAccess(functionId, versionId, UUID.randomUUID(), ncaId, authentication);
         var function = BasicFunctionDto.builder()
                 .functionId(functionId)
                 .functionVersionId(versionId)
                 .build();
-        return issueToken(ncaId, request.clientId(), List.of(function), authentication);
+        var functions = List.of(function);
+        requireIssuingCredential(authentication, functions);
+        validateAccess(functionId, versionId, UUID.randomUUID(), ncaId, authentication);
+        return issueToken(ncaId, request.clientId(), functions, authentication);
     }
 
     public InvocationTokenResponse issueMultiFunctionsInvocationToken(
             MultiFunctionsInvocationTokenRequest invocationTokenRequest,
             String ncaId,
             Authentication authentication) {
+        requireIssuingCredential(authentication, invocationTokenRequest.functions());
         return issueToken(ncaId, invocationTokenRequest.clientId(),
                           invocationTokenRequest.functions(), authentication);
     }
@@ -116,42 +117,26 @@ public class FunctionInvocationFacade {
             String clientId,
             List<BasicFunctionDto> functions,
             Authentication authentication) {
+        var scopedFunctions = isApiKeyAuth(authentication)
+                .map(access -> scopeToApiKey(ncaId, functions, access, authentication))
+                .orElse(functions);
         var request = MultiFunctionsInvocationTokenRequest.builder()
-                .functions(scopeToCaller(ncaId, functions, authentication))
+                .functions(scopedFunctions)
                 .clientId(clientId)
                 .build();
         var token = notaryClient.issueFunctionInvocationAssertionToken(request, ncaId);
         return new InvocationTokenResponse(token, (int) VALIDITY.toSeconds());
     }
 
-    private List<BasicFunctionDto> scopeToCaller(
-            String ncaId,
-            List<BasicFunctionDto> functions,
-            Authentication authentication) {
-        if (authentication instanceof NotaryServiceAuthenticationToken notaryToken) {
-            requireInAssertion(functions, notaryToken.getFunctionIdToFunctionVersions());
-            return functions;
-        }
-        return isApiKeyAuth(authentication)
-                .map(access -> scopeToApiKey(ncaId, functions, access, authentication))
-                .orElse(functions);
-    }
-
-    private static void requireInAssertion(
-            List<BasicFunctionDto> functions,
-            Map<UUID, AllowedVersions> allowedFunctions) {
-        for (var function : functions) {
-            var allowedVersions = allowedFunctions.get(function.functionId());
-            var versionId = function.functionVersionId();
-            var allowed = allowedVersions != null && (versionId == null
-                    ? allowedVersions instanceof WildcardVersions
-                    : allowedVersions.isAllowed(versionId));
-            if (!allowed) {
-                var mesg = MESG_FUNCTION_NOT_IN_ASSERTION.formatted(function.functionId(),
-                                                                    versionId);
-                log.error(mesg);
-                throw new ForbiddenException(mesg);
-            }
+    private static void requireIssuingCredential(Authentication authentication,
+                                                 List<BasicFunctionDto> functions) {
+        if (authentication instanceof NotaryServiceAuthenticationToken) {
+            var first = functions.isEmpty() ? null : functions.getFirst();
+            var mesg = first == null ? MESG_INVOCATION_TOKEN_REISSUE
+                    : FUNCTION_ID_AND_VERSION.formatted(first.functionId(), first.functionVersionId())
+                            + ": " + MESG_INVOCATION_TOKEN_REISSUE;
+            log.error(mesg);
+            throw new ForbiddenException(mesg);
         }
     }
 

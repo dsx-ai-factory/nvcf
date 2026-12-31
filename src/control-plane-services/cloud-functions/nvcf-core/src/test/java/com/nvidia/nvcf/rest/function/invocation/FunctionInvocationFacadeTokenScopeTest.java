@@ -254,26 +254,29 @@ class FunctionInvocationFacadeTokenScopeTest {
     }
 
     @Test
-    void assertionTokenCanIssueTokenWithinItsFunctions() {
-        var request = request(new BasicFunctionDto(FUNCTION_A, VERSION_A1));
+    void assertionTokenCannotIssueTokenWithinItsFunctions() {
+        var versioned = new BasicFunctionDto(FUNCTION_A, VERSION_A1);
+        var versionless = new BasicFunctionDto(FUNCTION_B, null);
+        var request = request(versioned, versionless);
+        var auth = notaryToken(versioned, versionless);
 
-        facade.issueMultiFunctionsInvocationToken(
-                request, NCA_ID, notaryToken(new BasicFunctionDto(FUNCTION_A, null)));
-
-        assertThat(signedFunctions()).containsExactly(new BasicFunctionDto(FUNCTION_A, VERSION_A1));
+        assertThatThrownBy(() -> facade.issueMultiFunctionsInvocationToken(request, NCA_ID, auth))
+                .isInstanceOfSatisfying(ForbiddenException.class, ex -> assertThat(ex.getBody().getDetail())
+                        .isEqualTo("Function id '%s', version '%s': Invocation tokens cannot issue invocation tokens"
+                                           .formatted(FUNCTION_A, VERSION_A1)));
+        verifyNoInteractions(notaryClient, validationService);
     }
 
     @Test
-    void assertionTokenCannotWidenVersionsOnSingleFunctionEndpoint() {
+    void assertionTokenCannotIssueSingleFunctionTokenForItsOwnVersion() {
         var auth = notaryToken(new BasicFunctionDto(FUNCTION_A, VERSION_A1));
-        when(validationService.lookupAndValidateAccess(eq(auth), eq(NCA_ID), eq(FUNCTION_A),
-                                                       isNull()))
-                .thenReturn(List.of(context(FUNCTION_A, VERSION_A1)));
 
         assertThatThrownBy(() -> facade.issueFunctionInvocationToken(
-                new InvocationTokenRequest("client"), NCA_ID, FUNCTION_A, null, auth))
-                .isInstanceOf(ForbiddenException.class);
-        verify(notaryClient, never()).issueFunctionInvocationAssertionToken(any(), any());
+                new InvocationTokenRequest("client"), NCA_ID, FUNCTION_A, VERSION_A1, auth))
+                .isInstanceOfSatisfying(ForbiddenException.class, ex -> assertThat(ex.getBody().getDetail())
+                        .isEqualTo("Function id '%s', version '%s': Invocation tokens cannot issue invocation tokens"
+                                           .formatted(FUNCTION_A, VERSION_A1)));
+        verifyNoInteractions(notaryClient, validationService);
     }
 
     @Test
