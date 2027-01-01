@@ -229,9 +229,12 @@ public class KeysDao {
         if (legacyOwner.isEmpty()) {
             return true;
         }
+        if (accountStatus.getUpdatedAt() == null) {
+            return false;
+        }
         var legacyUpdatedAt = legacyOwner.map(KeyByOwnerAndServiceModel::getOwnerStatusUpdatedAt).orElse(null);
-        return accountStatus.getUpdatedAt() != null && legacyUpdatedAt != null
-                && accountStatus.getUpdatedAt().isAfter(legacyUpdatedAt);
+        // A tie goes to the account row: both copies of one write carry the same status
+        return legacyUpdatedAt == null || !accountStatus.getUpdatedAt().isBefore(legacyUpdatedAt);
     }
 
     public Optional<KeyByOwnerAndServiceVo> getKeyByOwnerAndServiceAndId(

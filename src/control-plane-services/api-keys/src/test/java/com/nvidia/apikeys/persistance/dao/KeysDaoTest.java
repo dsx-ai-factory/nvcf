@@ -36,6 +36,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.inOrder;
+import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -555,6 +556,36 @@ class KeysDaoTest {
     }
 
     @Test
+    void accountSuspensionWinsWhenTheLegacyStatusHasNoTime() {
+        var legacy = KEY_BY_OWNER_AND_SERVICE_MODEL_1.toBuilder().ownerStatusUpdatedAt(null).build();
+        var suspended = KEY_OWNER_VO_1.toBuilder().ownerStatus(KeyOwnerStatus.SUSPENDED).build();
+        var accountStatus = OWNER_STATUS_MODEL_1.toBuilder().ownerStatus(KeyOwnerStatus.SUSPENDED).build();
+        assertAccountStatusWinsAfterMarkerReset(legacy, accountStatus, suspended);
+    }
+
+    @Test
+    void accountSuspensionWinsWhenTheStatusTimesAreEqual() {
+        var legacy = KEY_BY_OWNER_AND_SERVICE_MODEL_1.toBuilder().ownerStatusUpdatedAt(TEST_TIME).build();
+        var suspended = KEY_OWNER_VO_1.toBuilder().ownerStatus(KeyOwnerStatus.SUSPENDED).build();
+        var accountStatus = OWNER_STATUS_MODEL_1.toBuilder().ownerStatus(KeyOwnerStatus.SUSPENDED)
+                .updatedAt(TEST_TIME).build();
+        assertAccountStatusWinsAfterMarkerReset(legacy, accountStatus, suspended);
+    }
+
+    private void assertAccountStatusWinsAfterMarkerReset(KeyByOwnerAndServiceModel legacy,
+            OwnerStatusByAccountModel accountStatus, KeyOwnerVo expected) {
+        when(markers.isCompleted(COMPLETION_MARKER_TABLE_NAME, COMPLETION_MARKER_RECORD_KEY)).thenReturn(false);
+        when(properties.getNcaId()).thenReturn(NCA_ID);
+        when(ownerStatusRepository.findByNcaIdAndOwnerTypeAndOwnerId(NCA_ID, USER, USER_KEY_OWNER_ID_1))
+                .thenReturn(Optional.of(accountStatus));
+        when(keyByOwnerAndServiceRepositoryMock.findFirstByOwnerTypeAndOwnerId(USER, USER_KEY_OWNER_ID_1))
+                .thenReturn(Optional.of(legacy));
+        when(keyOwnerVoBuilder.getKeyOwnerVoFromModel(accountStatus)).thenReturn(expected);
+
+        assertThat(dao.getKeyOwner(USER, USER_KEY_OWNER_ID_1)).contains(expected);
+    }
+
+    @Test
     void legacyStatusStillWinsBeforeCutoverWhenItIsNewer() {
         var accountStatus = OWNER_STATUS_MODEL_1.toBuilder().ownerStatus(KeyOwnerStatus.SUSPENDED)
                 .updatedAt(TEST_TIME.minusSeconds(60)).build();
@@ -816,7 +847,9 @@ class KeysDaoTest {
                 .build();
         when(keyByOwnerAndServiceRepositoryMock.findFirstByOwnerTypeAndOwnerId(
                 owner.getOwnerType(), owner.getOwnerId())).thenReturn(Optional.of(legacyStatus));
-        when(keyOwnerVoBuilder.getKeyOwnerVoFromModel(legacyStatus)).thenReturn(owner);
+        lenient().when(keyOwnerVoBuilder.getKeyOwnerVoFromModel(legacyStatus)).thenReturn(owner);
+        // both copies of one write carry the same status, so the account row reads back as the same owner
+        lenient().when(keyOwnerVoBuilder.getKeyOwnerVoFromModel(OWNER_STATUS_MODEL_1)).thenReturn(owner);
     }
 
     private static void assertOwnerStatusStatement(SimpleStatement statement,
