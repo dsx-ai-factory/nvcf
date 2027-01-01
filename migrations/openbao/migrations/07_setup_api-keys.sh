@@ -30,12 +30,6 @@ fi
 SERVICE_ACCOUNT_NAMESPACE="api-keys"
 SERVICE_ACCOUNT_NAME="api-keys-api"
 
-# Legacy service ids, kept as aliases of the canonical ids.
-NVCF_SERVICE_ID="nvidia-cloud-functions-ncp-service-id-aketm"
-NVCT_SERVICE_ID="nvidia-cloud-tasks-ncp-service-id-nvcttasks"
-EVENT_LEDGER_SERVICE_ID="nvidia-event-ledger-ncp-service-id-ckozoh6f"
-ICMS_SERVICE_ID="icms-api"
-
 #-------------------------------------------
 # Set defaults for secret paths and policies
 #-------------------------------------------
