@@ -56,11 +56,11 @@ class ApplicationYamlServiceRegistryTest {
         var byId = shippedServiceRegistry().getServices().stream()
                 .collect(Collectors.toMap(ServiceVo::getServiceId, s -> s));
 
-        assertThat(byId.get("cloud-functions").getLegacyServiceIds())
-                .containsExactly("nvidia-cloud-functions-ncp-service-id-aketm");
+        assertThat(byId.get("cloud-functions").getLegacyServiceId())
+                .isEqualTo("nvidia-cloud-functions-ncp-service-id-aketm");
         assertThat(byId.get("cloud-functions").getAudienceServiceIds())
                 .containsExactlyInAnyOrder("cloud-functions", "icms-api");
-        assertThat(byId.get("icms-api").getLegacyServiceIds()).isNullOrEmpty();
+        assertThat(byId.get("icms-api").getLegacyServiceId()).isNull();
         assertThat(byId.values()).allSatisfy(service -> {
             assertThat(service.getMaxApiKeysPerUser()).isEqualTo(8);
             assertThat(service.getMaxApiKeyTtlDays()).isEqualTo(365);

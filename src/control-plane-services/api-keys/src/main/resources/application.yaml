@@ -178,8 +178,7 @@ apikeys:
     services:
       - service-id: cloud-functions
         namespace: nvcf
-        legacy-service-ids:
-          - nvidia-cloud-functions-ncp-service-id-aketm
+        legacy-service-id: nvidia-cloud-functions-ncp-service-id-aketm
         service-name: nvcf-api
         audience-service-ids:
           - cloud-functions
@@ -190,8 +189,7 @@ apikeys:
         min-authz-update-interval-seconds: 3
       - service-id: cloud-tasks
         namespace: nvct
-        legacy-service-ids:
-          - nvidia-cloud-tasks-ncp-service-id-nvcttasks
+        legacy-service-id: nvidia-cloud-tasks-ncp-service-id-nvcttasks
         service-name: nvct-api
         audience-service-ids:
           - cloud-tasks
@@ -201,8 +199,7 @@ apikeys:
         min-authz-update-interval-seconds: 3
       - service-id: event-ledger
         namespace: event-ledger
-        legacy-service-ids:
-          - nvidia-event-ledger-ncp-service-id-ckozoh6f
+        legacy-service-id: nvidia-event-ledger-ncp-service-id-ckozoh6f
         service-name: event-ledger
         audience-service-ids:
           - event-ledger

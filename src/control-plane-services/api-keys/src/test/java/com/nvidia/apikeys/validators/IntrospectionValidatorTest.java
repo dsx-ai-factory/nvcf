@@ -187,7 +187,7 @@ class IntrospectionValidatorTest {
         servicesService = servicesService(
                 SERVICE_VO_1.toBuilder()
                         .serviceId("cloud-functions")
-                        .legacyServiceIds(Set.of(SERVICE_VO_1.getServiceId()))
+                        .legacyServiceId(SERVICE_VO_1.getServiceId())
                         .build(),
                 SERVICE_VO_1.toBuilder().serviceId("cloud-tasks").build());
         validator = new IntrospectionValidator(

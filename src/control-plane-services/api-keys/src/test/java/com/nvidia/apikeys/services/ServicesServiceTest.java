@@ -74,12 +74,12 @@ class ServicesServiceTest {
         return servicesService(
                 SERVICE_VO_1.toBuilder()
                         .serviceId(CANONICAL_ID)
-                        .legacyServiceIds(Set.of(SERVICE_ID_1))
+                        .legacyServiceId(SERVICE_ID_1)
                         .audienceServiceIds(Set.of(CANONICAL_ID))
                         .build(),
                 SERVICE_VO_1.toBuilder()
                         .serviceId(OTHER_CANONICAL_ID)
-                        .legacyServiceIds(Set.of(OTHER_LEGACY_ID))
+                        .legacyServiceId(OTHER_LEGACY_ID)
                         .audienceServiceIds(Set.of(OTHER_CANONICAL_ID))
                         .build());
     }
@@ -130,9 +130,9 @@ class ServicesServiceTest {
     @Test
     void constructor_rejectsLegacyIdUsedByTwoServices() {
         ServiceVo first = SERVICE_VO_1.toBuilder()
-                .serviceId(CANONICAL_ID).legacyServiceIds(Set.of(SERVICE_ID_1)).build();
+                .serviceId(CANONICAL_ID).legacyServiceId(SERVICE_ID_1).build();
         ServiceVo second = SERVICE_VO_1.toBuilder()
-                .serviceId(OTHER_CANONICAL_ID).legacyServiceIds(Set.of(SERVICE_ID_1)).build();
+                .serviceId(OTHER_CANONICAL_ID).legacyServiceId(SERVICE_ID_1).build();
 
         assertThrows(IllegalStateException.class, () -> servicesService(first, second));
     }
@@ -140,7 +140,7 @@ class ServicesServiceTest {
     @Test
     void constructor_rejectsLegacyIdEqualToRegisteredId() {
         ServiceVo first = SERVICE_VO_1.toBuilder()
-                .serviceId(CANONICAL_ID).legacyServiceIds(Set.of(OTHER_CANONICAL_ID)).build();
+                .serviceId(CANONICAL_ID).legacyServiceId(OTHER_CANONICAL_ID).build();
         ServiceVo second = SERVICE_VO_1.toBuilder().serviceId(OTHER_CANONICAL_ID).build();
 
         assertThrows(IllegalStateException.class, () -> servicesService(first, second));

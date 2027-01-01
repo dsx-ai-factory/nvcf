@@ -82,7 +82,7 @@ class ValidatingKeyLoaderTest {
     void loadKeyByOwnerAndServiceVo_findsLegacyStoredKeyThroughCanonicalId() {
         var aliased = servicesService(SERVICE_VO_1.toBuilder()
                 .serviceId("cloud-functions")
-                .legacyServiceIds(Set.of(SERVICE_ID_1))
+                .legacyServiceId(SERVICE_ID_1)
                 .build());
         var loader = new ValidatingKeyLoader(keysDaoMock, aliased);
         when(keysDaoMock.getKeyByOwnerAndServiceAndId(

@@ -68,7 +68,7 @@ import org.springframework.test.context.ContextConfiguration;
                 "spring.profiles.active=integrationtest",
                 "apikeys.service-registry.services[0].service-id=cloud-functions",
                 "apikeys.service-registry.services[0].namespace=nvcf",
-                "apikeys.service-registry.services[0].legacy-service-ids[0]=" + SERVICE_ID_1,
+                "apikeys.service-registry.services[0].legacy-service-id=" + SERVICE_ID_1,
                 "apikeys.service-registry.services[0].service-name=test-service",
                 "apikeys.service-registry.services[0].audience-service-ids[0]=cloud-functions",
                 "apikeys.service-registry.services[0].max-api-keys-per-user=10",

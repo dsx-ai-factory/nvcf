@@ -243,7 +243,7 @@ class KeysOperationByOwnerValidatorTest {
     void validateCreateKeyRequest_keyLimitCountsLegacyAndCanonicalKeys() {
         ServiceVo aliased = SERVICE_VO_1.toBuilder()
                 .serviceId("cloud-functions")
-                .legacyServiceIds(Set.of(SERVICE_ID_1))
+                .legacyServiceId(SERVICE_ID_1)
                 .audienceServiceIds(Set.of("cloud-functions"))
                 .maxApiKeysPerUser(2)
                 .build();

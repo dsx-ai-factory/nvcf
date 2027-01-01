@@ -342,7 +342,7 @@ class AuthzServiceTest {
         var introspectionResponse = jsonMapper.readValue(json, IntrospectionResponse.class);
         var aliased = servicesService(SERVICE_VO_1.toBuilder()
                 .serviceId("cloud-functions")
-                .legacyServiceIds(Set.of(NVCF_SERVICE_ID))
+                .legacyServiceId(NVCF_SERVICE_ID)
                 .build());
         var aliasedAuthz = new AuthzService(nakPropertiesSpy, aliased);
 
@@ -362,7 +362,7 @@ class AuthzServiceTest {
         var introspectionResponse = jsonMapper.readValue(json, IntrospectionResponse.class);
         var aliased = servicesService(SERVICE_VO_1.toBuilder()
                 .serviceId("cloud-functions")
-                .legacyServiceIds(Set.of(NVCF_SERVICE_ID))
+                .legacyServiceId(NVCF_SERVICE_ID)
                 .build());
         var aliasedAuthz = new AuthzService(nakPropertiesSpy, aliased);
 
