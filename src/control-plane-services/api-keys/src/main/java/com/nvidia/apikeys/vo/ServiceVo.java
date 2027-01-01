@@ -23,6 +23,7 @@ import lombok.AllArgsConstructor;
 import lombok.Builder;
 import lombok.Data;
 import lombok.NoArgsConstructor;
+import org.apache.commons.lang3.StringUtils;
 
 @Data
 @NoArgsConstructor
@@ -31,20 +32,22 @@ import lombok.NoArgsConstructor;
 public class ServiceVo {
 
     private String serviceId;
+    // URL namespace that callers use to evaluate keys for this service, e.g. "nvcf".
+    private String namespace;
     private String serviceName;
     private Set<String> audienceServiceIds;
-    private Set<String> legacyServiceIds;
+    private String legacyServiceId;
     private int maxApiKeysPerUser;
     private int maxApiKeyTtlDays;
     private int maxAuthzSizeChars;
     private int minAuthzUpdateIntervalSeconds;
 
-    // The registered ID first, then its legacy aliases.
+    // The registered ID first, then its legacy ID when it has one.
     public Set<String> serviceIdAliasGroup() {
         Set<String> group = new LinkedHashSet<>();
         group.add(serviceId);
-        if (legacyServiceIds != null) {
-            group.addAll(legacyServiceIds);
+        if (StringUtils.isNotBlank(legacyServiceId)) {
+            group.add(legacyServiceId);
         }
         return group;
     }

@@ -17,22 +17,16 @@
 
 package com.nvidia.apikeys.services;
 
-import tools.jackson.core.JacksonException;
-import tools.jackson.core.type.TypeReference;
 import com.nvidia.apikeys.config.NakProperties;
-import com.nvidia.apikeys.utils.JsonUtils;
 import com.nvidia.apikeys.vo.ServiceVo;
 import com.nvidia.boot.exceptions.NotFoundException;
 import java.util.HashMap;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.Optional;
 import java.util.stream.Collectors;
 import lombok.extern.slf4j.Slf4j;
-import org.apache.commons.collections4.MapUtils;
-import org.apache.commons.collections4.SetUtils;
 import org.apache.commons.lang3.StringUtils;
 import org.springframework.cloud.context.config.annotation.RefreshScope;
 import org.springframework.stereotype.Service;
@@ -44,34 +38,35 @@ public class ServicesService {
 
     private final Map<String, ServiceVo> services;
     private final Map<String, ServiceVo> servicesByAlias;
+    private final Map<String, ServiceVo> servicesByNamespace;
 
-    public ServicesService(NakProperties config)
-            throws JacksonException {
-        log.info("Initializing services {}", config.getRegistrations());
-        List<ServiceVo> registrations = JsonUtils.getRequestResponseJsonMapper().<List<ServiceVo>>readValue(
-                        config.getRegistrations(), new TypeReference<>() {
-                        })
-                .stream()
-                .map(registration -> withConfiguredLegacyId(registration, config))
-                .toList();
+    public ServicesService(NakProperties config) {
+        var registrations = config.getServiceRegistry().getServices();
+        log.info("Initializing services {}", registrations);
 
         this.services = registrations.stream()
                 .collect(Collectors.toUnmodifiableMap(ServiceVo::getServiceId, s -> s));
         this.servicesByAlias = indexAliases(registrations);
+        this.servicesByNamespace = indexNamespaces(registrations);
 
         log.debug("Registered services: {}", this.services.values());
     }
 
-    private static ServiceVo withConfiguredLegacyId(ServiceVo registration, NakProperties config) {
-        String configured = MapUtils.getString(
-                config.getLegacyServiceIds(), registration.getServiceId());
-        if (StringUtils.isBlank(configured)) {
-            return registration;
+    private static Map<String, ServiceVo> indexNamespaces(List<ServiceVo> registrations) {
+        Map<String, ServiceVo> byNamespace = new HashMap<>();
+        for (var registration : registrations) {
+            if (StringUtils.isBlank(registration.getNamespace())) {
+                continue;
+            }
+            var previous = byNamespace.put(registration.getNamespace(), registration);
+            if (previous != null) {
+                throw new IllegalStateException(String.format(
+                        "Namespace '%s' of service '%s' is already in use by service '%s'",
+                        registration.getNamespace(), registration.getServiceId(),
+                        previous.getServiceId()));
+            }
         }
-        Set<String> merged = new LinkedHashSet<>(
-                SetUtils.emptyIfNull(registration.getLegacyServiceIds()));
-        merged.add(configured);
-        return registration.toBuilder().legacyServiceIds(merged).build();
+        return Map.copyOf(byNamespace);
     }
 
     private static Map<String, ServiceVo> indexAliases(List<ServiceVo> registrations) {
@@ -105,6 +100,13 @@ public class ServicesService {
     public Optional<ServiceVo> getServiceById(String serviceId) {
         return Optional.ofNullable(services.get(serviceId))
                 .or(() -> Optional.ofNullable(servicesByAlias.get(serviceId)));
+    }
+
+    // Finds the service that callers evaluate keys for under the given URL namespace.
+    public Optional<ServiceVo> getServiceByNamespace(String namespace) {
+        return StringUtils.isBlank(namespace)
+                ? Optional.empty()
+                : Optional.ofNullable(servicesByNamespace.get(namespace));
     }
 
     // Maps a legacy service ID to the registered ID. Any other value is returned unchanged.

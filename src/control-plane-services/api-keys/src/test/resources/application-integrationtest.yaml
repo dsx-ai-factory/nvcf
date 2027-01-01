@@ -31,6 +31,14 @@ apikeys:
   key-prefix: nvcfapi-test-
   keep-after-expired-duration: P5D
   nca-id: test-nca-id
-  service-id-map:
-    nvcf: nvidia-cloud-functions-ncp-service-id-aketm
-    nvct: nvidia-cloud-tasks-ncp-service-id-nvcttasks
+  service-registry:
+    services:
+      - service-id: nvidia-cloud-functions-ncp-service-id-aketm
+        namespace: nvcf
+        service-name: test-service
+        audience-service-ids:
+          - nvidia-cloud-functions-ncp-service-id-aketm
+        max-api-keys-per-user: 8
+        max-api-key-ttl-days: 365
+        max-authz-size-chars: 2048
+        min-authz-update-interval-seconds: 3

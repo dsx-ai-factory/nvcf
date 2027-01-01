@@ -25,7 +25,7 @@ import com.nvidia.apikeys.config.hmac.HmacWorkersPooledFactory;
 import com.nvidia.apikeys.services.CredentialService;
 import com.nvidia.apikeys.validators.NakPropertiesValidator;
 import java.time.Duration;
-import java.util.Map;
+import java.util.List;
 import org.apache.commons.pool2.impl.GenericKeyedObjectPool;
 import org.apache.commons.pool2.impl.GenericKeyedObjectPoolConfig;
 import org.junit.jupiter.api.Test;
@@ -57,8 +57,7 @@ class CredentialServiceKeyHashVectorTest {
                 .keyPrefix("nvcfapi-test-")
                 .keepAfterExpiredDuration(Duration.ofDays(2))
                 .ncaId("test-nca-id")
-                .registrations("[]")
-                .serviceIdMap(Map.of("nvcf", "service-1"))
+                .serviceRegistry(new NakProperties.ServiceRegistry(List.of()))
                 .build();
         CredentialService service = new CredentialService(
                 encoder, new NakPropertiesValidator(), config, null, null);

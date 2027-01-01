@@ -174,15 +174,48 @@ apikeys:
   encrypted-model-converter:
     base-package: com.nvidia.apikeys
   nca-id: nvcf-default
-  registrations: ${kv.registrations.services}
-  service-id-map:
-    nvcf: cloud-functions
-    nvct: cloud-tasks
-    event-ledger: event-ledger
-  legacy-service-ids:
-    cloud-functions: nvidia-cloud-functions-ncp-service-id-aketm
-    cloud-tasks: nvidia-cloud-tasks-ncp-service-id-nvcttasks
-    event-ledger: nvidia-event-ledger-ncp-service-id-ckozoh6f
+  service-registry:
+    services:
+      - service-id: cloud-functions
+        namespace: nvcf
+        legacy-service-id: nvidia-cloud-functions-ncp-service-id-aketm
+        service-name: nvcf-api
+        audience-service-ids:
+          - cloud-functions
+          - icms-api
+        max-api-keys-per-user: 8
+        max-api-key-ttl-days: 365
+        max-authz-size-chars: 2048
+        min-authz-update-interval-seconds: 3
+      - service-id: cloud-tasks
+        namespace: nvct
+        legacy-service-id: nvidia-cloud-tasks-ncp-service-id-nvcttasks
+        service-name: nvct-api
+        audience-service-ids:
+          - cloud-tasks
+        max-api-keys-per-user: 8
+        max-api-key-ttl-days: 365
+        max-authz-size-chars: 2048
+        min-authz-update-interval-seconds: 3
+      - service-id: event-ledger
+        namespace: event-ledger
+        legacy-service-id: nvidia-event-ledger-ncp-service-id-ckozoh6f
+        service-name: event-ledger
+        audience-service-ids:
+          - event-ledger
+        max-api-keys-per-user: 8
+        max-api-key-ttl-days: 365
+        max-authz-size-chars: 2048
+        min-authz-update-interval-seconds: 3
+      - service-id: icms-api
+        namespace: icms
+        service-name: icms-api
+        audience-service-ids:
+          - icms-api
+        max-api-keys-per-user: 8
+        max-api-key-ttl-days: 365
+        max-authz-size-chars: 2048
+        min-authz-update-interval-seconds: 3
   key-prefix: nvcfapi-
   data-domain-key: ${kv.data-domain-key.value}
   keep-after-expired-duration: P2D

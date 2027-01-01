@@ -18,6 +18,7 @@
 package com.nvidia.apikeys.converters;
 
 import com.nvidia.apikeys.persistance.models.KeyByOwnerAndServiceModel;
+import com.nvidia.apikeys.persistance.models.OwnerStatusByAccountModel;
 import com.nvidia.apikeys.services.KeyOwnerService;
 import com.nvidia.apikeys.services.MillisecondPrecisionClock;
 import com.nvidia.apikeys.vo.KeyByOwnerAndServiceVo;
@@ -61,6 +62,15 @@ public class KeyOwnerVoBuilder {
                 .ownerId(model.getOwnerId())
                 .ownerStatus(model.getOwnerStatus())
                 .ownerStatusUpdatedAt(model.getOwnerStatusUpdatedAt())
+                .build();
+    }
+
+    public KeyOwnerVo getKeyOwnerVoFromModel(OwnerStatusByAccountModel model) {
+        return KeyOwnerVo.builder()
+                .ownerType(model.getOwnerType())
+                .ownerId(model.getOwnerId())
+                .ownerStatus(model.getOwnerStatus())
+                .ownerStatusUpdatedAt(model.getUpdatedAt())
                 .build();
     }
 

@@ -24,8 +24,8 @@ import static com.nvidia.apikeys.TestData.KEY_VO_1;
 import static com.nvidia.apikeys.TestData.SERVICE_ID_1;
 import static com.nvidia.apikeys.TestData.TEST_TIME;
 import static com.nvidia.apikeys.TestData.USER_KEY_OWNER_ID_1;
-import static com.nvidia.apikeys.scheduler.KeysByAccountIndexMigrationTask.MARKER_RECORD;
-import static com.nvidia.apikeys.scheduler.KeysByAccountIndexMigrationTask.MARKER_TABLE;
+import static com.nvidia.apikeys.scheduler.MultiTenantApiKeysMigrationTask.COMPLETION_MARKER_RECORD_KEY;
+import static com.nvidia.apikeys.scheduler.MultiTenantApiKeysMigrationTask.COMPLETION_MARKER_TABLE_NAME;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.springframework.http.HttpStatus.BAD_REQUEST;
 import static org.springframework.http.HttpStatus.OK;
@@ -57,11 +57,8 @@ import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.test.context.ContextConfiguration;
 
-/**
- * Registers the service under its canonical ID. The legacy ID comes from the default
- * apikeys.legacy-service-ids entry. The key is written the way a pod from before the canonical
- * IDs would have written it.
- */
+// Registers the service under its canonical ID with its legacy ID as an alias. The key is written
+// the way a pod from before the canonical IDs would have written it.
 @ExtendWith(IntegrationTestConfiguration.TestCleanerExtension.class)
 @AutoConfigureTestRestTemplate
 @SpringBootTest(
@@ -69,12 +66,15 @@ import org.springframework.test.context.ContextConfiguration;
         webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
         properties = {
                 "spring.profiles.active=integrationtest",
-                "apikeys.service-id-map.nvcf=cloud-functions",
-                "apikeys.registrations=[{\"serviceId\":\"cloud-functions\","
-                        + "\"serviceName\":\"test-service\","
-                        + "\"audienceServiceIds\":[\"cloud-functions\"],"
-                        + "\"maxApiKeysPerUser\":10,\"maxApiKeyTtlDays\":36524,"
-                        + "\"maxAuthzSizeChars\":2048,\"minAuthzUpdateIntervalSeconds\":1}]"
+                "apikeys.service-registry.services[0].service-id=cloud-functions",
+                "apikeys.service-registry.services[0].namespace=nvcf",
+                "apikeys.service-registry.services[0].legacy-service-id=" + SERVICE_ID_1,
+                "apikeys.service-registry.services[0].service-name=test-service",
+                "apikeys.service-registry.services[0].audience-service-ids[0]=cloud-functions",
+                "apikeys.service-registry.services[0].max-api-keys-per-user=10",
+                "apikeys.service-registry.services[0].max-api-key-ttl-days=36524",
+                "apikeys.service-registry.services[0].max-authz-size-chars=2048",
+                "apikeys.service-registry.services[0].min-authz-update-interval-seconds=1"
         })
 @ContextConfiguration(initializers = IntegrationTestConfiguration.Initializer.class)
 class LegacyServiceIdIntegrationTest extends BaseIntegrationTest {
@@ -115,7 +115,7 @@ class LegacyServiceIdIntegrationTest extends BaseIntegrationTest {
 
     @Test
     void markerSwitchesAliasReadsAndDeleteRemovesLegacyRowsBeforeRollback() {
-        markers.markCompleted(MARKER_TABLE, MARKER_RECORD, TEST_TIME);
+        markers.markCompleted(COMPLETION_MARKER_TABLE_NAME, COMPLETION_MARKER_RECORD_KEY, TEST_TIME);
 
         for (var issuerId : new String[] {CANONICAL_ID, SERVICE_ID_1}) {
             var listed = exchange("/v1/keys", HttpMethod.GET, issuerId, null);
@@ -128,7 +128,7 @@ class LegacyServiceIdIntegrationTest extends BaseIntegrationTest {
         assertThat(deleted.getStatusCode().is2xxSuccessful()).isTrue();
         assertThat(keysDao.getKeyByHash(KEY_VO_1.getKeyHash())).isEmpty();
         session.execute("DELETE FROM row_update_lock WHERE table_name=? AND record_key=?",
-                MARKER_TABLE, MARKER_RECORD);
+                COMPLETION_MARKER_TABLE_NAME, COMPLETION_MARKER_RECORD_KEY);
         assertThat(keysDao.list(KEY_VO_1.getOwnerType(), KEY_VO_1.getOwnerId())).isEmpty();
         assertThat(accountRepository.findByNcaIdAndOwnerTypeAndOwnerId(nakProperties.getNcaId(),
                 KEY_VO_1.getOwnerType(), KEY_VO_1.getOwnerId())).isEmpty();

@@ -21,13 +21,13 @@ import com.nvidia.apikeys.config.NakProperties;
 import com.nvidia.apikeys.dto.authz.ApiKeyInput;
 import com.nvidia.apikeys.dto.authz.AuthzRequest;
 import com.nvidia.apikeys.dto.introspection.IntrospectionRequest;
+import com.nvidia.apikeys.services.ServicesService;
 import com.nvidia.apikeys.vo.PolicyEvaluationRequestVo;
+import com.nvidia.apikeys.vo.ServiceVo;
 import com.nvidia.boot.exceptions.BadRequestException;
-import java.util.Map;
 import java.util.Optional;
 import java.util.regex.Pattern;
 import lombok.RequiredArgsConstructor;
-import org.apache.commons.collections4.MapUtils;
 import org.apache.commons.lang3.StringUtils;
 import org.springframework.stereotype.Service;
 
@@ -39,6 +39,7 @@ public class AuthzRequestValidator {
     private static final Pattern SUPPORTED_POLICY_NAME = Pattern.compile("[\\w-]+\\.(allow|llm_allow)");
 
     private final NakProperties nakProperties;
+    private final ServicesService servicesService;
 
     public PolicyEvaluationRequestVo validate(
             String namespace, String ruleName, AuthzRequest request) {
@@ -66,13 +67,10 @@ public class AuthzRequestValidator {
     }
 
     private String resolveAudienceServiceId(String namespace) {
-        Map<String, String> map = MapUtils.emptyIfNull(nakProperties.getServiceIdMap());
-        String aud = map.get(namespace);
-        if (StringUtils.isEmpty(aud)) {
-            throw new BadRequestException(
-                    "Namespace '" + namespace + "' is not configured");
-        }
-        return aud;
+        return servicesService.getServiceByNamespace(namespace)
+                .map(ServiceVo::getServiceId)
+                .orElseThrow(() -> new BadRequestException(
+                        "Namespace '" + namespace + "' is not configured"));
     }
 
     private String getApiKey(AuthzRequest request) {

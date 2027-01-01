@@ -70,9 +70,9 @@ Settings to review before deployment:
 - `apikeys.env.SPRING_PROFILES_ACTIVE` — defaults to `ncp`; do not change unless using a different bundled profile.
 - The chart's Vault Agent annotations and `configmap-vault-agent-template` for the Vault Agent sidecar's JWT auth path, role, and audience values (defaults set in `templates/_helpers.tpl`)
 
-To override image-profile defaults (Cassandra, `apikeys.nca-id`, `apikeys.service-id-map.*`, etc), set the corresponding env var under `apikeys.env.*` — Spring relaxed binding maps env vars to Spring properties.
+To override image-profile defaults (Cassandra, `apikeys.nca-id`, etc), set the corresponding env var under `apikeys.env.*` — Spring relaxed binding maps env vars to Spring properties.
 
 ## Notes
 
 - If you publish or mirror the required images into another registry, set the image registry, repository, tag, and pull secret values explicitly in your override file.
-- The Vault secret payload supplied to the service must include encryption keys (`private-key-jwks`), the JWE key mapping (`jwe-key-mapping`), the data domain key (`data-domain-key`), the Cassandra credentials (`cassandra`), and the consumer registration array (`registrations.services`). Once a key id is in use it must not be removed: records encrypted with it become impossible to decrypt.
+- The Vault secret payload supplied to the service must include encryption keys (`private-key-jwks`), the JWE key mapping (`jwe-key-mapping`), the data domain key (`data-domain-key`), and the Cassandra credentials (`cassandra`). Once a key id is in use it must not be removed: records encrypted with it become impossible to decrypt.

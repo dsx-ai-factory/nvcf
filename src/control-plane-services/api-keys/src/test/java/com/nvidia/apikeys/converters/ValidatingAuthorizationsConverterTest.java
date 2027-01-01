@@ -48,7 +48,7 @@ class ValidatingAuthorizationsConverterTest {
     private ServicesService servicesService = servicesService(
             SERVICE_VO_1.toBuilder()
                     .serviceId(CANONICAL_ID)
-                    .legacyServiceIds(Set.of(LEGACY_ID))
+                    .legacyServiceId(LEGACY_ID)
                     .build());
 
     @InjectMocks
