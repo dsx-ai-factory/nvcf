@@ -74,3 +74,14 @@ func TestPubSubConsumerEmptyClusterName(t *testing.T) {
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "cluster name must be configured")
 }
+
+func TestMockRateLimiterResetForwardsContextKeysAndError(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	rateLimiter := ratelimitmock.NewMockRateLimiter(ctrl)
+	ctx := t.Context()
+	wantErr := errors.New("reset failed")
+	rateLimiter.EXPECT().Reset(ctx, "key-a", "key-b").Return(wantErr)
+
+	err := rateLimiter.Reset(ctx, "key-a", "key-b")
+	require.ErrorIs(t, err, wantErr)
+}
