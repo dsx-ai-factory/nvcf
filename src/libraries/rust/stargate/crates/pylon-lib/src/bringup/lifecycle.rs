@@ -72,9 +72,7 @@ impl CanaryProbe<'_> {
             }
             // An overload reply arrives at once, so look back one canary
             // timeout for output instead of only the time the canary took.
-            Err(error)
-                if accept_busy && error.is_overloaded() && self.upstream_recently_progressed() =>
-            {
+            Err(error) if accept_busy && error.is_busy() && self.upstream_recently_progressed() => {
                 CanaryOutcome::RejectedUpstreamBusy(error)
             }
             Err(error) => CanaryOutcome::Failed(error),
@@ -162,7 +160,7 @@ pub(crate) async fn run_bringup_task(
         };
         // A stall (no request produced output) may be a slow first output, so a
         // busy result is enough to restore; any other failure needs a pass.
-        let demoted_for_stall = demotion.is_timeout() || demotion.is_overloaded();
+        let demoted_for_stall = demotion.is_timeout() || demotion.is_busy();
         if !runtime_state.set_generation_bringup_ready(&generation, false) {
             return;
         }
