@@ -3,7 +3,7 @@ module byoo
 go 1.26.0
 
 require (
-	github.com/dsx-ai-factory/nvcf/src/libraries/go/lib v0.0.0-20260909200940-19c20e004ec9
+	github.com/dsx-ai-factory/nvcf/src/libraries/go/lib v0.0.0-20261230181706-4237e248929f
 	gopkg.in/yaml.v3 v3.0.1
 )
 
