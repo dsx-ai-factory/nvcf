@@ -601,3 +601,89 @@ func (s *RateLimiterTestSuite) TestDebtBucketTTLCoversFullRepayment() {
 func TestRateLimiterTestSuite(t *testing.T) {
 	suite.Run(t, new(RateLimiterTestSuite))
 }
+
+type rateLimiterErrorSynchronizer struct{}
+
+func (rateLimiterErrorSynchronizer) Send(context.Context, *RateLimitEvent) error {
+	return errors.New("synchronizer send failed")
+}
+func (rateLimiterErrorSynchronizer) Start() {}
+func (rateLimiterErrorSynchronizer) Stop()  {}
+
+func TestRateLimiterRemainingErrorAndBoundaryBranches(t *testing.T) {
+	if _, err := NewRateLimiter(nil); err == nil {
+		t.Fatal("NewRateLimiter(nil) error = nil, want error")
+	}
+	if got := (RateLimit{Limit: 7, Period: time.Second}).String(); got != "7/1s" {
+		t.Fatalf("RateLimit.String() = %q, want %q", got, "7/1s")
+	}
+
+	const nowMs = int64(1_700_000_000_000)
+	futureStore := newFakeStore()
+	futureStore.buckets["future"] = bucketState{Value: 8, LastRefill: nowMs + 1000}
+	futureStore.exists["future"] = true
+	futureLimiter, err := NewRateLimiter(futureStore, withClock(func() int64 { return nowMs }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	futureResult, err := futureLimiter.CheckLimit(context.Background(), "future", RateLimit{Limit: 10, Period: time.Minute}, 1, true, "", false)
+	if err != nil || futureResult.CurrentValue != 8 {
+		t.Fatalf("future bucket check = (%#v, %v), want value 8 and no error", futureResult, err)
+	}
+
+	casStore := newFakeStore()
+	casStore.failCAS = true
+	casLimiter, err := NewRateLimiter(casStore, withClock(func() int64 { return nowMs }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := casLimiter.CheckLimit(context.Background(), "cas-failure", RateLimit{Limit: 10, Period: time.Minute}, 1, false, "", false); err == nil {
+		t.Fatal("CheckLimit() error = nil, want CAS failure")
+	}
+
+	syncLimiter, err := NewRateLimiter(newFakeStore(), withClock(func() int64 { return nowMs }), WithSynchronizer(rateLimiterErrorSynchronizer{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result, err := syncLimiter.CheckLimit(context.Background(), "sync-failure", RateLimit{Limit: 10, Period: time.Minute}, 1, false, "request-id", true); err != nil || result == nil {
+		t.Fatalf("CheckLimit() with synchronizer error = (%#v, %v), want result and nil error", result, err)
+	}
+
+	if got := saturatingSub(math.MinInt64, 1); got != math.MinInt64 {
+		t.Errorf("saturatingSub(MinInt64, 1) = %d, want MinInt64", got)
+	}
+	if got := saturatingSub(math.MaxInt64, -1); got != math.MaxInt64 {
+		t.Errorf("saturatingSub(MaxInt64, -1) = %d, want MaxInt64", got)
+	}
+	if got := mulDivInt64(math.MaxInt64, math.MaxInt64, 1); got != math.MaxInt64 {
+		t.Errorf("mulDivInt64 overflow = %d, want MaxInt64", got)
+	}
+
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	called := false
+	if _, err := (&rateLimiter{casMaxAttempts: 1}).casRetry(canceled, func() (int64, bool, error) {
+		called = true
+		return 0, true, nil
+	}); !errors.Is(err, context.Canceled) || called {
+		t.Errorf("casRetry(canceled) = called %v, err %v; want no call and context.Canceled", called, err)
+	}
+
+	attempts := 0
+	var waits []time.Duration
+	retrying := &rateLimiter{
+		casMaxAttempts: 2,
+		casInitialWait: 3 * time.Nanosecond,
+		casMaxWait:     4 * time.Nanosecond,
+		sleep:          func(d time.Duration) { waits = append(waits, d) },
+	}
+	if got, err := retrying.casRetry(context.Background(), func() (int64, bool, error) {
+		attempts++
+		return int64(attempts), attempts == 2, nil
+	}); err != nil || got != 2 || attempts != 2 || len(waits) != 1 || waits[0] < time.Nanosecond || waits[0] > 2*time.Nanosecond {
+		t.Errorf("casRetry() = value %d, err %v, attempts %d, waits %v; want value 2 and clamped retry", got, err, attempts, waits)
+	}
+	if jitter(0) != 0 || jitter(-time.Nanosecond) != 0 || jitter(time.Nanosecond) != time.Nanosecond {
+		t.Errorf("jitter boundary results for nonpositive and 1ns durations were incorrect")
+	}
+}
